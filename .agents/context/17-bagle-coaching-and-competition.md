@@ -1,0 +1,51 @@
+# 17 — Bagle: teach a teammate, then challenge a friend
+
+21 December 2026. Brainstorm, not implementation. See [earlier Stellar primitives](16-stellar-foundations.md), [Full Orbit matrix](15-orbit-bagle-matrix.md), [metering evidence](12-otari-peeblo.md) and [gaming precedents](13-bagle-stellar-games.md). The following proposals are inferences, not organizer promises or verified novelty.
+
+## Separate the three modes
+
+| Mode | Input and authority | Claim worth making |
+|---|---|---|
+| Coach | The human points at an approved region, narrates an instruction and corrects it. Use local perception or a supported game event stream. The assistant can suggest, not control arbitrary games. | A human can inspect a short rule and preview where it applies. No trustworthy competitive state from pixels alone. |
+| Crew | A consenting game host grants a named seat and sends only legal observations. Movement and reactions are local. Optional MPP-funded dialogue and strategic calls have a cap. Authority returns locally even if a paid call is outstanding. | The seat is scoped and the bill is explainable. Keep agent memory, voice and secret events off-chain. |
+| League | The player approves a frozen, bounded playbook. In a small original deterministic game both sides run in the same interpreter. No live LLM calls in this division. | The entrant's submitted strategy produced the recorded result under the published rules. This is the playbook competing, not proof of an LLM's identity. |
+
+**Central experiment:** two rescue crews race rising water. Robots must carry batteries to a beacon, with limited sight and one shared charging station. Point at a stranded partner in a replay and say “When anyone is down to one charge, send the nearer spare before chasing points.” The assistant proposes a rule over visible teammates only. Preview the old and new outcomes on the same scenario. The owner approves version 2, challenges another player's independently approved crew and later sees the first turn where the rule mattered. A rerun with the other side's response recomputed is a new counterfactual match, not a correction to the original result. Avoid claiming a singular cause for the win.
+
+## Three honest competitive divisions
+
+| Division | Enforced by | Limit |
+|---|---|---|
+| Open exhibition | Authoritative game validates each submitted move and writes a replay. Bring any agent. | Confirms legal actions, not who selected them or what they saw. |
+| Hosted model league | Organizer isolates seats, controls the model endpoint and tools, builds per-seat observations and counts billed units. Set per-turn deadlines and a deterministic fallback. | Players trust the host/provider. Equal dollars, equal tokens and equal compute are different competitions. Cache separation and private trace handling matter. |
+| Sealed playbook league | Same bounded interpreter, behavior rules, observations, instruction quota and roster for everyone. Fix both playbooks before selecting the scenario. Independently re-execute from initial state. | Supports stronger reproducibility by restricting what a competitor is. Open replays reveal the policy unless a separate private verification scheme is used. |
+
+**Smallest strong verification:** owners separately authorize match ID, seat, playbook digest, ruleset version and agreed scenario-selection policy ahead of play. In a reveal-after-lock division, reveal both playbooks with a deadline and a declared non-reveal outcome. Use a small public suite with paired starts for a prototype; label it public and trainable, not unpredictable. A tiny Soroban referee can evaluate both fixed playbooks on a short scenario itself *if measured simulation fits resource limits*. Alternatively publish independently runnable replays and label whether the chain merely recorded or actually checked the result. A larger design could verify an off-chain deterministic computation tied to these same inputs. Use one finalization per match. No tournament stakes required.
+
+**Trust tests:** a viewer changes a playbook after lock; swaps a previous result into a new match; changes the rule version; supplies an unseen opponent location; tries to finalize twice; or disconnects before reveal. The player should see a clear rejection, specified timeout or unranked match. Run the interpreter on each seat's permitted view, not full state plus an instruction to ignore secrets. Re-executing only the moves verifies game transitions, not the policy. A signed host log is attributable, not independent proof of fair observation delivery. Keep practice knowledge and private match state separate. A paid coaching plan cannot buy more instructions during a ranked match.
+
+## What Stellar adds
+
+- [Contract authorization](https://developers.stellar.org/docs/learn/fundamentals/contract-development/authorization) ties owners to approvals; [P27 delegation](https://developers.stellar.org/docs/build/smart-contracts/example-contracts/delegate-auth) can support a separately restricted signer. Neither assigns control of a game seat without the host. Keep eligibility, session renewal and payment permissions distinct.
+- [P28 externally managed executables](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0085.md) can coordinate future seasons. Do not let an update change live fixtures. Pin the executable and parameters actually used, not just a mutable contract address. [Build verification](https://developers.stellar.org/docs/build/guides/conventions/verify-deployed-contract) helps inspect provenance, not rule quality.
+- [P25/P26 ZK support](https://developers.stellar.org/docs/build/apps/zk) could let a competitor prove a bounded playbook's evaluation without publishing its rules. The public statement needs the locked program identities, fixed rules, input scenario and score. Prover access to both private programs is a separate problem: a trusted host still sees them in a simple hosted design. The [Full Orbit guidance](https://dorahacks.io/hackathon/stellar-hacks-full-orbit/resources) cautions about the listed Noir verifier's input privacy. Don't put proofs into the movement loop.
+- The [Soroban SDK randomness warning](https://github.com/stellar/rs-soroban-sdk/blob/main/soroban-sdk/src/prng.rs) says the default seed is public after nomination and susceptible to validator influence. Do not deal secrets from it. If asynchronous opponents can refuse to reveal, define a timeout before play. Avoid tying money to a prototype's randomness.
+- [MPP Sessions](https://developers.stellar.org/docs/build/agentic-payments/mpp/channel-guide) fit optional cloud strategy compilation, coaching, speech and commentary. A single provider channel is not a general allowance. Measure requests and pay in bounded cumulative increments. No intelligence charges during deterministic ranked play. Separate actual spend, allocated shares, last signed amount and settlement. [Unaudited contract](https://github.com/stellar-experimental/one-way-channel): testnet only.
+- [Bell muxed transfers](https://developers.stellar.org/docs/tokens/stellar-asset-contract#sending-to-a-muxed-address) can distinguish several sponsored training cohorts at a common recipient. A W route is public attribution, not control, a private identity or an isolated balance. No such deposit layer needed in a one-provider demo.
+
+## Additional directions to test
+
+| Idea | Player or studio payoff | Smallest experiment |
+|---|---|---|
+| Mixed doubles | Two people each coach a partner rather than controlling identical bots. | Alternate a short human coaching window and a sealed autonomous leg. Compare whether partners are more memorable than generic bots. |
+| Ghost relay | A friend on another schedule leaves a playable strategy, not a prerecorded path. | Change one obstacle; the partner reacts. Separate a consented persona from a real person's identity. |
+| Fog-of-war broadcast | Spectators predict what a bot could see before the replay opens. | Let viewers toggle public, seat and full views after the match. Verify just one decisive legal observation. |
+| Puzzle courier | Sell a spoiler-free certified hint instead of an answer. | Given a locked puzzle, demonstrate a valid continuation from a disputed move without exposing the route; compare to a free trusted hint. |
+| The coach's cut | Another coach teaches a reusable tactic and gets paid for an optional lesson. | Buy one replay annotation from a provider using x402. Settlement proves payment, not improved skill or delivery. |
+| Studio scrimmages | A studio replays a fixed population of crews before and after a patch. | Identify an unintended advantage by switching sides on identical scenarios. Public provenance only matters if teams contest a ranked balance change. |
+| Community-hosted cup | Different servers run the same season and accept each other's results. | Have a second operator reproduce one match from a public bundle. Provide actual replay data off-chain, not just a digest. |
+| Sponsored training night | A club covers onboarding and limited coaching for new players. | Separate relayer fee sponsorship from inference credits and show a cap exhausting without stopping play. |
+
+## Prior art and limits
+
+[Gladiabots](https://gladiabots.com/) already sells squad programming and iterative competition. [Botwars Arena](https://github.com/m-r0che/botwars) describes English-to-bot generation with fog of war. [MIT Battlecode](https://battlecode.org/about.html) gives autonomous entrants bounded computation per turn. [OpenSpiel](https://github.com/google-deepmind/open_spiel) models cooperation, simultaneous moves and imperfect information. [zkTable](https://github.com/freedanjeremiah/zktable) already describes Stellar AI opponents with per-player views and move proofs; its own limitations distinguish proving card membership from trusting a deal. [Chickenz](https://github.com/AshFrancis/chickenz) demonstrates a committed-input replay approach. [Stellar Game Studio](https://github.com/jamesbachini/Stellar-Game-Studio) supplies a sample game lifecycle, not independent assurance. These sources were reviewed, not run. Test differentiation through the player's correction, the portable tactic and the opponent's ability to reproduce its effect, not a claim to be first.
