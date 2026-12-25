@@ -5,15 +5,23 @@ Bagle lets people play multiplayer games on their own schedule, even when no oth
 ## Language
 
 **Supported game**:
-An independently existing game in which a person can play a real session with Bagle-controlled players through a **harness**. A standalone Bagle demonstration does not count.
+An independently existing game in which a person can play a real session with Bagle-controlled players through a **game harness**. A standalone Bagle demonstration does not count.
 _Avoid_: Demo, simulation
 
-**Harness**:
-A game-specific integration that lets Bagle-controlled players participate in a game. A harness may be independently published without being listed in the **catalog**.
-_Avoid_: Game driver, connector
+**Game harness**:
+The integration that connects one game to Bagle, translating what a **seat** can observe and which actions it can propose. The game remains the authority on legal actions and outcomes.
+_Avoid_: Harness alone, game adapter, game driver, connector
+
+**Agent runtime**:
+The system that runs a **companion**’s decision loop. A different model alone does not imply a different **agent runtime**.
+_Avoid_: Model, game harness
+
+**Runtime adapter**:
+The connection between Bagle and an external **agent runtime**. It translates requests and responses without granting additional **seat authority**.
+_Avoid_: Game harness, agent runtime
 
 **Catalog**:
-The curated selection of **harnesses** listed by Bagle. It is not the set of all independently published harnesses.
+The curated selection of **game harnesses** listed by Bagle. Independent authors can publish a **game harness** without a listing.
 _Avoid_: Marketplace, registry
 
 **Solo match**:
@@ -24,6 +32,14 @@ _Avoid_: Spectator simulation, single-player mode
 A player position in a match, occupied by a human or an AI player.
 _Avoid_: Account, character
 
+**Seat authority**:
+The revocable permission to receive a **seat**’s observations and propose its actions under the current role, phase and communication rules. It belongs to one controller at a time and grants no spending rights.
+_Avoid_: Companion identity, sponsorship
+
+**Table talk**:
+In-game dialogue visible to a **seat** in its current channel. A claim made in conversation is not proof of a role or an instruction to change permissions.
+_Avoid_: System instructions, verified game state
+
 **Crew**:
 The lineup of **companions** a person chooses to play with or against.
 _Avoid_: Team, allies
@@ -33,7 +49,7 @@ An invitation any player can share to start a fresh match with a **crew preset**
 _Avoid_: Replay, live lobby invite
 
 **Crew preset**:
-A shareable description of a **crew**, including public personalities and optional model preferences. It excludes private memories, credentials, executable code and spending authority.
+An immutable, versioned description of a **crew**: public **personas**, requested skills, model preferences and compatible game setup. It carries no executable code, private memories, assigned roles, credentials or spending authority.
 _Avoid_: Save game, personal companion backup
 
 **Companion**:
@@ -59,3 +75,31 @@ _Avoid_: Creator, player
 **Campaign**:
 A bounded allocation of sponsored inference for people playing a particular **crew preset**. Two campaigns can feature the same crew without sharing their budgets.
 _Avoid_: Crew link, wallet
+
+**Campaign credit**:
+The amount attributed to a **campaign** from one verified deposit. Equal deposits can create distinct credits; replaying the same deposit cannot.
+_Avoid_: Deposit route, spending authorization
+
+**Campaign treasury**:
+The account designated to fund a **campaign**’s payment channel and receive its unused funds. A channel closing does not by itself prove a refund reached the treasury.
+_Avoid_: Shared deposit destination, player wallet
+
+**Sponsored attempt**:
+One request for hosted inference against a **campaign**. A retry is a separate attempt, even for the same decision.
+_Avoid_: Turn, game action
+
+**Player tariff**:
+The published rule for how much of the **campaign** a **sponsored attempt** consumes. It is distinct from the provider's bill.
+_Avoid_: Provider cost, player invoice
+
+**Spend reservation**:
+The maximum **campaign** credit set aside for a **sponsored attempt** before it starts. A reservation is not a charge.
+_Avoid_: Payment, channel authorization
+
+**Channel authorization**:
+The cumulative amount the recipient is entitled to claim against a funded channel. Successive totals replace rather than add to the previous total.
+_Avoid_: Reservation, settled payment
+
+**Channel settlement**:
+The transfer of the amount owed to the channel recipient. It does not prove how the service was used or that any remaining funds were returned.
+_Avoid_: Inference receipt, refund
