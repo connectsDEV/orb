@@ -103,3 +103,23 @@ _Avoid_: Reservation, settled payment
 **Channel settlement**:
 The transfer of the amount owed to the channel recipient. It does not prove how the service was used or that any remaining funds were returned.
 _Avoid_: Inference receipt, refund
+
+**Runtime swap**:
+A change of **agent runtime** controlling the same **seat** without changing the **game harness**. Changing only a model is not a swap.
+_Avoid_: Model fallback, new match
+
+**Confirmed action**:
+An action the game acknowledges as accepted for a particular **seat**. Sending a proposal or paying for the decision is not confirmation.
+_Avoid_: Intended action, paid request
+
+**Companion preset**:
+A shareable revision of a single **companion**’s public identity, **persona**, requested skills and runtime preferences. It can be added to a new **crew preset** without transferring private history or authority.
+_Avoid_: Installed agent, saved player
+
+**Crew lock**:
+The exact versions and sources selected for a **crew preset** on a particular platform, including any explicitly accepted omissions. It identifies a setup, not permission to run it or a guarantee of identical play.
+_Avoid_: Consent, match replay
+
+**Local profile**:
+A recipient’s own choices and revocable permissions for a setup. Changing it does not change the creator’s **crew preset**.
+_Avoid_: Shared authorization
