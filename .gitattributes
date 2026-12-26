@@ -1,0 +1,6 @@
+# Lock identities must survive checkouts with automatic line-ending conversion.
+examples/crew/artifacts/*.bin -text
+examples/crew/**/*.json text eol=lf
+examples/crew/*.link text eol=lf
+examples/runtime/*.yaml text eol=lf
+evidence/*.json text eol=lf

@@ -7,6 +7,8 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../Bagle.Core/Bagle.Core.csproj" />
+    <ProjectReference Include="../Bagle.Crews/Bagle.Crews.csproj" />
     <ProjectReference Include="../Bagle.Evidence/Bagle.Evidence.csproj" />
+    <ProjectReference Include="../Bagle.Runtime/Bagle.Runtime.csproj" />
   </ItemGroup>
 </Project>

@@ -2,12 +2,16 @@
   <Folder Name="/src/">
     <Project Path="src/Bagle.Cli/Bagle.Cli.csproj" />
     <Project Path="src/Bagle.Core/Bagle.Core.csproj" />
+    <Project Path="src/Bagle.Crews/Bagle.Crews.csproj" />
     <Project Path="src/Bagle.Evidence/Bagle.Evidence.csproj" />
+    <Project Path="src/Bagle.Runtime/Bagle.Runtime.csproj" />
     <Project Path="src/Bagle.Sdk/Bagle.Sdk.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Bagle.Cli.Tests/Bagle.Cli.Tests.csproj" />
+    <Project Path="tests/Bagle.Crews.Tests/Bagle.Crews.Tests.csproj" />
     <Project Path="tests/Bagle.Evidence.Tests/Bagle.Evidence.Tests.csproj" />
+    <Project Path="tests/Bagle.Runtime.Tests/Bagle.Runtime.Tests.csproj" />
     <Project Path="tests/Bagle.Sdk.Tests/Bagle.Sdk.Tests.csproj" />
   </Folder>
 </Solution>

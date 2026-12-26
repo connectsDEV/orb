@@ -1,0 +1,459 @@
+import { Address, Asset, Networks, StrKey, Transaction, hash, xdr } from '@stellar/stellar-sdk';
+
+const networkPassphrase = Networks.TESTNET;
+const networkId = hash(Buffer.from(networkPassphrase));
+const xlm = Asset.native().contractId(networkPassphrase);
+const digestPattern = /^[a-f0-9]{64}$/;
+const decimal = /^(?:0|[1-9][0-9]*)$/;
+const vector = (...values) => xdr.ScVal.scvVec(values);
+const symbol = xdr.ScVal.scvSymbol;
+const instanceKey = xdr.ScVal.scvLedgerKeyContractInstance();
+const persistent = xdr.ContractDataDurability.persistent;
+
+function requireThat(condition, reason) {
+  if (!condition) throw new Error(`Ledger: ${reason}`);
+}
+
+function decode(type, encoded) {
+  const value = type.fromXDR(encoded, 'base64');
+  requireThat(value.toXDR('base64') === encoded, 'noncanonical XDR encoding');
+  return value;
+}
+
+function integer(value, label, bits) {
+  requireThat(typeof value === 'string' && decimal.test(value), `invalid ${label}`);
+  const amount = BigInt(value);
+  requireThat(amount < (1n << BigInt(bits)), `${label} out of range`);
+  return amount;
+}
+
+function ledgerNumber(value) {
+  const n = integer(value, 'ledger number', 31);
+  requireThat(n > 0n, 'invalid ledger number');
+  return n;
+}
+
+function arm(value, type) {
+  requireThat(value?.type === type, `expected ${type}, got ${value?.type ?? 'missing value'}`);
+  return value.value;
+}
+
+function i128(value) {
+  const { hi, lo } = arm(value, 'scvI128');
+  return (hi << 64n) | lo;
+}
+
+const hex = (bytes) => Buffer.from(bytes).toString('hex');
+const fingerprint = (encoded) => hex(hash(encoded.toXDR()));
+const same = (a, b) => a.toXDR('base64') === b.toXDR('base64');
+const bytes = (value) => arm(value, 'scvBytes').value;
+
+function baseAddress(scAddress) {
+  requireThat(scAddress?.type === 'scAddressTypeAccount' || scAddress?.type === 'scAddressTypeContract',
+    'expected an untagged account or contract address');
+  return Address.fromScAddress(scAddress).toString();
+}
+
+const address = (value) => baseAddress(arm(value, 'scvAddress'));
+
+function fields(entries, readKey = (key) => arm(key, 'scvSymbol')) {
+  requireThat(Array.isArray(entries), 'expected an XDR map');
+  const result = new Map();
+  for (const { key, val } of entries) {
+    const name = readKey(key);
+    requireThat(!result.has(name), 'duplicate XDR map key');
+    result.set(name, val);
+  }
+  return result;
+}
+
+const map = (value) => fields(arm(value, 'scvMap'));
+
+function namedEvents(events, contract, name) {
+  return events.filter((event) => event.type.name === 'contract' && event.contractId &&
+    StrKey.encodeContract(event.contractId.value) === contract &&
+    event.body.v0.topics[0]?.type === 'scvSymbol' && event.body.v0.topics[0].value === name);
+}
+
+function transfer(event) {
+  const { topics, data } = event.body.v0;
+  if (event.type.name !== 'contract' || !event.contractId || StrKey.encodeContract(event.contractId.value) !== xlm ||
+      topics[0]?.type !== 'scvSymbol' || topics[0].value !== 'transfer') return null;
+  requireThat(topics.length === 4 && arm(topics[3], 'scvString') === 'native', 'wrong native SAC transfer topics');
+  let value = data;
+  let routeId = null;
+  if (data.type === 'scvMap') {
+    const tagged = map(data);
+    requireThat(tagged.size === 2, 'wrong muxed SAC transfer data');
+    value = tagged.get('amount');
+    routeId = arm(tagged.get('to_muxed_id'), 'scvU64').toString();
+  }
+  const amount = i128(value);
+  requireThat(amount >= 0n, 'negative SAC amount');
+  return { from: address(topics[1]), to: address(topics[2]), asset: xlm, amountStroops: amount.toString(), routeId };
+}
+
+function parseTransaction(record, anchor, end) {
+  const ledger = ledgerNumber(record.ledger);
+  requireThat(ledger >= anchor && ledger <= end, 'transaction outside captured ledger range');
+  const envelope = decode(xdr.TransactionEnvelope, record.envelopeXdr);
+  const body = arm(envelope, 'envelopeTypeTx').tx;
+  requireThat(hex(new Transaction(envelope, networkPassphrase).hash()) === record.hash, 'transaction hash mismatch');
+  const { result, feeCharged } = decode(xdr.TransactionResult, record.resultXdr);
+  const results = arm(result, 'txSuccess');
+  const meta = arm(decode(xdr.TransactionMeta, record.metaXdr), 'v4');
+  requireThat(body.operations.length === 1 && results.length === 1 && meta.operations.length === 1,
+    'expected one Soroban host operation');
+  const op = body.operations[0];
+  const { hostFunction, auth } = arm(op.body, 'invokeHostFunction');
+  const source = op.sourceAccount ?? body.sourceAccount;
+  const sourceAddress = StrKey.encodeEd25519PublicKey((source.type === 'keyTypeEd25519' ? source.ed25519 : source.med25519.ed25519).value);
+  const operation = meta.operations[0];
+  const success = arm(arm(arm(results[0], 'opInner'), 'invokeHostFunction'), 'invokeHostFunctionSuccess');
+  requireThat(integer(record.feeStroops, 'transaction fee', 63) === feeCharged && feeCharged <= BigInt(body.fee),
+    'transaction fee mismatch');
+  const returnValue = meta.sorobanMeta?.returnValue;
+  requireThat(returnValue && fingerprint(new xdr.InvokeHostFunctionSuccessPreImage({
+    returnValue, events: operation.events,
+  })) === hex(success.value), 'operation events or return value do not match the successful result');
+  // Native SAC contract transfers in this path come from the sole host operation, never fee/diagnostic arrays.
+  requireThat(!meta.events.some(({ event }) => transfer(event)), 'unexpected transaction-level SAC transfer');
+  const invocation = hostFunction.type === 'hostFunctionTypeInvokeContract' ? hostFunction.value : null;
+  return { hash: record.hash, ledger, hostFunction, invocation, auth, sourceAddress, events: operation.events, changes: operation.changes,
+    returnValue, transfers: operation.events.map(transfer), txIndex: null };
+}
+
+function keyFor(contract, key) {
+  return xdr.LedgerKey.contractData(new xdr.LedgerKeyContractData({
+    contract: Address.fromString(contract).toScAddress(), key, durability: persistent,
+  }));
+}
+
+function codeKey(hashHex) {
+  return xdr.LedgerKey.contractCode(new xdr.LedgerKeyContractCode({ hash: Buffer.from(hashHex, 'hex') }));
+}
+
+function dataKey(data) {
+  if (data.type === 'contractData') {
+    const { contract, key, durability } = data.value;
+    return xdr.LedgerKey.contractData(new xdr.LedgerKeyContractData({ contract, key, durability }));
+  }
+  if (data.type === 'contractCode') return codeKey(hex(data.value.hash.value));
+  requireThat(false, 'unsupported captured entry type');
+}
+
+function readEntries(records, end) {
+  const entries = new Map();
+  for (const record of records) {
+    const key = decode(xdr.LedgerKey, record.keyXdr);
+    const data = decode(xdr.LedgerEntryData, record.entryXdr);
+    const ledger = ledgerNumber(record.lastModifiedLedger);
+    requireThat(ledger <= end && same(key, dataKey(data)), 'snapshot ledger entry key or ledger mismatch');
+    requireThat(!entries.has(record.keyXdr), 'duplicate snapshot ledger entry');
+    entries.set(record.keyXdr, { data, ledger });
+  }
+  return (key) => {
+    const entry = entries.get(key.toXDR('base64'));
+    requireThat(entry, 'missing required snapshot ledger entry');
+    return entry;
+  };
+}
+
+function readInstance(entry, contract, pin) {
+  const instance = arm(entry(keyFor(contract, instanceKey)).data.value.val, 'scvContractInstance');
+  const codeHash = hex(arm(instance.executable, 'contractExecutableWasm').value);
+  requireThat(pin === undefined || codeHash === pin, 'contract instance code hash differs from pinned code');
+  const code = entry(codeKey(codeHash)).data.value.code;
+  requireThat(hex(hash(code)) === codeHash, 'contract code bytes differ from executable hash');
+  return instance;
+}
+
+function invocation(tx, contract, name, argsCount) {
+  const call = tx.invocation;
+  requireThat(call && baseAddress(call.contractAddress) === contract && call.functionName.toString() === name &&
+    call.args.length === argsCount, `expected ${name} invocation on the pinned contract`);
+  return call.args;
+}
+
+function hasInvocationAuthority(tx, authority) {
+  return tx.auth.some(({ credentials, rootInvocation }) => {
+    const fn = rootInvocation.function;
+    if (fn.type !== 'sorobanAuthorizedFunctionTypeContractFn' || !same(fn.value, tx.invocation)) return false;
+    if (credentials.type === 'sorobanCredentialsSourceAccount') return tx.sourceAddress === authority;
+    if (credentials.type === 'sorobanCredentialsAddress' || credentials.type === 'sorobanCredentialsAddressV2') {
+      return baseAddress(credentials.value.address) === authority;
+    }
+    return false;
+  });
+}
+
+function changedEntry(tx, key, kinds) {
+  const changes = tx.changes.filter((change) => kinds.includes(change.type) &&
+    change.value?.data?.type === 'contractData' && same(dataKey(change.value.data), key));
+  requireThat(changes.length === 1 && BigInt(changes[0].value.lastModifiedLedgerSeq) === tx.ledger,
+    'missing or ambiguous recorded ledger entry change');
+  return changes[0].value.data;
+}
+
+function matchEntryChange(tx, key, actual, kinds) {
+  requireThat(same(changedEntry(tx, key, kinds), actual.data) && actual.ledger === tx.ledger,
+    'snapshot does not match the recorded ledger entry change');
+}
+
+function locateTransfer(ref, transactions, claimed, cursors, resetAnchor) {
+  const tx = transactions.get(ref.transactionHash);
+  requireThat(tx && ref.scope === 'operation' && ref.operationIndex === 0 &&
+    Number.isInteger(ref.eventIndex) && ref.eventIndex >= 0 && tx.transfers[ref.eventIndex],
+  'missing successful SAC transfer at the claimed event coordinates');
+  const match = /^(\d{19})-(\d{10})$/.exec(ref.eventId);
+  requireThat(match, 'invalid RPC event ID');
+  const toid = BigInt(match[1]);
+  const txIndex = (toid >> 12n) & 0xfffffn;
+  requireThat((toid >> 32n) === tx.ledger && (toid & 0xfffn) === 0n && txIndex > 0n &&
+    BigInt(match[2]) === BigInt(ref.eventIndex), 'RPC event ID does not match the supplied event coordinates');
+  const position = match[1];
+  requireThat((tx.txIndex === null || tx.txIndex === txIndex) &&
+    (!cursors.has(position) || cursors.get(position) === tx), 'inconsistent RPC transaction position');
+  tx.txIndex = txIndex;
+  cursors.set(position, tx);
+  const key = `${tx.hash}:${ref.eventIndex}`;
+  requireThat(!claimed.has(key), 'SAC transfer reused');
+  claimed.add(key);
+  return { tx, transfer: {
+    transactionHash: tx.hash, eventId: ref.eventId, scope: 'operation', operationIndex: 0, eventIndex: ref.eventIndex,
+    ledger: tx.ledger.toString(), ...tx.transfers[ref.eventIndex], networkPassphrase, resetAnchor, successful: true,
+  } };
+}
+
+function chainRange(chain) {
+  const { resetAnchor, receivingContract } = chain;
+  requireThat(chain.networkPassphrase === networkPassphrase && chain.xlmSac === xlm &&
+    StrKey.isValidContract(receivingContract) && receivingContract !== xlm, 'expected a testnet receiver and the native XLM SAC');
+  requireThat(digestPattern.test(resetAnchor.ledgerHash) && digestPattern.test(chain.evidenceLedgerHash), 'invalid ledger digest');
+  const anchor = ledgerNumber(resetAnchor.ledger);
+  const end = ledgerNumber(chain.evidenceLedger);
+  requireThat(anchor <= end && (anchor !== end || resetAnchor.ledgerHash === chain.evidenceLedgerHash), 'inconsistent reset anchor');
+  return { anchor, end };
+}
+
+function checkDeposit(tx, movement, receiver) {
+  const [from, to, amount] = invocation(tx, xlm, 'transfer', 3);
+  const tagged = arm(arm(to, 'scvAddress'), 'scAddressTypeMuxedContract');
+  requireThat(movement.to === receiver && movement.from !== receiver && movement.routeId !== null &&
+    address(from) === movement.from && StrKey.encodeContract(tagged.contractId.value) === receiver &&
+    tagged.id.toString() === movement.routeId && i128(amount).toString() === movement.amountStroops && i128(amount) > 0n,
+  'deposit transfer does not match the routed SAC invocation');
+}
+
+/** Decodes referenced SAC transfers in one capture; routed receiver deposits must match the direct SAC call. */
+export function decodeTransfers(chain, transaction, coordinates) {
+  const { anchor, end } = chainRange(chain);
+  const tx = parseTransaction(transaction, anchor, end);
+  const transactions = new Map([[tx.hash, tx]]);
+  const claimed = new Set();
+  const cursors = new Map();
+  return coordinates.map((ref) => {
+    const located = locateTransfer(ref, transactions, claimed, cursors, chain.resetAnchor);
+    if (located.transfer.to === chain.receivingContract) checkDeposit(tx, located.transfer, chain.receivingContract);
+    return located.transfer;
+  });
+}
+
+function checkDeployment(transactions, channel, delay) {
+  let deployment;
+  let deposit;
+  for (const tx of transactions.values()) {
+    if (tx.hostFunction.type !== 'hostFunctionTypeCreateContractV2') continue;
+    const { contractIdPreimage, executable, constructorArgs } = tx.hostFunction.value;
+    const preimage = xdr.HashIdPreimage.envelopeTypeContractId(new xdr.HashIdPreimageContractId({
+      networkId, contractIdPreimage,
+    }));
+    if (StrKey.encodeContract(hash(preimage.toXDR())) !== channel.instance) continue;
+    requireThat(!deployment && address(tx.returnValue) === channel.instance && constructorArgs.length === 6 &&
+      hex(arm(executable, 'contractExecutableWasm').value) === channel.codeHash, 'wrong channel deployment');
+    const [asset, from, key, to, amount, period] = constructorArgs;
+    deposit = i128(amount);
+    requireThat(address(asset) === xlm && address(from) === channel.treasury && address(to) === channel.recipient &&
+      hex(bytes(key)) === channel.commitmentPublicKey && BigInt(arm(period, 'scvU32')) === delay && deposit >= 0n,
+    'channel constructor arguments differ from configuration');
+    const opened = namedEvents(tx.events, channel.instance, 'open');
+    requireThat(opened.length === 1, 'missing unique channel open event');
+    const event = map(opened[0].body.v0.data);
+    requireThat(address(event.get('token')) === xlm && address(event.get('from')) === channel.treasury &&
+      address(event.get('to')) === channel.recipient && hex(bytes(event.get('commitment_key'))) === channel.commitmentPublicKey &&
+      i128(event.get('amount')) === deposit && BigInt(arm(event.get('refund_waiting_period'), 'scvU32')) === delay,
+    'channel open event differs from constructor');
+    deployment = tx;
+  }
+  requireThat(deployment, 'missing pinned channel deployment');
+  return { deployment, deposit };
+}
+
+function checkChannelEvent(tx, channel, name, party, destination, amount) {
+  const events = namedEvents(tx.events, channel, name);
+  requireThat(events.length === 1, `missing or ambiguous channel ${name} event`);
+  const event = map(events[0].body.v0.data);
+  requireThat(address(event.get(party)) === destination && i128(event.get('amount')) === amount,
+    `channel ${name} event differs from SAC transfer`);
+}
+
+/** Checks consistency of the captured ledger half of a v1 run; does not establish ledger inclusion. */
+export function verifyLedger(run) {
+  const { chain, channel, transactions: records, entries } = run.ledger;
+  const { credits, routes, accounting } = run.operator;
+  const { resetAnchor, receivingContract: receiver } = chain;
+  requireThat(run.schemaVersion === 1, 'expected v1 evidence');
+  const { anchor, end } = chainRange(chain);
+  requireThat(digestPattern.test(channel.codeHash) && digestPattern.test(channel.commitmentPublicKey), 'invalid channel digest');
+  requireThat(StrKey.isValidContract(channel.instance) &&
+    new Set([receiver, channel.instance, xlm]).size === 3 && StrKey.isValidEd25519PublicKey(channel.treasury) &&
+    StrKey.isValidEd25519PublicKey(channel.recipient) && channel.treasury !== channel.recipient,
+  'invalid or overlapping receiver/channel addresses');
+  const delay = integer(channel.refundDelay, 'refund delay', 32);
+  const cap = integer(channel.capStroops, 'channel cap', 127);
+  const allocation = integer(accounting.allocationStroops, 'allocation', 127);
+  requireThat(delay > 0n && allocation > 0n && allocation <= cap, 'invalid channel delay, cap or allocation');
+  const transactions = new Map();
+  for (const record of records) {
+    const tx = parseTransaction(record, anchor, end);
+    requireThat(!transactions.has(record.hash), 'duplicate transaction hash');
+    transactions.set(record.hash, tx);
+  }
+  const entry = readEntries(entries, end);
+  const channelInstance = readInstance(entry, channel.instance, channel.codeHash);
+  const storage = fields(channelInstance.storage, (key) => {
+    const tuple = arm(key, 'scvVec');
+    requireThat(tuple?.length === 1, 'invalid channel storage key');
+    return arm(tuple[0], 'scvSymbol');
+  });
+  requireThat(address(storage.get('Token')) === xlm && address(storage.get('From')) === channel.treasury &&
+    address(storage.get('To')) === channel.recipient && hex(bytes(storage.get('CommitmentKey'))) === channel.commitmentPublicKey &&
+    BigInt(arm(storage.get('RefundWaitingPeriod'), 'scvU32')) === delay, 'channel instance configuration differs from pins');
+
+  const receiverStorage = fields(readInstance(entry, receiver).storage);
+  const config = map(receiverStorage.get('config'));
+  const authority = address(config.get('authority'));
+  const pinnedRoutes = fields(arm(config.get('routes'), 'scvMap'), (key) => arm(key, 'scvU64').toString());
+  requireThat(StrKey.isValidEd25519PublicKey(authority) && address(config.get('xlm_sac')) === xlm &&
+    routes.length === 2 && pinnedRoutes.size === routes.length && new Set(routes.map((route) => route.campaignId)).size === 2 &&
+    new Set(routes.map((route) => route.routeId)).size === 2 && new Set(routes.map((route) => route.treasury)).size === 2,
+  'invalid receiving contract configuration or campaign map');
+  for (const route of routes) requireThat(address(pinnedRoutes.get(route.routeId)) === route.treasury, 'pinned route treasury mismatch');
+  const campaign = routes.find(({ campaignId }) => campaignId === accounting.campaignId);
+  requireThat(campaign?.treasury === channel.treasury, 'allocation campaign treasury differs from channel funder');
+
+  const claimed = new Set();
+  const cursors = new Map();
+  const transfers = [];
+  const locate = (ref) => {
+    const located = locateTransfer(ref, transactions, claimed, cursors, resetAnchor);
+    transfers.push(located.transfer);
+    return located;
+  };
+  requireThat(credits.length === 2 && new Set(credits.map(({ campaignId }) => campaignId)).size === 2 &&
+    credits[0].amountStroops === credits[1].amountStroops, 'expected equal deposits for both campaigns');
+  const deposits = credits.map((credit) => {
+    const { tx, transfer: movement } = locate(credit.deposit);
+    const route = routes.find(({ campaignId }) => campaignId === credit.campaignId);
+    checkDeposit(tx, movement, receiver);
+    requireThat(route && movement.routeId === route.routeId && movement.routeId === credit.routeId &&
+      movement.from !== channel.instance && movement.amountStroops === credit.amountStroops && BigInt(movement.amountStroops) >= allocation,
+    'deposit transfer does not match the approved route or amount');
+    return movement;
+  });
+
+  const release = locate(accounting.release);
+  const [allocationId, releaseRoute, releaseAmount] = invocation(release.tx, receiver, 'release', 3);
+  requireThat(hasInvocationAuthority(release.tx, authority), 'release invocation lacks the configured authority');
+  requireThat(release.tx.returnValue.type === 'scvVoid' && bytes(allocationId).length === 16 &&
+    hex(bytes(allocationId)) === run.manifest.runId &&
+    arm(releaseRoute, 'scvU64').toString() === campaign.routeId && i128(releaseAmount) === allocation &&
+    release.transfer.from === receiver && release.transfer.to === channel.treasury && release.transfer.routeId === null &&
+    release.transfer.amountStroops === accounting.allocationStroops && deposits.every((deposit) => deposit.eventId < release.transfer.eventId),
+  'release does not match the allocation, route and treasury');
+  const marker = keyFor(receiver, vector(symbol('Released'), allocationId));
+  const recordedMarker = entry(marker);
+  requireThat(arm(recordedMarker.data.value.val, 'scvBool') === true, 'missing released allocation marker');
+  matchEntryChange(release.tx, marker, recordedMarker, ['ledgerEntryCreated']);
+
+  const { deployment, deposit: initialFunding } = checkDeployment(transactions, channel, delay);
+  const close = transactions.get(accounting.closeTransactionHash);
+  requireThat(close, 'missing successful channel close');
+  const [closeAmountVal, signature] = invocation(close, channel.instance, 'close', 2);
+  const closeAmount = i128(closeAmountVal);
+  requireThat(bytes(signature).length === 64 && closeAmount >= 0n && closeAmount <= allocation,
+    'invalid close commitment arguments');
+  const closed = namedEvents(close.events, channel.instance, 'close');
+  requireThat(closed.length === 1 && BigInt(arm(map(closed[0].body.v0.data).get('effective_at_ledger'), 'scvU32')) === close.ledger &&
+    BigInt(arm(storage.get('CloseEffectiveAtLedger'), 'scvU32')) === close.ledger, 'missing immediate channel close evidence');
+  const atOrBeforeClose = (tx) => tx === close || tx.ledger < close.ledger ||
+    (tx.ledger === close.ledger && (close.txIndex === null || tx.txIndex < close.txIndex));
+
+  const balances = new Map();
+
+  let funding = 0n;
+  let paid = 0n;
+  let returned = 0n;
+  let lastMovement;
+  let recordedInitialFunding = 0n;
+  const movements = accounting.movements.map((movement) => ({ ...locate(movement.evidence), ...movement }));
+  movements.sort((a, b) => a.transfer.eventId < b.transfer.eventId ? -1 : 1);
+  for (const { tx, transfer: movement, amountStroops, kind } of movements) {
+    const amount = integer(amountStroops, 'channel movement', 127);
+    requireThat(amount > 0n && amountStroops === movement.amountStroops && movement.routeId === null,
+      'wrong channel movement amount or tagged payment');
+    if (kind === 'funding') {
+      requireThat(movement.from === channel.treasury && movement.to === channel.instance &&
+        movement.eventId > release.transfer.eventId && tx.ledger >= deployment.ledger && atOrBeforeClose(tx) &&
+        paid === 0n && returned === 0n, 'channel funding does not trace to the treasury release');
+      if (tx === deployment) recordedInitialFunding += amount;
+      else requireThat(i128(invocation(tx, channel.instance, 'top_up', 1)[0]) === amount, 'top-up amount mismatch');
+      funding += amount;
+    } else if (kind === 'payout') {
+      requireThat(movement.from === channel.instance && movement.to === channel.recipient &&
+        atOrBeforeClose(tx) && returned === 0n, 'wrong channel payout');
+      const [cumulative, voucher] = invocation(tx, channel.instance, tx === close ? 'close' : 'settle', 2);
+      paid += amount;
+      requireThat(bytes(voucher).length === 64 && i128(cumulative) === paid, 'payout differs from cumulative commitment');
+      checkChannelEvent(tx, channel.instance, 'withdraw', 'to', channel.recipient, amount);
+    } else {
+      requireThat(kind === 'refund' && movement.from === channel.instance && movement.to === channel.treasury &&
+        (tx === close || tx.ledger > close.ledger ||
+          (tx.ledger === close.ledger && close.txIndex !== null && tx.txIndex > close.txIndex)) && paid === closeAmount,
+      'wrong channel refund or refund before close');
+      if (tx !== close) invocation(tx, channel.instance, 'refund', 0);
+      requireThat(amount === funding - paid - returned, 'refund did not return the entire remainder');
+      returned += amount;
+      checkChannelEvent(tx, channel.instance, 'refund', 'from', channel.treasury, amount);
+    }
+    requireThat(paid + returned <= funding && funding <= allocation, 'channel movement exceeded available allocation');
+    balances.set(tx, funding - paid - returned);
+    lastMovement = tx;
+  }
+  const withdrawn = storage.get('WithdrawnAmount');
+  const balanceKey = keyFor(xlm, vector(symbol('Balance'), Address.fromString(channel.instance).toScVal()));
+  const balanceEntry = entry(balanceKey);
+  const balanceFields = map(balanceEntry.data.value.val);
+  const balance = i128(balanceFields.get('amount'));
+  requireThat(arm(balanceFields.get('authorized'), 'scvBool') && !arm(balanceFields.get('clawback'), 'scvBool') &&
+    funding === allocation && recordedInitialFunding === initialFunding && paid === closeAmount &&
+    (withdrawn === undefined ? 0n : i128(withdrawn)) === paid && balance === funding - paid - returned &&
+    balance === 0n && accounting.residualStroops === '0' &&
+    accounting.refundStatus === (returned > 0n ? 'confirmed' : 'not-needed'), 'channel balance, payout or refund does not reconcile');
+  matchEntryChange(lastMovement, balanceKey, balanceEntry, ['ledgerEntryCreated', 'ledgerEntryUpdated']);
+  matchEntryChange(close, keyFor(channel.instance, instanceKey), entry(keyFor(channel.instance, instanceKey)), ['ledgerEntryUpdated']);
+  for (const [tx, expected] of balances) {
+    const change = changedEntry(tx, balanceKey, ['ledgerEntryCreated', 'ledgerEntryUpdated']);
+    requireThat(i128(map(change.value.val).get('amount')) === expected,
+      'transaction SAC balance change differs from replayed channel movements');
+  }
+
+  for (const tx of transactions.values()) {
+    for (const [index, movement] of tx.transfers.entries()) {
+      if (movement && [movement.from, movement.to].some((party) => party === receiver || party === channel.instance)) {
+        requireThat(claimed.has(`${tx.hash}:${index}`), 'unclaimed SAC transfer involving the receiver or channel');
+      }
+    }
+  }
+  return { transfers, closeAmountStroops: closeAmount.toString(), balanceStroops: balance.toString() };
+}

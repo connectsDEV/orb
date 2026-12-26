@@ -97,13 +97,27 @@
         "type": "Project",
         "dependencies": {
           "Bagle.Core": "[1.0.0, )",
-          "Bagle.Evidence": "[1.0.0, )"
+          "Bagle.Crews": "[1.0.0, )",
+          "Bagle.Evidence": "[1.0.0, )",
+          "Bagle.Runtime": "[1.0.0, )"
         }
       },
       "bagle.core": {
         "type": "Project"
       },
+      "bagle.crews": {
+        "type": "Project"
+      },
       "bagle.evidence": {
+        "type": "Project"
+      },
+      "bagle.runtime": {
+        "type": "Project",
+        "dependencies": {
+          "Bagle.Sdk": "[1.0.0, )"
+        }
+      },
+      "bagle.sdk": {
         "type": "Project"
       }
     }

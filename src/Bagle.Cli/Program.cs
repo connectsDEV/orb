@@ -31,8 +31,12 @@ public static class Command
                     return 0;
                 case ["inspect", var bundle]:
                     return Inspection.Run(bundle, output, error);
+                case ["crew", ..]:
+                    return Crews.CrewCommand.Run(args[1..], output, error);
+                case ["runtime", ..]:
+                    return Runtime.RuntimeCommand.Run(args[1..], output, error);
                 default:
-                    error.WriteLine("Usage: bagle check [config.json] | inspect <evidence.json>");
+                    error.WriteLine("Usage: bagle check [config.json] | inspect <evidence.json|-> | crew <command> | runtime <command>");
                     return 2;
             }
         }

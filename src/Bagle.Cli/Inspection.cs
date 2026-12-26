@@ -9,7 +9,7 @@ internal static class Inspection
     {
         try
         {
-            using var stream = File.OpenRead(path);
+            using var stream = path == "-" ? Console.OpenStandardInput() : File.OpenRead(path);
             var run = EvidenceCodec.Read(stream);
             output.WriteLine($"Bagle evidence: {run.Manifest.Mode}, {run.Operator.Attempts.Length} sponsored attempt(s).");
             output.WriteLine($"Sources: {run.Ledger.Origin}, {run.Gateway.Origin}, {run.Operator.Origin}.");

@@ -17,7 +17,19 @@
       "bagle.core": {
         "type": "Project"
       },
+      "bagle.crews": {
+        "type": "Project"
+      },
       "bagle.evidence": {
+        "type": "Project"
+      },
+      "bagle.runtime": {
+        "type": "Project",
+        "dependencies": {
+          "Bagle.Sdk": "[1.0.0, )"
+        }
+      },
+      "bagle.sdk": {
         "type": "Project"
       }
     },
