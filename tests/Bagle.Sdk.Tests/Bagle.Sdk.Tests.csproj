@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="../../src/Bagle.Sdk/Bagle.Sdk.csproj" />
+  </ItemGroup>
+</Project>

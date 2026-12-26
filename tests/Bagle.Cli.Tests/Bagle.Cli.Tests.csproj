@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
     <ProjectReference Include="../../src/Bagle.Cli/Bagle.Cli.csproj" />
+    <None Include="../../evidence/synthetic.json" Link="synthetic.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

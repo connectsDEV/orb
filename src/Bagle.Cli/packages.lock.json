@@ -16,6 +16,9 @@
       },
       "bagle.core": {
         "type": "Project"
+      },
+      "bagle.evidence": {
+        "type": "Project"
       }
     },
     "net11.0/win-x64": {

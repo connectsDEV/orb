@@ -13,22 +13,27 @@ public static class Command
 
     public static int Run(string[] args, TextWriter output, TextWriter error, string host, string? searchPath = null)
     {
-        if (args is not (["check"] or ["check", _]))
-        {
-            error.WriteLine("Usage: bagle check [config.json]");
-            return 2;
-        }
-
         try
         {
-            string? path = args.Length == 2 ? args[1] : null;
-            var installation = path is null ? new Installation(1, Target, "offline") : Installation.Load(path);
-            var problem = installation.Validate() ?? CheckHost(installation, host, path, searchPath);
-            if (problem is not null) error.WriteLine(problem);
-            else
+            switch (args)
             {
-                output.WriteLine($"Bagle {installation.Target} / {installation.Mode}: local prerequisites checked. No services or game tested.");
-                return 0;
+                case ["check"]:
+                case ["check", _]:
+                    string? path = args.Length == 2 ? args[1] : null;
+                    var installation = path is null ? new Installation(1, Target, "offline") : Installation.Load(path);
+                    var problem = installation.Validate() ?? CheckHost(installation, host, path, searchPath);
+                    if (problem is not null)
+                    {
+                        error.WriteLine(problem);
+                        return 1;
+                    }
+                    output.WriteLine($"Bagle {installation.Target} / {installation.Mode}: local prerequisites checked. No services or game tested.");
+                    return 0;
+                case ["inspect", var bundle]:
+                    return Inspection.Run(bundle, output, error);
+                default:
+                    error.WriteLine("Usage: bagle check [config.json] | inspect <evidence.json>");
+                    return 2;
             }
         }
         catch (JsonException) { error.WriteLine("Invalid configuration. Expected a version 1 Bagle profile."); }

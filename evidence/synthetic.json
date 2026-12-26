@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 1,
+  "manifest": {
+    "mode": "synthetic",
+    "captureSource": "synthetic",
+    "runId": "00000000000000000000000000000001",
+    "candidateRevision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "capturedAt": "2026-12-27T00:00:00+00:00",
+    "inputs": [{ "kind": "crew-lock", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }]
+  },
+  "ledger": {
+    "origin": "synthetic",
+    "chain": {
+      "networkPassphrase": "Test SDF Network ; September 2015",
+      "resetAnchor": { "ledger": "1", "ledgerHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+      "evidenceLedger": "99",
+      "evidenceLedgerHash": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "xlmSac": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "receivingContract": "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+    },
+    "channel": {
+      "instance": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+      "codeHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "treasury": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "recipient": "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+      "commitmentPublicKey": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "refundDelay": "50",
+      "capStroops": "100"
+    },
+    "transactions": [
+      { "hash": "0000000000000000000000000000000000000000000000000000000000000001", "ledger": "90", "envelopeXdr": "AAAAAA==", "resultXdr": "AAAAAA==", "metaXdr": "AAAAAA==", "feeStroops": "100" },
+      { "hash": "0000000000000000000000000000000000000000000000000000000000000002", "ledger": "91", "envelopeXdr": "AAAAAA==", "resultXdr": "AAAAAA==", "metaXdr": "AAAAAA==", "feeStroops": "100" },
+      { "hash": "0000000000000000000000000000000000000000000000000000000000000003", "ledger": "92", "envelopeXdr": "AAAAAA==", "resultXdr": "AAAAAA==", "metaXdr": "AAAAAA==", "feeStroops": "100" },
+      { "hash": "0000000000000000000000000000000000000000000000000000000000000004", "ledger": "93", "envelopeXdr": "AAAAAA==", "resultXdr": "AAAAAA==", "metaXdr": "AAAAAA==", "feeStroops": "100" }
+    ],
+    "entries": [{ "keyXdr": "AAAAAA==", "entryXdr": "AAAAAA==", "lastModifiedLedger": "93" }]
+  },
+  "gateway": {
+    "origin": "synthetic",
+    "measurements": [
+      { "attemptId": "000000000000000000000000000000e1", "totals": { "promptTokens": "22", "outputTokens": "3" } }
+    ]
+  },
+  "operator": {
+    "origin": "synthetic",
+    "tariffVersion": "xlm-stroops-tokens-v1",
+    "routes": [
+      { "campaignId": "000000000000000000000000000000c1", "routeId": "1", "treasury": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" },
+      { "campaignId": "000000000000000000000000000000c2", "routeId": "18446744073709551615", "treasury": "GCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC" }
+    ],
+    "credits": [
+      {
+        "campaignId": "000000000000000000000000000000c1", "routeId": "1", "amountStroops": "170141183460469231731687303715884105727",
+        "deposit": { "transactionHash": "0000000000000000000000000000000000000000000000000000000000000001", "eventId": "100-0", "scope": "operation", "operationIndex": 0, "eventIndex": 0 }
+      },
+      {
+        "campaignId": "000000000000000000000000000000c2", "routeId": "18446744073709551615", "amountStroops": "170141183460469231731687303715884105727",
+        "deposit": { "transactionHash": "0000000000000000000000000000000000000000000000000000000000000001", "eventId": "100-1", "scope": "operation", "operationIndex": 0, "eventIndex": 1 }
+      }
+    ],
+    "accounting": {
+      "campaignId": "000000000000000000000000000000c1",
+      "allocationStroops": "100",
+      "release": { "transactionHash": "0000000000000000000000000000000000000000000000000000000000000002", "eventId": "200-0", "scope": "operation", "operationIndex": 0, "eventIndex": 0 },
+      "movements": [
+        { "kind": "funding", "amountStroops": "100", "evidence": { "transactionHash": "0000000000000000000000000000000000000000000000000000000000000003", "eventId": "300-0", "scope": "operation", "operationIndex": 0, "eventIndex": 0 } },
+        { "kind": "payout", "amountStroops": "37", "evidence": { "transactionHash": "0000000000000000000000000000000000000000000000000000000000000004", "eventId": "400-0", "scope": "operation", "operationIndex": 0, "eventIndex": 0 } },
+        { "kind": "refund", "amountStroops": "63", "evidence": { "transactionHash": "0000000000000000000000000000000000000000000000000000000000000004", "eventId": "400-1", "scope": "operation", "operationIndex": 0, "eventIndex": 1 } }
+      ],
+      "closeTransactionHash": "0000000000000000000000000000000000000000000000000000000000000004",
+      "residualStroops": "0",
+      "refundStatus": "confirmed"
+    },
+    "decisions": [
+      { "decisionId": "000000000000000000000000000000d1", "seatId": "00000000000000000000000000000051" }
+    ],
+    "attempts": [
+      { "attemptId": "000000000000000000000000000000e1", "decisionId": "000000000000000000000000000000d1", "status": "measured", "reservationStroops": "100", "maximumTokens": { "promptTokens": "25", "outputTokens": "15" }, "providerCost": null }
+    ],
+    "receipts": [
+      { "receiptId": "000000000000000000000000000000f1", "attemptId": "000000000000000000000000000000e1", "chargeStroops": "37", "authorizationId": "000000000000000000000000000000b1" }
+    ],
+    "authorizations": [
+      { "authorizationId": "000000000000000000000000000000b1", "cumulativeStroops": "37" }
+    ],
+    "actions": [
+      { "actionId": "000000000000000000000000000000a1", "decisionId": "000000000000000000000000000000d1", "receiptId": "000000000000000000000000000000f1" }
+    ]
+  }
+}

@@ -96,10 +96,14 @@
       "bagle": {
         "type": "Project",
         "dependencies": {
-          "Bagle.Core": "[1.0.0, )"
+          "Bagle.Core": "[1.0.0, )",
+          "Bagle.Evidence": "[1.0.0, )"
         }
       },
       "bagle.core": {
+        "type": "Project"
+      },
+      "bagle.evidence": {
         "type": "Project"
       }
     }
