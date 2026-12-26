@@ -35,8 +35,10 @@ public static class Command
                     return Crews.CrewCommand.Run(args[1..], output, error);
                 case ["runtime", ..]:
                     return Runtime.RuntimeCommand.Run(args[1..], output, error);
+                case ["room"]:
+                    return RoomBridge.Run(Console.In, output, error);
                 default:
-                    error.WriteLine("Usage: bagle check [config.json] | inspect <evidence.json|-> | crew <command> | runtime <command>");
+                    error.WriteLine("Usage: bagle check [config.json] | inspect <evidence.json|-> | crew <command> | runtime <command> | room");
                     return 2;
             }
         }

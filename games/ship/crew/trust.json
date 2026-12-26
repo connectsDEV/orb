@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "frozen": "2dcc3279970bc07430273ee114612d09b587efbf0e7590511837f4e71cd2b8e9",
+  "approved": [
+    {
+      "kind": "harness",
+      "id": "impostor-ship-host-rules",
+      "source": "MIT host rules adapted from multiplayeragent/impostor-ship index.html, Bagle source snapshot games/ship/upstream/rules.mjs",
+      "revision": "1af597e24a2bd05ecb734dd2b05a40d2eeec31cf",
+      "digest": "9bc7380934ddb512c0bf86dc0cc011ba4acd4a3547f0bd1e8f0cd697a9fb5d6d",
+      "target": "win-x64"
+    },
+    {
+      "kind": "runtime",
+      "id": "bagle-room-local-policy",
+      "source": "Bagle built-in local policy source snapshot src/Bagle.Cli/RoomBridge.cs, not a compiled executable",
+      "revision": "local-v1",
+      "digest": "3cdf131248b54748f3b6d1ecc5ff9330df1132f32695144d26c9972f1639f801",
+      "target": "win-x64"
+    }
+  ]
+}

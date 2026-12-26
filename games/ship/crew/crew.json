@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "title": "Night Shift",
+  "game": {
+    "id": "impostor-ship",
+    "mode": "private",
+    "map": "kestrel",
+    "seats": 4,
+    "harness": "impostor-ship-host-rules"
+  },
+  "cast": [
+    {
+      "id": "beacon",
+      "digest": "3dbc441c51b8040818a9b512c81a63f253f7112ee46d0be89dd204790b11c29b"
+    },
+    {
+      "id": "moth",
+      "digest": "2ddd53dd90c5e5fdcbe5bec55198915e4a4b973a5fed55d7585988e85e95b06a"
+    },
+    {
+      "id": "tess",
+      "digest": "be9cecb27f53c01af306146f41d4c44ba6cf4c06e56d3f3ff14da3a74c1a19d4"
+    }
+  ],
+  "campaign": null
+}

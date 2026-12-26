@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#0b1019" />
+    <title>Impostor Ship · Bagle</title>
+    <link rel="stylesheet" href="/style.css" />
+    <link rel="icon" href="data:," />
+    <script type="module" src="/app.mjs"></script>
+  </head>
+  <body>
+    <header>
+      <div class="frame top">
+        <div class="brand">
+          <svg viewBox="0 0 40 36" aria-hidden="true">
+            <path d="M10 3h17q12 0 8 10l-4 5q6 6-1 12-3 3-10 3H2L10 3Z" />
+            <path fill="#111720" d="m17 9 7 0q5 0 2 5l-2 1h-9zm-3 12h9q4 0 1 5l-3 1h-9z" /></svg
+          >bagle
+        </div>
+        <div class="tagline">Private arcade</div>
+        <div class="controls">
+          <button id="help" class="quiet">
+            <svg viewBox="0 0 24 24">
+              <circle cx="12" cy="12" r="9" />
+              <path d="M9 9a3 3 0 1 1 4 3c-1 .5-1 1-1 2m0 2v1" /></svg
+            >How to play
+          </button>
+          <button id="share" disabled>
+            <svg viewBox="0 0 24 24">
+              <path
+                d="M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-2 2M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l2-2"
+              /></svg
+            >Share crew
+          </button>
+        </div>
+      </div>
+    </header>
+    <main class="frame">
+      <section class="heading">
+        <div>
+          <div class="overline"><b></b><span id="context">Private lobby</span></div>
+          <h1>Impostor <em>Ship</em></h1>
+        </div>
+        <div class="mission" id="brief">
+          One impostor is hiding in your crew.<br />Finish your tasks or vote them out.
+        </div>
+      </section>
+      <div class="layout">
+        <section class="deck" aria-label="Kestrel game board">
+          <div class="display">
+            <canvas id="map" tabindex="0" aria-label="Kestrel deck. Click a room to move or use WASD."></canvas>
+            <div class="instrument">
+              <span><i></i> Kestrel <span class="bar">/</span> <span id="location">Deck 01</span></span
+              ><span id="readout">Ship preview</span>
+            </div>
+            <div id="layer" hidden></div>
+            <div id="feedback" role="status" hidden></div>
+          </div>
+          <div class="strip">
+            <span id="hint">Private match · One human, three AI</span
+            ><button id="exit" class="quiet" hidden>Leave match</button
+            ><span class="hatches" aria-hidden="true"></span>
+          </div>
+        </section>
+        <aside>
+          <section id="side"><div class="line-label">Linking crew…</div></section>
+          <section id="billing" hidden></section>
+        </aside>
+      </div>
+      <footer>
+        <span
+          >Impostor Ship <a href="/license" target="_blank" rel="noopener">MIT rules</a> · Original Bagle
+          interface</span
+        ><span id="proof">Local session</span>
+      </footer>
+    </main>
+    <dialog id="manual">
+      <div class="dialog-top">
+        <span class="line-label">Kestrel / Flight manual</span><button class="quiet" id="done">Close</button>
+      </div>
+      <h2>How to play</h2>
+      <p>You are the gold pilot. The other three seats are AI. Roles are dealt privately each round.</p>
+      <h3>Move and interact</h3>
+      <p>
+        Click a room or a task in the list to travel. You can also use WASD or the arrow keys. At a station, choose
+        <strong>Work</strong> or press E. Stay still for 1.8 seconds to finish.
+      </p>
+      <h3>If you’re crew</h3>
+      <p>
+        Complete all four of your assignments. If eliminated, finish them as a ghost. Report a wreck or call one
+        emergency meeting at the Atrium console. Tell the crew what you saw, then vote. A tie or skip spares
+        everyone.
+      </p>
+      <h3>If you’re the impostor</h3>
+      <p>
+        Approach another player and strike when your cooldown ends. Win by reducing the crew to one. Avoid
+        witnesses and misdirect suspicion during meetings.
+      </p>
+      <h3>Sharing and control</h3>
+      <p>
+        A crew link opens a new private lobby, never this match. Switch an AI controller under Crew during play.
+        This changes its decision strategy, not its role. The clock keeps running while this manual is open.
+      </p>
+    </dialog>
+    <dialog id="invite">
+      <div class="dialog-top">
+        <span class="line-label">Share this cast</span><button class="quiet" id="back">Close</button>
+      </div>
+      <h2>Send a crew link</h2>
+      <p>
+        Opens a fresh match. It doesn’t share your seat, roles, chat or spending rights. This private preview link
+        works only on the machine running Bagle.
+      </p>
+      <input id="link" readonly aria-label="Crew link" /><button class="primary" id="copy">Copy link</button>
+    </dialog>
+    <dialog id="leave">
+      <h2>Leave this match?</h2>
+      <p>Your private session will end. You can start a new round with the same crew.</p>
+      <div class="actions">
+        <button id="stay">Keep playing</button><button id="exit-now" class="danger">Leave match</button>
+      </div>
+    </dialog>
+  </body>
+</html>

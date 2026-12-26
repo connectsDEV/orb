@@ -1,10 +1,20 @@
 # Bagle
 
-Bagle is for people who want to play a private multiplayer round with AI filling the other seats. The game-independent tools do not launch a game or verify a live match.
+Bagle lets one person play a private multiplayer round with three AI companions. The browser edition hosts Impostor Ship on the operator’s machine. A player needs only a browser. No game download, account, wallet, model key or third-party room service is required for local play.
 
 ## How to run
 
-Use Windows x64 and .NET SDK 11.0.100. From this checkout:
+On the **host** use Windows x64, .NET SDK 11.0.100, Node 26.13.1 and the native build prerequisites below. From a clean checkout, run `dotnet restore Bagle.slnx --locked-mode` then `./publish.cmd` once. Start the private game with:
+
+```powershell
+node games/ship/server.mjs
+```
+
+Open `http://127.0.0.1:48372/` on the host. Review the Night Shift crew, select **Start private match**, navigate the deck by clicking a room or choosing a task, and use **Work** at the station. **How to play** covers meetings, voting, ghosts and impostor controls. Under **Crew**, switch an AI seat between two local decision policies. A shared link creates a new lobby on this host; it does not grant access to a match. This build listens on loopback, not a public URL.
+
+The approved [MIT host rules](https://github.com/multiplayeragent/impostor-ship/blob/1af597e24a2bd05ecb734dd2b05a40d2eeec31cf/index.html) are © 2026 Multiplayer Agent. See `games/ship/upstream/LICENSE`. The rules predate the contest. Bagle adapts the host, replaces the shared room, native bots and rendering, and adds the Kestrel deck, original graphics, filtered observations, local runtime decisions and private lobby. No third-party SDK, artwork, sound, telemetry or public leaderboard is loaded. The operator can see game state; the host is trusted, not a fairness oracle.
+
+For configuration and evidence format checks without launching a game:
 
 ```powershell
 dotnet restore Bagle.slnx --locked-mode
@@ -12,7 +22,7 @@ dotnet run --project src/Bagle.Cli --no-restore -- check examples/offline.json
 dotnet run --project src/Bagle.Cli --no-restore -- inspect evidence/synthetic.json
 ```
 
-`check` without a file uses the offline profile. No environment variables, wallet, game or paid key are required. The supported target is `win-x64`; other platforms are not validated. To check the presence of local Docker tooling, set `mode` to `docker-local` and `agent` to a nonempty YAML file's path relative to your local configuration file. Use a `*.local.json` file and never put credentials in the profile. This is a file and executable presence check, not a YAML audit or a connection test.
+`check` without a file uses the offline profile. The supported native host target is `win-x64`; other host platforms are not validated. To check the presence of local Docker tooling, set `mode` to `docker-local` and `agent` to a nonempty YAML file’s path relative to the configuration. Use a `*.local.json` file and never put credentials in the profile. This checks file and executable presence, not YAML contents or connectivity.
 
 `inspect` checks whether a receipt bundle can be read under the evidence contract. It does not query the network or establish that a payment or a match happened. `evidence/synthetic.json` is invented example data, not Stellar evidence.
 
@@ -29,6 +39,8 @@ Read the preview. To accept exactly those choices, repeat the command with `--ac
 Run `dotnet run --project src/Bagle.Cli --no-restore -- runtime self-check` for a local rules-only exercise of three seat controllers. The self-check does not test a model, a Docker installation or an actual game clock.
 
 Docker Agent v1.153.0 is the opt-in external runtime. `runtime profile dmr ai/qwen3:0.6B-F16 http://127.0.0.1:12434/engines/v1/` previews a tagged local profile without loading a model. See `examples/runtime/` for configuration examples. A live host must pin the standalone executable, preload the chosen local model, restrict network destinations, and enable Docker Model Runner separately. MCP over standard input/output is a transport, not a sandbox. Startup time, aggregate memory and model quality are not established by the rules-only self-check.
+
+The default ship uses the Native AOT `bagle room` command as a private controller process. Its local policies receive legal choices for one seat at a time and must await a game acknowledgment. No LLM is required. Source digests in `games/ship/crew/` check the approved rule and agent source snapshots, not the integrity of a compiled executable. After native publish, run `node --test games/ship/*.test.mjs tools/rooms/*.test.mjs` for the local match, privacy and handover checks.
 
 ## Building the native command
 

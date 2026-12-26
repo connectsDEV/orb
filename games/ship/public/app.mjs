@@ -1,0 +1,445 @@
+import { createRenderer, portrait } from './draw.mjs';
+import { stations } from './deck.mjs';
+
+const el = (id) => document.getElementById(id);
+const canvas = el('map');
+const renderer = createRenderer(canvas);
+const layer = el('layer');
+const arrow = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg>';
+const clean = (value) =>
+  String(value).replace(
+    /[&<>"']/g,
+    (x) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[x],
+  );
+const seconds = (ms) => Math.max(0, Math.ceil(ms / 1000));
+let crew,
+  seat,
+  token,
+  sequence = 0,
+  panel = 'tasks',
+  aim,
+  toastTimer,
+  pollTimer;
+let lastPanel = '',
+  lastOverlay = '',
+  lastMessages = '',
+  lastVotes = '',
+  pending = false;
+const keys = new Set();
+const byId = (id) => crew.roster.find((p) => p.id === id);
+const name = (id) => clean(byId(id)?.name ?? 'Unknown');
+const avatar = (p) => `<div class="portrait">${portrait(p.id, p.color)}</div>`;
+const crewLink = () => `${location.origin}/?crew=${crew.digest}`;
+
+async function request(route, body, bearer = token) {
+  const headers = {};
+  if (bearer) headers.Authorization = `Bearer ${bearer}`;
+  if (body) headers['Content-Type'] = 'application/json';
+  const response = await fetch(`/api/${route}`, {
+    method: body ? 'POST' : 'GET',
+    headers,
+    signal: AbortSignal.timeout(6000),
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error);
+  return data;
+}
+
+function toast(text) {
+  clearTimeout(toastTimer);
+  el('feedback').textContent = text;
+  el('feedback').hidden = false;
+  toastTimer = setTimeout(() => {
+    el('feedback').hidden = true;
+  }, 2600);
+}
+
+function person(p, label, control = '') {
+  return `<div class="person">${avatar(p)}<div><strong>${clean(p.name)}</strong><span class="sub">${clean(label)}</span></div>${control || `<span class="small-tag ${p.ai ? '' : 'human'}">${p.ai ? 'AI' : 'You'}</span>`}</div>`;
+}
+
+function lobby() {
+  token = seat = aim = null;
+  keys.clear();
+  sequence = 0;
+  panel = 'tasks';
+  clearTimeout(pollTimer);
+  document.body.classList.remove('playing');
+  el('exit').hidden = layer.hidden = el('feedback').hidden = true;
+  el('context').textContent = 'Private lobby';
+  el('brief').innerHTML = 'One impostor is hiding in your crew. <br>Finish your tasks or vote them out.';
+  el('location').textContent = 'Deck 01';
+  el('readout').textContent = 'Ship preview';
+  el('hint').textContent = 'Private match · One human, three AI';
+  el('proof').textContent = 'No wallet required';
+  el('side').innerHTML =
+    `<div class="line-label">Your crew</div><div class="row"><h2>${clean(crew.title)}</h2><span class="counter">4 / 4</span></div>
+    <div class="roster">${crew.roster.map((p) => person(p, p.ai ? p.trait : 'You · Human')).join('')}</div>
+    <div class="launch"><button class="primary" data-start>Start private match ${arrow}</button>
+    <div class="scope"><strong>Free local AI</strong> · No paid requests</div></div>`;
+  el('share').disabled = false;
+  lastPanel = lastOverlay = lastMessages = lastVotes = '';
+}
+
+function errorScreen(message) {
+  clearTimeout(pollTimer);
+  el('side').innerHTML =
+    `<h2>Room unavailable</h2><p>${clean(message)}</p><button data-reload>Review crew again</button>`;
+}
+
+async function start() {
+  if (pending) return;
+  pending = true;
+  try {
+    const created = await request('start', {
+      version: crew.version,
+      digest: crew.digest,
+      review: crew.review,
+      mode: 'local',
+    });
+    clearTimeout(pollTimer);
+    token = created.token;
+    sequence = 0;
+    aim = null;
+    lastPanel = lastOverlay = '';
+    document.body.classList.add('playing');
+    el('exit').hidden = false;
+    el('context').textContent = crew.title + ' · Private match';
+    el('proof').textContent = `Local AI · ${created.matchId.slice(0, 8)}`;
+    panel = 'tasks';
+    update(created.seat);
+    schedule();
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    pending = false;
+  }
+}
+
+async function leave() {
+  if (pending) return;
+  const old = token;
+  lobby();
+  if (old) await request('leave', {}, old).catch(() => toast('Connection lost. The previous room will expire.'));
+}
+
+function schedule() {
+  const active = token;
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(
+    async () => {
+      try {
+        const view = await request('seat', null, active);
+        if (token !== active) return;
+        update(view);
+        if (view.phase !== 'over') schedule();
+      } catch (err) {
+        if (token !== active) return;
+        await leave();
+        errorScreen(err.message);
+      }
+    },
+    seat.phase === 'play' ? 75 : 175,
+  );
+}
+
+async function input(command) {
+  if (!token || pending || !seat) return false;
+  try {
+    const result = await request('input', {
+      ...command,
+      phase: seat.phase,
+      round: seat.round,
+      sequence: ++sequence,
+    });
+    if (!result.accepted && command.type !== 'move')
+      toast(
+        command.type === 'swap'
+          ? 'Seat is busy. Try again after its next action.'
+          : 'That action is no longer available.',
+      );
+    return result.accepted;
+  } catch (err) {
+    toast(err.message);
+    return false;
+  }
+}
+
+const legal = (id) => seat.choices.some((c) => c.id === id);
+function act(id) {
+  if (id.startsWith('go:')) aim = stations[Number(id.split(':')[1])];
+  else aim = null;
+  return input({ type: 'action', id });
+}
+function move(point) {
+  if (seat?.phase !== 'play') return;
+  aim = point;
+  input({ type: 'move', x: point.x, y: point.y }).then((ok) => {
+    if (!ok && point === aim) aim = null;
+  });
+}
+function crewControls() {
+  return `<div class="mini">${crew.roster
+    .map((p) => {
+      const live = seat.roster.find((c) => c.id === p.id);
+      const controller = seat.runtime.find((item) => item.id === p.id)?.controller;
+      const label = !p.ai ? 'You · Human' : controller === 'rules' ? 'AI · Route rules' : 'AI · Navigator';
+      return person(
+        p,
+        live?.dead ? 'Out · ' + label : label,
+        p.ai && seat.phase !== 'over'
+          ? `<button class="swap" data-swap="${p.id}" aria-label="Switch ${clean(p.name)} controller">Switch</button>`
+          : '',
+      );
+    })
+    .join('')}${seat.phase === 'over' ? '' : '<p class="sub">Switch an AI’s decision engine without changing its seat. No model calls.</p>'}</div>`;
+}
+function tasksPanel() {
+  const { role, tasks, progress } = seat;
+  const roleLabel = role === 'imp' ? 'Impostor' : 'Crew';
+  const info = `<div class="line-label">Your role</div><div class="row"><h2 class="${role === 'imp' ? 'warn' : 'mint'}">${roleLabel}${seat.dead ? ' · Ghost' : ''}</h2><span id="task-counter" class="counter"></span></div>
+    <progress id="progress" aria-label="Crew tasks completed" class="progress" max="${progress.total}"></progress>`;
+  if (seat.phase === 'over') return info + crewControls();
+  const tabs = `<div class="tools"><button data-tab="tasks" class="${panel === 'tasks' ? 'selected' : ''}">${role === 'imp' ? 'Objectives' : 'Tasks'}</button><button data-tab="crew" class="${panel === 'crew' ? 'selected' : ''}">Crew</button></div>`;
+  if (panel === 'crew') return info + tabs + crewControls();
+  const tasksHtml = tasks
+    .map((t, i) => {
+      const near = legal(`work:${t.id}`);
+      const possible = !t.done && !seat.hold && (near || legal(`go:${t.id}`));
+      return `<button class="task ${near ? 'hot' : ''} ${t.done ? 'done' : ''}" data-action="${near ? 'work' : 'go'}:${t.id}" ${possible ? '' : 'disabled'}><span class="num">0${i + 1}</span><span>${clean(t.label)}<span class="sub">${clean(t.room)}</span></span><span class="jump">${t.done ? 'Done' : near ? 'Work' : 'Go'}</span></button>`;
+    })
+    .join('');
+  const objective =
+    role === 'imp'
+      ? '<p>Get close to a crew member and strike unseen. Win when just one remains.</p><div id="strike" class="kicker"></div>'
+      : tasksHtml;
+  const extra = seat.choices.filter((c) => /^(button$|report:|kill:)/.test(c.id));
+  const buttons = extra
+    .map(
+      (c) =>
+        `<button data-action="${clean(c.id)}" class="${c.id.startsWith('kill:') ? 'danger' : 'primary'}">${clean(c.label)}</button>`,
+    )
+    .join('');
+  const hint =
+    seat.hold > 0
+      ? 'Working · <span id="hold-progress"></span>'
+      : seat.dead
+        ? 'Finish your tasks as a ghost. You can’t vote.'
+        : seat.phase === 'play'
+          ? 'Select a station to travel. Work when in reach.'
+          : 'The deck is locked during meetings.';
+  return (
+    info +
+    tabs +
+    objective +
+    `<div class="options">${buttons}<span class="sub">${role === 'imp' && seat.phase === 'play' ? 'Report wrecks or use the Atrium console.' : hint}</span></div>`
+  );
+}
+
+function showMeeting(changed) {
+  const vote = seat.phase === 'vote';
+  if (changed) {
+    const m = seat.meeting;
+    layer.className = 'meeting';
+    layer.innerHTML = `<div class="row"><div><div class="line-label">Crew channel · ${seat.round}</div><h2 id="meet-title"></h2></div><div class="counter" id="time"></div></div>
+      <div class="sub">${name(m.by)} ${m.why === 'body' ? `reported ${name(m.body)}’s wreck.` : 'called an emergency meeting.'}</div>
+      <div id="messages" role="log"></div><form id="speak"><input autocomplete="off" maxlength="70" id="words" aria-label="Table talk" placeholder="What did you see?"><button>Send</button></form>
+      <div id="votes"></div>`;
+    lastMessages = lastVotes = '';
+    el('speak').hidden = seat.dead;
+    el('speak').onsubmit = async (e) => {
+      e.preventDefault();
+      const field = el('words');
+      const text = field.value.trim();
+      if (text && (await input({ type: 'say', text }))) field.value = '';
+    };
+  }
+  el('meet-title').textContent = vote ? 'Vote or skip' : 'Discuss the evidence';
+  el('time').textContent = `${seconds(seat.remainingMs)}s`;
+  const messages =
+    seat.chat
+      .map((line) => `<div class="msg"><b>${name(line.id)}</b><span>${clean(line.text)}</span></div>`)
+      .join('') || '<span class="sub">The crew channel is open.</span>';
+  if (messages !== lastMessages) {
+    el('messages').innerHTML = lastMessages = messages;
+    el('messages').scrollTop = el('messages').scrollHeight;
+  }
+  const votes = seat.choices
+    .filter((c) => c.id.startsWith('vote:'))
+    .map(
+      (c) =>
+        `<button data-action="${clean(c.id)}">${c.id === 'vote:skip' ? 'Skip' : `Vote ${name(c.id.slice(5))}`}</button>`,
+    )
+    .join('');
+  const controls = seat.dead
+    ? 'Ghosts can listen, not vote.'
+    : vote
+      ? votes || 'Vote recorded. Waiting for the crew…'
+      : 'Voting opens when discussion ends.';
+  if (controls !== lastVotes) el('votes').innerHTML = lastVotes = controls;
+}
+function showPhase() {
+  const { phase, role, ejection, result, summary } = seat;
+  const stage = ['discuss', 'vote'].includes(phase) ? 'meeting' : phase;
+  const changed = lastOverlay !== stage;
+  lastOverlay = stage;
+  layer.hidden = stage === 'play';
+  if (stage === 'meeting') return showMeeting(changed);
+  if (!changed) return;
+  layer.className = '';
+  if (stage === 'play') {
+    layer.replaceChildren();
+    return;
+  }
+  if (stage === 'intro') {
+    const imp = role === 'imp';
+    layer.innerHTML = `${avatar(byId('pilot'))}<span class="line-label">Private assignment</span><h2 class="${imp ? 'warn' : 'mint'}">You’re ${imp ? 'the impostor' : 'crew'}</h2><p>${imp ? 'Strike out of sight. Leave just one crew member.' : 'Travel to the marked stations. Complete your tasks and identify the impostor.'}</p>`;
+  } else if (stage === 'eject') {
+    layer.innerHTML = `<div class="line-label">Vote result</div><h2>${ejection.id ? `${name(ejection.id)} ejected` : 'No ejection'}</h2><p>${ejection.id ? `They were ${ejection.impostor ? 'the impostor' : 'crew'}.` : ejection.tie ? 'The vote tied.' : 'The crew skipped this vote.'}</p>`;
+  } else if (stage === 'over') {
+    layer.className = 'outcome';
+    const who = result.impostors.map(name).join(', ');
+    const reason =
+      {
+        caught: 'The crew identified the impostor.',
+        tasks: 'All repairs are complete.',
+        kills: 'The crew lost the numbers advantage.',
+      }[result.reason] || 'The round ended.';
+    layer.innerHTML = `<div class="line-label">Round complete</div><h2>${result.winner === 'crew' ? 'Crew wins' : 'Impostor wins'}</h2><p>${reason} The impostor was ${who}.</p><div class="results">${summary.agents.map((a) => `<div class="resultline"><span>${name(a.seatId)} · AI</span><span>${a.effects} actions${a.swaps ? ` · ${a.afterSwap} after swap` : ''}</span></div>`).join('')}</div><button data-start class="primary">Play again ${arrow}</button><button class="quiet" data-lobby>Back to lobby</button>`;
+  }
+}
+function update(next) {
+  if (next.phase !== seat?.phase) {
+    aim = null;
+    if (next.phase !== 'play') keys.clear();
+  }
+  seat = next;
+  el('location').textContent = seat.room;
+  el('readout').textContent = seat.phase === 'play' ? 'In flight' : seat.phase;
+  el('brief').textContent =
+    seat.phase === 'over'
+      ? 'Round complete. Roles will be dealt again on rematch.'
+      : seat.dead
+        ? 'You’re a ghost. Finish your remaining tasks.'
+        : seat.role === 'imp'
+          ? 'Avoid witnesses. Keep your identity hidden.'
+          : 'Keep the ship running and find the impostor.';
+  el('hint').textContent =
+    seat.phase === 'play'
+      ? 'Tap to move · WASD · E to interact'
+      : seat.phase === 'over'
+        ? 'Match ended'
+        : 'Private match · Clock running';
+  const side = tasksPanel();
+  if (side !== lastPanel) {
+    el('side').innerHTML = lastPanel = side;
+  }
+  el('task-counter').textContent = `${seat.progress.done}/${seat.progress.total} tasks`;
+  el('progress').value = seat.progress.done;
+  if (el('strike')) el('strike').textContent = seat.cooldownMs > 0 ? `Strike in ${seconds(seat.cooldownMs)}s` : 'Strike ready';
+  const holding = el('hold-progress');
+  if (holding) holding.textContent = `${Math.round(seat.hold * 100)}%`;
+  showPhase();
+}
+function animate(now) {
+  if (aim && seat && Math.hypot(aim.x - seat.x, aim.y - seat.y) < 12) aim = null;
+  renderer.draw(seat, now, aim);
+  requestAnimationFrame(animate);
+}
+canvas.addEventListener('pointerdown', (e) => move(renderer.point(e.clientX, e.clientY)));
+const directions = {
+  w: [0, -1],
+  arrowup: [0, -1],
+  s: [0, 1],
+  arrowdown: [0, 1],
+  a: [-1, 0],
+  arrowleft: [-1, 0],
+  d: [1, 0],
+  arrowright: [1, 0],
+};
+function nudge() {
+  if (!keys.size || seat?.phase !== 'play') return;
+  let x = 0,
+    y = 0;
+  for (const key of keys) {
+    x += directions[key][0];
+    y += directions[key][1];
+  }
+  if (x || y) move({ x: seat.x + x * 42, y: seat.y + y * 42 });
+}
+setInterval(nudge, 120);
+window.addEventListener('keydown', (e) => {
+  if (seat?.phase !== 'play' || document.querySelector('dialog[open]') || e.ctrlKey || e.metaKey || e.altKey)
+    return;
+  const key = e.key.toLowerCase();
+  if (Object.hasOwn(directions, key)) {
+    e.preventDefault();
+    if (!e.repeat) {
+      keys.add(key);
+      nudge();
+    }
+  }
+  if (key === 'e' && !e.repeat) {
+    const available = seat.choices.find((c) => /^(work:|report:|kill:|button$)/.test(c.id));
+    if (available) act(available.id);
+    else toast('Move closer to a task, a wreck or the Atrium console.');
+  }
+});
+window.addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
+window.addEventListener('blur', () => keys.clear());
+document.addEventListener('click', async (e) => {
+  const button = e.target.closest('button');
+  if (!button) return;
+  const data = button.dataset;
+  if ('start' in data) await start();
+  if ('reload' in data) location.assign('/');
+  if ('lobby' in data) await leave();
+  if (data.tab) {
+    panel = data.tab;
+    update(seat);
+  }
+  if (data.action) act(data.action);
+  if (data.swap && (await input({ type: 'swap', seatId: data.swap })))
+    toast(`Controller switched for ${byId(data.swap).name}.`);
+});
+el('help').onclick = () => {
+  keys.clear();
+  el('manual').showModal();
+};
+el('done').onclick = () => el('manual').close();
+el('share').onclick = () => {
+  keys.clear();
+  el('link').value = crewLink();
+  el('copy').textContent = 'Copy link';
+  el('invite').showModal();
+};
+el('copy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(crewLink());
+    el('copy').textContent = 'Copied';
+  } catch {
+    el('link').select();
+    el('copy').textContent = 'Select and copy the link';
+  }
+};
+el('back').onclick = () => el('invite').close();
+el('exit').onclick = () => {
+  keys.clear();
+  el('leave').showModal();
+};
+el('stay').onclick = () => el('leave').close();
+el('exit-now').onclick = () => {
+  el('leave').close();
+  leave();
+};
+requestAnimationFrame(animate);
+try {
+  crew = await request('crew');
+  const requested = new URL(location.href).searchParams.get('crew');
+  if (requested !== null && requested !== crew.digest)
+    throw new Error('This crew revision is not installed on this host. The link granted no permissions.');
+  lobby();
+} catch (err) {
+  errorScreen(err.message);
+}
