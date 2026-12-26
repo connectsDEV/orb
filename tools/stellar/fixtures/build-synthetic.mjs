@@ -96,6 +96,13 @@ function change(kind, data, lastModifiedLedgerSeq) {
   return xdr.LedgerEntryChange[kind](new xdr.LedgerEntry({ data, lastModifiedLedgerSeq, ext: xdr.LedgerEntryExt.v0() }));
 }
 
+export function openingEntries() {
+  return [
+    snapshot(codeEntry(channelCode), 88),
+    snapshot(instance(channel, channelCode, enumStorage(channelStorage)), ledgerAt.open),
+  ];
+}
+
 const closedInstance = instance(channel, channelCode, enumStorage({ ...channelStorage,
   CloseEffectiveAtLedger: u32(ledgerAt.close), WithdrawnAmount: i128(payout) }));
 const emptyBalance = balance(channel, 0n);

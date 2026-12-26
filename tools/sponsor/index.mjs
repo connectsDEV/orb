@@ -343,7 +343,7 @@ export function openSponsor({ path, sessionId, capStroops, expiresAt, otari }) {
     db.close();
   }
 
-  return { run, beginAuthorization, acknowledgeAuthorization: pair => finishAuthorization(pair, true),
+  return { sessionId, run, beginAuthorization, acknowledgeAuthorization: pair => finishAuthorization(pair, true),
     // Only after the external signer is fenced and confirms this exact intent can never be claimed.
     abandonUnsignedAuthorization: pair => finishAuthorization(pair, false),
     pendingAuthorization, snapshot, evidence, diagnostics, stop, close };

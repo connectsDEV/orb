@@ -344,6 +344,94 @@ function checkChannelEvent(tx, channel, name, party, destination, amount) {
     `channel ${name} event differs from SAC transfer`);
 }
 
+// Only feed these records from the operator's approved capture source. As with the
+// offline replay, successful XDR decoding is not an independent ledger inclusion proof.
+export function channelObservation(pins, kind, capture, accepted = null) {
+  const { chain, transaction, coordinates, entries } = capture;
+  const { anchor, end } = chainRange(chain);
+  requireThat(chain.networkPassphrase === pins.networkPassphrase && chain.receivingContract === pins.receivingContract &&
+    chain.xlmSac === pins.xlmSac && chain.resetAnchor.ledger === pins.resetAnchor.ledger &&
+    chain.resetAnchor.ledgerHash === pins.resetAnchor.ledgerHash, 'unexpected chain pins');
+  const tx = parseTransaction(transaction, anchor, end);
+  const transactions = new Map([[tx.hash, tx]]), claimed = new Set(), cursors = new Map();
+  const transfers = coordinates.map(ref => locateTransfer(ref, transactions, claimed, cursors, chain.resetAnchor).transfer);
+  requireThat(tx.transfers.filter(Boolean).length === transfers.length, 'unaccounted channel transfer');
+  const amount = BigInt(pins.capStroops);
+  const delay = BigInt(pins.refundDelay);
+  function payment(from, to, value) {
+    const matches = transfers.filter(m => m.from === from && m.to === to && m.routeId === null &&
+      m.amountStroops === String(value));
+    requireThat(matches.length === 1, 'missing or ambiguous movement of pinned funds');
+    return matches[0];
+  }
+  const result = { hash: tx.hash, ledger: Number(tx.ledger), transfer: null };
+  switch (kind) {
+    case 'release': {
+      const [id, route, value] = invocation(tx, pins.receivingContract, 'release', 3);
+      requireThat(hasInvocationAuthority(tx, pins.authority) && hex(bytes(id)) === pins.releaseId &&
+        arm(route, 'scvU64').toString() === pins.routeId && i128(value) === amount && transfers.length === 1,
+      'wrong release or operator authority');
+      const config = map(fields(readInstance(readEntries(entries, end), pins.receivingContract, pins.receiverCodeHash).storage).get('config'));
+      const routes = fields(arm(config.get('routes'), 'scvMap'), key => arm(key, 'scvU64').toString());
+      requireThat(address(config.get('authority')) === pins.authority && address(config.get('xlm_sac')) === xlm &&
+        address(routes.get(pins.routeId)) === pins.treasury, 'receiver configuration mismatch');
+      result.transfer = payment(pins.receivingContract, pins.treasury, amount);
+      break;
+    }
+    case 'open': {
+      const { deposit } = checkDeployment(transactions, pins, delay);
+      requireThat(deposit === amount && transfers.length === 1 && tx.sourceAddress === pins.treasury,
+        'wrong funding source or amount');
+      const entry = readEntries(entries, end);
+      const instance = readInstance(entry, pins.instance, pins.codeHash);
+      matchEntryChange(tx, keyFor(pins.instance, instanceKey), entry(keyFor(pins.instance, instanceKey)), ['ledgerEntryCreated']);
+      const store = fields(instance.storage, key => arm(arm(key, 'scvVec')[0], 'scvSymbol'));
+      requireThat(address(store.get('Token')) === xlm && address(store.get('From')) === pins.treasury &&
+        address(store.get('To')) === pins.recipient && hex(bytes(store.get('CommitmentKey'))) === pins.commitmentPublicKey &&
+        BigInt(arm(store.get('RefundWaitingPeriod'), 'scvU32')) === delay && !store.has('CloseEffectiveAtLedger'),
+      'wrong channel state at opening');
+      result.transfer = payment(pins.treasury, pins.instance, amount);
+      break;
+    }
+    case 'close_start':
+    case 'close': {
+      const start = kind === 'close_start';
+      const args = invocation(tx, pins.instance, kind, start ? 0 : 2);
+      requireThat(hasInvocationAuthority(tx, start ? pins.treasury : pins.recipient), 'wrong closing authority');
+      const closes = namedEvents(tx.events, pins.instance, 'close');
+      const effective = start ? (tx.ledger + delay > 0xffff_ffffn ? 0xffff_ffffn : tx.ledger + delay) : tx.ledger;
+      requireThat(closes.length === 1 && BigInt(arm(map(closes[0].body.v0.data).get('effective_at_ledger'), 'scvU32')) === effective,
+        'missing or incorrect effective close ledger');
+      result.effectiveAt = Number(effective);
+      if (start) {
+        requireThat(transfers.length === 0, 'unexpected close_start transfer');
+        break;
+      }
+      const paid = BigInt(accepted.cumulativeStroops);
+      requireThat(i128(args[0]) === paid && hex(bytes(args[1])) === accepted.signature &&
+        transfers.length >= 1 && transfers.length <= 2, 'close does not match the accepted voucher');
+      payment(pins.instance, pins.recipient, paid);
+      checkChannelEvent(tx, pins.instance, 'withdraw', 'to', pins.recipient, paid);
+      if (transfers.length === 2) {
+        requireThat(amount > paid, 'unexpected refund');
+        result.transfer = payment(pins.instance, pins.treasury, amount - paid);
+        checkChannelEvent(tx, pins.instance, 'refund', 'from', pins.treasury, amount - paid);
+      }
+      break;
+    }
+    case 'refund': {
+      invocation(tx, pins.instance, 'refund', 0);
+      requireThat(hasInvocationAuthority(tx, pins.treasury) && transfers.length === 1, 'expected a treasury-authorized refund');
+      const remainder = amount - BigInt(accepted?.cumulativeStroops ?? '0');
+      result.transfer = payment(pins.instance, pins.treasury, remainder);
+      checkChannelEvent(tx, pins.instance, 'refund', 'from', pins.treasury, remainder);
+      break;
+    }
+    default: throw new Error('Unknown channel transition.');
+  }
+  return result;
+}
+
 /** Checks consistency of the captured ledger half of a v1 run; does not establish ledger inclusion. */
 export function verifyLedger(run) {
   const { chain, channel, transactions: records, entries } = run.ledger;

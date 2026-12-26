@@ -66,3 +66,11 @@ After the native build and locked npm restore, run the offline checks with `node
 cargo test --locked --manifest-path contracts/receiver/Cargo.toml
 stellar contract build --manifest-path contracts/receiver/Cargo.toml --locked
 ```
+
+### Channel operator
+
+`tools/stellar/session.mjs` accepts a campaign book, a private persistent journal and operator-approved testnet pins. Use one journal per allocation. Keep that database outside any export: an accepted voucher can authorize payout. Verify the network and reset anchor, XLM SAC, receiver and channel code hashes, deployment salt and resulting instance, four separate authorities, treasury route, cap and refund delay against the approved deployment.
+
+`prepareRelease` reserves credited receiver funds. Use `observe` on the verified release before `prepareOpen`. After observing the opening, use a dedicated sponsor store with the same release ID and cap. `request` returns a local MPP challenge and commitment bytes for the external authorizer. `accept` verifies the credential and persists the exact cumulative amount and signature together before acknowledging the meter. Never request another signature for an unresolved intent. After a restart, recover the previously accepted pair or reconcile the original signer’s result.
+
+Stop the meter before `prepareClose`. A positive unpaid remainder stays pending until a confirmed return reaches the campaign treasury. Without any signed work, `close_start` starts a waiting period; `prepareRefund` requires the effective ledger. A pending operation must be checked against the approved ledger source before retrying. These methods return unsigned operation XDR or verify supplied observations. They do not simulate, sign, submit, fetch ledger state or provide an authenticated HTTP payment endpoint.
