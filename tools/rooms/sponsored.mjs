@@ -26,12 +26,27 @@ function providerUsd(attempts) {
   return `${digits.slice(0, -cost.decimalPlaces)}.${digits.slice(-cost.decimalPlaces)}`;
 }
 
+export function acceptsOffer({ consent, fallback }) {
+  return consent === true && (fallback === 'local' || fallback === 'idle');
+}
+
 /** Operator only: pass an openSponsor meter, a funded openChannel, and an external signer. */
 export function createSponsorship({ name, meter, channel, authorize, seatId, runId, expiresAt }) {
-  if (typeof name !== 'string' || !name.trim() || name.length > 80 || /[\p{Cc}\p{Cf}]/u.test(name) ||
-      typeof seatId !== 'string' || !seatKey.test(seatId) || seatId === 'skip' ||
-      typeof runId !== 'string' || !opaqueId.test(runId) || meter?.sessionId !== runId ||
-      typeof authorize !== 'function' || !Number.isSafeInteger(expiresAt) || expiresAt <= 0) {
+  if (
+    typeof name !== 'string' ||
+    !name.trim() ||
+    name.length > 80 ||
+    /[\p{Cc}\p{Cf}]/u.test(name) ||
+    typeof seatId !== 'string' ||
+    !seatKey.test(seatId) ||
+    seatId === 'skip' ||
+    typeof runId !== 'string' ||
+    !opaqueId.test(runId) ||
+    meter?.sessionId !== runId ||
+    typeof authorize !== 'function' ||
+    !Number.isSafeInteger(expiresAt) ||
+    expiresAt <= 0
+  ) {
     throw new TypeError('Invalid operator sponsorship configuration.');
   }
 
@@ -39,15 +54,28 @@ export function createSponsorship({ name, meter, channel, authorize, seatId, run
   function offer() {
     if (match || Date.now() >= expiresAt) return null;
     const balance = meter.snapshot();
-    if (balance.stopReason || balance.heldStroops !== '0' || balance.authorizedStroops !== '0' ||
-        balance.pendingAuthorization || !amount.test(balance.capStroops) || balance.capStroops === '0') return null;
+    if (
+      balance.stopReason ||
+      balance.heldStroops !== '0' ||
+      balance.authorizedStroops !== '0' ||
+      balance.pendingAuthorization ||
+      !amount.test(balance.capStroops) ||
+      balance.capStroops === '0'
+    )
+      return null;
     const state = channel.status();
-    if (state.phase !== 'active' || state.authorizedStroops !== '0') return null;
+    if (
+      state.releaseId !== runId ||
+      state.capStroops !== balance.capStroops ||
+      state.phase !== 'active' ||
+      state.authorizedStroops !== '0'
+    )
+      return null;
     return { name, capStroops: balance.capStroops, expiresAt };
   }
 
   function claim({ fallback, consent } = {}) {
-    if (consent !== true || (fallback !== 'local' && fallback !== 'idle') || !offer()) return null;
+    if (!acceptsOffer({ consent, fallback }) || !offer()) return null;
     match = openMatch({ name, meter, channel, authorize, seatId, expiresAt, fallback });
     return match;
   }
@@ -97,14 +125,24 @@ function openMatch({ name, meter, channel, authorize, seatId, expiresAt, fallbac
     if (!live && fallback !== 'idle') return false;
     const choices = live ? ballot(intent.choices) : null;
     const { round, ttlMs } = intent;
-    if ((live && !choices) || !Number.isSafeInteger(intent.revision) || intent.revision <= 0 ||
-        (round !== undefined && (!Number.isSafeInteger(round) || round < 0)) ||
-        !Number.isSafeInteger(ttlMs) || ttlMs <= 0 || ttlMs > 2_147_483_647) {
+    if (
+      (live && !choices) ||
+      !Number.isSafeInteger(intent.revision) ||
+      intent.revision <= 0 ||
+      (round !== undefined && (!Number.isSafeInteger(round) || round < 0)) ||
+      !Number.isSafeInteger(ttlMs) ||
+      ttlMs <= 0 ||
+      ttlMs > 2_147_483_647
+    ) {
       fence('invalid-ballot');
       return false;
     }
     selected = { intent: live ? intent : null, choices, round, deadline: Date.now() + ttlMs };
     if (!live) return false;
+    if (ttlMs <= 500) {
+      fence('late');
+      return false;
+    }
     phase = 'selected';
     return true;
   }
@@ -126,14 +164,24 @@ function openMatch({ name, meter, channel, authorize, seatId, expiresAt, fallbac
     cancel = new AbortController();
     const stopForSignal = () => fence('interrupted');
     signal?.addEventListener('abort', stopForSignal, { once: true });
-    timer = setTimeout(() => fence(expiresAt <= selected.deadline ? 'expired' : 'late'),
-      Math.min(expiresAt, selected.deadline) - Date.now());
+    timer = setTimeout(
+      () => fence(expiresAt <= selected.deadline ? 'expired' : 'late'),
+      Math.min(expiresAt, selected.deadline) - Date.now(),
+    );
     timer.unref();
 
     const { choices } = selected;
     const skip = choices.length;
-    const votes = choices.slice(0, -1).map((_, i) => i + 1).join(',');
-    const messages = [{ role: 'user', content: `Vote: ${votes}; ${skip}=skip. Reply with a number; skip if evidence is insufficient.` }];
+    const votes = choices
+      .slice(0, -1)
+      .map((_, i) => i + 1)
+      .join(',');
+    const messages = [
+      {
+        role: 'user',
+        content: `Vote: ${votes}; ${skip}=skip. Reply with a number; skip if evidence is insufficient.`,
+      },
+    ];
     const decisionId = newId();
     let unsent = false;
     const releaseUnsent = () => {
@@ -149,7 +197,13 @@ function openMatch({ name, meter, channel, authorize, seatId, expiresAt, fallbac
       }
       if (!active()) return null;
       phase = 'measuring';
-      const measured = await meter.run({ seatId: newId(), decisionId, attemptId: newId(), messages, signal: cancel.signal });
+      const measured = await meter.run({
+        seatId: newId(),
+        decisionId,
+        attemptId: newId(),
+        messages,
+        signal: cancel.signal,
+      });
       if (measured.status !== 'measured') {
         if (checkTime()) fence(measured.status === 'insufficient' ? 'insufficient' : 'measurement-unavailable');
         return null;
@@ -175,7 +229,9 @@ function openMatch({ name, meter, channel, authorize, seatId, expiresAt, fallbac
       unsent = false;
       // Resolve promptly even if the signer disregards cancellation. A credential that
       // was already issued may still be verified/reconciled, but can never act late.
-      const stopped = new Promise(resolve => cancel.signal.addEventListener('abort', () => resolve(null), { once: true }));
+      const stopped = new Promise((resolve) =>
+        cancel.signal.addEventListener('abort', () => resolve(null), { once: true }),
+      );
       const verified = (async () => {
         try {
           const credential = await authorize(request, cancel.signal);
@@ -189,23 +245,28 @@ function openMatch({ name, meter, channel, authorize, seatId, expiresAt, fallbac
           phase = 'authorized';
           if (!active()) return null;
           let confirmationUsed = false;
-          return { choiceId, confirm(submissionId) {
-            // The host checks active immediately before acting. The native acknowledgement
-            // may complete after Stop; preserve a game effect already accepted before it.
-            const actionId = typeof submissionId === 'string' && guid.test(submissionId)
-              ? submissionId.replaceAll('-', '').toLowerCase() : null;
-            if (confirmationUsed || !actionId || actionId === '0'.repeat(32)) {
-              fence(confirmationUsed ? 'duplicate-confirmation' : 'invalid-confirmation');
+          return {
+            choiceId,
+            confirm(submissionId) {
+              // The host checks active immediately before acting. The native acknowledgement
+              // may complete after Stop; preserve a game effect already accepted before it.
+              const actionId =
+                typeof submissionId === 'string' && guid.test(submissionId)
+                  ? submissionId.replaceAll('-', '').toLowerCase()
+                  : null;
+              if (confirmationUsed || !actionId || actionId === '0'.repeat(32)) {
+                fence(confirmationUsed ? 'duplicate-confirmation' : 'invalid-confirmation');
+                confirmationUsed = true;
+                return false;
+              }
               confirmationUsed = true;
-              return false;
-            }
-            confirmationUsed = true;
-            action = { actionId, decisionId, receiptId: measured.receiptId };
-            phase = 'confirmed';
-            clearTimeout(timer);
-            if (meter.snapshot().stopReason === 'exhausted') fence('exhausted');
-            return true;
-          } };
+              action = { actionId, decisionId, receiptId: measured.receiptId };
+              phase = 'confirmed';
+              clearTimeout(timer);
+              if (meter.snapshot().stopReason === 'exhausted') fence('exhausted');
+              return true;
+            },
+          };
         } catch {
           fence('authorization-uncertain');
           return null;
@@ -221,21 +282,34 @@ function openMatch({ name, meter, channel, authorize, seatId, expiresAt, fallbac
     }
   }
 
-  function snapshot() {
+  function snapshot(ended = false) {
     if (phase === 'confirmed') checkTime();
     else active();
-    const { capStroops, heldStroops, authorizedStroops, availableStroops, pendingAuthorization } = meter.snapshot();
+    const { capStroops, heldStroops, authorizedStroops, availableStroops, pendingAuthorization } =
+      meter.snapshot();
     const state = channel.status();
     const reconciled = state.phase === 'reconciled';
     const paid = reconciled || Boolean(state.observations?.close || state.observations?.close_start);
     return {
-      name, capStroops, heldStroops, authorizedStroops, availableStroops,
-      stopped: reason !== null, reason, fallback,
-      phase: state.phase !== 'active' ? state.phase :
-        reason ? (pendingAuthorization ? 'authorization-uncertain' : 'stopped') : phase,
+      name,
+      capStroops,
+      heldStroops,
+      authorizedStroops,
+      availableStroops,
+      stopped: reason !== null,
+      reason,
+      fallback,
+      phase:
+        state.phase !== 'active'
+          ? state.phase
+          : reason
+            ? pendingAuthorization
+              ? 'authorization-uncertain'
+              : 'stopped'
+            : 'active',
       paidStroops: paid ? state.authorizedStroops : null,
       returnedStroops: reconciled ? String(BigInt(capStroops) - BigInt(state.authorizedStroops)) : null,
-      providerUsd: selected ? providerUsd(meter.evidence().operator.attempts) : null,
+      providerUsd: ended && selected ? providerUsd(meter.evidence().operator.attempts) : null,
     };
   }
 
@@ -246,8 +320,14 @@ function openMatch({ name, meter, channel, authorize, seatId, expiresAt, fallbac
   }
 
   function idle(id, round) {
-    return fallback === 'idle' && id === seatId && Boolean(selected) && phase !== 'confirmed' &&
-      (selected.round === undefined ? Date.now() < selected.deadline : round === selected.round) && !active();
+    return (
+      fallback === 'idle' &&
+      id === seatId &&
+      Boolean(selected) &&
+      phase !== 'confirmed' &&
+      (selected.round === undefined ? Date.now() < selected.deadline : round === selected.round) &&
+      !active()
+    );
   }
 
   return { select, decide, active, stop: () => fence('operator-stop'), snapshot, evidence, idle };

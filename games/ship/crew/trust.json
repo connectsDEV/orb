@@ -1,13 +1,13 @@
 {
   "version": 1,
-  "frozen": "e0d494cd175ec6aa56c32419ffa5657c96228f475cfc322a1e7645817b77b84a",
+  "frozen": "3d8de613c62edd0b872c96ab02e9e13a820fb1a2d8410122200c76cfe02532db",
   "approved": [
     {
       "kind": "harness",
       "id": "impostor-ship-host-rules",
       "source": "Bagle private room, deck and host rules based on multiplayeragent/impostor-ship (MIT)",
       "revision": "1af597e24a2bd05ecb734dd2b05a40d2eeec31cf",
-      "digest": "04708cf426a52948aa528f903aac2dcc94c0c5afc99310fb9e1fb83edcb86b5b",
+      "digest": "a524c4b257170f251e4dd06b4ee252e6650db0efc08cf21b87e4941907899763",
       "target": "win-x64"
     },
     {

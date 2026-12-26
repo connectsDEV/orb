@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { styleText } from 'node:util';
 import { openNative } from '../../tools/rooms/native.mjs';
 import { openRoom, roomVersion } from '../../tools/rooms/room.mjs';
+import { acceptsOffer } from '../../tools/rooms/sponsored.mjs';
 import { loadPreset } from './preset.mjs';
 import { createGame } from './game.mjs';
 
@@ -130,8 +131,7 @@ export function createHost({ clock = Date.now, sponsorship = null } = {}) {
         body.version !== roomVersion ||
         (wantsSponsor
           ? !offer ||
-            body.consent !== true ||
-            !['local', 'idle'].includes(body.fallback) ||
+            !acceptsOffer(body) ||
             body.capStroops !== offer.capStroops ||
             body.sponsorName !== offer.name ||
             body.expiresAt !== offer.expiresAt

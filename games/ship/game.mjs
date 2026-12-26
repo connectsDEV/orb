@@ -363,7 +363,10 @@ export function createGame({ roster, clock = Date.now, random = Math.random }) {
     const seen = witness(seat),
       facts = [`room:${location(seat)}`];
     if (seen) facts.push(`witness:${seen.id}`);
-    const ttlMs = deadline(g, p) ? Math.max(1, Math.min(1000, Math.floor(deadline(g, p) - now))) : 1000;
+    const expires = deadline(g, p);
+    const ttlMs = expires
+      ? Math.max(1, Math.min(p === 'vote' ? CONFIG.voteMs : 1000, Math.floor(expires - now)))
+      : 1000;
     return {
       seatId: id,
       revision: ++seat.revision,

@@ -16,7 +16,7 @@ export function openChannel(path, configuration, book) {
 
   function status() {
     const {phase, highest, effectiveAt, observations} = journal.read();
-    return {phase, authorizedStroops:highest?.cumulativeStroops ?? '0', effectiveAt, observations};
+    return {phase, releaseId, capStroops, authorizedStroops:highest?.cumulativeStroops ?? '0', effectiveAt, observations};
   }
 
   function prepareRelease() {

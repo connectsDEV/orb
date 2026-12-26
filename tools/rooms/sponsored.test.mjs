@@ -10,7 +10,11 @@ const submissionId = 'cac50113-0691-44c2-b971-de318add72fc';
 const seatId = 'beacon';
 const expiry = () => Date.now() + 20_000;
 const intent = (fields = {}) => ({
-  seatId, phase: 'vote', dead: false, revision: 1, ttlMs: 5_000,
+  seatId,
+  phase: 'vote',
+  dead: false,
+  revision: 1,
+  ttlMs: 5_000,
   choices: [{ id: 'vote:tess', label: 'Accuse Tess' }, { id: 'vote:skip' }, { id: 'vote:moth' }],
   ...fields,
 });
@@ -18,8 +22,14 @@ const intent = (fields = {}) => ({
 function reply(res, n, content = '1') {
   response(res, n, {
     choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content } }],
-    usage: { prompt_tokens: 22, completion_tokens: 3, total_tokens: 25,
-      cost_usd: '0.000012', tool_cost_usd: '0.000000', pricing_source: 'reported' },
+    usage: {
+      prompt_tokens: 22,
+      completion_tokens: 3,
+      total_tokens: 25,
+      cost_usd: '0.000012',
+      tool_cost_usd: '0.000000',
+      pricing_source: 'reported',
+    },
   });
 }
 
@@ -27,10 +37,19 @@ function reply(res, n, content = '1') {
 async function setup(t, { send = reply, authorize, ...overrides } = {}) {
   const expiresAt = expiry();
   const { meter, calls } = await fixture(t, (res, n) => send(res, n), {
-    expiresAt, capStroops: '200', ...overrides, otari: { maximumPromptTokens: 120 },
+    expiresAt,
+    capStroops: '200',
+    ...overrides,
+    otari: { maximumPromptTokens: 120 },
   });
   const verified = Promise.withResolvers();
-  const state = { phase: 'active', authorizedStroops: '0', observations: {} };
+  const state = {
+    phase: 'active',
+    releaseId: meter.sessionId,
+    capStroops: meter.snapshot().capStroops,
+    authorizedStroops: '0',
+    observations: {},
+  };
   let request;
   const credential = {};
   const channel = {
@@ -51,12 +70,20 @@ async function setup(t, { send = reply, authorize, ...overrides } = {}) {
     },
   };
   function make(fields = {}) {
-    return createSponsorship({ name: 'Test allocation', meter, channel, expiresAt, seatId, runId: meter.sessionId,
+    return createSponsorship({
+      name: 'Test allocation',
+      meter,
+      channel,
+      expiresAt,
+      seatId,
+      runId: meter.sessionId,
       authorize: (challenge, signal) => {
         assert.equal(challenge, request);
         assert.ok(signal instanceof AbortSignal);
         return authorize ? authorize(credential, signal) : credential;
-      }, ...fields });
+      },
+      ...fields,
+    });
   }
   return { meter, calls, state, channel, verified: verified.promise, make, expiresAt };
 }
@@ -77,13 +104,15 @@ function meeting() {
   return game;
 }
 
-test('only the designated vote can join an externally accepted charge to a real game effect', async t => {
+test('only the designated vote can join an externally accepted charge to a real game effect', async (t) => {
   const gate = Promise.withResolvers();
   const signer = Promise.withResolvers();
-  const { make, calls, state, expiresAt } = await setup(t, { authorize(credential) {
-    signer.resolve(credential);
-    return gate.promise;
-  } });
+  const { make, calls, state, expiresAt } = await setup(t, {
+    authorize(credential) {
+      signer.resolve(credential);
+      return gate.promise;
+    },
+  });
   const sponsorship = make();
   assert.deepEqual(sponsorship.offer(), { name: 'Test allocation', capStroops: '200', expiresAt });
   assert.equal(sponsorship.evidence(), null);
@@ -95,14 +124,14 @@ test('only the designated vote can join an externally accepted charge to a real 
 
   const game = meeting();
   const ballot = { ...game.intent(seatId), ttlMs: 5_000 };
-  const voted = () => game.view('pilot').roster.find(seat => seat.id === seatId).voted;
+  const voted = () => game.view('pilot').roster.find((seat) => seat.id === seatId).voted;
   assert.equal(session.select({ ...ballot, phase: 'discuss' }), false);
   assert.equal(session.select(game.intent('moth')), false);
   assert.equal(session.select({ ...ballot, dead: true }), false);
   assert.equal(session.select(ballot), true);
   assert.equal(session.select(ballot), false);
   const signal = new AbortController();
-  const effect = session.decide(ballot, { signal: signal.signal }).then(answer => {
+  const effect = session.decide(ballot, { signal: signal.signal }).then((answer) => {
     assert.equal(answer.choiceId, 'vote:moth');
     assert.equal(session.active(), true);
     assert.equal(game.act(seatId, answer.choiceId), true);
@@ -110,12 +139,22 @@ test('only the designated vote can join an externally accepted charge to a real 
   });
   const credential = await signer.promise;
   assert.equal(voted(), false);
-  assert.deepEqual(calls[0].body.messages, [{ role: 'user',
-    content: 'Vote: 1,2,3; 4=skip. Reply with a number; skip if evidence is insufficient.' }]);
+  assert.deepEqual(calls[0].body.messages, [
+    { role: 'user', content: 'Vote: 1,2,3; 4=skip. Reply with a number; skip if evidence is insufficient.' },
+  ]);
   assert.deepEqual(session.snapshot(), {
-    name: 'Test allocation', capStroops: '200', heldStroops: '37', authorizedStroops: '0', availableStroops: '163',
-    stopped: false, reason: null, fallback: 'local', phase: 'authorizing',
-    paidStroops: null, returnedStroops: null, providerUsd: '0.000012',
+    name: 'Test allocation',
+    capStroops: '200',
+    heldStroops: '37',
+    authorizedStroops: '0',
+    availableStroops: '163',
+    stopped: false,
+    reason: null,
+    fallback: 'local',
+    phase: 'active',
+    paidStroops: null,
+    returnedStroops: null,
+    providerUsd: null,
   });
   assert.deepEqual(session.evidence().operator.actions, []);
 
@@ -135,8 +174,11 @@ test('only the designated vote can join an externally accepted charge to a real 
   const [receipt] = operator.receipts;
   const [authorization] = operator.authorizations;
   assert.match(decision.seatId, /^[0-9a-f]{32}$/);
-  assert.deepEqual(action, { actionId: submissionId.replaceAll('-', ''), decisionId: decision.decisionId,
-    receiptId: receipt.receiptId });
+  assert.deepEqual(action, {
+    actionId: submissionId.replaceAll('-', ''),
+    decisionId: decision.decisionId,
+    receiptId: receipt.receiptId,
+  });
   assert.equal(receipt.attemptId, gateway.measurements[0].attemptId);
   assert.equal(receipt.authorizationId, authorization.authorizationId);
   assert.equal(receipt.chargeStroops, '37');
@@ -150,12 +192,19 @@ test('only the designated vote can join an externally accepted charge to a real 
   assert.equal(session.snapshot().returnedStroops, null);
   state.phase = 'reconciled';
   assert.equal(session.snapshot().returnedStroops, '163');
+  assert.equal(session.snapshot(true).providerUsd, '0.000012');
 });
 
-test('interruption while measuring releases the reservation and ignores a late completion', async t => {
+test('interruption while measuring releases the reservation and ignores a late completion', async (t) => {
   const entered = Promise.withResolvers();
-  const { make, calls } = await setup(t, { send(res, n) { entered.resolve({ res, n }); },
-    authorize() { assert.fail('interrupted usage cannot be signed'); } });
+  const { make, calls } = await setup(t, {
+    send(res, n) {
+      entered.resolve({ res, n });
+    },
+    authorize() {
+      assert.fail('interrupted usage cannot be signed');
+    },
+  });
   const session = make().claim({ fallback: 'local', consent: true });
   const ballot = intent();
   assert.equal(session.select(ballot), true);
@@ -176,10 +225,16 @@ test('interruption while measuring releases the reservation and ignores a late c
   assert.equal(calls.length, 1);
 });
 
-test('a measured response after the vote deadline cannot reach the signer', async t => {
+test('a measured response after the vote deadline cannot reach the signer', async (t) => {
   const entered = Promise.withResolvers();
-  const { make, calls } = await setup(t, { send(res, n) { entered.resolve({ res, n }); },
-    authorize() { assert.fail('a stale ballot cannot be signed'); } });
+  const { make, calls } = await setup(t, {
+    send(res, n) {
+      entered.resolve({ res, n });
+    },
+    authorize() {
+      assert.fail('a stale ballot cannot be signed');
+    },
+  });
   const session = make().claim({ fallback: 'idle', consent: true });
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const ballot = intent({ round: 1 });
@@ -196,13 +251,15 @@ test('a measured response after the vote deadline cannot reach the signer', asyn
   assert.equal(calls.length, 1);
 });
 
-test('Stop fences an unresolved signer without losing an issued authorization or applying its late effect', async t => {
+test('Stop fences an unresolved signer without losing an issued authorization or applying its late effect', async (t) => {
   const gate = Promise.withResolvers();
   const signer = Promise.withResolvers();
-  const { make, verified, calls } = await setup(t, { authorize(credential, signal) {
-    signer.resolve({ credential, signal });
-    return gate.promise;
-  } });
+  const { make, verified, calls } = await setup(t, {
+    authorize(credential, signal) {
+      signer.resolve({ credential, signal });
+      return gate.promise;
+    },
+  });
   const session = make().claim({ fallback: 'idle', consent: true });
   const ballot = intent();
   assert.equal(session.select(ballot), true);
@@ -232,7 +289,7 @@ test('Stop fences an unresolved signer without losing an issued authorization or
   assert.equal(calls.length, 1);
 });
 
-test('Stop before the ballot honors idle only for the next designated vote window', async t => {
+test('Stop before the ballot honors idle only for the next designated vote window', async (t) => {
   const { make, calls } = await setup(t);
   const session = make().claim({ fallback: 'idle', consent: true });
   session.stop();
@@ -242,7 +299,11 @@ test('Stop before the ballot honors idle only for the next designated vote windo
   assert.equal(session.select(intent({ ttlMs: 50, round: 1 })), false);
   assert.equal(session.idle(seatId, 1), true);
   t.mock.timers.tick(50);
-  assert.equal(session.idle(seatId, 1), true, 'local work cannot take over the stopped ballot after its request TTL');
+  assert.equal(
+    session.idle(seatId, 1),
+    true,
+    'local work cannot take over the stopped ballot after its request TTL',
+  );
   assert.equal(session.select(intent({ revision: 2, round: 2 })), false);
   assert.equal(session.idle(seatId, 2), false);
   assert.equal(calls.length, 0);
@@ -254,7 +315,7 @@ for (const [reason, options, count] of [
   ['wrong-scope', {}, 0],
   ['authorization-uncertain', { authorize: () => ({ wrong: 'credential' }) }, 1],
 ]) {
-  test(`${reason} fences the sponsorship without retry or a game effect`, async t => {
+  test(`${reason} fences the sponsorship without retry or a game effect`, async (t) => {
     const { make, calls } = await setup(t, options);
     const session = make().claim({ fallback: 'local', consent: true });
     const ballot = intent();
@@ -272,7 +333,7 @@ for (const [reason, options, count] of [
   });
 }
 
-test('a stale, unfunded, stopped, or wrong-run offer cannot grant sponsorship', async t => {
+test('a stale, unfunded, stopped, or wrong-run offer cannot grant sponsorship', async (t) => {
   const { make, meter, state } = await setup(t);
   assert.throws(() => make({ runId: id(42) }), /configuration/);
   assert.equal(make({ expiresAt: Date.now() - 1 }).offer(), null);
@@ -281,6 +342,12 @@ test('a stale, unfunded, stopped, or wrong-run offer cannot grant sponsorship', 
   assert.equal(sponsorship.offer(), null);
   assert.equal(sponsorship.claim({ consent: true, fallback: 'local' }), null);
   state.phase = 'active';
+  state.releaseId = id(42);
+  assert.equal(sponsorship.offer(), null);
+  state.releaseId = meter.sessionId;
+  state.capStroops = '201';
+  assert.equal(sponsorship.claim({ consent: true, fallback: 'idle' }), null);
+  state.capStroops = '200';
   meter.stop();
   assert.equal(sponsorship.offer(), null);
 });

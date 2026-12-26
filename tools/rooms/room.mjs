@@ -94,7 +94,7 @@ export function openRoom({ game, roster, controllers, clock = Date.now, onConfir
     if (confirmed) {
       if (paid && !paid.confirm(submissionId)) throw new Error('Vote receipt mismatch.');
       worker.effects++;
-      if (worker.swaps) worker.afterSwap++;
+      if (!paid && worker.swaps) worker.afterSwap++;
       onConfirmed?.({ seatId, submissionId, generation, controller, kind: choiceId.split(':', 1)[0] });
     } else {
       worker.rejected++;
@@ -112,25 +112,22 @@ export function openRoom({ game, roster, controllers, clock = Date.now, onConfir
       const intent = game.intent(seatId);
       if (!intent) continue;
       if (intent.seatId !== seatId) throw new Error('Game returned the wrong seat.');
-      const { round, remainingMs } = game.view(seatId);
+      const { round } = game.view(seatId);
       worker.round = round;
       let sponsored;
       if (sponsor && intent.phase === 'vote') {
-        if (remainingMs > 500 || lifetime.signal.aborted) {
-          intent.ttlMs = Math.max(1, Math.floor(remainingMs - 200));
-          // The operator receives a ballot, not a transcript, role or private sighting.
-          const ballot = {
-            seatId,
-            round,
-            phase: intent.phase,
-            revision: intent.revision,
-            dead: intent.dead,
-            ttlMs: intent.ttlMs,
-            choices: intent.choices.map(({ id }) => ({ id })),
-          };
-          const selected = sponsor.select(ballot);
-          if (selected && !lifetime.signal.aborted) sponsored = ballot;
-        }
+        // The game owns the deadline. Reserve a short window for native confirmation.
+        const ballot = {
+          seatId,
+          round,
+          phase: intent.phase,
+          revision: intent.revision,
+          dead: intent.dead,
+          ttlMs: Math.max(1, intent.ttlMs - 200),
+          choices: intent.choices.map(({ id }) => ({ id })),
+        };
+        const selected = sponsor.select(ballot);
+        if (selected && !lifetime.signal.aborted) sponsored = ballot;
         if (sponsor.idle(seatId, round)) {
           worker.next = now + worker.interval;
           continue;
@@ -171,10 +168,14 @@ export function openRoom({ game, roster, controllers, clock = Date.now, onConfir
     if (failed) throw new Error('The room lost its seat controller.');
     const snapshot = game.view(human);
     const runtime = [...workers].map(([id, w]) => ({ id, controller: w.controller }));
+    if (sponsor && snapshot.phase !== 'over') {
+      // Never associate an aggregate charge with a named AI's live vote.
+      for (const seat of snapshot.roster) if (seat.ai) delete seat.voted;
+    }
     return {
       ...snapshot,
       runtime,
-      ...(sponsor && { sponsor: sponsor.snapshot() }),
+      ...(sponsor && { sponsor: sponsor.snapshot(snapshot.phase === 'over') }),
       ...(snapshot.phase === 'over' && { summary: { humanActions, agents: inspect() } }),
     };
   }
