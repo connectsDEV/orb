@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Bagle.Cli/Bagle.Cli.csproj" />
+    <Project Path="src/Bagle.Core/Bagle.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Bagle.Cli.Tests/Bagle.Cli.Tests.csproj" />
+  </Folder>
+</Solution>

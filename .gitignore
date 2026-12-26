@@ -1,0 +1,11 @@
+**/bin/
+**/obj/
+**/TestResults/
+/artifacts/
+/.bagle/
+**/node_modules/
+**/target/
+.env
+.env.*
+*.user
+*.local.json
