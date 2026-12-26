@@ -143,7 +143,7 @@ function ref(transaction, eventIndex) {
     scope: 'operation', operationIndex: 0, eventIndex };
 }
 
-export function buildSynthetic({ batchDeposits = false } = {}) {
+export function buildSynthetic({ batchDeposits = false, residual = 0n } = {}) {
   const evidence = JSON.parse(template);
   const { ledger, operator, manifest } = evidence;
   const depositCall = (route) => invoke(xlm, 'transfer', [addr(sponsor), w(route), i128(1000n)]);
@@ -189,7 +189,7 @@ export function buildSynthetic({ batchDeposits = false } = {}) {
     transfer(channel, recipient, payout), event(channel, [sym('withdraw')], struct({ amount: i128(payout), to: addr(recipient) })),
     event(channel, [sym('close')], struct({ effective_at_ledger: u32(ledgerAt.close) })),
     transfer(channel, treasury, refund), event(channel, [sym('refund')], struct({ amount: i128(refund), from: addr(treasury) })),
-  ], [change('ledgerEntryUpdated', closedInstance, ledgerAt.close), change('ledgerEntryUpdated', emptyBalance, ledgerAt.close)]);
+  ], [change('ledgerEntryUpdated', closedInstance, ledgerAt.close), change('ledgerEntryUpdated', balance(channel, residual), ledgerAt.close)]);
 
   Object.assign(ledger.chain, { networkPassphrase, xlmSac: xlm, receivingContract: receiver });
   Object.assign(ledger.channel, { instance: channel, codeHash: hex(hash(channelCode)), treasury, recipient,

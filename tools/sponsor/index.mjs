@@ -246,12 +246,17 @@ export function openSponsor({ path, sessionId, capStroops, expiresAt, otari }) {
     return result;
   }
 
-  /** Recovery-only lookup; never submit this previously handed-off intent for signing again. */
+  /** Inspect the original offer for verification only; never ask the signer to issue it again. */
+  function offeredAuthorization() {
+    const row = statements.offered.get();
+    return row ? { authorizationId: row.id, incrementStroops: row.increment, cumulativeStroops: row.cumulative } : null;
+  }
+
+  /** Recovery-only lookup after fencing new work. */
   function pendingAuthorization() {
     const result = atomic(() => {
       if (!current().stop_reason) return null;
-      const row = statements.offered.get();
-      return row ? { authorizationId: row.id, incrementStroops: row.increment, cumulativeStroops: row.cumulative } : null;
+      return offeredAuthorization();
     });
     if (statements.session.get().stop_reason) cancelRequests();
     return result;
@@ -346,5 +351,5 @@ export function openSponsor({ path, sessionId, capStroops, expiresAt, otari }) {
   return { sessionId, run, beginAuthorization, acknowledgeAuthorization: pair => finishAuthorization(pair, true),
     // Only after the external signer is fenced and confirms this exact intent can never be claimed.
     abandonUnsignedAuthorization: pair => finishAuthorization(pair, false),
-    pendingAuthorization, snapshot, evidence, diagnostics, stop, close };
+    offeredAuthorization, pendingAuthorization, snapshot, evidence, diagnostics, stop, close };
 }

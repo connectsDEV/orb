@@ -186,12 +186,16 @@ export class CampaignBook {
    * `to`, for exactly `amountStroops` of `asset`. No reservation itself proves movement of funds.
    * This reserves only funds still at the receiver, not any refunded to the treasury.
    */
-  reserveRelease({ releaseId, campaignId, amountStroops }) {
+  reserveRelease({ releaseId, campaignId, amountStroops }, pins) {
     text(releaseId, null, 'release ID');
     decimal(amountStroops, MAX_TRANSFER, 'release amount', true);
     return this.#atomic(() => {
       const row = this.#campaign(campaignId);
       this.#requireRunning(row);
+      if (pins && (pins.networkPassphrase !== TESTNET || pins.xlmSac !== this.#xlmSac ||
+          pins.receivingContract !== this.#receiver || pins.resetAnchor.ledger !== this.#anchor.ledger ||
+          pins.resetAnchor.ledgerHash !== this.#anchor.ledgerHash || this.#routes.get(pins.routeId) !== campaignId ||
+          pins.treasury !== row.treasury)) throw new Error('Channel pins differ from the campaign route or reset epoch.');
       const existing = this.#allocation(releaseId);
       if (existing) {
         if (existing.campaign_id !== campaignId) throw new Error('Release ID belongs to a different campaign');

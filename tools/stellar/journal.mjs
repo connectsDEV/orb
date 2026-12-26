@@ -44,8 +44,13 @@ export class ChannelJournal {
     }
   }
 
-  reserve() { this.#change('initial', s => { s.phase = 'reserved'; }); }
-  deploy() { this.#change('released', s => { s.phase = 'opening'; }); }
+  reserve(operation) {
+    this.#change('initial', s => { s.phase = 'reserved'; s.pending = operation; });
+  }
+
+  deploy(operation) {
+    this.#change('released', s => { s.phase = 'opening'; s.pending = operation; });
+  }
 
   recordVerified(pair) {
     this.#change('active', s => {
@@ -60,17 +65,19 @@ export class ChannelJournal {
     });
   }
 
-  fence(expected) {
+  fence(expected, operation) {
     return this.#change('active', s => {
       if (expected !== (s.highest?.cumulativeStroops ?? '0')) throw new Error('Meter and accepted authorization differ.');
       s.phase = s.highest ? 'closing' : 'waiting';
+      s.pending = operation;
     });
   }
 
-  refund(ledger) {
+  refund(ledger, operation) {
     this.#change('refund-pending', s => {
       if (!Number.isSafeInteger(ledger) || ledger < s.effectiveAt) throw new Error('Refund is not effective yet.');
       s.phase = 'refunding';
+      s.pending = operation;
     });
   }
 
@@ -79,6 +86,10 @@ export class ChannelJournal {
     return this.#change(required[kind], s => {
       if (proof.ledger < s.ledger || Object.values(s.observations).includes(proof.hash))
         throw new Error('Stale or repeated transaction.');
+      if (proof.ledger === s.ledger && s.position && (!proof.position || proof.position <= s.position))
+        throw new Error('Operation precedes the previous movement in this ledger.');
+      s.position = proof.position;
+      s.pending = null;
       s.ledger = proof.ledger;
       s.observations[kind] = proof.hash;
       if (kind === 'release') s.phase = 'released';

@@ -22,18 +22,18 @@ export function openChannel(path, configuration, book) {
   function prepareRelease() {
     const state = journal.read();
     if (state.phase !== 'initial') throw new Error('Allocation already reserved. Reconcile the existing operation.');
-    const release = book.reserveRelease({releaseId, campaignId, amountStroops:capStroops});
-    if (release.from !== pins.receivingContract || release.to !== pins.treasury || release.asset !== pins.xlmSac ||
-        release.state !== 'reserved') throw new Error('Release does not match the campaign treasury and asset.');
-    journal.reserve();
+    const operation = {kind:'release', operationXdr:ops.release()};
+    const release = book.reserveRelease({releaseId, campaignId, amountStroops:capStroops}, pins);
+    if (release.state !== 'reserved') throw new Error('Allocation has already left the receiver.');
+    journal.reserve(operation);
     if (!release.applied) throw new Error('Existing allocation: check the ledger before recovery.');
-    return {kind:'release', operationXdr:ops.release()};
+    return operation;
   }
 
   function prepareOpen(salt) {
-    const operationXdr = ops.deploy(salt);
-    journal.deploy();
-    return {kind:'open', operationXdr};
+    const operation = {kind:'open', operationXdr:ops.deploy(salt)};
+    journal.deploy(operation);
+    return operation;
   }
 
   function readMeter(meter) {
@@ -47,7 +47,7 @@ export function openChannel(path, configuration, book) {
     const current = status();
     if (current.phase !== 'active' || state.stopReason || state.authorizedStroops !== current.authorizedStroops ||
         book.balance(campaignId).stopped) throw new Error('Cannot request a new signature on a stopped or divergent session.');
-    if (meter.pendingAuthorization()) throw new Error('Outstanding intent: reconcile before requesting another signature.');
+    if (meter.offeredAuthorization()) throw new Error('Outstanding intent: reconcile before requesting another signature.');
     const intent = meter.beginAuthorization();
     if (!intent) return null;
     if (BigInt(intent.cumulativeStroops) !== BigInt(current.authorizedStroops) + BigInt(intent.incrementStroops))
@@ -57,7 +57,7 @@ export function openChannel(path, configuration, book) {
 
   function accept(meter, credential) {
     const state = readMeter(meter);
-    const intent = meter.pendingAuthorization();
+    const intent = meter.offeredAuthorization();
     if (!intent || status().phase !== 'active') throw new Error('No outstanding channel intent.');
     // A stop disallows requesting a signature. A previously signed, unresolved intent
     // must still be reconciled, not forgotten or retried at a different amount.
@@ -83,14 +83,26 @@ export function openChannel(path, configuration, book) {
     const state = readMeter(meter);
     if (!state.stopReason || state.heldStroops !== '0' || meter.pendingAuthorization())
       throw new Error('Stop the meter and reconcile pending authorizations before closing.');
-    const {highest} = journal.fence(state.authorizedStroops);
-    return highest ? {kind:'close', operationXdr:ops.close(highest.cumulativeStroops, highest.signature)}
+    const {highest} = journal.read();
+    const operation = highest ? {kind:'close', operationXdr:ops.close(highest.cumulativeStroops, highest.signature)}
       : {kind:'close_start', operationXdr:ops.closeStart()};
+    journal.fence(state.authorizedStroops,operation);
+    return operation;
   }
 
   function prepareRefund(currentLedger) {
-    journal.refund(currentLedger);
-    return {kind:'refund',operationXdr:ops.refund()};
+    const operation = {kind:'refund',operationXdr:ops.refund()};
+    journal.refund(currentLedger,operation);
+    return operation;
+  }
+
+  // Explicit operator attestation after checking both the original submission and its
+  // ledger effects. Never retry an uncertain operation or mint a new voucher on restart.
+  function recoverPrepared({allocation, kind, confirmedNotExecuted}) {
+    const {pending} = journal.read();
+    if (confirmedNotExecuted !== true || allocation !== releaseId || !pending || pending.kind !== kind)
+      throw new Error('No matching operation with confirmed non-execution.');
+    return pending;
   }
 
   function observe(kind, capture) {
@@ -100,12 +112,12 @@ export function openChannel(path, configuration, book) {
       if (state.phase === 'reconciled') {
         const paidStroops = state.highest?.cumulativeStroops ?? '0';
         book.reconcileReturn(releaseId, {channel:pins.instance,paidStroops,
-          returnedStroops:String(BigInt(capStroops) - BigInt(paidStroops)), transfer:observation.transfer});
+          returnedStroops:observation.transfer?.amountStroops ?? '0', transfer:observation.transfer});
       }
     });
     return status();
   }
 
-  return {status, prepareRelease, prepareOpen, request, accept, prepareClose, prepareRefund, observe,
+  return {status, prepareRelease, prepareOpen, request, accept, prepareClose, prepareRefund, recoverPrepared, observe,
     close:() => journal.close()};
 }

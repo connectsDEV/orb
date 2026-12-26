@@ -344,6 +344,27 @@ function checkChannelEvent(tx, channel, name, party, destination, amount) {
     `channel ${name} event differs from SAC transfer`);
 }
 
+function channelStorage(instance, pins) {
+  const store = fields(instance.storage, key => {
+    const tuple = arm(key, 'scvVec');
+    requireThat(tuple?.length === 1, 'invalid channel storage key');
+    return arm(tuple[0], 'scvSymbol');
+  });
+  requireThat(address(store.get('Token')) === xlm && address(store.get('From')) === pins.treasury &&
+    address(store.get('To')) === pins.recipient && hex(bytes(store.get('CommitmentKey'))) === pins.commitmentPublicKey &&
+    BigInt(arm(store.get('RefundWaitingPeriod'), 'scvU32')) === BigInt(pins.refundDelay),
+  'channel instance configuration differs from pins');
+  return store;
+}
+
+function checkChannelBalance(tx, instance, expected) {
+  const key = keyFor(xlm, vector(symbol('Balance'), Address.fromString(instance).toScVal()));
+  const change = changedEntry(tx, key, ['ledgerEntryCreated', 'ledgerEntryUpdated']);
+  const balance = map(change.value.val);
+  requireThat(arm(balance.get('authorized'), 'scvBool') && !arm(balance.get('clawback'), 'scvBool') &&
+    i128(balance.get('amount')) === expected, 'transaction SAC balance change differs from replayed channel movements');
+}
+
 // Only feed these records from the operator's approved capture source. As with the
 // offline replay, successful XDR decoding is not an independent ledger inclusion proof.
 export function channelObservation(pins, kind, capture, accepted = null) {
@@ -364,7 +385,7 @@ export function channelObservation(pins, kind, capture, accepted = null) {
     requireThat(matches.length === 1, 'missing or ambiguous movement of pinned funds');
     return matches[0];
   }
-  const result = { hash: tx.hash, ledger: Number(tx.ledger), transfer: null };
+  const result = { hash: tx.hash, ledger: Number(tx.ledger), position:transfers[0]?.eventId.slice(0, 19), transfer:null };
   switch (kind) {
     case 'release': {
       const [id, route, value] = invocation(tx, pins.receivingContract, 'release', 3);
@@ -385,11 +406,8 @@ export function channelObservation(pins, kind, capture, accepted = null) {
       const entry = readEntries(entries, end);
       const instance = readInstance(entry, pins.instance, pins.codeHash);
       matchEntryChange(tx, keyFor(pins.instance, instanceKey), entry(keyFor(pins.instance, instanceKey)), ['ledgerEntryCreated']);
-      const store = fields(instance.storage, key => arm(arm(key, 'scvVec')[0], 'scvSymbol'));
-      requireThat(address(store.get('Token')) === xlm && address(store.get('From')) === pins.treasury &&
-        address(store.get('To')) === pins.recipient && hex(bytes(store.get('CommitmentKey'))) === pins.commitmentPublicKey &&
-        BigInt(arm(store.get('RefundWaitingPeriod'), 'scvU32')) === delay && !store.has('CloseEffectiveAtLedger'),
-      'wrong channel state at opening');
+      requireThat(!channelStorage(instance, pins).has('CloseEffectiveAtLedger'), 'wrong channel state at opening');
+      checkChannelBalance(tx, pins.instance, amount);
       result.transfer = payment(pins.treasury, pins.instance, amount);
       break;
     }
@@ -417,6 +435,7 @@ export function channelObservation(pins, kind, capture, accepted = null) {
         result.transfer = payment(pins.instance, pins.treasury, amount - paid);
         checkChannelEvent(tx, pins.instance, 'refund', 'from', pins.treasury, amount - paid);
       }
+      checkChannelBalance(tx, pins.instance, result.transfer ? 0n : amount - paid);
       break;
     }
     case 'refund': {
@@ -425,6 +444,7 @@ export function channelObservation(pins, kind, capture, accepted = null) {
       const remainder = amount - BigInt(accepted?.cumulativeStroops ?? '0');
       result.transfer = payment(pins.instance, pins.treasury, remainder);
       checkChannelEvent(tx, pins.instance, 'refund', 'from', pins.treasury, remainder);
+      checkChannelBalance(tx, pins.instance, 0n);
       break;
     }
     default: throw new Error('Unknown channel transition.');
@@ -470,14 +490,7 @@ export function verifyLedger(run) {
   const campaign = routes.find(({ campaignId }) => campaignId === accounting.campaignId);
   requireThat(campaign?.treasury === channel.treasury, 'allocation campaign treasury differs from channel funder');
   const channelInstance = readInstance(entry, channel.instance, channel.codeHash);
-  const storage = fields(channelInstance.storage, (key) => {
-    const tuple = arm(key, 'scvVec');
-    requireThat(tuple?.length === 1, 'invalid channel storage key');
-    return arm(tuple[0], 'scvSymbol');
-  });
-  requireThat(address(storage.get('Token')) === xlm && address(storage.get('From')) === channel.treasury &&
-    address(storage.get('To')) === channel.recipient && hex(bytes(storage.get('CommitmentKey'))) === channel.commitmentPublicKey &&
-    BigInt(arm(storage.get('RefundWaitingPeriod'), 'scvU32')) === delay, 'channel instance configuration differs from pins');
+  const storage = channelStorage(channelInstance, channel);
 
   const claimed = new Set();
   const cursors = new Map();
@@ -579,11 +592,7 @@ export function verifyLedger(run) {
     accounting.refundStatus === (returned > 0n ? 'confirmed' : 'not-needed'), 'channel balance, payout or refund does not reconcile');
   matchEntryChange(lastMovement, balanceKey, balanceEntry, ['ledgerEntryCreated', 'ledgerEntryUpdated']);
   matchEntryChange(close, keyFor(channel.instance, instanceKey), entry(keyFor(channel.instance, instanceKey)), ['ledgerEntryUpdated']);
-  for (const [tx, expected] of balances) {
-    const change = changedEntry(tx, balanceKey, ['ledgerEntryCreated', 'ledgerEntryUpdated']);
-    requireThat(i128(map(change.value.val).get('amount')) === expected,
-      'transaction SAC balance change differs from replayed channel movements');
-  }
+  for (const [tx, expected] of balances) checkChannelBalance(tx, channel.instance, expected);
 
   for (const tx of transactions.values()) {
     for (const [index, movement] of tx.transfers.entries()) {
