@@ -31,9 +31,13 @@ export function replayCampaign(run, transfers, balance) {
       returnedStroops:String(balance.refund), transfer:refunds.length ? observed(refunds[0].evidence) : null});
     for (const credit of credits) {
       const replay = book.balance(credit.campaignId);
-      const spent = campaignId === credit.campaignId ? balance.authorized : 0n;
+      const selected = campaignId === credit.campaignId;
+      const allocated = selected ? BigInt(allocationStroops) : 0n;
+      const spent = selected ? balance.authorized : 0n;
+      const returned = selected ? balance.refund : 0n;
       if (replay.stopped || BigInt(replay.spentStroops) !== spent ||
-          BigInt(replay.availableStroops) !== BigInt(credit.amountStroops) - spent)
+          BigInt(replay.releasableStroops) !== BigInt(credit.amountStroops) - allocated ||
+          BigInt(replay.treasuryHeldStroops) !== returned)
         throw new Error('Replayed campaign balance does not reconcile.');
     }
   } finally {

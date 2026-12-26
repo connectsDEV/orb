@@ -10,16 +10,20 @@ export function checkAccounting(run) {
   const allocation = BigInt(accounting.allocationStroops);
   const cap = BigInt(channel.capStroops);
   if (op.routes[0].treasury === op.routes[1].treasury || op.credits[0].amountStroops !== op.credits[1].amountStroops ||
-      allocation > BigInt(op.credits[0].amountStroops) || cap > allocation) {
+      allocation > BigInt(op.credits[0].amountStroops) || cap !== allocation) {
     throw new Error('Invalid campaign isolation, equal deposits or allocation cap.');
   }
   const usage = new Map(run.gateway.measurements.map(m => [m.attemptId, m.totals]));
   const receipts = new Map(op.receipts.map(r => [r.attemptId, r]));
   const charges = new Map();
   const paidDecisions = new Map();
+  // Attempts are recorded in admission order. Regardless of when earlier calls finished,
+  // their final charges were already covered by a hold or an authorization at admission.
+  let committed = 0n;
   for (const attempt of op.attempts) {
     const reserved = BigInt(attempt.reservationStroops);
-    if (reserved !== price(attempt.maximumTokens) || reserved > cap) throw new Error('Reservation does not match the permitted token envelope.');
+    if (reserved !== price(attempt.maximumTokens) || committed + reserved > cap)
+      throw new Error('Reservation does not fit the remaining cap or token envelope.');
     if (attempt.status === 'uncertain') throw new Error('An attempt still needs reconciliation.');
     if (attempt.status !== 'measured') continue;
     const totals = usage.get(attempt.attemptId);
@@ -29,6 +33,7 @@ export function checkAccounting(run) {
     const charge = price(totals);
     if (charge !== BigInt(receipt.chargeStroops)) throw new Error('Token tariff does not match receipt.');
     if (charge === 0n) continue;
+    committed += charge;
     if (paidDecisions.has(attempt.decisionId)) throw new Error('Duplicate charge for one decision.');
     paidDecisions.set(attempt.decisionId, receipt.receiptId);
     charges.set(receipt.authorizationId, charge);

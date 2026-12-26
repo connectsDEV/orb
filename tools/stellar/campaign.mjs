@@ -105,6 +105,8 @@ export class CampaignBook {
           PRIMARY KEY (epoch, id),
           FOREIGN KEY (epoch, campaign_id) REFERENCES campaign(epoch, id)
         ) STRICT;
+        CREATE INDEX IF NOT EXISTS reconciled_campaign_allocations ON allocation (epoch, campaign_id)
+          WHERE reconciliation IS NOT NULL;
         CREATE TABLE IF NOT EXISTS transfer (
           epoch TEXT NOT NULL, event_id TEXT NOT NULL, transaction_hash TEXT NOT NULL,
           scope TEXT NOT NULL, operation_index INTEGER NOT NULL, event_index INTEGER NOT NULL,
@@ -139,13 +141,23 @@ export class CampaignBook {
     this.close();
   }
 
-  /** Return decimal-string totals; releasedStroops is the outstanding, unreconciled allocation. */
+  /**
+   * Return decimal-string totals. Available credit includes refunds held by the treasury, but
+   * only releasable credit is unreserved at the receiver. Released credit is still unreconciled.
+   */
   balance(campaignId) {
-    const row = this.#campaign(campaignId);
-    return {
-      creditedStroops: row.credited, availableStroops: row.available, reservedStroops: row.reserved,
-      releasedStroops: row.released, spentStroops: row.spent, stopped: row.stopped === 1,
-    };
+    // Read the campaign totals and its reconciliations in one snapshot.
+    return this.#atomic(() => {
+      const row = this.#campaign(campaignId);
+      const treasuryHeld = this.#treasuryHeld(campaignId);
+      const receiverAvailable = BigInt(row.available) - treasuryHeld;
+      return {
+        creditedStroops: row.credited, availableStroops: row.available,
+        treasuryHeldStroops: treasuryHeld.toString(),
+        releasableStroops: receiverAvailable > 0n ? receiverAvailable.toString() : '0',
+        reservedStroops: row.reserved, releasedStroops: row.released, spentStroops: row.spent, stopped: row.stopped === 1,
+      };
+    }, 'BEGIN');
   }
 
   /** Credit a decoded deposit to its mapped campaign. Exact replays return applied: false. */
@@ -172,6 +184,7 @@ export class CampaignBook {
    * Reserve a single allocation under an operator-chosen releaseId (e.g. the run ID). A retry
    * returns applied: false: do not send a second transfer. Only send from the returned `from` to
    * `to`, for exactly `amountStroops` of `asset`. No reservation itself proves movement of funds.
+   * This reserves only funds still at the receiver, not any refunded to the treasury.
    */
   reserveRelease({ releaseId, campaignId, amountStroops }) {
     text(releaseId, null, 'release ID');
@@ -186,7 +199,9 @@ export class CampaignBook {
         return this.#releaseView(existing, row, false);
       }
       const amount = BigInt(amountStroops);
-      if (BigInt(row.available) < amount) throw new Error('Insufficient campaign credit');
+      if (BigInt(row.available) - this.#treasuryHeld(campaignId) < amount) {
+        throw new Error('Insufficient campaign credit at the receiver');
+      }
       this.#db.prepare('INSERT INTO allocation (epoch, id, campaign_id, amount) VALUES (?, ?, ?, ?)')
         .run(this.#epoch, releaseId, campaignId, amountStroops);
       this.#totals(row, { available: -amount, reserved: amount });
@@ -225,6 +240,7 @@ export class CampaignBook {
    * allocation. Pass the decoded channel-to-treasury transfer for a positive return, or exactly
    * null for zero. Missing evidence for a positive return remains pending; discrepancies stop the
    * campaign durably. Fees are outside this accounting.
+   * The refund restores available campaign credit, but remains at the treasury.
    */
   reconcileReturn(releaseId, result) {
     return this.#withRelease(releaseId, (allocation, row) => {
@@ -344,6 +360,15 @@ export class CampaignBook {
     return this.#db.prepare('SELECT * FROM allocation WHERE epoch = ? AND id = ?').get(this.#epoch, id);
   }
 
+  #treasuryHeld(campaignId) {
+    // Existing reconciliations are the durable record of refunds and store exact decimal strings.
+    const returns = this.#db.prepare(`SELECT json_extract(reconciliation, '$.returnedStroops') AS amount
+      FROM allocation WHERE epoch = ? AND campaign_id = ? AND reconciliation IS NOT NULL`);
+    let total = 0n;
+    for (const { amount } of returns.iterate(this.#epoch, campaignId)) total += BigInt(amount);
+    return total;
+  }
+
   #totals(row, delta) {
     const amounts = ['credited', 'available', 'reserved', 'released', 'spent']
       .map(key => delta[key] === undefined ? row[key] : (BigInt(row[key]) + delta[key]).toString());
@@ -360,8 +385,8 @@ export class CampaignBook {
     return new Error(`Campaign stopped: ${message}`);
   }
 
-  #atomic(action) {
-    this.#db.exec('BEGIN IMMEDIATE');
+  #atomic(action, begin = 'BEGIN IMMEDIATE') {
+    this.#db.exec(begin);
     let result;
     try {
       result = action();

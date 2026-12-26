@@ -1,4 +1,3 @@
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -108,6 +107,14 @@ internal static class CrewFiles
         return companion;
     }
 
+    public static CompanionPreset ResolveCastCompanion(string bundle, CastEntry entry)
+    {
+        var companion = ResolveCompanion(bundle, entry.Digest);
+        if (companion.Id != entry.Id)
+            throw new InvalidDataException($"Cast identity mismatch: {entry.Id}.");
+        return companion;
+    }
+
     public static void Create<T>(string path, T value, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> type)
     {
         using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
@@ -149,7 +156,6 @@ internal static class CrewFiles
         ScopeValues(scope.Data, Token);
     }
 
-    public static string Target => RuntimeInformation.RuntimeIdentifier;
     public static void Version(int version) => Check(version == 1, "Unsupported format version.");
     public static void Digest(string value) => Check(value.Length == 64 && value.All(c => char.IsAsciiHexDigitLower(c)),
         "Expected a lowercase SHA-256 digest.");

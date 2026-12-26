@@ -54,6 +54,24 @@ test('unknown refund status cannot become a balanced close', () => {
   assert.throws(() => checkAccounting(run), /refund/i);
 });
 
+test('a second admission cannot reuse the entire cap after the first positive charge', () => {
+  const run = sample();
+  const { attempts, receipts, authorizations, decisions } = run.operator;
+  const attemptId = '2'.repeat(32), decisionId = '3'.repeat(32), authorizationId = '4'.repeat(32);
+  // Split the original 37-stroop charge in two, leaving the settlement unchanged.
+  run.gateway.measurements[0].totals.promptTokens = '21';
+  receipts[0].chargeStroops = authorizations[0].cumulativeStroops = '36';
+  decisions.push({ decisionId, seatId: decisions[0].seatId });
+  attempts.push({ ...attempts[0], attemptId, decisionId });
+  run.gateway.measurements.push({ attemptId, totals: {promptTokens:'1', outputTokens:'0'} });
+  receipts.push({ receiptId:'5'.repeat(32), attemptId, authorizationId, chargeStroops:'1' });
+  authorizations.push({ authorizationId, cumulativeStroops:'37' });
+  assert.throws(() => checkAccounting(run), /remaining cap/);
+  attempts[1].maximumTokens = {promptTokens:'14', outputTokens:'10'};
+  attempts[1].reservationStroops = '64';
+  assert.equal(checkAccounting(run).authorized, 37n);
+});
+
 test('comparing a capture with a caller-supplied digest fails closed', () => {
   const result = verify(raw, '--sha256', '0'.repeat(64));
   assert.equal(result.status, 1);

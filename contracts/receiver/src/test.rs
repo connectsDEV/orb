@@ -247,3 +247,32 @@ fn construction_rejects_a_different_asset() {
         (&authority, &other_asset, map![&env, (ROUTE_A, treasury)]),
     );
 }
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn construction_rejects_the_release_authority_as_a_treasury() {
+    let env = test_env(TESTNET_ID);
+    let authority = account(&env, 1);
+    let xlm = Address::from_str(&env, TESTNET_XLM_SAC);
+    env.register(
+        Receiver,
+        (&authority, &xlm, map![&env, (ROUTE_A, authority.clone())]),
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn construction_rejects_a_treasury_shared_by_distinct_routes() {
+    let env = test_env(TESTNET_ID);
+    let authority = account(&env, 1);
+    let treasury = account(&env, 2);
+    let xlm = Address::from_str(&env, TESTNET_XLM_SAC);
+    env.register(
+        Receiver,
+        (
+            &authority,
+            &xlm,
+            map![&env, (ROUTE_A, treasury.clone()), (ROUTE_B, treasury)],
+        ),
+    );
+}

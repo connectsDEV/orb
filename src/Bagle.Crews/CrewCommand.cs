@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using static Bagle.Crews.CrewFiles;
 
 namespace Bagle.Crews;
@@ -20,7 +21,10 @@ public static class CrewCommand
         profile: <lock-id>, and capabilities: [{slot, scope}], exactly matching the reviewed selections.
         """;
 
-    public static int Run(string[] args, TextWriter output, TextWriter error)
+    public static int Run(string[] args, TextWriter output, TextWriter error) =>
+        Run(args, output, error, RuntimeInformation.RuntimeIdentifier);
+
+    internal static int Run(string[] args, TextWriter output, TextWriter error, string host)
     {
         try
         {
@@ -38,7 +42,7 @@ public static class CrewCommand
                     output.WriteLine(LockDigest(profile));
                     return 0;
                 case ["open", var link, var bundle, ..] when args.Length >= 5:
-                    return Open(args, link, bundle, output, error);
+                    return Open(args, link, bundle, host, output, error);
                 case ["export", var bundle, var digest, var destination]:
                     Create(destination, ResolveCompanion(bundle, digest), Json.CompanionPreset);
                     output.WriteLine($"Exported companion {digest}.");
@@ -62,7 +66,7 @@ public static class CrewCommand
         }
     }
 
-    private static int Open(string[] args, string link, string bundle, TextWriter output, TextWriter error)
+    private static int Open(string[] args, string link, string bundle, string host, TextWriter output, TextWriter error)
     {
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 3; i < args.Length; i += 2)
@@ -80,7 +84,7 @@ public static class CrewCommand
             return 2;
         }
         CrewReception.Open(link, bundle, trust, options.GetValueOrDefault("--local"), options.GetValueOrDefault("--grants"),
-            options.GetValueOrDefault("--accept"), options.GetValueOrDefault("--lobby"), output);
+            options.GetValueOrDefault("--accept"), options.GetValueOrDefault("--lobby"), host, output);
         return 0;
     }
 
@@ -109,12 +113,7 @@ public static class CrewCommand
         var previous = crew.Cast[index];
         crew.Cast[index] = new(replacement.Id, digest);
         var remixed = crew with { Campaign = null };
-        var companions = remixed.Cast.Select(entry =>
-        {
-            var companion = entry.Digest == digest ? replacement : ResolveCompanion(bundle, entry.Digest);
-            Check(companion.Id == entry.Id, $"Cast identity mismatch: {entry.Id}.");
-            return companion;
-        }).ToArray();
+        var companions = remixed.Cast.Select((entry, i) => i == index ? replacement : ResolveCastCompanion(bundle, entry)).ToArray();
         Check(!Directory.Exists(destination), "Remix destination must be a new directory.");
         Directory.CreateDirectory(Path.Combine(destination, "companions"));
         for (var i = 0; i < companions.Length; i++)

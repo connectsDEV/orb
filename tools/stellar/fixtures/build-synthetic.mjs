@@ -1,12 +1,12 @@
 import { readFileSync, writeFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { Account, Address, Asset, Networks, Operation, SorobanDataBuilder, StrKey, TransactionBuilder, hash, nativeToScVal, xdr } from '@stellar/stellar-sdk';
 
 // Deliberately unsigned and never executed. The marker WASM blobs distinguish synthetic code pins.
 const networkPassphrase = Networks.TESTNET;
 const networkId = hash(Buffer.from(networkPassphrase));
 const xlm = Asset.native().contractId(networkPassphrase);
-const run = JSON.parse(readFileSync(new URL('../../../evidence/synthetic.json', import.meta.url), 'utf8'));
-const { ledger, operator } = run;
+const template = readFileSync(new URL('../../../evidence/synthetic.json', import.meta.url), 'utf8');
 const b64 = (value) => value.toXDR('base64');
 const hex = (value) => Buffer.from(value).toString('hex');
 const fill = (byte) => Buffer.alloc(32, byte);
@@ -63,7 +63,6 @@ const w = (route) => xdr.ScVal.scvAddress(xdr.ScAddress.scAddressTypeMuxedContra
   id: route, contractId: new xdr.ContractId(StrKey.decodeContract(receiver)),
 })));
 const storageKey = xdr.ScVal.scvLedgerKeyContractInstance();
-const receiverMarker = vec(sym('Released'), bytes(Buffer.from(run.manifest.runId, 'hex')));
 const receiverConfig = struct({ config: struct({ authority: addr(authority), xlm_sac: addr(xlm),
   routes: map([[u64(routeA), addr(treasury)], [u64(routeB), addr(secondTreasury)]]) }) });
 const channelStorage = {
@@ -97,19 +96,23 @@ function change(kind, data, lastModifiedLedgerSeq) {
   return xdr.LedgerEntryChange[kind](new xdr.LedgerEntry({ data, lastModifiedLedgerSeq, ext: xdr.LedgerEntryExt.v0() }));
 }
 
-const marked = data(receiver, receiverMarker, xdr.ScVal.scvBool(true));
 const closedInstance = instance(channel, channelCode, enumStorage({ ...channelStorage,
   CloseEffectiveAtLedger: u32(ledgerAt.close), WithdrawnAmount: i128(payout) }));
 const emptyBalance = balance(channel, 0n);
 const feeStroops = '1000100';
-function transaction(ledgerSequence, source, func, events, changes = [], returnValue = voidVal) {
+function authorizedInvocation(func, subInvocations = []) {
   const authorizedFunction = func.type === 'hostFunctionTypeInvokeContract'
     ? xdr.SorobanAuthorizedFunction.sorobanAuthorizedFunctionTypeContractFn(func.value)
     : xdr.SorobanAuthorizedFunction.sorobanAuthorizedFunctionTypeCreateContractV2HostFn(func.value);
-  const auth = [new xdr.SorobanAuthorizationEntry({
-    credentials: xdr.SorobanCredentials.sorobanCredentialsSourceAccount(),
-    rootInvocation: new xdr.SorobanAuthorizedInvocation({ function: authorizedFunction, subInvocations: [] }),
-  })];
+  return new xdr.SorobanAuthorizedInvocation({ function: authorizedFunction, subInvocations });
+}
+
+const sourceAuthorization = (rootInvocation) => new xdr.SorobanAuthorizationEntry({
+  credentials: xdr.SorobanCredentials.sorobanCredentialsSourceAccount(), rootInvocation,
+});
+
+function transaction(ledgerSequence, source, func, events, changes = [], returnValue = voidVal,
+  auth = [sourceAuthorization(authorizedInvocation(func))]) {
   const tx = new TransactionBuilder(new Account(source, String(ledgerSequence)), { fee: '100', networkPassphrase })
     .addOperation(Operation.invokeHostFunction({ func, auth })).setTimeout(0)
     .setSorobanData(new SorobanDataBuilder().setResourceFee('1000000').setResources(2000000, 2048, 4096).build()).build();
@@ -133,44 +136,76 @@ function ref(transaction, eventIndex) {
     scope: 'operation', operationIndex: 0, eventIndex };
 }
 
-const first = transaction(ledgerAt.first, sponsor, invoke(xlm, 'transfer', [addr(sponsor), w(routeA), i128(1000n)]),
-  [transfer(sponsor, receiver, 1000n, routeA)], [change('ledgerEntryCreated', balance(receiver, 1000n), ledgerAt.first)]);
-const second = transaction(ledgerAt.second, sponsor, invoke(xlm, 'transfer', [addr(sponsor), w(routeB), i128(1000n)]),
-  [transfer(sponsor, receiver, 1000n, routeB)], [change('ledgerEntryUpdated', balance(receiver, 2000n), ledgerAt.second)]);
-const release = transaction(ledgerAt.release, authority,
-  invoke(receiver, 'release', [bytes(Buffer.from(run.manifest.runId, 'hex')), u64(routeA), i128(funded)]),
-  [transfer(receiver, treasury, funded)], [change('ledgerEntryCreated', marked, ledgerAt.release),
-    change('ledgerEntryUpdated', balance(receiver, 2000n - funded), ledgerAt.release)]);
-const open = transaction(ledgerAt.open, treasury, xdr.HostFunction.hostFunctionTypeCreateContractV2(new xdr.CreateContractArgsV2({
-  contractIdPreimage, executable: xdr.ContractExecutable.contractExecutableWasm(hash(channelCode)),
-  constructorArgs: [addr(xlm), addr(treasury), bytes(commitmentKey), addr(recipient), i128(funded), u32(delay)],
-})), [transfer(treasury, channel, funded), event(channel, [sym('open')], struct({ amount: i128(funded),
-  commitment_key: bytes(commitmentKey), from: addr(treasury), refund_waiting_period: u32(delay), to: addr(recipient), token: addr(xlm),
-}))], [change('ledgerEntryCreated', instance(channel, channelCode, enumStorage(channelStorage)), ledgerAt.open),
-  change('ledgerEntryCreated', balance(channel, funded), ledgerAt.open)], addr(channel));
-const close = transaction(ledgerAt.close, recipient, invoke(channel, 'close', [i128(payout), bytes(Buffer.alloc(64))]), [
-  transfer(channel, recipient, payout), event(channel, [sym('withdraw')], struct({ amount: i128(payout), to: addr(recipient) })),
-  event(channel, [sym('close')], struct({ effective_at_ledger: u32(ledgerAt.close) })),
-  transfer(channel, treasury, refund), event(channel, [sym('refund')], struct({ amount: i128(refund), from: addr(treasury) })),
-], [change('ledgerEntryUpdated', closedInstance, ledgerAt.close), change('ledgerEntryUpdated', emptyBalance, ledgerAt.close)]);
+export function buildSynthetic({ batchDeposits = false } = {}) {
+  const evidence = JSON.parse(template);
+  const { ledger, operator, manifest } = evidence;
+  const depositCall = (route) => invoke(xlm, 'transfer', [addr(sponsor), w(route), i128(1000n)]);
+  const depositEvent = (route) => transfer(sponsor, receiver, 1000n, route);
+  let deposits;
+  let coordinates;
+  if (batchDeposits) {
+    const batcher = StrKey.encodeContract(fill(0x77));
+    const batchCall = invoke(batcher, 'batch');
+    const innerCall = invoke(batcher, 'forward');
+    // One deposit is below two authorization frames; the other is an independent auth root.
+    const auth = [
+      sourceAuthorization(authorizedInvocation(batchCall,
+        [authorizedInvocation(innerCall, [authorizedInvocation(depositCall(routeA))])])),
+      sourceAuthorization(authorizedInvocation(depositCall(routeB))),
+    ];
+    const batch = transaction(ledgerAt.first, sponsor, batchCall, [depositEvent(routeA), depositEvent(routeB)],
+      [change('ledgerEntryCreated', balance(receiver, 2000n), ledgerAt.first)], voidVal, auth);
+    deposits = [batch];
+    coordinates = [ref(batch, 0), ref(batch, 1)];
+  } else {
+    const first = transaction(ledgerAt.first, sponsor, depositCall(routeA), [depositEvent(routeA)],
+      [change('ledgerEntryCreated', balance(receiver, 1000n), ledgerAt.first)]);
+    const second = transaction(ledgerAt.second, sponsor, depositCall(routeB), [depositEvent(routeB)],
+      [change('ledgerEntryUpdated', balance(receiver, 2000n), ledgerAt.second)]);
+    deposits = [first, second];
+    coordinates = [ref(first, 0), ref(second, 0)];
+  }
+  const allocationId = bytes(Buffer.from(manifest.runId, 'hex'));
+  const marked = data(receiver, vec(sym('Released'), allocationId), xdr.ScVal.scvBool(true));
+  const release = transaction(ledgerAt.release, authority,
+    invoke(receiver, 'release', [allocationId, u64(routeA), i128(funded)]),
+    [transfer(receiver, treasury, funded)], [change('ledgerEntryCreated', marked, ledgerAt.release),
+      change('ledgerEntryUpdated', balance(receiver, 2000n - funded), ledgerAt.release)]);
+  const open = transaction(ledgerAt.open, treasury, xdr.HostFunction.hostFunctionTypeCreateContractV2(new xdr.CreateContractArgsV2({
+    contractIdPreimage, executable: xdr.ContractExecutable.contractExecutableWasm(hash(channelCode)),
+    constructorArgs: [addr(xlm), addr(treasury), bytes(commitmentKey), addr(recipient), i128(funded), u32(delay)],
+  })), [transfer(treasury, channel, funded), event(channel, [sym('open')], struct({ amount: i128(funded),
+    commitment_key: bytes(commitmentKey), from: addr(treasury), refund_waiting_period: u32(delay), to: addr(recipient), token: addr(xlm),
+  }))], [change('ledgerEntryCreated', instance(channel, channelCode, enumStorage(channelStorage)), ledgerAt.open),
+    change('ledgerEntryCreated', balance(channel, funded), ledgerAt.open)], addr(channel));
+  const close = transaction(ledgerAt.close, recipient, invoke(channel, 'close', [i128(payout), bytes(Buffer.alloc(64))]), [
+    transfer(channel, recipient, payout), event(channel, [sym('withdraw')], struct({ amount: i128(payout), to: addr(recipient) })),
+    event(channel, [sym('close')], struct({ effective_at_ledger: u32(ledgerAt.close) })),
+    transfer(channel, treasury, refund), event(channel, [sym('refund')], struct({ amount: i128(refund), from: addr(treasury) })),
+  ], [change('ledgerEntryUpdated', closedInstance, ledgerAt.close), change('ledgerEntryUpdated', emptyBalance, ledgerAt.close)]);
 
-Object.assign(ledger.chain, { networkPassphrase, xlmSac: xlm, receivingContract: receiver });
-Object.assign(ledger.channel, { instance: channel, codeHash: hex(hash(channelCode)), treasury, recipient,
-  commitmentPublicKey: hex(commitmentKey), refundDelay: String(delay), capStroops: String(funded) });
-ledger.transactions = [first, second, release, open, close];
-ledger.entries = [snapshot(instance(receiver, receiverCode, receiverConfig), 89), snapshot(codeEntry(receiverCode), 88),
-  snapshot(codeEntry(channelCode), 88), snapshot(closedInstance, ledgerAt.close), snapshot(marked, ledgerAt.release),
-  snapshot(emptyBalance, ledgerAt.close)];
-operator.routes[0].treasury = treasury;
-operator.routes[1].treasury = secondTreasury;
-for (const [index, credit] of operator.credits.entries()) {
-  credit.amountStroops = '1000';
-  credit.deposit = ref([first, second][index], 0);
+  Object.assign(ledger.chain, { networkPassphrase, xlmSac: xlm, receivingContract: receiver });
+  Object.assign(ledger.channel, { instance: channel, codeHash: hex(hash(channelCode)), treasury, recipient,
+    commitmentPublicKey: hex(commitmentKey), refundDelay: String(delay), capStroops: String(funded) });
+  ledger.transactions = [...deposits, release, open, close];
+  ledger.entries = [snapshot(instance(receiver, receiverCode, receiverConfig), 89), snapshot(codeEntry(receiverCode), 88),
+    snapshot(codeEntry(channelCode), 88), snapshot(closedInstance, ledgerAt.close), snapshot(marked, ledgerAt.release),
+    snapshot(emptyBalance, ledgerAt.close)];
+  operator.routes[0].treasury = treasury;
+  operator.routes[1].treasury = secondTreasury;
+  for (const [index, credit] of operator.credits.entries()) {
+    credit.amountStroops = '1000';
+    credit.deposit = coordinates[index];
+  }
+  Object.assign(operator.accounting, { release: ref(release, 0), closeTransactionHash: close.hash,
+    movements: [
+      { kind: 'funding', amountStroops: String(funded), evidence: ref(open, 0) },
+      { kind: 'payout', amountStroops: String(payout), evidence: ref(close, 0) },
+      { kind: 'refund', amountStroops: String(refund), evidence: ref(close, 3) },
+    ] });
+  return evidence;
 }
-Object.assign(operator.accounting, { release: ref(release, 0), closeTransactionHash: close.hash,
-  movements: [
-    { kind: 'funding', amountStroops: String(funded), evidence: ref(open, 0) },
-    { kind: 'payout', amountStroops: String(payout), evidence: ref(close, 0) },
-    { kind: 'refund', amountStroops: String(refund), evidence: ref(close, 3) },
-  ] });
-writeFileSync(new URL('../../../evidence/stellar-synthetic.json', import.meta.url), `${JSON.stringify(run, null, 2)}\n`);
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  writeFileSync(new URL('../../../evidence/stellar-synthetic.json', import.meta.url), `${JSON.stringify(buildSynthetic(), null, 2)}\n`);
+}

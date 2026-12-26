@@ -56,11 +56,19 @@ impl Receiver {
             return Err(ReceiverError::WrongAsset);
         }
         let receiver = env.current_contract_address();
-        if routes.is_empty()
-            || authority == receiver
-            || routes.iter().any(|(_, treasury)| treasury == receiver)
-        {
+        if routes.is_empty() || authority == receiver || authority == xlm_sac || receiver == xlm_sac {
             return Err(ReceiverError::InvalidConfiguration);
+        }
+        let mut treasuries = Map::<Address, ()>::new(&env);
+        for (_, treasury) in routes.iter() {
+            if treasury == authority
+                || treasury == receiver
+                || treasury == xlm_sac
+                || treasuries.contains_key(treasury.clone())
+            {
+                return Err(ReceiverError::InvalidConfiguration);
+            }
+            treasuries.set(treasury, ());
         }
         env.storage().instance().set(
             &symbol_short!("config"),

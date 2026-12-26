@@ -74,7 +74,7 @@ public sealed record SeatSnapshot(SeatAddress Seat, long Revision, string Phase,
 /// <summary>Only data currently lawful for this seat; dialogue is not an authority source.</summary>
 public sealed record SeatView(SeatAddress Seat, long Generation, long Revision, string Phase, string Role,
     SeatLifeState LifeState, DateTimeOffset Deadline, IReadOnlyList<string> Observations,
-    IReadOnlyList<DialogueLine> Dialogue, IReadOnlyList<LegalAction> LegalActions);
+    DialoguePermission DialoguePermission, IReadOnlyList<DialogueLine> Dialogue, IReadOnlyList<LegalAction> LegalActions);
 
 public sealed record DialogueLine(string Channel, string Text);
 

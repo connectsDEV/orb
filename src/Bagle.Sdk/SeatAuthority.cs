@@ -110,7 +110,7 @@ public sealed class SeatAuthority
             return lease.LastView = new(lease.Seat, lease.Generation, snapshot.Revision, snapshot.Phase, snapshot.Role,
                 snapshot.LifeState, snapshot.Deadline,
                 SelectVisible(snapshot.Observations, snapshot, static item => item.Visibility, static item => item.Text),
-                SelectDialogue(snapshot, lease.DialoguePermission), legalActions);
+                lease.DialoguePermission, SelectDialogue(snapshot, lease.DialoguePermission), legalActions);
         }
     }
 

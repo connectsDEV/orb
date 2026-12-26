@@ -60,8 +60,11 @@ function database(t) {
   return join(dir, 'campaign.sqlite');
 }
 
-function totals(creditedStroops, availableStroops, reservedStroops = '0', releasedStroops = '0', spentStroops = '0', stopped = false) {
-  return { creditedStroops, availableStroops, reservedStroops, releasedStroops, spentStroops, stopped };
+function totals(creditedStroops, availableStroops, reservedStroops = '0', releasedStroops = '0', spentStroops = '0', stopped = false,
+  treasuryHeldStroops = '0', releasableStroops = availableStroops) {
+  return {
+    creditedStroops, availableStroops, releasableStroops, treasuryHeldStroops, reservedStroops, releasedStroops, spentStroops, stopped,
+  };
 }
 
 test('equal, reordered deposits in one transaction remain isolated across restart and exact replay', t => {
@@ -193,8 +196,49 @@ test('reservation, release and positive return conserve credit exactly once acro
     using book = new CampaignBook(path, config);
     assert.equal(book.confirmRelease(releaseId, release()).applied, false);
     assert.equal(book.reconcileReturn(releaseId, settlement).applied, false);
-    assert.deepEqual(book.balance('first'), totals('1000', '963', '0', '0', '37'));
+    assert.deepEqual(book.balance('first'), totals('1000', '963', '0', '0', '37', false, '63', '900'));
     assert.deepEqual(book.balance('second'), totals('1000', '1000'));
+  }
+});
+
+test('treasury refunds do not fund receiver releases across restarts and separate allocations', t => {
+  const path = database(t);
+  const firstSettlement = { channel, paidStroops: '37', returnedStroops: '63', transfer: refund() };
+  const secondSettlement = { channel, paidStroops: '12', returnedStroops: '8',
+    transfer: refund({ eventId: '301-0', transactionHash: hash(6), ledger: '26', amountStroops: '8' }) };
+  {
+    using book = new CampaignBook(path, config);
+    book.credit(transfer({ amountStroops: '100' }));
+    book.credit({ ...secondDeposit(), amountStroops: '100' });
+    book.reserveRelease(releaseRequest());
+    book.confirmRelease(releaseId, release());
+    book.reconcileReturn(releaseId, firstSettlement);
+    assert.throws(() => book.reserveRelease(releaseRequest({ releaseId: 'try-refund', amountStroops: '63' })), /Insufficient/);
+  }
+  {
+    using book = new CampaignBook(path, config);
+    assert.throws(() => book.reserveRelease(releaseRequest({ releaseId: 'try-refund', amountStroops: '1' })), /Insufficient/);
+    assert.deepEqual(book.balance('first'), totals('100', '63', '0', '0', '37', false, '63', '0'));
+    assert.deepEqual(book.balance('second'), totals('100', '100'));
+
+    book.credit(transfer({ eventId: '400-0', transactionHash: hash(4), ledger: '24', amountStroops: '50' }));
+    assert.throws(() => book.reserveRelease(releaseRequest({ releaseId: 'try-refund', amountStroops: '51' })), /Insufficient/);
+    book.reserveRelease(releaseRequest({ releaseId: 'next', amountStroops: '20' }));
+    book.confirmRelease('next', release({ eventId: '500-0', transactionHash: hash(5), ledger: '25', amountStroops: '20' }));
+    book.reconcileReturn('next', secondSettlement);
+    assert.deepEqual(book.balance('first'), totals('150', '101', '0', '0', '49', false, '71', '30'));
+    book.reserveRelease(releaseRequest({ releaseId: 'last', amountStroops: '30' }));
+  }
+  {
+    using book = new CampaignBook(path, config);
+    assert.equal(book.reconcileReturn('next', secondSettlement).applied, false);
+    assert.deepEqual(book.balance('first'), totals('150', '71', '30', '0', '49', false, '71', '0'));
+    assert.throws(() => book.reserveRelease(releaseRequest({ releaseId: 'try-refund', amountStroops: '1' })), /Insufficient/);
+    assert.deepEqual(book.balance('second'), totals('100', '100'));
+    const reserved = book.reserveRelease(releaseRequest({ releaseId: 'isolated', campaignId: 'second' }));
+    assert.equal(reserved.amountStroops, '100');
+    assert.equal(reserved.to, routes[1].treasury);
+    assert.deepEqual(book.balance('second'), totals('100', '0', '100'));
   }
 });
 
@@ -238,5 +282,5 @@ test('a return event cannot restore credit to two allocations, even if the amoun
   const settled = { channel, paidStroops: '37', returnedStroops: '63', transfer: refund() };
   book.reconcileReturn(releaseId, settled);
   assert.throws(() => book.reconcileReturn('next', settled), /Campaign stopped.*event identity/);
-  assert.deepEqual(book.balance('first'), totals('1000', '863', '0', '100', '37', true));
+  assert.deepEqual(book.balance('first'), totals('1000', '863', '0', '100', '37', true, '63', '800'));
 });

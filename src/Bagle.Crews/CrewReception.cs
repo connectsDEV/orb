@@ -6,20 +6,17 @@ namespace Bagle.Crews;
 
 internal static class CrewReception
 {
-    private sealed record Need(string Slot, string Kind, Preference Preference);
+    private const string SupportedTarget = "win-x64";
+    private sealed record Need(string Slot, string Kind, Preference Preference, string? CompanionId);
 
     public static void Open(string link, string bundle, string trustFile, string? localFile, string? grantsFile,
-        string? acceptance, string? lobbyFile, TextWriter output)
+        string? acceptance, string? lobbyFile, string host, TextWriter output)
     {
+        Check(host == SupportedTarget, $"Unsupported host {host}; crew reception requires Windows x64 ({SupportedTarget}).");
         var crewDigest = LinkDigest(link);
         var crew = Crew(Path.Combine(bundle, "crew.json"));
         Check(CrewDigest(crew) == crewDigest, "Crew link does not match the local preset revision.");
-        var companions = crew.Cast.Select(entry =>
-        {
-            var companion = ResolveCompanion(bundle, entry.Digest);
-            Check(companion.Id == entry.Id, $"Cast identity mismatch: {entry.Id}.");
-            return companion;
-        }).ToArray();
+        var companions = crew.Cast.Select(entry => ResolveCastCompanion(bundle, entry)).ToArray();
         var needs = Requirements(crew.Game, companions).ToArray();
 
         var trust = Read(trustFile, Json.Trust);
@@ -101,15 +98,15 @@ internal static class CrewReception
 
     private static IEnumerable<Need> Requirements(GameSetup game, CompanionPreset[] companions)
     {
-        yield return new("harness", "harness", new(game.Harness, null, true));
+        yield return new("harness", "harness", new(game.Harness, null, true), null);
         foreach (var companion in companions)
         {
-            yield return new($"{companion.Id}/runtime", "runtime", companion.Runtime);
-            yield return new($"{companion.Id}/model", "model", companion.Model);
+            yield return new($"{companion.Id}/runtime", "runtime", companion.Runtime, companion.Id);
+            yield return new($"{companion.Id}/model", "model", companion.Model, companion.Id);
             foreach (var skill in companion.Skills)
-                yield return new($"{companion.Id}/skill/{skill.Id}", "skill", skill);
+                yield return new($"{companion.Id}/skill/{skill.Id}", "skill", skill, companion.Id);
             foreach (var tool in companion.Tools)
-                yield return new($"{companion.Id}/tool/{tool.Id}", "tool", tool);
+                yield return new($"{companion.Id}/tool/{tool.Id}", "tool", tool, companion.Id);
         }
     }
 
@@ -118,7 +115,7 @@ internal static class CrewReception
         Version(profile.Version);
         Check(profile.Policy == 1, "Unsupported crew lock policy.");
         Check(profile.Crew == crew, "Lock does not name this crew revision.");
-        Check(profile.Target == Target, $"Unsupported target {profile.Target}; this receiver is {Target}.");
+        Check(profile.Target == SupportedTarget, $"Unsupported target {profile.Target}; this receiver is {SupportedTarget}.");
         Check(profile.OnInterruption is "idle" or "pause", "Choose how AI seats respond on inference interruption.");
         Check(profile.Selections.Length == needs.Length, "Lock must cover every requirement and explicit omission.");
         var selections = new Dictionary<string, Selection>(StringComparer.Ordinal);
@@ -143,9 +140,9 @@ internal static class CrewReception
                 Check(selected.Scope.IsEmpty(), $"An omission cannot carry capability scope: {need.Slot}.");
             if (selected.Scope.Tools.Length != 0)
             {
-                var toolPrefix = need.Slot.Split('/', 2)[0] + "/tool/";
+                var toolPrefix = need.CompanionId is { } id ? id + "/tool/" : null;
                 foreach (var tool in selected.Scope.Tools)
-                    Check(selections.Values.Any(s => s.Slot.StartsWith(toolPrefix, StringComparison.Ordinal)
+                    Check(toolPrefix is not null && selections.Values.Any(s => s.Slot.StartsWith(toolPrefix, StringComparison.Ordinal)
                         && s.Pin?.Id == tool), $"Capability references an unpinned tool at {need.Slot}: {tool}.");
             }
         }

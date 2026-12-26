@@ -174,7 +174,10 @@ public sealed class DockerAgentRuntime : IAgentRuntime
         Charge(view.Phase);
         Charge(view.Role);
         foreach (var item in view.Observations) Charge(item);
-        IReadOnlyList<DialogueLine> dialogue = profile.AllowDialogue ? view.Dialogue : [];
+        // A compatible gateway can forward even a loopback request to a remote provider.
+        bool maySend = view.DialoguePermission == DialoguePermission.External ||
+            (view.DialoguePermission == DialoguePermission.Local && profile.IsDmr);
+        IReadOnlyList<DialogueLine> dialogue = profile.AllowDialogue && maySend ? view.Dialogue : [];
         foreach (var line in dialogue)
         {
             Charge(line.Channel);

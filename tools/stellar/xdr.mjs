@@ -175,16 +175,40 @@ function invocation(tx, contract, name, argsCount) {
   return call.args;
 }
 
+function matchesInvocation({ function: fn }, call) {
+  return fn.type === 'sorobanAuthorizedFunctionTypeContractFn' && same(fn.value, call);
+}
+
+function authorizes(tx, credentials, authority) {
+  if (credentials.type === 'sorobanCredentialsSourceAccount') return tx.sourceAddress === authority;
+  if (credentials.type === 'sorobanCredentialsAddress' || credentials.type === 'sorobanCredentialsAddressV2') {
+    const signer = credentials.value.address;
+    return (signer.type === 'scAddressTypeAccount' || signer.type === 'scAddressTypeContract') &&
+      baseAddress(signer) === authority;
+  }
+  return false;
+}
+
 function hasInvocationAuthority(tx, authority) {
-  return tx.auth.some(({ credentials, rootInvocation }) => {
-    const fn = rootInvocation.function;
-    if (fn.type !== 'sorobanAuthorizedFunctionTypeContractFn' || !same(fn.value, tx.invocation)) return false;
-    if (credentials.type === 'sorobanCredentialsSourceAccount') return tx.sourceAddress === authority;
-    if (credentials.type === 'sorobanCredentialsAddress' || credentials.type === 'sorobanCredentialsAddressV2') {
-      return baseAddress(credentials.value.address) === authority;
+  return tx.auth.some(({ credentials, rootInvocation }) =>
+    matchesInvocation(rootInvocation, tx.invocation) && authorizes(tx, credentials, authority));
+}
+
+function hasTransferAuthority(tx, sender, call, occurrences) {
+  const expected = call.toXDR('base64');
+  for (const { credentials, rootInvocation } of tx.auth) {
+    if (!authorizes(tx, credentials, sender)) continue;
+    // Soroban records calls that require this signer's auth, not every frame of the host call.
+    // A transfer can itself be an auth root or appear below other authorized calls.
+    const pending = [rootInvocation];
+    while (pending.length) {
+      const { function: fn, subInvocations } = pending.pop();
+      if (fn.type === 'sorobanAuthorizedFunctionTypeContractFn' && fn.value.toXDR('base64') === expected &&
+          --occurrences === 0) return true;
+      for (const child of subInvocations) pending.push(child);
     }
-    return false;
-  });
+  }
+  return false;
 }
 
 function changedEntry(tx, key, kinds) {
@@ -237,15 +261,38 @@ function chainRange(chain) {
 }
 
 function checkDeposit(tx, movement, receiver) {
-  const [from, to, amount] = invocation(tx, xlm, 'transfer', 3);
-  const tagged = arm(arm(to, 'scvAddress'), 'scAddressTypeMuxedContract');
-  requireThat(movement.to === receiver && movement.from !== receiver && movement.routeId !== null &&
-    address(from) === movement.from && StrKey.encodeContract(tagged.contractId.value) === receiver &&
-    tagged.id.toString() === movement.routeId && i128(amount).toString() === movement.amountStroops && i128(amount) > 0n,
-  'deposit transfer does not match the routed SAC invocation');
+  const { from, to, routeId, amountStroops, eventIndex } = movement;
+  const amount = BigInt(amountStroops);
+  requireThat(to === receiver && from !== receiver && routeId !== null && amount > 0n,
+    'expected a positive routed SAC deposit');
+  requireThat(tx.invocation, 'expected a contract call for the routed SAC deposit');
+  const args = new xdr.InvokeContractArgs({
+    contractAddress: Address.fromString(xlm).toScAddress(),
+    functionName: 'transfer',
+    args: [
+      Address.fromString(from).toScVal(),
+      xdr.ScVal.scvAddress(xdr.ScAddress.scAddressTypeMuxedContract(new xdr.MuxedContract({
+        contractId: new xdr.ContractId(StrKey.decodeContract(receiver)), id: BigInt(routeId),
+      }))),
+      xdr.ScVal.scvI128(new xdr.Int128Parts({ hi: amount >> 64n, lo: BigInt.asUintN(64, amount) })),
+    ],
+  });
+  // Do not reuse one authorization for duplicate-looking events, even across separate decode calls.
+  let occurrences = 1;
+  for (let index = 0; index < eventIndex; index++) {
+    const earlier = tx.transfers[index];
+    if (earlier?.from === from && earlier.to === to && earlier.routeId === routeId &&
+        earlier.amountStroops === amountStroops) occurrences++;
+  }
+  if (baseAddress(tx.invocation.contractAddress) === xlm) {
+    requireThat(occurrences === 1 && same(tx.invocation, args), 'deposit transfer does not match the routed SAC invocation');
+    requireThat(hasInvocationAuthority(tx, from), 'deposit invocation lacks the sender authority');
+  } else {
+    requireThat(hasTransferAuthority(tx, from, args, occurrences), 'deposit transfer lacks exact sender authority');
+  }
 }
 
-/** Decodes referenced SAC transfers in one capture; routed receiver deposits must match the direct SAC call. */
+/** Decodes referenced SAC transfers in one capture, requiring exact sender authorization for routed deposits. */
 export function decodeTransfers(chain, transaction, coordinates) {
   const { anchor, end } = chainRange(chain);
   const tx = parseTransaction(transaction, anchor, end);
@@ -307,12 +354,11 @@ export function verifyLedger(run) {
   requireThat(digestPattern.test(channel.codeHash) && digestPattern.test(channel.commitmentPublicKey), 'invalid channel digest');
   requireThat(StrKey.isValidContract(channel.instance) &&
     new Set([receiver, channel.instance, xlm]).size === 3 && StrKey.isValidEd25519PublicKey(channel.treasury) &&
-    StrKey.isValidEd25519PublicKey(channel.recipient) && channel.treasury !== channel.recipient,
-  'invalid or overlapping receiver/channel addresses');
+    StrKey.isValidEd25519PublicKey(channel.recipient), 'invalid or overlapping receiver/channel addresses');
   const delay = integer(channel.refundDelay, 'refund delay', 32);
   const cap = integer(channel.capStroops, 'channel cap', 127);
   const allocation = integer(accounting.allocationStroops, 'allocation', 127);
-  requireThat(delay > 0n && allocation > 0n && allocation <= cap, 'invalid channel delay, cap or allocation');
+  requireThat(delay > 0n && allocation > 0n && allocation === cap, 'invalid channel delay, cap or allocation');
   const transactions = new Map();
   for (const record of records) {
     const tx = parseTransaction(record, anchor, end);
@@ -320,6 +366,21 @@ export function verifyLedger(run) {
     transactions.set(record.hash, tx);
   }
   const entry = readEntries(entries, end);
+
+  const receiverStorage = fields(readInstance(entry, receiver).storage);
+  const config = map(receiverStorage.get('config'));
+  const authority = address(config.get('authority'));
+  const pinnedRoutes = fields(arm(config.get('routes'), 'scvMap'), (key) => arm(key, 'scvU64').toString());
+  requireThat(StrKey.isValidEd25519PublicKey(authority) && address(config.get('xlm_sac')) === xlm &&
+    routes.length === 2 && pinnedRoutes.size === routes.length && new Set(routes.map((route) => route.campaignId)).size === 2 &&
+    new Set(routes.map((route) => route.routeId)).size === 2 &&
+    routes.every(({ treasury }) => StrKey.isValidEd25519PublicKey(treasury)), 'invalid receiving contract configuration or campaign map');
+  const commitmentAccount = StrKey.encodeEd25519PublicKey(Buffer.from(channel.commitmentPublicKey, 'hex'));
+  requireThat(new Set([authority, ...routes.map(({ treasury }) => treasury), commitmentAccount, channel.recipient]).size ===
+    routes.length + 3, 'overlapping operator and channel roles');
+  for (const route of routes) requireThat(address(pinnedRoutes.get(route.routeId)) === route.treasury, 'pinned route treasury mismatch');
+  const campaign = routes.find(({ campaignId }) => campaignId === accounting.campaignId);
+  requireThat(campaign?.treasury === channel.treasury, 'allocation campaign treasury differs from channel funder');
   const channelInstance = readInstance(entry, channel.instance, channel.codeHash);
   const storage = fields(channelInstance.storage, (key) => {
     const tuple = arm(key, 'scvVec');
@@ -329,18 +390,6 @@ export function verifyLedger(run) {
   requireThat(address(storage.get('Token')) === xlm && address(storage.get('From')) === channel.treasury &&
     address(storage.get('To')) === channel.recipient && hex(bytes(storage.get('CommitmentKey'))) === channel.commitmentPublicKey &&
     BigInt(arm(storage.get('RefundWaitingPeriod'), 'scvU32')) === delay, 'channel instance configuration differs from pins');
-
-  const receiverStorage = fields(readInstance(entry, receiver).storage);
-  const config = map(receiverStorage.get('config'));
-  const authority = address(config.get('authority'));
-  const pinnedRoutes = fields(arm(config.get('routes'), 'scvMap'), (key) => arm(key, 'scvU64').toString());
-  requireThat(StrKey.isValidEd25519PublicKey(authority) && address(config.get('xlm_sac')) === xlm &&
-    routes.length === 2 && pinnedRoutes.size === routes.length && new Set(routes.map((route) => route.campaignId)).size === 2 &&
-    new Set(routes.map((route) => route.routeId)).size === 2 && new Set(routes.map((route) => route.treasury)).size === 2,
-  'invalid receiving contract configuration or campaign map');
-  for (const route of routes) requireThat(address(pinnedRoutes.get(route.routeId)) === route.treasury, 'pinned route treasury mismatch');
-  const campaign = routes.find(({ campaignId }) => campaignId === accounting.campaignId);
-  requireThat(campaign?.treasury === channel.treasury, 'allocation campaign treasury differs from channel funder');
 
   const claimed = new Set();
   const cursors = new Map();

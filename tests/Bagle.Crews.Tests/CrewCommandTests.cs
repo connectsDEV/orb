@@ -1,4 +1,3 @@
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -18,15 +17,6 @@ public sealed class CrewCommandTests : IDisposable
             var destination = Path.Combine(directory, Path.GetRelativePath(example, file));
             Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
             File.Copy(file, destination);
-        }
-        if (RuntimeInformation.RuntimeIdentifier != "win-x64")
-        {
-            foreach (var name in new[] { "crew.lock.json", "override.json", "trust.json" })
-            {
-                var content = File.ReadAllText(PathOf(name));
-                File.WriteAllText(PathOf(name), content.Replace("win-x64", RuntimeInformation.RuntimeIdentifier, StringComparison.Ordinal));
-            }
-            ApproveFrozen(Read("crew.lock.json"));
         }
     }
 
@@ -125,12 +115,16 @@ public sealed class CrewCommandTests : IDisposable
     }
 
     [Fact]
-    public void ScopeCannotReferenceAToolWithoutAPinnedSelection()
+    public void ScopeCanUseOwnPinnedToolButCannotBorrowOneFromAnotherCompanion()
     {
         var local = Read("override.json");
-        Choice(local, "beacon/runtime")["scope"]!["tools"] = new JsonArray("extra-tool");
+        Choice(local, "beacon/runtime")["scope"]!["tools"] = new JsonArray("read-seat-view");
         Write("override.json", local);
-        Failure(Open("--local", PathOf("override.json")), "Capability references an unpinned tool");
+        Assert.Contains("tools [read-seat-view]", AssertSuccess(Open("--local", PathOf("override.json"))));
+
+        Choice(local, "moth/runtime")["scope"]!["tools"] = new JsonArray("read-seat-view");
+        Write("override.json", local);
+        Failure(Open("--local", PathOf("override.json")), "Capability references an unpinned tool at moth/runtime: read-seat-view");
     }
 
     [Fact]
@@ -140,6 +134,23 @@ public sealed class CrewCommandTests : IDisposable
         frozen["target"] = "unsupported-rid";
         ApproveFrozen(frozen);
         Failure(Open(), "Unsupported target");
+    }
+
+    [Theory]
+    [InlineData("linux-x64")]
+    [InlineData("win-arm64")]
+    public void UnsupportedHostCannotReviewAnApprovedLockAndArtifactsForItsOwnTarget(string host)
+    {
+        foreach (var name in new[] { "crew.lock.json", "trust.json" })
+        {
+            var content = File.ReadAllText(PathOf(name));
+            File.WriteAllText(PathOf(name), content.Replace("win-x64", host, StringComparison.Ordinal));
+        }
+        ApproveFrozen(Read("crew.lock.json"));
+
+        var result = CommandOnHost(host, "open", PathOf("crew.link"), directory, "--trust", PathOf("trust.json"));
+        Failure(result, "Unsupported host");
+        Assert.DoesNotContain("Review ID", result.Output);
     }
 
     [Fact]
@@ -261,11 +272,14 @@ public sealed class CrewCommandTests : IDisposable
     private (int Exit, string Output, string Error) Open(params string[] options) =>
         Command(["open", PathOf("crew.link"), directory, "--trust", PathOf("trust.json"), .. options]);
 
-    private static (int Exit, string Output, string Error) Command(params string[] arguments)
+    private static (int Exit, string Output, string Error) Command(params string[] arguments) =>
+        CommandOnHost("win-x64", arguments);
+
+    private static (int Exit, string Output, string Error) CommandOnHost(string host, params string[] arguments)
     {
         using var output = new StringWriter();
         using var error = new StringWriter();
-        return (CrewCommand.Run(arguments, output, error), output.ToString(), error.ToString());
+        return (CrewCommand.Run(arguments, output, error, host), output.ToString(), error.ToString());
     }
 
     private static string AssertSuccess((int Exit, string Output, string Error) result)

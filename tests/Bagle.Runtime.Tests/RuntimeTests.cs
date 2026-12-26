@@ -53,6 +53,19 @@ public sealed class RuntimeTests
     }
 
     [Theory]
+    [InlineData("https://models.example.invalid/v1/")]
+    [InlineData("http://127.0.0.1:8080/v1/")]
+    public async Task CompatibleGatewayNeverReceivesLocalOnlyTalk(string endpoint)
+    {
+        // The peer rejects any dialogue in the normal phase. A local lease sees both lines.
+        var profile = DockerAgentProfile.CompatibleEndpoint("owner/model", new(endpoint), allowDialogue: true);
+        var authority = new SeatAuthority(new Harness());
+        var lease = authority.Bind("AI-1", DialoguePermission.Local, Start(profile, token: "peer-token")).Lease!;
+        Assert.Contains(lease.ReadView()!.Dialogue, line => line.Text == "private talk");
+        Confirm(authority, await lease.RunDecisionAsync());
+    }
+
+    [Theory]
     [InlineData("unavailable", "ai/test:1", RuntimeFailure.Unavailable)]
     [InlineData("illegal", "ai/test:1", RuntimeFailure.InvalidReply)]
     [InlineData("model-error", "ai/test:1", RuntimeFailure.Unavailable)]
