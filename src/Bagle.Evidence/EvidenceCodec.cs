@@ -40,9 +40,24 @@ public static class EvidenceCodec
     UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
     RespectRequiredConstructorParameters = true,
     RespectNullableAnnotations = true,
-    Converters = [typeof(UnsignedDecimalConverter), typeof(SignedDecimalConverter)])]
+    Converters = [typeof(UnsignedDecimalConverter), typeof(SignedDecimalConverter), typeof(UtcTimestampConverter)])]
 [JsonSerializable(typeof(RunEvidence))]
 internal sealed partial class EvidenceJson : JsonSerializerContext;
+
+internal sealed class UtcTimestampConverter : JsonConverter<DateTimeOffset>
+{
+    public override DateTimeOffset Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.String && reader.GetString() is { } text &&
+            (text.EndsWith('Z') || text.EndsWith("+00:00", StringComparison.Ordinal)) &&
+            reader.TryGetDateTimeOffset(out var timestamp))
+            return timestamp;
+        throw new JsonException("An explicit UTC capture time is required.");
+    }
+
+    public override void Write(Utf8JsonWriter writer, DateTimeOffset value, JsonSerializerOptions options) =>
+        writer.WriteStringValue(value);
+}
 
 internal sealed class UnsignedDecimalConverter : JsonConverter<ulong>
 {

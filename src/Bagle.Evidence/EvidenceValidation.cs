@@ -217,12 +217,11 @@ internal static class EvidenceValidation
 
     private static bool IsEventId(string? value)
     {
-        if (value is null || value.Length is < 1 or > 64 || value[0] == '-' || value[^1] == '-')
-            return false;
-        foreach (char digit in value)
-            if (digit is not (>= '0' and <= '9' or '-'))
-                return false;
-        return true;
+        if (value is null || value.Length is < 3 or > 64) return false;
+        int separator = value.IndexOf('-');
+        return separator > 0 && separator < value.Length - 1 &&
+            !value.AsSpan(0, separator).ContainsAnyExceptInRange('0', '9') &&
+            !value.AsSpan(separator + 1).ContainsAnyExceptInRange('0', '9');
     }
 
     private static void Xdr(string value)

@@ -154,31 +154,39 @@ public sealed class ExternalHarnessTests
     }
 
     [Fact]
-    public async Task RuntimeSwapRevokesAndCancelsBeforeDrainAndRoutesLateAcknowledgmentToOldController()
+    public async Task RevokingAnInFlightDecisionCancelsItAndRejectsItsLateAnswer()
     {
-        var (game, authority, original) = OpenSeat(DialoguePermission.Local);
+        var late = new DeferredRuntime();
+        var (game, authority, original) = OpenSeat(runtime: late);
+        var running = original.RunDecisionAsync().AsTask();
+        Assert.Equal(SeatIdleReason.AlreadyBound, authority.Bind("one", runtime: new RulesRuntime("ready")).IdleReason);
+        Assert.Throws<InvalidOperationException>(() => original.Propose(Proposal(late.View!, "ready")));
+        Assert.True(authority.Revoke(original));
+        await late.CancellationObserved.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        late.Reply.SetResult(Proposal(late.View!, "ready"));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running);
+        Assert.Equal(0, game.DispatchCount);
+    }
+
+    [Fact]
+    public async Task RuntimeSwapDrainsAndRoutesLateAcknowledgmentToOldController()
+    {
+        var (game, authority, original) = OpenSeat(DialoguePermission.Local, runtime: new RulesRuntime("ready"));
         game.Project = seat => game.Snapshot(seat) with
         {
             Channels = ["table"],
             Dialogue = game.Revision == 1 ? [new("old dialogue", "table", DialoguePermission.Local, new())] : [],
             LegalActions = game.Revision == 1 ? [new(new("ready", "Ready"), new())] : [new(new("leave", "Leave"), new())],
         };
-        var late = new DeferredRuntime();
-        var running = original.RunDecisionAsync(late).AsTask();
-        var first = await original.RunDecisionAsync(new RulesRuntime("ready"));
+        var first = await original.RunDecisionAsync();
         var firstView = original.ReadView()!;
         Assert.Equal("old dialogue", Assert.Single(firstView.Dialogue).Text);
         Assert.Equal(ActionStatus.Submitted, first!.Status);
-        Assert.Equal(ActionRejection.PendingGameEffect, original.Propose(Proposal(firstView, "ready")).Rejection);
+        Assert.Null(await original.RunDecisionAsync());
 
         game.Revision++;
         Assert.True(authority.Revoke(original));
-        await late.CancellationObserved.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        late.Reply.SetResult(Proposal(late.View!, "ready"));
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running);
-
         Assert.Null(original.ReadView());
-        Assert.Equal(ActionRejection.Revoked, original.Propose(Proposal(firstView, "ready")).Rejection);
         Assert.Equal(SeatIdleReason.PendingGameEffect, authority.Bind("one").IdleReason);
         Assert.Null(authority.Acknowledge(new EffectAcknowledgment(Guid.NewGuid(), EffectOutcome.Confirmed)));
         Assert.Equal(SeatIdleReason.PendingGameEffect, authority.Bind("one").IdleReason);
@@ -186,15 +194,13 @@ public sealed class ExternalHarnessTests
         Assert.Equal(original.Generation, lateAck!.Generation);
         Assert.Equal(first.ProposalId, lateAck.ProposalId);
 
-        var replacement = authority.Bind("one", DialoguePermission.External).Lease!;
         var external = new DeferredRuntime();
-        var replacementWork = replacement.RunDecisionAsync(external).AsTask();
+        var replacement = authority.Bind("one", DialoguePermission.External, external).Lease!;
+        var replacementWork = replacement.RunDecisionAsync().AsTask();
         Assert.Equal(original.Seat, external.View!.Seat);
         Assert.NotEqual(original.Generation, external.View.Generation);
         Assert.Equal(firstView.Phase, external.View.Phase);
         Assert.Empty(external.View.Dialogue);
-        Assert.Equal(ActionRejection.StaleGeneration,
-            replacement.Propose(Proposal(external.View, "leave") with { Generation = original.Generation }).Rejection);
         external.Reply.SetResult(Proposal(external.View, "leave"));
         var replacementDispatch = await replacementWork;
         var confirmed = authority.Acknowledge(new EffectAcknowledgment(replacementDispatch!.SubmissionId!.Value, EffectOutcome.Confirmed));
@@ -207,15 +213,28 @@ public sealed class ExternalHarnessTests
     [Fact]
     public async Task RuntimeCannotAnswerForAFresherViewItWasNotGiven()
     {
-        var (game, _, seat) = OpenSeat();
         var runtime = new DeferredRuntime();
-        var decision = seat.RunDecisionAsync(runtime).AsTask();
+        var (game, _, seat) = OpenSeat(runtime: runtime);
+        var decision = seat.RunDecisionAsync().AsTask();
         game.Revision++;
         var fresh = seat.ReadView()!;
         runtime.Reply.SetResult(Proposal(runtime.View!, "ready") with { Revision = fresh.Revision });
 
         Assert.Equal(ActionRejection.StaleView, (await decision)!.Rejection);
         Assert.Equal(0, game.DispatchCount);
+    }
+
+    [Fact]
+    public void NativeRejectionAllowsANewChoiceWithoutARevisionChange()
+    {
+        var (_, authority, seat) = OpenSeat();
+        var first = Proposal(seat.ReadView()!, "ready");
+        var sent = seat.Propose(first);
+        authority.Acknowledge(new(sent.SubmissionId!.Value, EffectOutcome.Rejected));
+        var fresh = seat.ReadView()!;
+        Assert.Single(fresh.LegalActions);
+        Assert.Equal(ActionRejection.DuplicateProposal, seat.Propose(first).Rejection);
+        Assert.Equal(ActionStatus.Submitted, seat.Propose(Proposal(fresh, "ready")).Status);
     }
 
     [Fact]
@@ -261,13 +280,6 @@ public sealed class ExternalHarnessTests
     [Fact]
     public async Task RuntimeAdapterCanUsePublicDtosAcrossAWireWithoutSendingHostData()
     {
-        var (game, _, seat) = OpenSeat(DialoguePermission.External);
-        game.Project = address => game.Snapshot(address) with
-        {
-            Channels = ["table"],
-            Observations = [new("public fact", new()), new("other player's role", new(SeatId: "two"))],
-            Dialogue = [new("local only dialogue", "table", DialoguePermission.Local, new())],
-        };
         var runtimeAdapter = new JsonRuntimeAdapter(wire =>
         {
             using var request = JsonDocument.Parse(wire);
@@ -279,7 +291,14 @@ public sealed class ExternalHarnessTests
             return action.GetProperty("ChoiceId").GetString()!;
         });
 
-        var result = await seat.RunDecisionAsync(runtimeAdapter);
+        var (game, _, seat) = OpenSeat(DialoguePermission.External, runtime: runtimeAdapter);
+        game.Project = address => game.Snapshot(address) with
+        {
+            Channels = ["table"],
+            Observations = [new("public fact", new()), new("other player's role", new(SeatId: "two"))],
+            Dialogue = [new("local only dialogue", "table", DialoguePermission.Local, new())],
+        };
+        var result = await seat.RunDecisionAsync();
         Assert.Equal(ActionStatus.Submitted, result!.Status);
         Assert.Equal("ready", game.LastSubmission!.ChoiceId);
     }
@@ -307,11 +326,11 @@ public sealed class ExternalHarnessTests
         new(view.Seat, view.Generation, view.Revision, Guid.NewGuid(), choiceId);
 
     private static (IndependentHarness Game, SeatAuthority Authority, SeatLease Lease) OpenSeat(
-        DialoguePermission permission = DialoguePermission.Disabled, ManualClock? clock = null)
+        DialoguePermission permission = DialoguePermission.Disabled, ManualClock? clock = null, IAgentRuntime? runtime = null)
     {
         var game = new IndependentHarness();
         var authority = new SeatAuthority(game, clock ?? new ManualClock());
-        return (game, authority, authority.Bind("one", permission).Lease!);
+        return (game, authority, authority.Bind("one", permission, runtime).Lease!);
     }
 
     private sealed class JsonRuntimeAdapter(Func<byte[], string> exchange) : IAgentRuntime

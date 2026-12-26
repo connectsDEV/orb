@@ -22,7 +22,9 @@ public sealed class SeatAuthority
 
     public Guid MatchId { get; } = Guid.NewGuid();
 
-    public SeatBinding Bind(string seatId, DialoguePermission dialoguePermission = DialoguePermission.Disabled)
+    /// <summary>Bind a fixed runtime, or omit it for a manually controlled seat.</summary>
+    public SeatBinding Bind(string seatId, DialoguePermission dialoguePermission = DialoguePermission.Disabled,
+        IAgentRuntime? runtime = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(seatId);
         lock (gate)
@@ -42,7 +44,7 @@ public sealed class SeatAuthority
 
             if (state is null)
                 seats.Add(seatId, state = new());
-            var lease = new SeatLease(this, seat, checked(++generation), dialoguePermission);
+            var lease = new SeatLease(this, seat, checked(++generation), dialoguePermission, runtime);
             state.Lease = lease;
             return new(lease, SeatIdleReason.None);
         }
@@ -83,7 +85,10 @@ public sealed class SeatAuthority
         {
             if (!pending.Remove(acknowledgment.SubmissionId, out var submission))
                 return null;
-            seats[submission.Seat.SeatId].Pending = false;
+            var state = seats[submission.Seat.SeatId];
+            state.Pending = false;
+            if (status == ActionStatus.Rejected)
+                state.LastDispatchedRevision = null;
             return new(submission.Seat, submission.Generation, submission.ProposalId, submission.SubmissionId,
                 status, status == ActionStatus.Confirmed ? ActionRejection.None : ActionRejection.GameRejected);
         }
@@ -98,7 +103,7 @@ public sealed class SeatAuthority
             if (ReadSnapshot(lease.Seat) is not { } snapshot)
                 return lease.LastView = null;
 
-            var legalActions = !state.Pending && lease.LastDispatchedRevision != snapshot.Revision
+            var legalActions = !state.Pending && state.LastDispatchedRevision != snapshot.Revision
                 && clock.GetUtcNow() < snapshot.Deadline
                 ? SelectVisible(snapshot.LegalActions, snapshot, static item => item.Visibility, static item => item.Action)
                 : [];
@@ -124,14 +129,14 @@ public sealed class SeatAuthority
             (lease.UsedProposals ??= new()).Add(proposal.ProposalId);
             state!.Pending = true;
             pending.Add(submission.SubmissionId, submission);
-            var previousRevision = lease.LastDispatchedRevision;
-            lease.LastDispatchedRevision = snapshot.Revision;
+            var previousRevision = state.LastDispatchedRevision;
+            state.LastDispatchedRevision = snapshot.Revision;
             // If dispatch throws, its effect is unknown. Preserve the pending submission for native reconciliation.
             if (!gameHarness.TrySubmit(submission))
             {
                 pending.Remove(submission.SubmissionId);
                 state.Pending = false;
-                lease.LastDispatchedRevision = previousRevision;
+                state.LastDispatchedRevision = previousRevision;
                 return Result(ActionStatus.Rejected, ActionRejection.GameRejected, submission.SubmissionId);
             }
             return Result(ActionStatus.Submitted, ActionRejection.None, submission.SubmissionId);
@@ -157,7 +162,7 @@ public sealed class SeatAuthority
         if (state.Pending)
             return ActionRejection.PendingGameEffect;
         if (view is null || proposal.Revision != view.Revision
-            || lease.LastDispatchedRevision == proposal.Revision || ReadSnapshot(lease.Seat) is not { } current
+            || state.LastDispatchedRevision == proposal.Revision || ReadSnapshot(lease.Seat) is not { } current
             || current.Revision != view.Revision || current.Phase != view.Phase || current.Role != view.Role
             || current.LifeState != view.LifeState || current.Deadline != view.Deadline)
             return ActionRejection.StaleView;
@@ -245,6 +250,7 @@ public sealed class SeatAuthority
     {
         public SeatLease? Lease;
         public bool Pending;
+        public long? LastDispatchedRevision;
     }
 }
 
@@ -254,9 +260,13 @@ public sealed class SeatLease
     private readonly SeatAuthority authority;
     private readonly CancellationTokenSource revoked = new();
 
-    internal SeatLease(SeatAuthority authority, SeatAddress seat, long generation, DialoguePermission dialoguePermission)
+    private readonly IAgentRuntime? runtime;
+
+    internal SeatLease(SeatAuthority authority, SeatAddress seat, long generation,
+        DialoguePermission dialoguePermission, IAgentRuntime? runtime)
     {
         this.authority = authority;
+        this.runtime = runtime;
         Seat = seat;
         Generation = generation;
         DialoguePermission = dialoguePermission;
@@ -266,18 +276,20 @@ public sealed class SeatLease
     public long Generation { get; }
     internal DialoguePermission DialoguePermission { get; }
     internal SeatView? LastView { get; set; }
-    internal long? LastDispatchedRevision { get; set; }
     internal HashSet<Guid>? UsedProposals { get; set; }
 
     public SeatView? ReadView() => authority.ReadView(this);
-    public ActionResult Propose(ActionProposal proposal) => authority.Propose(this, proposal);
+    public ActionResult Propose(ActionProposal proposal) => runtime is null
+        ? authority.Propose(this, proposal)
+        : throw new InvalidOperationException("Direct proposals require a manual seat binding.");
 
     /// <summary>
     /// Give a runtime only its projected view. Revocation and host cancellation cancel inference
     /// best-effort; neither can turn an already submitted game action into an unsent action.
     /// </summary>
-    public async ValueTask<ActionResult?> RunDecisionAsync(IAgentRuntime runtime, CancellationToken cancellationToken = default)
+    public async ValueTask<ActionResult?> RunDecisionAsync(CancellationToken cancellationToken = default)
     {
+        if (runtime is null) throw new InvalidOperationException("Bind a runtime to run a decision.");
         using var decision = CancellationTokenSource.CreateLinkedTokenSource(revoked.Token, cancellationToken);
         var token = decision.Token;
         token.ThrowIfCancellationRequested();
