@@ -10,9 +10,19 @@ const linkPath = fileURLToPath(new URL('crew.link', bundle));
 const trustPath = fileURLToPath(new URL('trust.json', bundle));
 const colors = { beacon: '#47dfc5', moth: '#b59afe', tess: '#ff786d' };
 const sources = {
-  harness: new URL('./upstream/rules.mjs', import.meta.url),
-  runtime: new URL('../../src/Bagle.Cli/RoomBridge.cs', import.meta.url),
+  harness: ['games/ship/upstream/rules.mjs', 'games/ship/game.mjs', 'games/ship/public/deck.mjs',
+    'tools/rooms/room.mjs', 'tools/rooms/native.mjs'],
+  runtime: ['src/Bagle.Cli/RoomBridge.cs','src/Bagle.Sdk/SeatAuthority.cs','src/Bagle.Sdk/GameHarnessContract.cs'],
 };
+
+function sourceDigest(kind) {
+  const root = new URL('../../',import.meta.url);
+  const inputs = sources[kind].map(path => {
+    const data = readFileSync(new URL(path, root), 'utf8').replaceAll('\r\n', '\n');
+    return `${createHash('sha256').update(data).digest('hex')}  ${path}\n`;
+  });
+  return createHash('sha256').update(inputs.join('')).digest('hex');
+}
 
 const read = (path) => JSON.parse(readFileSync(new URL(path, bundle), 'utf8'));
 
@@ -23,9 +33,7 @@ function verifySourcePins() {
   for (const { pin } of read('crew.lock.json').selections) {
     if (!pin) continue;
     if (!Object.hasOwn(sources, pin.kind)) throw new Error(`Unexpected Night Shift dependency: ${pin.kind}.`);
-    const digest = (digests[pin.kind] ??= createHash('sha256')
-      .update(readFileSync(sources[pin.kind], 'utf8').replaceAll('\r\n', '\n'))
-      .digest('hex'));
+    const digest = (digests[pin.kind] ??= sourceDigest(pin.kind));
     if (digest !== pin.digest) throw new Error(`Night Shift ${pin.kind} source differs from its pinned snapshot.`);
   }
 }

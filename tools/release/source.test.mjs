@@ -110,11 +110,20 @@ test('rehearsal refuses unknown committed files, private content and replacement
     ['src/Bagle.Cli/Unknown.cs', '// unreviewed', /Unclassified/],
     ['README.md', `private endpoint: https:${'//'}judges.corp.invalidt/session`, /unapproved URL/],
     ['README.md', `${['api', 'key'].join('_')}: 'not-a-public-fixture'`, /credential/],
+    ['examples/runtime/dmr.agent.yaml', `${['api', 'key'].join('_')}: local-only-value`, /credential/],
+    ['games/ship/upstream/LICENSE', '', /changed reviewed rules/],
+    ['games/ship/upstream/rules.mjs', 'export const modified = true;', /changed reviewed rules/],
     ['README.md', `embedded archive: ${Buffer.from([80, 75, 3, 4, ...Array(16).fill(0)]).toString('base64')}`, /embedded binary/],
     ['evidence/synthetic.json', '{"kind":"synthetic","records":["not the reviewed sample"]}', /changed reviewed synthetic/],
   ];
   for (const [path, content, message] of cases) {
     const { root, cwd, put, commit } = await workspace(t);
+    if (path.startsWith('games/ship/upstream/')) {
+      for (const file of ['LICENSE', 'rules.mjs']) {
+        const input = `games/ship/upstream/${file}`;
+        if (path !== input) await put(input, await readFile(new URL(`../../${input}`, import.meta.url)));
+      }
+    }
     await put(path, content);
     const out = join(root, 'must not appear');
     expectFailure(run(cwd, 'stage', commit(), out), message);

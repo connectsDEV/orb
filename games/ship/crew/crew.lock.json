@@ -10,9 +10,9 @@
       "pin": {
         "kind": "harness",
         "id": "impostor-ship-host-rules",
-        "source": "MIT host rules adapted from multiplayeragent/impostor-ship index.html, Bagle source snapshot games/ship/upstream/rules.mjs",
+        "source": "Bagle private room, deck and host rules based on multiplayeragent/impostor-ship (MIT)",
         "revision": "1af597e24a2bd05ecb734dd2b05a40d2eeec31cf",
-        "digest": "9bc7380934ddb512c0bf86dc0cc011ba4acd4a3547f0bd1e8f0cd697a9fb5d6d",
+        "digest": "06ca33ab9547a0098601f0c2ed964137c13febc1c10a73fdb8cfe3b940ebf620",
         "target": "win-x64"
       },
       "scope": {
@@ -26,9 +26,9 @@
       "pin": {
         "kind": "runtime",
         "id": "bagle-room-local-policy",
-        "source": "Bagle built-in local policy source snapshot src/Bagle.Cli/RoomBridge.cs, not a compiled executable",
+        "source": "Bagle room policy and public seat SDK source manifest, not a compiled executable",
         "revision": "local-v1",
-        "digest": "3cdf131248b54748f3b6d1ecc5ff9330df1132f32695144d26c9972f1639f801",
+        "digest": "bd7fd15d624313e0347babad8cb7e6ccd7d9c6038029ce8fdd3775429e514956",
         "target": "win-x64"
       },
       "scope": {
@@ -51,9 +51,9 @@
       "pin": {
         "kind": "runtime",
         "id": "bagle-room-local-policy",
-        "source": "Bagle built-in local policy source snapshot src/Bagle.Cli/RoomBridge.cs, not a compiled executable",
+        "source": "Bagle room policy and public seat SDK source manifest, not a compiled executable",
         "revision": "local-v1",
-        "digest": "3cdf131248b54748f3b6d1ecc5ff9330df1132f32695144d26c9972f1639f801",
+        "digest": "bd7fd15d624313e0347babad8cb7e6ccd7d9c6038029ce8fdd3775429e514956",
         "target": "win-x64"
       },
       "scope": {
@@ -76,9 +76,9 @@
       "pin": {
         "kind": "runtime",
         "id": "bagle-room-local-policy",
-        "source": "Bagle built-in local policy source snapshot src/Bagle.Cli/RoomBridge.cs, not a compiled executable",
+        "source": "Bagle room policy and public seat SDK source manifest, not a compiled executable",
         "revision": "local-v1",
-        "digest": "3cdf131248b54748f3b6d1ecc5ff9330df1132f32695144d26c9972f1639f801",
+        "digest": "bd7fd15d624313e0347babad8cb7e6ccd7d9c6038029ce8fdd3775429e514956",
         "target": "win-x64"
       },
       "scope": {

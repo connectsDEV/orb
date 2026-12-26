@@ -76,8 +76,9 @@ function lobby() {
   el('side').innerHTML =
     `<div class="line-label">Your crew</div><div class="row"><h2>${clean(crew.title)}</h2><span class="counter">4 / 4</span></div>
     <div class="roster">${crew.roster.map((p) => person(p, p.ai ? p.trait : 'You · Human')).join('')}</div>
-    <div class="launch"><button class="primary" data-start>Start private match ${arrow}</button>
-    <div class="scope"><strong>Free local AI</strong> · No paid requests</div></div>`;
+    <div class="launch"><p class="sub">All three AI seats use local rules instead of optional text models. Meeting chat stays on this host.</p>
+    <button class="primary" data-start>Start with local AI ${arrow}</button>
+    <div class="scope"><strong>Free private match</strong> · No paid requests</div></div>`;
   el('share').disabled = false;
   lastPanel = lastOverlay = lastMessages = lastVotes = '';
 }
@@ -195,6 +196,9 @@ function crewControls() {
     })
     .join('')}${seat.phase === 'over' ? '' : '<p class="sub">Switch an AI’s decision engine without changing its seat. No model calls.</p>'}</div>`;
 }
+function interactions() {
+  return seat.choices.filter(c => /^(button$|report:|kill:)/.test(c.id));
+}
 function tasksPanel() {
   const { role, tasks, progress } = seat;
   const roleLabel = role === 'imp' ? 'Impostor' : 'Crew';
@@ -214,7 +218,7 @@ function tasksPanel() {
     role === 'imp'
       ? '<p>Get close to a crew member and strike unseen. Win when just one remains.</p><div id="strike" class="kicker"></div>'
       : tasksHtml;
-  const extra = seat.choices.filter((c) => /^(button$|report:|kill:)/.test(c.id));
+  const extra = interactions();
   const buttons = extra
     .map(
       (c) =>
@@ -381,7 +385,7 @@ window.addEventListener('keydown', (e) => {
     }
   }
   if (key === 'e' && !e.repeat) {
-    const available = seat.choices.find((c) => /^(work:|report:|kill:|button$)/.test(c.id));
+    const available = interactions()[0] ?? (seat.role === 'crew' && !seat.hold && seat.choices.find(c => c.id.startsWith('work:')));
     if (available) act(available.id);
     else toast('Move closer to a task, a wreck or the Atrium console.');
   }

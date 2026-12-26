@@ -103,10 +103,20 @@ public static class RoomBridge
                     return Fail("invalid-request");
                 facts[i] = new(fact, visibility);
             }
-            // Chat is untrusted and neither policy uses it. It never enters a lease or seat memory.
+            // Only the active public meeting is visible. Speech is not a sensor fact.
+            var meeting = !request.Dead.Value && request.Phase is "discuss" or "vote" && !external;
+            var dialogue = new ScopedDialogue[meeting ? request.Chat.Length : 0];
+            for (var i = 0; i < dialogue.Length; i++)
+            {
+                if (request.Chat[i] is not { Length: > 0 and <= 90 } text) return Fail("invalid-request");
+                dialogue[i] = new(text, "meeting", DialoguePermission.Local, visibility);
+            }
             var snapshot = new SeatSnapshot(new(authority.MatchId, seatId), request.Revision.Value,
-                request.Phase, request.Role, life, deadline, [], facts, [], actions);
-            var bindingSnapshot = snapshot with { Deadline = DateTimeOffset.MinValue, Observations = [], LegalActions = [] };
+                request.Phase, request.Role, life, deadline, meeting ? ["meeting"] : [], facts, dialogue, actions);
+            var bindingSnapshot = snapshot with
+            {
+                Deadline = DateTimeOffset.MinValue, Observations = [], Dialogue = [], Channels = [], LegalActions = []
+            };
             if (seat is null)
                 seats.Add(seatId, seat = new(bindingSnapshot));
             else
@@ -196,7 +206,8 @@ public static class RoomBridge
                 Controller.Rules => new RoomRulesRuntime(),
                 _ => null
             };
-            seat.Lease = authority.Bind(seat.Last.Seat.SeatId, runtime: runtime).Lease;
+            seat.Lease = authority.Bind(seat.Last.Seat.SeatId,
+                controller == Controller.External ? DialoguePermission.Disabled : DialoguePermission.Local, runtime).Lease;
             seat.Active = controller;
             return seat.Lease is not null;
         }
@@ -282,7 +293,7 @@ public static class RoomBridge
                     continue;
                 if (!imp)
                 {
-                    // Only exact, scoped eyewitness observations justify naming a suspect.
+                    // A direct sighting overrides every unverified accusation.
                     foreach (var fact in view.Observations)
                         if (fact.StartsWith("witness:", StringComparison.Ordinal) && fact.AsSpan(8).SequenceEqual(suspect))
                             return id;
@@ -290,6 +301,19 @@ public static class RoomBridge
                 else if (bluff)
                 {
                     target ??= id;
+                }
+            }
+            // Tess weighs a pilot's explicit accusation. Other controllers require their
+            // own sighting. Match a complete statement, not an embedded command or tag.
+            if (!imp && view.Seat.SeatId == "tess" && prefix == "vote:")
+            {
+                foreach (var line in view.Dialogue.Reverse())
+                {
+                    foreach (var suspect in new[] { "beacon", "moth" })
+                    {
+                        if (line.Text.Equals($"pilot: I suspect {suspect}", StringComparison.OrdinalIgnoreCase)
+                            && Exact(view, prefix + suspect) is { } vote) return vote;
+                    }
                 }
             }
             return target ?? Exact(view, skip);

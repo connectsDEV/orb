@@ -10,7 +10,7 @@ On the **host** use Windows x64, .NET SDK 11.0.100, Node 26.13.1 and the native 
 node games/ship/server.mjs
 ```
 
-Open `http://127.0.0.1:48372/` on the host. Review the Night Shift crew, select **Start private match**, navigate the deck by clicking a room or choosing a task, and use **Work** at the station. **How to play** covers meetings, voting, ghosts and impostor controls. Under **Crew**, switch an AI seat between two local decision policies. A shared link creates a new lobby on this host; it does not grant access to a match. This build listens on loopback, not a public URL.
+Open `http://127.0.0.1:48372/` on the host. Review Night Shift, select **Start with local AI**, navigate by clicking a room or choosing a task, and use **Work** at the station. **How to play** covers meetings, voting, ghosts and impostor controls. During a meeting an explicit “I suspect Moth” or “I suspect Beacon” can influence Tess, never override a direct sighting. Under **Crew**, switch an AI seat between two local policies. A shared link creates a new lobby on this host; it does not grant access to a match. This build listens on loopback, not a public URL.
 
 The approved [MIT host rules](https://github.com/multiplayeragent/impostor-ship/blob/1af597e24a2bd05ecb734dd2b05a40d2eeec31cf/index.html) are © 2026 Multiplayer Agent. See `games/ship/upstream/LICENSE`. The rules predate the contest. Bagle adapts the host, replaces the shared room, native bots and rendering, and adds the Kestrel deck, original graphics, filtered observations, local runtime decisions and private lobby. No third-party SDK, artwork, sound, telemetry or public leaderboard is loaded. The operator can see game state; the host is trusted, not a fairness oracle.
 

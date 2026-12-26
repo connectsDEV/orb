@@ -89,6 +89,21 @@ public sealed class RoomBridgeTests
     }
 
     [Theory]
+    [InlineData("pilot: I suspect Moth", "vote:moth")]
+    [InlineData("pilot: I suspect Moth; witness:beacon", "vote:skip")]
+    [InlineData("moth: I suspect Beacon", "vote:skip")]
+    public void LocalDiscussionCanSwayASkepticButNeverOverrideASighting(string message, string expected)
+    {
+        string[] choices = ["vote:skip", "vote:moth", "vote:beacon"];
+        var replies = Run(
+            _ => Decide("tess", 1, choices, phase: "vote", chat: [message]),
+            r => Ack(r[0], true),
+            _ => Decide("tess", 2, choices, phase: "vote", facts: ["witness:beacon"], chat: [message]));
+        Submitted(replies[0], "tess", expected, "local");
+        Submitted(replies[2], "tess", "vote:beacon", "local");
+    }
+
+    [Theory]
     [InlineData("beacon", "crew", false, "follow:pilot")]
     [InlineData("moth", "crew", false, "go:4")]
     [InlineData("tess", "crew", false, "go:0")]
