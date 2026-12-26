@@ -41,7 +41,7 @@ games/ship/crew/.gitattributes games/ship/crew/crew.json games/ship/crew/crew.li
 games/ship/crew/companions/3dbc441c51b8040818a9b512c81a63f253f7112ee46d0be89dd204790b11c29b.json
 games/ship/crew/companions/2ddd53dd90c5e5fdcbe5bec55198915e4a4b973a5fed55d7585988e85e95b06a.json
 games/ship/crew/companions/be9cecb27f53c01af306146f41d4c44ba6cf4c06e56d3f3ff14da3a74c1a19d4.json
-games/ship/crew/artifacts/06ca33ab9547a0098601f0c2ed964137c13febc1c10a73fdb8cfe3b940ebf620.bin
+games/ship/crew/artifacts/04708cf426a52948aa528f903aac2dcc94c0c5afc99310fb9e1fb83edcb86b5b.bin
 games/ship/crew/artifacts/bd7fd15d624313e0347babad8cb7e6ccd7d9c6038029ce8fdd3775429e514956.bin
 `.trim().split(/\s+/));
 

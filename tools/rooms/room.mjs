@@ -2,7 +2,7 @@
 // object, a controller handle or an unfiltered event stream across a player boundary.
 export const roomVersion = 1;
 
-export function openRoom({ game, roster, controllers, clock = Date.now, onConfirmed }) {
+export function openRoom({ game, roster, controllers, clock = Date.now, onConfirmed, sponsor = null }) {
   const humans = roster.filter((p) => !p.ai);
   if (humans.length !== 1) throw new Error('A solo room requires one human.');
   const human = humans[0].id;
@@ -24,12 +24,19 @@ export function openRoom({ game, roster, controllers, clock = Date.now, onConfir
         },
       ]),
   );
+  const lifetime = new AbortController();
+  function stopPaidWork() {
+    if (!sponsor || lifetime.signal.aborted) return;
+    lifetime.abort();
+    sponsor.stop();
+  }
   let closed = false,
     failed = false;
   let humanActions = 0;
   function close() {
     if (closed) return;
     closed = true;
+    stopPaidWork();
     controllers.close();
   }
   function fail() {
@@ -47,17 +54,33 @@ export function openRoom({ game, roster, controllers, clock = Date.now, onConfir
       afterSwap: seat.afterSwap,
     }));
   }
-  async function decide(worker, intent) {
+  async function decide(worker, intent, sponsored) {
     const expires = clock() + intent.ttlMs;
-    const answer = await controllers.send({ ...intent, op: 'decide' });
+    let paid;
+    if (sponsored) {
+      const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(intent.ttlMs)]);
+      paid = await sponsor.decide(sponsored, { signal });
+      if (closed || signal.aborted || !paid || !sponsor.active() || clock() >= expires) {
+        stopPaidWork();
+        return;
+      }
+    }
+    const request = paid
+      ? { ...intent, chat: [], op: 'external', choiceId: paid.choiceId, ttlMs: Math.ceil(expires - clock()) }
+      : { ...intent, op: 'decide' };
+    const answer = await controllers.send(request);
     if (closed) return;
-    if (!answer.ok && (answer.reason === 'no-choice' || answer.reason === 'not-submitted')) return;
+    if (!answer.ok && (answer.reason === 'no-choice' || answer.reason === 'not-submitted')) {
+      if (paid) stopPaidWork();
+      return;
+    }
     if (!answer.ok || answer.seatId !== intent.seatId || !answer.submissionId)
       throw new Error('Invalid controller claim.');
     const { seatId, submissionId, controller, generation, choiceId } = answer;
     const live = game.view(seatId);
     const confirmed =
       clock() < expires &&
+      (!paid || (!lifetime.signal.aborted && sponsor.active())) &&
       live.phase === intent.phase &&
       live.dead === intent.dead &&
       live.round === worker.round &&
@@ -65,17 +88,23 @@ export function openRoom({ game, roster, controllers, clock = Date.now, onConfir
       game.act(seatId, choiceId);
     const ack = await controllers.send({ op: 'ack', submissionId, confirmed });
     if (!ack.ok) throw new Error('Unconfirmed seat acknowledgment.');
-    worker.controller = controller;
+    // Live model activity is not part of the public per-seat status.
+    if (!paid) worker.controller = controller;
     worker.generation = generation;
     if (confirmed) {
+      if (paid && !paid.confirm(submissionId)) throw new Error('Vote receipt mismatch.');
       worker.effects++;
       if (worker.swaps) worker.afterSwap++;
       onConfirmed?.({ seatId, submissionId, generation, controller, kind: choiceId.split(':', 1)[0] });
-    } else worker.rejected++;
+    } else {
+      worker.rejected++;
+      if (paid) stopPaidWork();
+    }
   }
   function tick() {
     if (closed) return;
     game.tick();
+    if (sponsor && !lifetime.signal.aborted && game.view(human).phase === 'over') stopPaidWork();
     const decisions = [];
     const now = clock();
     for (const [seatId, worker] of workers) {
@@ -83,11 +112,34 @@ export function openRoom({ game, roster, controllers, clock = Date.now, onConfir
       const intent = game.intent(seatId);
       if (!intent) continue;
       if (intent.seatId !== seatId) throw new Error('Game returned the wrong seat.');
-      worker.busy = true;
-      worker.round = game.view(seatId).round;
+      const { round, remainingMs } = game.view(seatId);
+      worker.round = round;
+      let sponsored;
+      if (sponsor && intent.phase === 'vote') {
+        if (remainingMs > 500 || lifetime.signal.aborted) {
+          intent.ttlMs = Math.max(1, Math.floor(remainingMs - 200));
+          // The operator receives a ballot, not a transcript, role or private sighting.
+          const ballot = {
+            seatId,
+            round,
+            phase: intent.phase,
+            revision: intent.revision,
+            dead: intent.dead,
+            ttlMs: intent.ttlMs,
+            choices: intent.choices.map(({ id }) => ({ id })),
+          };
+          const selected = sponsor.select(ballot);
+          if (selected && !lifetime.signal.aborted) sponsored = ballot;
+        }
+        if (sponsor.idle(seatId, round)) {
+          worker.next = now + worker.interval;
+          continue;
+        }
+      }
       worker.next = now + worker.interval;
+      worker.busy = true;
       decisions.push(
-        decide(worker, intent)
+        decide(worker, intent, sponsored)
           .catch(fail)
           .finally(() => {
             worker.busy = false;
@@ -122,11 +174,16 @@ export function openRoom({ game, roster, controllers, clock = Date.now, onConfir
     return {
       ...snapshot,
       runtime,
+      ...(sponsor && { sponsor: sponsor.snapshot() }),
       ...(snapshot.phase === 'over' && { summary: { humanActions, agents: inspect() } }),
     };
   }
   async function dispatch(message) {
     if (closed || !message || typeof message !== 'object') return false;
+    if (message.type === 'stop' && sponsor) {
+      stopPaidWork();
+      return true;
+    }
     if (message.type === 'swap') return swap(message.seatId);
     const snapshot = game.view(human);
     if (snapshot.phase !== message.phase || snapshot.round !== message.round || snapshot.phase === 'over')

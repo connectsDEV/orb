@@ -12,7 +12,7 @@
         "id": "impostor-ship-host-rules",
         "source": "Bagle private room, deck and host rules based on multiplayeragent/impostor-ship (MIT)",
         "revision": "1af597e24a2bd05ecb734dd2b05a40d2eeec31cf",
-        "digest": "06ca33ab9547a0098601f0c2ed964137c13febc1c10a73fdb8cfe3b940ebf620",
+        "digest": "04708cf426a52948aa528f903aac2dcc94c0c5afc99310fb9e1fb83edcb86b5b",
         "target": "win-x64"
       },
       "scope": {

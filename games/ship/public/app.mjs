@@ -65,6 +65,7 @@ function lobby() {
   sequence = 0;
   panel = 'tasks';
   clearTimeout(pollTimer);
+  el('billing').hidden = el('stop').hidden = true;
   document.body.classList.remove('playing');
   el('exit').hidden = layer.hidden = el('feedback').hidden = true;
   el('context').textContent = 'Private lobby';
@@ -76,9 +77,10 @@ function lobby() {
   el('side').innerHTML =
     `<div class="line-label">Your crew</div><div class="row"><h2>${clean(crew.title)}</h2><span class="counter">4 / 4</span></div>
     <div class="roster">${crew.roster.map((p) => person(p, p.ai ? p.trait : 'You · Human')).join('')}</div>
-    <div class="launch"><p class="sub">All three AI seats use local rules instead of optional text models. Meeting chat stays on this host.</p>
+    <div class="launch"><p class="sub">Use three rule-based agents instead of optional text models. Meeting chat stays on this host.</p>
     <button class="primary" data-start>Start with local AI ${arrow}</button>
-    <div class="scope"><strong>Free private match</strong> · No paid requests</div></div>`;
+    <div class="scope"><strong>Free private match</strong> · No paid requests</div>
+    ${crew.offer ? '<button id="sponsor-open">Review optional sponsorship</button>' : ''}</div>`;
   el('share').disabled = false;
   lastPanel = lastOverlay = lastMessages = lastVotes = '';
 }
@@ -89,7 +91,7 @@ function errorScreen(message) {
     `<h2>Room unavailable</h2><p>${clean(message)}</p><button data-reload>Review crew again</button>`;
 }
 
-async function start() {
+async function start(fallback = null) {
   if (pending) return;
   pending = true;
   try {
@@ -97,7 +99,14 @@ async function start() {
       version: crew.version,
       digest: crew.digest,
       review: crew.review,
-      mode: 'local',
+      mode: fallback ? 'sponsored' : 'local',
+      ...(fallback && {
+        fallback,
+        consent: true,
+        capStroops: crew.offer.capStroops,
+        sponsorName: crew.offer.name,
+        expiresAt: crew.offer.expiresAt,
+      }),
     });
     clearTimeout(pollTimer);
     token = created.token;
@@ -107,7 +116,8 @@ async function start() {
     document.body.classList.add('playing');
     el('exit').hidden = false;
     el('context').textContent = crew.title + ' · Private match';
-    el('proof').textContent = `Local AI · ${created.matchId.slice(0, 8)}`;
+    if (fallback) crew.offer = null;
+    el('proof').textContent = `${fallback ? 'Sponsored vote' : 'Local AI'} · ${created.matchId.slice(0, 8)}`;
     panel = 'tasks';
     update(created.seat);
     schedule();
@@ -134,14 +144,14 @@ function schedule() {
         const view = await request('seat', null, active);
         if (token !== active) return;
         update(view);
-        if (view.phase !== 'over') schedule();
+        if (view.phase !== 'over' || (view.sponsor && view.sponsor.phase !== 'reconciled')) schedule();
       } catch (err) {
         if (token !== active) return;
         await leave();
         errorScreen(err.message);
       }
     },
-    seat.phase === 'play' ? 75 : 175,
+    seat.phase === 'over' ? 2000 : seat.phase === 'play' ? 75 : 175,
   );
 }
 
@@ -194,10 +204,12 @@ function crewControls() {
           : '',
       );
     })
-    .join('')}${seat.phase === 'over' ? '' : '<p class="sub">Switch an AI’s decision engine without changing its seat. No model calls.</p>'}</div>`;
+    .join(
+      '',
+    )}${seat.phase === 'over' ? '' : '<p class="sub">Switch an AI’s decision engine without changing its seat. No model calls.</p>'}</div>`;
 }
 function interactions() {
-  return seat.choices.filter(c => /^(button$|report:|kill:)/.test(c.id));
+  return seat.choices.filter((c) => /^(button$|report:|kill:)/.test(c.id));
 }
 function tasksPanel() {
   const { role, tasks, progress } = seat;
@@ -310,15 +322,37 @@ function showPhase() {
         tasks: 'All repairs are complete.',
         kills: 'The crew lost the numbers advantage.',
       }[result.reason] || 'The round ended.';
-    layer.innerHTML = `<div class="line-label">Round complete</div><h2>${result.winner === 'crew' ? 'Crew wins' : 'Impostor wins'}</h2><p>${reason} The impostor was ${who}.</p><div class="results">${summary.agents.map((a) => `<div class="resultline"><span>${name(a.seatId)} · AI</span><span>${a.effects} actions${a.swaps ? ` · ${a.afterSwap} after swap` : ''}</span></div>`).join('')}</div><button data-start class="primary">Play again ${arrow}</button><button class="quiet" data-lobby>Back to lobby</button>`;
+    layer.innerHTML = `<div class="line-label">Round complete</div><h2>${result.winner === 'crew' ? 'Crew wins' : 'Impostor wins'}</h2><p>${reason} The impostor was ${who}.</p><div class="results">${summary.agents.map((a) => `<div class="resultline"><span>${name(a.seatId)} · AI</span><span>${a.effects} actions${a.swaps ? ` · ${a.afterSwap} after swap` : ''}</span></div>`).join('')}</div><button data-start class="primary">${seat.sponsor ? 'Play again with local AI' : 'Play again'} ${arrow}</button><button class="quiet" data-lobby>Back to lobby</button>`;
   }
 }
+let previousBill = '';
+function billing(bill) {
+  const panel = el('billing');
+  panel.hidden = !bill;
+  el('stop').hidden = !bill || bill.stopped;
+  if (!bill) return;
+  const amounts = [
+    ['Available', bill.availableStroops],
+    ['Reserved', bill.heldStroops],
+    ['Authorized', bill.authorizedStroops],
+    ['Paid', bill.paidStroops],
+    ['Returned', bill.returnedStroops],
+  ];
+  const html = `<div class="row"><strong>${clean(bill.name)}</strong><span class="counter">${bill.stopped ? 'Stopped' : 'Sponsored'}</span></div>
+    <span class="sub">Cap: ${clean(bill.capStroops)} testnet stroops · player owes 0</span>
+    <div class="amounts">${amounts.map(([title, value]) => `<div><span class="sub">${title}</span>${value == null ? 'Pending' : clean(value)}</div>`).join('')}</div>
+    <span class="sub">Operator’s provider cost: ${bill.providerUsd == null ? 'unreported' : `US$${clean(bill.providerUsd)}`}. Payout settles an authorization, not an extra charge.</span>
+    <span class="sub">${clean(bill.phase)} · ${bill.stopped ? 'No new spending.' : 'Stop at any time.'} ${bill.fallback === 'idle' ? 'Uncast vote if interrupted.' : 'Local fallback agreed.'}</span>`;
+  if (html !== previousBill) panel.innerHTML = previousBill = html;
+}
+
 function update(next) {
   if (next.phase !== seat?.phase) {
     aim = null;
     if (next.phase !== 'play') keys.clear();
   }
   seat = next;
+  billing(seat.sponsor);
   el('location').textContent = seat.room;
   el('readout').textContent = seat.phase === 'play' ? 'In flight' : seat.phase;
   el('brief').textContent =
@@ -341,7 +375,8 @@ function update(next) {
   }
   el('task-counter').textContent = `${seat.progress.done}/${seat.progress.total} tasks`;
   el('progress').value = seat.progress.done;
-  if (el('strike')) el('strike').textContent = seat.cooldownMs > 0 ? `Strike in ${seconds(seat.cooldownMs)}s` : 'Strike ready';
+  if (el('strike'))
+    el('strike').textContent = seat.cooldownMs > 0 ? `Strike in ${seconds(seat.cooldownMs)}s` : 'Strike ready';
   const holding = el('hold-progress');
   if (holding) holding.textContent = `${Math.round(seat.hold * 100)}%`;
   showPhase();
@@ -385,7 +420,9 @@ window.addEventListener('keydown', (e) => {
     }
   }
   if (key === 'e' && !e.repeat) {
-    const available = interactions()[0] ?? (seat.role === 'crew' && !seat.hold && seat.choices.find(c => c.id.startsWith('work:')));
+    const available =
+      interactions()[0] ??
+      (seat.role === 'crew' && !seat.hold && seat.choices.find((c) => c.id.startsWith('work:')));
     if (available) act(available.id);
     else toast('Move closer to a task, a wreck or the Atrium console.');
   }
@@ -395,6 +432,15 @@ window.addEventListener('blur', () => keys.clear());
 document.addEventListener('click', async (e) => {
   const button = e.target.closest('button');
   if (!button) return;
+  if (button.id === 'sponsor-open' && crew.offer) {
+    const offer = crew.offer;
+    el('sponsor-title').textContent = offer.name;
+    el('terms').textContent =
+      `Up to ${offer.capStroops} testnet stroops. 1 per prompt token, 5 per output token. Offer expires ${new Date(offer.expiresAt).toLocaleString()}.`;
+    for (const choice of el('sponsor').querySelectorAll('input')) choice.checked = false;
+    el('funded').disabled = true;
+    el('sponsor').showModal();
+  }
   const data = button.dataset;
   if ('start' in data) await start();
   if ('reload' in data) location.assign('/');
@@ -407,6 +453,20 @@ document.addEventListener('click', async (e) => {
   if (data.swap && (await input({ type: 'swap', seatId: data.swap })))
     toast(`Controller switched for ${byId(data.swap).name}.`);
 });
+el('sponsor').onchange = () => {
+  el('funded').disabled = !el('sponsor').querySelector('input:checked');
+};
+el('cancel-sponsor').onclick = () => el('sponsor').close();
+el('funded').onclick = () => {
+  const selected = el('sponsor').querySelector('input:checked');
+  if (selected && crew.offer) {
+    el('sponsor').close();
+    start(selected.value);
+  }
+};
+el('stop').onclick = async () => {
+  if (await input({ type: 'stop' })) toast('New paid work stopped. The game clock is still running.');
+};
 el('help').onclick = () => {
   keys.clear();
   el('manual').showModal();

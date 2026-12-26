@@ -72,6 +72,12 @@ The testnet-only receiving contract (`contracts/receiver`) restricts authorized 
 
 `tools/sponsor/` wraps a fixed operator Otari instance. A single operator process owns a durable database per funded allocation. Configure and verify the provider, input bound, output limit and independent USD budget before use. Disable retries, routing fallbacks, tool loops and content capture at every layer. Only measured totals can produce a charge. A missing result or pending authorization must not be retried blindly. Do not store credentials in a crew file.
 
+## Optional hosted ballot
+
+The ordinary command supplies **no sponsorship**. A separate operator with an approved run envelope can pass `createSponsorship({name, meter, channel, authorize, seatId, runId, expiresAt})` from `tools/rooms/sponsored.mjs` into `createHost({sponsorship})` from `games/ship/server.mjs`. Bind to loopback on a trusted operator device. Use a dedicated fresh `openSponsor` meter and an active, pre-funded `openChannel` for the same allocation. `authorize(request, signal)` must use a separately approved external signer and return its credential. The browser never holds this authority. Do not authorize a run on the strength of a shared crew link.
+
+Review the name, expiry, cap and interruption policy before play. One model decision may choose a numbered option during a vote. No raw discussion, role or name is sent. The game clock continues on Stop; the selected fallback is local control or leaving that vote uncast. A rematch is local unless separately funded and accepted. The operator must reconcile the channel independently. Game acceptance, metered cost, authorization, payout and return are different facts. The automated integration tests use a loopback provider and a controlled acknowledgment at the signer boundary, not a real payment.
+
 After the native build and locked npm restore, run the offline checks with `node --test tools/stellar/*.test.mjs tools/sponsor/*.test.mjs`. The receiver uses Rust 1.97.1 with the `wasm32v1-none` target and Stellar CLI 30.0.1. From the repository root:
 
 ```powershell

@@ -58,8 +58,9 @@
             <div id="feedback" role="status" hidden></div>
           </div>
           <div class="strip">
-            <span id="hint">Private match · One human, three AI</span
-            ><button id="exit" class="quiet" hidden>Leave match</button
+            <span id="hint">Private match · One human, three AI</span>
+            <button id="stop" class="danger" hidden>Stop spending</button>
+            <button id="exit" class="quiet" hidden>Leave match</button
             ><span class="hatches" aria-hidden="true"></span>
           </div>
         </section>
@@ -88,6 +89,7 @@
       </p>
       <h3>If you’re crew</h3>
       <p>
+        During discussion, a direct accusation such as “I suspect Moth” can sway Tess, but not override a sighting.
         Complete all four of your assignments. If eliminated, finish them as a ghost. Report a wreck or call one
         emergency meeting at the Atrium console. Tell the crew what you saw, then vote. A tie or skip spares
         everyone.
@@ -102,6 +104,30 @@
         A crew link opens a new private lobby, never this match. Switch an AI controller under Crew during play.
         This changes its decision strategy, not its role. The clock keeps running while this manual is open.
       </p>
+    </dialog>
+    <dialog id="sponsor">
+      <div class="dialog-top">
+        <span class="line-label">Optional hosted decision</span
+        ><button class="quiet" id="cancel-sponsor">Close</button>
+      </div>
+      <h2 id="sponsor-title"></h2>
+      <p id="terms"></p>
+      <p>
+        One AI vote may use a hosted model. It receives numbered options, not chat, names, roles or hidden
+        observations. You owe nothing. Testnet XLM is not the provider’s bill.
+      </p>
+      <h3>The clock does not pause</h3>
+      <p>
+        Choose what happens if you stop spending, the request fails or funds run out. An already authorized amount
+        can still be paid.
+      </p>
+      <label class="fallback"
+        ><input type="radio" name="fallback" value="local" /> Continue with free local AI</label
+      >
+      <label class="fallback"
+        ><input type="radio" name="fallback" value="idle" /> Leave the affected vote uncast</label
+      >
+      <button class="primary" id="funded" disabled>Allow one hosted vote &amp; play</button>
     </dialog>
     <dialog id="invite">
       <div class="dialog-top">

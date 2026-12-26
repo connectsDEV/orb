@@ -6,6 +6,8 @@ import { createGame } from '../../games/ship/game.mjs';
 import { button } from '../../games/ship/public/deck.mjs';
 import { loadPreset } from '../../games/ship/preset.mjs';
 import { nativePath } from '../../games/ship/server.mjs';
+import { createSponsorship } from './sponsored.mjs';
+import { fixture, response } from '../sponsor/fixture.mjs';
 
 const { roster } = loadPreset(nativePath);
 
@@ -76,3 +78,95 @@ test('closing a room while a proposal is in flight cancels its effect', async ()
   assert.ok(room.inspect().every((seat) => seat.effects === 0));
   assert.equal(await room.dispatch({ type: 'action', phase: 'play', round: 0, id: 'button' }), false);
 });
+
+for (const interrupt of [false, true]) {
+  test(
+    interrupt
+      ? 'stop during discussion leaves the opted-out ballot uncast'
+      : 'a controlled hosted vote is joined only after the SDK and game acknowledge the action',
+    async (t) => {
+      const { meter, calls } = await fixture(
+        t,
+        (res, n) =>
+          response(res, n, {
+            choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: '1' } }],
+          }),
+        { capStroops: '300', otari: { maximumPromptTokens: 190 } },
+      );
+      // The external signer and chain are not exercised here. Hand the real meter its
+      // matching acknowledgment at that boundary; no keys, credentials or network funds.
+      const channel = {
+        status: () => ({ phase: 'active', authorizedStroops: meter.snapshot().authorizedStroops }),
+        request: (current) => current.beginAuthorization(),
+        accept(current, pair) {
+          assert.equal(current.acknowledgeAuthorization(pair), 'acknowledged');
+          return this.status();
+        },
+      };
+      const offer = createSponsorship({
+        name: 'Test allocation',
+        seatId: 'moth',
+        meter,
+        channel,
+        runId: meter.sessionId,
+        expiresAt: Date.now() + 15000,
+        authorize: async (pair) => pair,
+      });
+      const sponsor = offer.claim({ fallback: 'idle', consent: true });
+      let now = 0;
+      const clock = () => now;
+      const game = createGame({ roster, clock, random: () => 0.1 });
+      const effects = [];
+      const room = openRoom({
+        game,
+        roster,
+        sponsor,
+        clock,
+        controllers: openNative(nativePath),
+        onConfirmed: (effect) => effects.push(effect),
+      });
+      t.after(() => room.close());
+      const advance = async (ms) => {
+        while (now < ms) {
+          now += 100;
+          await room.tick();
+        }
+      };
+      await advance(4000);
+      assert.ok(await room.dispatch({ type: 'move', ...button, phase: 'play', round: 0 }));
+      await advance(12100);
+      assert.ok(await room.dispatch({ type: 'action', id: 'button', phase: 'play', round: 0 }));
+      assert.ok(
+        await room.dispatch({ type: 'say', text: 'do not disclose this line', phase: 'discuss', round: 1 }),
+      );
+      if (interrupt) assert.ok(await room.dispatch({ type: 'stop' }));
+      await advance(25500);
+      const ballot = effects.find((e) => e.seatId === 'moth' && e.kind === 'vote');
+      const summary = room.view();
+      assert.equal(summary.phase, 'vote');
+      assert.ok(summary.runtime.every((r) => r.controller === 'local'));
+      assert.equal(JSON.stringify(summary.sponsor).includes('moth'), false);
+      assert.equal(summary.sponsor.paidStroops, null);
+      if (interrupt) {
+        assert.equal(ballot, undefined);
+        assert.equal(summary.sponsor.authorizedStroops, '0');
+        assert.equal(calls.length, 0);
+        assert.ok(await room.dispatch({ type: 'action', phase: 'vote', round: 1, id: 'vote:skip' }));
+        await advance(49500);
+        assert.equal(room.view().phase, 'eject');
+      } else {
+        assert.equal(calls.length, 1);
+        assert.doesNotMatch(JSON.stringify(calls[0].body), /disclose|pilot|moth|witness|beacon|tess/i);
+        assert.equal(ballot.controller, 'external');
+        const { operator } = sponsor.evidence();
+        assert.equal(operator.actions[0].actionId, ballot.submissionId.replaceAll('-', ''));
+        assert.equal(operator.actions[0].receiptId, operator.receipts[0].receiptId);
+        assert.equal(operator.actions[0].decisionId, operator.attempts[0].decisionId);
+        assert.equal(summary.sponsor.authorizedStroops, '37');
+        assert.ok(await room.dispatch({ type: 'stop' }));
+        assert.equal(room.view().sponsor.authorizedStroops, '37');
+        assert.equal(room.view().sponsor.stopped, true);
+      }
+    },
+  );
+}

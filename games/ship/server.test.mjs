@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createHost } from './server.mjs';
 
-async function fixture(t) {
+async function fixture(t, sponsorship) {
   let now = 0;
-  const server = createHost({ clock: () => now });
+  const server = createHost({ clock: () => now, sponsorship });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => new Promise((resolve) => server.close(resolve)));
@@ -58,4 +58,43 @@ test('an abandoned browser loses its private session', async (t) => {
   const { token } = await (await call('start', null, offer)).json();
   advance(91000);
   assert.equal((await call('seat', token)).status, 401);
+});
+
+test('optional offer is separate from the crew; consent is scoped and stop outranks movement', async (t) => {
+  const offer = { name: 'Test treasury', capStroops: '100', expiresAt: Date.now() + 20000 };
+  let stopped = false;
+  let claimed = false;
+  const { call, offer: crew } = await fixture(t, {
+    offer: () => (claimed ? null : offer),
+    claim({ consent, fallback }) {
+      assert.equal(consent, true);
+      assert.equal(fallback, 'local');
+      claimed = true;
+      return {
+        stop() {
+          stopped = true;
+        },
+        snapshot: () => ({ ...offer, stopped }),
+      };
+    },
+  });
+  const choice = {
+    ...crew,
+    mode: 'sponsored',
+    sponsorName: offer.name,
+    capStroops: offer.capStroops,
+    expiresAt: offer.expiresAt,
+  };
+  for (const body of [
+    choice,
+    { ...choice, consent: true },
+    { ...choice, consent: true, fallback: 'local', capStroops: '101' },
+  ])
+    assert.equal((await call('start', null, body)).status, 409);
+  const approved = { ...choice, consent: true, fallback: 'local' };
+  const { token } = await (await call('start', null, approved)).json();
+  assert.ok(token);
+  assert.equal((await call('start', null, approved)).status, 409);
+  assert.equal((await call('input', token, { type: 'stop', sequence: 0 })).status, 200);
+  assert.equal((await (await call('seat', token)).json()).sponsor.stopped, true);
 });

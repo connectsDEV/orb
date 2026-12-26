@@ -43,7 +43,7 @@ async function readInput(req) {
 
 // Bind loopback only. A separate deployment and authorization review is required
 // for any externally accessible origin; no gateway credentials are held by default.
-export function createHost({ clock = Date.now } = {}) {
+export function createHost({ clock = Date.now, sponsorship = null } = {}) {
   const preset = loadPreset(nativePath);
   const { title, digest, roster, review } = preset;
   const rooms = new Map();
@@ -98,7 +98,14 @@ export function createHost({ clock = Date.now } = {}) {
       return res.end(asset.body);
     }
     if (route === '/api/crew' && req.method === 'GET') {
-      return send(200, { version: roomVersion, title, digest, review: review.id, roster });
+      return send(200, {
+        version: roomVersion,
+        title,
+        digest,
+        review: review.id,
+        roster,
+        offer: sponsorship?.offer() ?? null,
+      });
     }
     const key = req.headers.authorization?.match(/^Bearer ([0-9a-f]{64})$/)?.[1];
     if (rooms.has(key) && expired(rooms.get(key), clock())) remove(key);
@@ -115,21 +122,33 @@ export function createHost({ clock = Date.now } = {}) {
     if (session && (rooms.get(key) !== session || expired(session, clock())))
       return send(401, { error: 'Room expired. Start a fresh match.' });
     if (route === '/api/start') {
+      const wantsSponsor = body.mode === 'sponsored';
+      const offer = wantsSponsor && sponsorship?.offer();
       if (
         body.digest !== digest ||
         body.review !== review.id ||
         body.version !== roomVersion ||
-        body.mode !== 'local'
+        (wantsSponsor
+          ? !offer ||
+            body.consent !== true ||
+            !['local', 'idle'].includes(body.fallback) ||
+            body.capStroops !== offer.capStroops ||
+            body.sponsorName !== offer.name ||
+            body.expiresAt !== offer.expiresAt
+          : body.mode !== 'local')
       )
         return send(409, { error: 'The crew setup changed. Review it again.' });
       if (rooms.size >= 8 && !session) return send(429, { error: 'All rooms are busy.' });
       const receipt = preset.accept(body.review);
+      const sponsor = wantsSponsor ? sponsorship.claim({ consent: true, fallback: body.fallback }) : null;
+      if (wantsSponsor && !sponsor) return send(409, { error: 'The sponsor offer is no longer available.' });
       if (session) remove(key);
       const token = randomBytes(32).toString('hex');
       const room = openRoom({
         game: createGame({ roster, clock }),
         roster,
         controllers: openNative(nativePath),
+        sponsor,
         clock,
       });
       rooms.set(token, { room, seen: clock(), birth: clock(), sequence: 0 });
@@ -140,6 +159,8 @@ export function createHost({ clock = Date.now } = {}) {
       return send(200, { ok: true });
     }
     if (route !== '/api/input') return send(404, { error: 'Unknown command.' });
+    // Stop is a fence, not gameplay. A newer movement packet must never cancel it.
+    if (body.type === 'stop') return send(200, { accepted: await session.room.dispatch({ type: 'stop' }) });
     if (!Number.isSafeInteger(body.sequence) || body.sequence <= session.sequence)
       return send(409, { error: 'Expired command.' });
     session.sequence = body.sequence;
