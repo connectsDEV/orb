@@ -6,9 +6,12 @@ namespace Bagle.Cli;
 
 public static class Command
 {
-    public static int Main(string[] args) => Run(args, Console.Out, Console.Error, RuntimeInformation.RuntimeIdentifier);
+    private const string Target = "win-x64";
 
-    public static int Run(string[] args, TextWriter output, TextWriter error, string host)
+    public static int Main(string[] args) =>
+        Run(args, Console.Out, Console.Error, RuntimeInformation.RuntimeIdentifier, Environment.GetEnvironmentVariable("PATH"));
+
+    public static int Run(string[] args, TextWriter output, TextWriter error, string host, string? searchPath = null)
     {
         if (args is not (["check"] or ["check", _]))
         {
@@ -19,8 +22,8 @@ public static class Command
         try
         {
             string? path = args.Length == 2 ? args[1] : null;
-            var installation = Installation.Load(path);
-            var problem = installation.Check(host, path);
+            var installation = path is null ? new Installation(1, Target, "offline") : Installation.Load(path);
+            var problem = installation.Validate() ?? CheckHost(installation, host, path, searchPath);
             if (problem is not null) error.WriteLine(problem);
             else
             {
@@ -34,5 +37,20 @@ public static class Command
             error.WriteLine("Cannot read the configuration or its referenced files.");
         }
         return 1;
+    }
+
+    private static string? CheckHost(Installation profile, string host, string? config, string? searchPath)
+    {
+        if (profile.Target != Target || host != Target) return "Unsupported host or target. This build requires Windows x64.";
+        if (profile.Agent is null) return null;
+
+        string directory = Path.GetDirectoryName(Path.GetFullPath(config!))!;
+        var agent = new FileInfo(Path.GetFullPath(profile.Agent, directory));
+        if (!agent.Exists || agent.Length == 0) return "Missing or empty agent file.";
+        foreach (var entry in (searchPath ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (File.Exists(Path.Join(entry, "docker-agent.exe")) || File.Exists(Path.Join(entry, "docker.exe"))) return null;
+        }
+        return "Docker Agent or Docker CLI is missing from PATH.";
     }
 }

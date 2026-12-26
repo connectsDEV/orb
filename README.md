@@ -15,10 +15,12 @@ dotnet run --project src/Bagle.Cli --no-restore -- check examples/offline.json
 
 ## Building the native command
 
-Install the Visual Studio C++ desktop workload and Windows SDK. The first target uses MSVC 14.51 and Windows SDK 10.0.26100.0. Build and exercise the solution:
+Install the Visual Studio C++ desktop workload with MSVC 14.51.36231 and Windows SDK 10.0.26100.0. The native build script selects and checks those versions. After locked restore:
 
 ```powershell
 dotnet test Bagle.slnx --no-restore
-dotnet publish src/Bagle.Cli -c Release -r win-x64 --no-restore -o artifacts/native
+./publish.cmd
 ./artifacts/native/bagle.exe check
 ```
+
+Successful restore, tests, publish and `check` each exit 0. The executable prints `Bagle win-x64 / offline: local prerequisites checked. No services or game tested.` A missing file, unsupported target or missing prerequisite exits 1; invalid command syntax exits 2.
