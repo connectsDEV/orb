@@ -15,6 +15,9 @@ const assets = new Map(
     '/app.mjs': 'app.mjs',
     '/deck.mjs': 'deck.mjs',
     '/draw.mjs': 'draw.mjs',
+    '/cast.mjs': 'cast.mjs',
+    '/scenery.mjs': 'scenery.mjs',
+    '/feedback.mjs': 'feedback.mjs',
     '/style.css': 'style.css',
     '/license': '../upstream/LICENSE',
   }).map(([route, file]) => [

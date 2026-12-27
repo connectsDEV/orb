@@ -18,8 +18,12 @@
             <path fill="#111720" d="m17 9 7 0q5 0 2 5l-2 1h-9zm-3 12h9q4 0 1 5l-3 1h-9z" /></svg
           >bagle
         </div>
-        <div class="tagline">Private arcade</div>
+        <div class="tagline">Impostor Ship</div>
         <div class="controls">
+          <button id="audio" class="quiet" aria-pressed="false" title="Toggle sound effects">Sound off</button>
+          <button id="expand" class="quiet" title="Fullscreen" aria-label="Fullscreen">
+            <svg viewBox="0 0 24 24"><path d="M3 9V3H9M15 3H21V9M3 15V21H9M15 21H21V15" /></svg>
+          </button>
           <button id="help" class="quiet">
             <svg viewBox="0 0 24 24">
               <circle cx="12" cy="12" r="9" />
@@ -42,9 +46,7 @@
           <div class="overline"><b></b><span id="context">Private lobby</span></div>
           <h1>Impostor <em>Ship</em></h1>
         </div>
-        <div class="mission" id="brief">
-          One impostor is hiding in your crew.<br />Finish your tasks or vote them out.
-        </div>
+        <div class="mission" id="brief">Find the impostor or finish all tasks.</div>
       </section>
       <div class="layout">
         <section class="deck" aria-label="Kestrel game board">
@@ -54,6 +56,10 @@
               <span><i></i> Kestrel <span class="bar">/</span> <span id="location">Deck 01</span></span
               ><span id="readout">Ship preview</span>
             </div>
+            <button id="overview" hidden aria-pressed="false" title="Toggle ship map (M)">Map <kbd>M</kbd></button>
+            <div id="stick" hidden aria-label="Drag to move"><span></span></div>
+            <div id="immediate" hidden></div>
+            <div id="announcement" hidden role="status"></div>
             <div id="layer" hidden></div>
             <div id="feedback" role="status" hidden></div>
           </div>
@@ -84,13 +90,14 @@
       <p>You are the gold pilot. The other three seats are AI. Roles are dealt privately each round.</p>
       <h3>Move and interact</h3>
       <p>
-        Click a room or a task in the list to travel. You can also use WASD or the arrow keys. At a station, choose
-        <strong>Work</strong> or press E. Stay still for 1.8 seconds to finish.
+        Tap to move, drag the movement pad, or use WASD or the arrow keys. Open the map with M and pick a
+        destination. At a station, choose
+        <strong>Use</strong> or press E. Stay still for 1.8 seconds to finish. Report a body with R.
       </p>
       <h3>If you’re crew</h3>
       <p>
         During discussion, a direct accusation such as “I suspect Moth” can sway Tess, but not override a sighting.
-        Complete all four of your assignments. If eliminated, finish them as a ghost. Report a wreck or call one
+        Complete all four of your assignments. If eliminated, finish them as a ghost. Report a body or call one
         emergency meeting at the Atrium console. Tell the crew what you saw, then vote. A tie or skip spares
         everyone.
       </p>

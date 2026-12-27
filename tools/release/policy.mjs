@@ -36,6 +36,7 @@ examples/crew/artifacts/81d2206ee2c458f2d3c500f908b9315e95ad0ff239b24611fb60b235
 examples/crew/artifacts/972789fb3c60d5f3f8739171a8f9207c80383399621d10470198c59bb2b00363.bin
 games/ship/server.mjs games/ship/server.test.mjs games/ship/preset.mjs games/ship/preset.test.mjs games/ship/game.mjs games/ship/game.test.mjs
 games/ship/public/app.mjs games/ship/public/index.html games/ship/public/style.css games/ship/public/deck.mjs games/ship/public/draw.mjs
+games/ship/public/cast.mjs games/ship/public/scenery.mjs games/ship/public/feedback.mjs
 games/ship/upstream/LICENSE games/ship/upstream/rules.mjs
 games/ship/crew/.gitattributes games/ship/crew/crew.json games/ship/crew/crew.link games/ship/crew/crew.lock.json games/ship/crew/trust.json
 games/ship/crew/companions/3dbc441c51b8040818a9b512c81a63f253f7112ee46d0be89dd204790b11c29b.json

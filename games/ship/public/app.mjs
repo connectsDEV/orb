@@ -1,5 +1,6 @@
 import { createRenderer, portrait } from './draw.mjs';
 import { stations } from './deck.mjs';
+import { cue } from './feedback.mjs';
 
 const el = (id) => document.getElementById(id);
 const canvas = el('map');
@@ -60,6 +61,12 @@ function person(p, label, control = '') {
 }
 
 function lobby() {
+  renderer.setCrew(crew.roster);
+  el('announcement').hidden = true;
+  releaseStick();
+  setMap(false);
+  el('stick').hidden = el('immediate').hidden = el('overview').hidden = true;
+  document.body.removeAttribute('data-phase');
   token = seat = aim = null;
   keys.clear();
   sequence = 0;
@@ -69,17 +76,16 @@ function lobby() {
   document.body.classList.remove('playing');
   el('exit').hidden = layer.hidden = el('feedback').hidden = true;
   el('context').textContent = 'Private lobby';
-  el('brief').innerHTML = 'One impostor is hiding in your crew. <br>Finish your tasks or vote them out.';
+  el('brief').textContent = 'Complete your tasks. Find the impostor.';
   el('location').textContent = 'Deck 01';
   el('readout').textContent = 'Ship preview';
   el('hint').textContent = 'Private match · One human, three AI';
   el('proof').textContent = 'No wallet required';
   el('side').innerHTML =
-    `<div class="line-label">Your crew</div><div class="row"><h2>${clean(crew.title)}</h2><span class="counter">4 / 4</span></div>
-    <div class="roster">${crew.roster.map((p) => person(p, p.ai ? p.trait : 'You · Human')).join('')}</div>
-    <div class="launch"><p class="sub">Use three rule-based agents instead of optional text models. Meeting chat stays on this host.</p>
-    <button class="primary" data-start>Start with local AI ${arrow}</button>
-    <div class="scope"><strong>Free private match</strong> · No paid requests</div>
+    `<div class="roster-heading"><div class="line-label">Private lobby</div><h2>${clean(crew.title)}</h2><span class="counter">4 / 4</span></div>
+    <div class="roster">${crew.roster.map((p) => person(p, p.ai ? p.trait : 'Human')).join('')}</div>
+    <div class="launch"><button class="primary" data-start>Start match ${arrow}</button>
+    <div class="scope">Free · 3 local AI · No paid calls</div>
     ${crew.offer ? '<button id="sponsor-open">Review optional sponsorship</button>' : ''}</div>`;
   el('share').disabled = false;
   lastPanel = lastOverlay = lastMessages = lastVotes = '';
@@ -114,6 +120,7 @@ async function start(fallback = null) {
     aim = null;
     lastPanel = lastOverlay = '';
     document.body.classList.add('playing');
+    cue('intro');
     el('exit').hidden = false;
     el('context').textContent = crew.title + ' · Private match';
     if (fallback) crew.offer = null;
@@ -223,20 +230,13 @@ function tasksPanel() {
     .map((t, i) => {
       const near = legal(`work:${t.id}`);
       const possible = !t.done && !seat.hold && (near || legal(`go:${t.id}`));
-      return `<button class="task ${near ? 'hot' : ''} ${t.done ? 'done' : ''}" data-action="${near ? 'work' : 'go'}:${t.id}" ${possible ? '' : 'disabled'}><span class="num">0${i + 1}</span><span>${clean(t.label)}<span class="sub">${clean(t.room)}</span></span><span class="jump">${t.done ? 'Done' : near ? 'Work' : 'Go'}</span></button>`;
+      return `<button class="task ${near ? 'hot' : ''} ${t.done ? 'done' : ''}" data-action="${near ? 'work' : 'go'}:${t.id}" ${possible ? '' : 'disabled'}><span class="num">${t.done ? '✓' : i + 1}</span><span>${clean(t.room)}<span class="sub">${clean(t.label)}</span></span><span class="jump">${t.done ? 'Done' : near ? 'Use' : 'Go'}</span></button>`;
     })
     .join('');
   const objective =
     role === 'imp'
       ? '<p>Get close to a crew member and strike unseen. Win when just one remains.</p><div id="strike" class="kicker"></div>'
       : tasksHtml;
-  const extra = interactions();
-  const buttons = extra
-    .map(
-      (c) =>
-        `<button data-action="${clean(c.id)}" class="${c.id.startsWith('kill:') ? 'danger' : 'primary'}">${clean(c.label)}</button>`,
-    )
-    .join('');
   const hint =
     seat.hold > 0
       ? 'Working · <span id="hold-progress"></span>'
@@ -249,7 +249,7 @@ function tasksPanel() {
     info +
     tabs +
     objective +
-    `<div class="options">${buttons}<span class="sub">${role === 'imp' && seat.phase === 'play' ? 'Report wrecks or use the Atrium console.' : hint}</span></div>`
+    `<div class="options"><span class="sub">${role === 'imp' && seat.phase === 'play' ? 'Strike nearby crew out of sight.' : hint}</span></div>`
   );
 }
 
@@ -259,7 +259,8 @@ function showMeeting(changed) {
     const m = seat.meeting;
     layer.className = 'meeting';
     layer.innerHTML = `<div class="row"><div><div class="line-label">Crew channel · ${seat.round}</div><h2 id="meet-title"></h2></div><div class="counter" id="time"></div></div>
-      <div class="sub">${name(m.by)} ${m.why === 'body' ? `reported ${name(m.body)}’s wreck.` : 'called an emergency meeting.'}</div>
+      <div class="sub">${name(m.by)} ${m.why === 'body' ? `reported ${name(m.body)}’s body.` : 'called an emergency meeting.'}</div>
+      <div class="vote-roster">${seat.roster.map((p) => `<div class="voter ${p.dead ? 'out' : ''}">${avatar(byId(p.id))}<strong>${name(p.id)}</strong><small>${p.dead ? 'Out' : p.ai ? 'AI' : 'You'}</small></div>`).join('')}</div>
       <div id="messages" role="log"></div><form id="speak"><input autocomplete="off" maxlength="70" id="words" aria-label="Table talk" placeholder="What did you see?"><button>Send</button></form>
       <div id="votes"></div>`;
     lastMessages = lastVotes = '';
@@ -312,7 +313,8 @@ function showPhase() {
     const imp = role === 'imp';
     layer.innerHTML = `${avatar(byId('pilot'))}<span class="line-label">Private assignment</span><h2 class="${imp ? 'warn' : 'mint'}">You’re ${imp ? 'the impostor' : 'crew'}</h2><p>${imp ? 'Strike out of sight. Leave just one crew member.' : 'Travel to the marked stations. Complete your tasks and identify the impostor.'}</p>`;
   } else if (stage === 'eject') {
-    layer.innerHTML = `<div class="line-label">Vote result</div><h2>${ejection.id ? `${name(ejection.id)} ejected` : 'No ejection'}</h2><p>${ejection.id ? `They were ${ejection.impostor ? 'the impostor' : 'crew'}.` : ejection.tie ? 'The vote tied.' : 'The crew skipped this vote.'}</p>`;
+    layer.className = 'ejection';
+    layer.innerHTML = `${ejection.id ? `<div class="drift">${avatar(byId(ejection.id))}</div>` : ''}<div class="line-label">Vote result</div><h2>${ejection.id ? `${name(ejection.id)} ejected` : 'No ejection'}</h2><p>${ejection.id ? `They were ${ejection.impostor ? 'the impostor' : 'crew'}.` : ejection.tie ? 'The vote tied.' : 'The crew skipped this vote.'}</p>`;
   } else if (stage === 'over') {
     layer.className = 'outcome';
     const who = result.impostors.map(name).join(', ');
@@ -346,13 +348,74 @@ function billing(bill) {
   if (html !== previousBill) panel.innerHTML = previousBill = html;
 }
 
+let overview = false,
+  bannerTimer,
+  lastStep = 0,
+  previousControls = '';
+function setMap(open) {
+  overview = open;
+  renderer.setOverview(open);
+  el('overview').setAttribute('aria-pressed', String(open));
+  el('overview').innerHTML = `${open ? 'Close map' : 'Map'} <kbd>M</kbd>`;
+  document.body.classList.toggle('overview', open);
+}
+function announce(message, type) {
+  const box = el('announcement');
+  clearTimeout(bannerTimer);
+  box.textContent = message;
+  box.className = type;
+  box.hidden = false;
+  bannerTimer = setTimeout(() => {
+    box.hidden = true;
+  }, 1250);
+}
+function actions() {
+  const play = seat.phase === 'play';
+  el('stick').hidden = el('immediate').hidden = el('overview').hidden = !play;
+  if (!play) return;
+  const choices = interactions();
+  const work = seat.choices.find((c) => c.id.startsWith('work:'));
+  if (work) choices.push(work);
+  const html =
+    choices
+      .map(({ id, label }) => {
+        const kind = id.split(':')[0];
+        const verb = { button: 'Meeting', report: 'Report', work: 'Use', kill: 'Strike' }[kind];
+        const subject = kind === 'kill' || kind === 'report' ? name(id.slice(id.indexOf(':') + 1)) : '';
+        return `<button class="use ${kind}" data-action="${clean(id)}" aria-label="${clean(label)}" title="${clean(label)}"><strong>${verb}</strong>${subject ? `<small>${subject}</small>` : `<kbd>${kind === 'report' ? 'R' : 'E'}</kbd>`}</button>`;
+      })
+      .join('') ||
+    `<span class="use inactive">${seat.hold ? 'Working' : seat.role === 'imp' && seat.cooldownMs ? seconds(seat.cooldownMs) + 's' : seat.role === 'imp' ? 'Strike' : 'Use'}</span>`;
+  if (html !== previousControls) el('immediate').innerHTML = previousControls = html;
+}
+el('overview').onclick = () => setMap(!overview);
+
 function update(next) {
   if (next.phase !== seat?.phase) {
+    setMap(false);
+    document.body.dataset.phase = next.phase;
+    if (next.phase !== 'intro') cue(next.phase);
+    if (next.phase === 'discuss')
+      announce(next.meeting.why === 'body' ? 'Body reported' : 'Emergency meeting', 'alert');
+    else el('announcement').hidden = true;
     aim = null;
-    if (next.phase !== 'play') keys.clear();
+    if (next.phase !== 'play') {
+      keys.clear();
+      releaseStick();
+    }
+  }
+  if (seat && next.phase === 'play') {
+    if (!seat.dead && next.dead) {
+      announce('You are a ghost', 'alert');
+      cue('dead');
+    } else if (next.tasks.some((task) => task.done && seat.tasks.some((old) => old.id === task.id && !old.done))) {
+      announce('Task complete', 'done');
+      cue('task');
+    }
   }
   seat = next;
   billing(seat.sponsor);
+  actions();
   el('location').textContent = seat.room;
   el('readout').textContent = seat.phase === 'play' ? 'In flight' : seat.phase;
   el('brief').textContent =
@@ -365,7 +428,7 @@ function update(next) {
           : 'Keep the ship running and find the impostor.';
   el('hint').textContent =
     seat.phase === 'play'
-      ? 'Tap to move · WASD · E to interact'
+      ? 'WASD · E Use · R Report · Q Strike'
       : seat.phase === 'over'
         ? 'Match ended'
         : 'Private match · Clock running';
@@ -382,11 +445,52 @@ function update(next) {
   showPhase();
 }
 function animate(now) {
+  if (
+    seat?.phase === 'play' &&
+    !seat.dead &&
+    now - lastStep > 260 &&
+    seat.visible.some((p) => p.id === 'pilot' && p.moving)
+  ) {
+    cue('step');
+    lastStep = now;
+  }
   if (aim && seat && Math.hypot(aim.x - seat.x, aim.y - seat.y) < 12) aim = null;
   renderer.draw(seat, now, aim);
   requestAnimationFrame(animate);
 }
-canvas.addEventListener('pointerdown', (e) => move(renderer.point(e.clientX, e.clientY)));
+canvas.addEventListener('pointerdown', (e) => {
+  if (!e.isPrimary || e.button !== 0 || seat?.phase !== 'play') return;
+  const point = renderer.point(e.clientX, e.clientY);
+  if (overview) setMap(false);
+  const station = stations.find((s) => Math.hypot(s.x - point.x, s.y - point.y) < 27);
+  if (station && legal(`work:${station.id}`)) act(`work:${station.id}`);
+  else if (station && legal(`go:${station.id}`)) act(`go:${station.id}`);
+  else move(point);
+});
+const stick = el('stick');
+let vector = null;
+function joystick(e) {
+  const rect = stick.getBoundingClientRect(),
+    dx = e.clientX - rect.left - rect.width / 2,
+    dy = e.clientY - rect.top - rect.height / 2;
+  const length = Math.hypot(dx, dy);
+  const gain = 1 / Math.max(length, rect.width * 0.32);
+  vector = length > 6 ? { x: dx * gain, y: dy * gain } : null;
+  stick.firstElementChild.style.transform = `translate(${dx * gain * 27}px,${dy * gain * 27}px)`;
+}
+function releaseStick() {
+  vector = null;
+  stick.firstElementChild.style.transform = '';
+}
+stick.onpointerdown = (e) => {
+  stick.setPointerCapture(e.pointerId);
+  joystick(e);
+  nudge();
+};
+stick.onpointermove = (e) => {
+  if (stick.hasPointerCapture(e.pointerId)) joystick(e);
+};
+stick.onlostpointercapture = releaseStick;
 const directions = {
   w: [0, -1],
   arrowup: [0, -1],
@@ -398,16 +502,19 @@ const directions = {
   arrowright: [1, 0],
 };
 function nudge() {
-  if (!keys.size || seat?.phase !== 'play') return;
-  let x = 0,
-    y = 0;
+  if ((!keys.size && !vector) || seat?.phase !== 'play' || document.querySelector('dialog[open]')) return;
+  let x = vector?.x ?? 0,
+    y = vector?.y ?? 0;
   for (const key of keys) {
     x += directions[key][0];
     y += directions[key][1];
   }
-  if (x || y) move({ x: seat.x + x * 42, y: seat.y + y * 42 });
+  if (x || y) {
+    const step = 32 / Math.max(1, Math.hypot(x, y));
+    move({ x: seat.x + x * step, y: seat.y + y * step });
+  }
 }
-setInterval(nudge, 120);
+setInterval(nudge, 95);
 window.addEventListener('keydown', (e) => {
   if (seat?.phase !== 'play' || document.querySelector('dialog[open]') || e.ctrlKey || e.metaKey || e.altKey)
     return;
@@ -419,16 +526,32 @@ window.addEventListener('keydown', (e) => {
       nudge();
     }
   }
-  if (key === 'e' && !e.repeat) {
+  if (key === 'm' && !e.repeat) setMap(!overview);
+  if (key === 'escape' && overview) setMap(false);
+  if (['e', 'q', 'r'].includes(key) && !e.repeat) {
     const available =
-      interactions()[0] ??
-      (seat.role === 'crew' && !seat.hold && seat.choices.find((c) => c.id.startsWith('work:')));
+      key === 'e'
+        ? seat.choices.find((c) => c.id.startsWith('work:') || c.id === 'button')
+        : interactions().find((c) => c.id.startsWith(key === 'q' ? 'kill:' : 'report:'));
     if (available) act(available.id);
     else toast('Move closer to a task, a wreck or the Atrium console.');
   }
 });
 window.addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
-window.addEventListener('blur', () => keys.clear());
+window.addEventListener('blur', () => {
+  keys.clear();
+  releaseStick();
+});
+const expand = el('expand');
+expand.hidden = !document.fullscreenEnabled;
+expand.onclick = async () => {
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen();
+    else await document.documentElement.requestFullscreen();
+  } catch {
+    toast('Fullscreen is not available in this window.');
+  }
+};
 document.addEventListener('click', async (e) => {
   const button = e.target.closest('button');
   if (!button) return;
