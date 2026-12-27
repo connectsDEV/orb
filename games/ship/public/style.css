@@ -1274,3 +1274,13 @@ dialog .primary {
     animation: none !important;
   }
 }
+@media (max-height: 570px) and (min-width: 721px) {
+  .playing:has(#billing:not([hidden])):is([data-phase='discuss'], [data-phase='vote']) #layer.meeting {
+    padding-left: 230px !important;
+    padding-right: 135px !important;
+  }
+  .playing:not([data-phase='play']) aside {
+    top: 55px;
+    max-height: calc(100dvh - 65px);
+  }
+}

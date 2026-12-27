@@ -572,6 +572,19 @@ function furnish(g, { id, x, y }) {
   consoleFrame(g, displays[id]);
 }
 
+function paintHalls(g, draw) {
+  for (const { l, r, t, b, across } of halls) {
+    g.save();
+    if (across) g.translate(l, t);
+    else {
+      g.translate(r, t);
+      g.rotate(Math.PI / 2);
+    }
+    draw(g, across ? r - l : b - t);
+    g.restore();
+  }
+}
+
 export function paintDeck(g) {
   const { shape, border, sides, edges } = (shell ??= buildShell());
   g.save();
@@ -588,17 +601,7 @@ export function paintDeck(g) {
   g.fillStyle = gasket;
   g.fill(shape);
   for (let i = 0; i < rooms.length; i++) roomFloor(g, rooms[i], boxes[i]);
-  for (const { l, r, t, b, across } of halls) {
-    g.save();
-    if (across) g.translate(l, t);
-    else {
-      g.translate(r, t);
-      g.rotate(Math.PI / 2);
-    }
-    const span = across ? r - l : b - t;
-    corridorFloor(g, span);
-    g.restore();
-  }
+  paintHalls(g, corridorFloor);
   g.save();
   g.clip(shape);
   g.save();
@@ -610,17 +613,10 @@ export function paintDeck(g) {
   g.restore();
   g.restore();
   wallArt(g, { border, sides, edges });
-  for (const { l, r, t, b, across } of halls) {
-    g.save();
-    if (across) g.translate(l, t);
-    else {
-      g.translate(r, t);
-      g.rotate(Math.PI / 2);
-    }
-    hatch(g, 0);
-    hatch(g, across ? r - l : b - t);
-    g.restore();
-  }
+  paintHalls(g, (context, span) => {
+    hatch(context, 0);
+    hatch(context, span);
+  });
   for (const room of rooms) {
     g.save();
     g.translate(room.x, room.y);

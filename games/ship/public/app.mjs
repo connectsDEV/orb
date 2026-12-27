@@ -1,5 +1,5 @@
 import { createRenderer, portrait } from './draw.mjs';
-import { stations } from './deck.mjs';
+import { stations, rooms, links, corridor } from './deck.mjs';
 import { cue } from './feedback.mjs';
 
 const el = (id) => document.getElementById(id);
@@ -185,13 +185,16 @@ async function input(command) {
 }
 
 const legal = (id) => seat.choices.some((c) => c.id === id);
+let aimIssued = 0;
 function act(id) {
+  aimIssued = performance.now();
   if (id.startsWith('go:')) aim = stations[Number(id.split(':')[1])];
   else aim = null;
   return input({ type: 'action', id });
 }
 function move(point) {
   if (seat?.phase !== 'play') return;
+  aimIssued = performance.now();
   aim = point;
   input({ type: 'move', x: point.x, y: point.y }).then((ok) => {
     if (!ok && point === aim) aim = null;
@@ -380,9 +383,14 @@ function actions() {
     choices
       .map(({ id, label }) => {
         const kind = id.split(':')[0];
-        const verb = { button: 'Meeting', report: 'Report', work: 'Use', kill: 'Strike' }[kind];
+        const verb = {
+          button: 'Meeting',
+          report: 'Report',
+          work: seat.role === 'imp' ? 'Fake task' : 'Use',
+          kill: 'Strike',
+        }[kind];
         const subject = kind === 'kill' || kind === 'report' ? name(id.slice(id.indexOf(':') + 1)) : '';
-        return `<button class="use ${kind}" data-action="${clean(id)}" aria-label="${clean(label)}" title="${clean(label)}"><strong>${verb}</strong>${subject ? `<small>${subject}</small>` : `<kbd>${kind === 'report' ? 'R' : 'E'}</kbd>`}</button>`;
+        return `<button class="use ${kind}" data-action="${clean(id)}" aria-label="${kind === 'work' ? verb : clean(label)}" title="${kind === 'work' ? verb : clean(label)}"><strong>${verb}</strong>${subject ? `<small>${subject}</small>` : `<kbd>E</kbd>`}</button>`;
       })
       .join('') ||
     `<span class="use inactive">${seat.hold ? 'Working' : seat.role === 'imp' && seat.cooldownMs ? seconds(seat.cooldownMs) + 's' : seat.role === 'imp' ? 'Strike' : 'Use'}</span>`;
@@ -409,8 +417,12 @@ function update(next) {
       announce('You are a ghost', 'alert');
       cue('dead');
     } else if (next.tasks.some((task) => task.done && seat.tasks.some((old) => old.id === task.id && !old.done))) {
-      announce('Task complete', 'done');
-      cue('task');
+      if (next.role === 'imp') announce('Task simulated', 'done');
+      else {
+        announce('Task complete', 'done');
+        renderer.taskComplete(next.x, next.y);
+        cue('task');
+      }
     }
   }
   seat = next;
@@ -454,7 +466,13 @@ function animate(now) {
     cue('step');
     lastStep = now;
   }
-  if (aim && seat && Math.hypot(aim.x - seat.x, aim.y - seat.y) < 12) aim = null;
+  if (
+    aim &&
+    seat &&
+    (Math.hypot(aim.x - seat.x, aim.y - seat.y) < 12 ||
+      (now - aimIssued > 300 && !seat.visible.some((p) => p.id === 'pilot' && p.moving)))
+  )
+    aim = null;
   renderer.draw(seat, now, aim);
   requestAnimationFrame(animate);
 }
@@ -501,6 +519,34 @@ const directions = {
   d: [1, 0],
   arrowright: [1, 0],
 };
+// Unlike click navigation, directional input must not route around a wall.
+const floors = rooms.concat(
+  links.map(([i, j]) => {
+    const a = rooms[i],
+      b = rooms[j];
+    return {
+      x: (a.x + b.x) / 2,
+      y: (a.y + b.y) / 2,
+      w: Math.abs(a.x - b.x) || corridor,
+      h: Math.abs(a.y - b.y) || corridor,
+    };
+  }),
+);
+function stride(dx, dy) {
+  const distance = Math.hypot(dx, dy);
+  let x = seat.x,
+    y = seat.y;
+  for (let i = 1; i <= Math.ceil(distance); i++) {
+    const a = Math.min(1, i / distance),
+      nx = seat.x + a * dx,
+      ny = seat.y + a * dy;
+    if (!floors.some((r) => Math.abs(nx - r.x) <= r.w / 2 && Math.abs(ny - r.y) <= r.h / 2)) break;
+    x = nx;
+    y = ny;
+  }
+  aim = null;
+  input({ type: 'move', x, y });
+}
 function nudge() {
   if ((!keys.size && !vector) || seat?.phase !== 'play' || document.querySelector('dialog[open]')) return;
   let x = vector?.x ?? 0,
@@ -511,7 +557,7 @@ function nudge() {
   }
   if (x || y) {
     const step = 32 / Math.max(1, Math.hypot(x, y));
-    move({ x: seat.x + x * step, y: seat.y + y * step });
+    stride(x * step, y * step);
   }
 }
 setInterval(nudge, 95);

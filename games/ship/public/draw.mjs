@@ -80,7 +80,6 @@ export function createRenderer(canvas) {
     oy = 0;
   let wave = null,
     fx = null,
-    previousTasks = -1,
     previousDead = false;
   const updateSize = () => {
     viewportW = canvas.clientWidth;
@@ -110,7 +109,6 @@ export function createRenderer(canvas) {
       wave = null;
       fx = null;
       previousDead = view?.dead ?? false;
-      previousTasks = view?.progress.done ?? -1;
     }
     const shown = lobby
       ? crew.map((p, i) => ({
@@ -198,11 +196,8 @@ export function createRenderer(canvas) {
         ring(g, aim.x, aim.y, 8 + Math.sin(t * 6) * 2, '#ffdd58');
         circle(g, aim.x, aim.y, 2, '#fff');
       }
-      const completed = view.tasks.filter((task) => task.done).length;
-      if (completed > previousTasks && previousTasks >= 0) wave = { x: view.x, y: view.y, at: ms };
       if (!previousDead && view.dead) fx = ms;
       previousDead = view.dead;
-      previousTasks = completed;
     }
     const scale = lobby ? 0.98 : tactical ? 0.54 : 0.78;
     for (const p of [...shown].sort((a, b) => a.y - b.y)) {
@@ -280,6 +275,9 @@ export function createRenderer(canvas) {
     draw,
     setCrew(roster) {
       crew = roster;
+    },
+    taskComplete(x, y) {
+      wave = { x, y, at: performance.now() };
     },
     setOverview(value) {
       overview = value;
