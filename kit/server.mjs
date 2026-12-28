@@ -104,6 +104,16 @@ export function createKit({ storePath, checkout, clock = Date.now } = {}) {
     complete(decision, null);
   }
 
+   function releaseSeal(seal) {
+     seal.abandoned = true;
+     if (seal.handle) {
+       void discard(seal.handle);
+       seal.handle = null;
+     }
+     if (seal.context && !seal.hash && checkout?.abandonSeal && seal.testnet)
+       return trackProof(checkout.abandonSeal({ context: seal.context }));
+   }
+ 
   function closeRoom(room) {
     rooms.delete(room.id);
     closedRooms.add(room.id);
@@ -111,9 +121,7 @@ export function createKit({ storePath, checkout, clock = Date.now } = {}) {
     for (const seat of room.seats.values()) {
       if (seat.active) deactivate(room, seat, seat.active, 'closed');
     }
-    for (const seal of room.seals.values()) {
-      if (seal.handle) void discard(seal.handle);
-    }
+     for (const seal of room.seals.values()) if (!seal.abandoned) releaseSeal(seal);
     room.pending.clear();
     room.accepted.clear();
     room.seals.clear();
@@ -135,10 +143,7 @@ export function createKit({ storePath, checkout, clock = Date.now } = {}) {
           for (const entry of entries.values()) if (now >= entry.expires) entry.point = null;
         }
         for (const seal of room.seals.values()) {
-          if (seal.handle && now >= seal.expires) {
-            void discard(seal.handle);
-            seal.handle = null;
-          }
+           if (seal.handle && now >= seal.expires) releaseSeal(seal);
         }
       }
     }
@@ -181,7 +186,8 @@ export function createKit({ storePath, checkout, clock = Date.now } = {}) {
     if (mode !== 'free') requireThat(prover.available(), 409, 'Local proof parameters or prover are unavailable.');
     if (mode === 'testnet') {
       requireThat(checkout?.contractId && checkout.networkPassphrase && typeof checkout.offerSeal === 'function' &&
-        typeof checkout.confirmSeal === 'function' && typeof checkout.offerCertificate === 'function',
+         typeof checkout.sealHash === 'function' &&
+         typeof checkout.offerCertificate === 'function',
         409, 'Testnet certificate checkout is unavailable.');
     }
   }
@@ -253,9 +259,14 @@ export function createKit({ storePath, checkout, clock = Date.now } = {}) {
     requireThat(!slot.pending && !room.seals.has(meetingId), 409, 'Unresolved effect or sealed meeting.');
     const last = slot.last;
      requireThat(room.mode === 'free' || lease.decision?.state !== 'accepted', 409, 'A proof lease covers one accepted ballot.');
-     requireThat(!last || (!olderMeeting(meetingId, last.meetingId) &&
-       (meetingId !== last.meetingId || (!last.accepted && (revision > last.revision ||
-         (last.rejected && revision === last.revision))))), 409, 'Stale decision revision.');
+     if (last) {
+       requireThat(!olderMeeting(meetingId, last.meetingId), 409, 'Stale meeting.');
+       if (meetingId === last.meetingId) {
+         const freshController = lease.generation !== last.generation;
+         const sameView = revision === last.revision && (last.rejected || freshController);
+         requireThat(!last.accepted && (sameView || revision > last.revision), 409, 'Stale decision revision.');
+       }
+     }
     if (room.mode !== 'free' && !room.accepted.has(meetingId)) {
       requireThat(room.accepted.size < meetingsLimit, 429, 'Too many unsealed meetings.');
       room.accepted.set(meetingId, new Map());
@@ -266,7 +277,7 @@ export function createKit({ storePath, checkout, clock = Date.now } = {}) {
      const turn = (last?.turn ?? 0) + 1;
      const view = project(lease, { meetingId, revision, deadline, turn, choices, observations });
      const decision = { view, meetingId, revision, deadline, turn, state: 'waiting', resolve: null, submissionId: null };
-     slot.last = { meetingId, revision, turn, accepted: false, rejected: false };
+     slot.last = { meetingId, revision, turn, generation: lease.generation, accepted: false, rejected: false };
     lease.decision = decision;
     decision.timer = setTimeout(() => rejectDecision(lease, 'timeout'), ttlMs);
     decision.timer.unref();
@@ -288,7 +299,7 @@ export function createKit({ storePath, checkout, clock = Date.now } = {}) {
     const decision = lease.decision;
     if (!decision) return project(lease, lease.inactiveReason
       ? { status: 'rejected', reason: lease.inactiveReason }
-      : { status: 'idle' });
+       : { status: 'idle', ...(!withView && lease.controller === 'guest' && { claimed: Boolean(lease.token) }) });
     if (decision.state === 'waiting') {
       if (clock() >= decision.deadline) rejectDecision(lease, 'timeout');
       else if (withView) return decision.view;
@@ -302,6 +313,7 @@ export function createKit({ storePath, checkout, clock = Date.now } = {}) {
     if (status === 'accepted' && seal?.published) {
       result.commitment = seal.commitments[proofSeats.indexOf(lease.seat)];
       result.context = seal.context;
+       if (seal.hash) result.sealHash = seal.hash;
     }
     return result;
   }
@@ -405,11 +417,12 @@ export function createKit({ storePath, checkout, clock = Date.now } = {}) {
       requireThat(!seal.abandoned && clock() < seal.expires, 409, 'This seal expired or was abandoned.');
       seal.handle = sealed.handle;
       const reference = { ...scope, commitments: sealed.commitments, context: sealed.context };
+       seal.testnet = !local;
+       seal.context = sealed.context;
       const signer = local ? {} : await checkout.offerSeal(reference);
       ensureRoomOpen(room);
       requireThat(!seal.abandoned && clock() < seal.expires, 409, 'This seal expired or was abandoned.');
-      seal.commitments = sealed.commitments;
-      seal.context = sealed.context;
+       seal.commitments = sealed.commitments;
       seal.published = true;
       return { commitments: sealed.commitments, context: sealed.context, ...signerUrl(signer, 'signerUrl') };
     } catch (err) {
@@ -424,9 +437,11 @@ export function createKit({ storePath, checkout, clock = Date.now } = {}) {
     requireThat(room.mode === 'testnet', 409, 'This room does not use an on-chain seal.');
     const seal = room.seals.get(meetingId);
     requireThat(seal?.published && seal.handle && clock() < seal.expires, 409, 'The sealed witness is unavailable.');
-    const confirmed = await checkout.confirmSeal({ context: seal.context });
-    ensureRoomOpen(room);
-    return { confirmed: confirmed === true && Boolean(seal.handle) && clock() < seal.expires };
+     const hash = await checkout.sealHash({ context: seal.context });
+     ensureRoomOpen(room);
+     if (!seal.handle || clock() >= seal.expires || typeof hash !== 'string' || !hex.test(hash)) return { confirmed: false };
+     seal.hash = hash;
+     return { confirmed: true, hash };
   }
 
   async function abandonMeeting(room, { meetingId }) {
@@ -434,10 +449,7 @@ export function createKit({ storePath, checkout, clock = Date.now } = {}) {
     const seal = room.seals.get(meetingId);
     if (seal) {
       requireThat(!seal.busy, 409, 'This proof is already in progress.');
-      seal.abandoned = true;
-      const handle = seal.handle;
-      seal.handle = null;
-      if (handle) await discard(handle);
+       await releaseSeal(seal);
     } else {
       requireThat(room.seals.size < meetingsLimit, 429, 'Too many seals.');
       for (const { submission } of room.pending.values()) {
@@ -471,7 +483,8 @@ export function createKit({ storePath, checkout, clock = Date.now } = {}) {
     seal.busy = true;
     try {
       if (room.mode === 'testnet') {
-        requireThat(await checkout.confirmSeal({ context: seal.context }) === true, 409, 'The on-chain seal is not confirmed.');
+         requireThat(seal.hash && await checkout.sealHash({ context: seal.context }) === seal.hash,
+           409, 'The on-chain seal is not confirmed.');
         ensureRoomOpen(room);
         requireThat(seal.handle && clock() < seal.expires, 409, 'The sealed witness expired.');
       }

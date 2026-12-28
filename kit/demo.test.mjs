@@ -14,7 +14,8 @@ test('the loopback demo serves reviewed browser files, not the checkout or a cro
   assert.match(code.headers.get('content-security-policy'), /frame-ancestors 'none'/);
   assert.equal(code.headers.get('referrer-policy'), 'no-referrer');
   assert.equal((await (await fetch(origin + '/bagle/v1/capabilities')).json()).testnet, false);
-  for (const path of ['/server.mjs', '/bagle/server.mjs', '/package.json', '/prover/circuit.go', '/.git/config', '/%2e%2e/kit/proof.mjs']) {
+   for (const path of ['/server.mjs', '/bagle/server.mjs', '/package.json', '/prover/circuit.go', '/.git/config',
+     '/%2e%2e/kit/proof.mjs', '/bagle/sign', '/bagle/wallet.mjs', '/detention/../checks/round.cjs']) {
     assert.equal((await fetch(origin + path)).status, 404, path);
   }
   assert.equal((await fetch(origin + '/bagle/v1/rooms', {

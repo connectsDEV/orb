@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <title>Room pass · Bagle</title>
+  <link rel="stylesheet" href="/bagle/sign.css">
+  <script type="module" src="/bagle/sign.mjs"></script>
+</head>
+<body>
+  <main>
+    <header>Bagle Game Kit <span>Stellar testnet</span></header>
+    <h1 id="title">Review a room pass</h1>
+    <p id="message" role="status">Checking this invitation…</p>
+    <section hidden id="offer">
+      <p id="purpose"></p>
+      <dl id="terms"></dl>
+      <details><summary>Public statement</summary><pre id="statement"></pre></details>
+       <button type="button" id="connect">Connect Varial</button>
+      <p>Signing makes addresses and transaction data public. A failed broadcast can cost a fee. This does not buy a vote or prove a fair deal.</p>
+    </section>
+     <form hidden id="prepare">
+      <label>Or enter your public testnet G address<input id="address" autocomplete="off" spellcheck="false" maxlength="56" pattern="G[A-Z2-7]{55}" required></label>
+      <button>Prepare for review</button>
+    </form>
+    <section hidden id="order">
+      <h2 id="status"></h2>
+      <dl id="summary"></dl>
+      <div hidden id="approval">
+        <button id="sign">Sign in Varial and submit</button>
+        <details>
+          <summary>Sign manually with Stellar Lab</summary>
+          <p>Inspect and sign this exact envelope on testnet. Do not submit it in Lab. Never enter a private key here.</p>
+          <label>Prepared envelope<textarea readonly id="unsigned" rows="4"></textarea></label>
+          <label>Signed envelope<textarea autocomplete="off" spellcheck="false" id="signed" rows="4"></textarea></label>
+          <button id="submit">Submit this signed transaction</button>
+        </details>
+      </div>
+      <button id="check">Check again</button>
+      <a id="download" hidden download="verdict.json">Download certificate</a>
+    </section>
+  </main>
+</body>
+</html>

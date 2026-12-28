@@ -6,8 +6,9 @@ examples/runtime/*.yaml text eol=lf
 evidence/*.json text eol=lf
 games/ship/** text eol=lf
 games/ship/crew/artifacts/*.bin -text
- kit/** text eol=lf
- kit/parameters/**/*.bin -text
- contracts/verdict/** text eol=lf
- examples/detention/** text eol=lf
- examples/detention/school/fonts/*.woff2 -text
+kit/** text eol=lf
+kit/parameters/**/*.bin -text
+contracts/verdict/** text eol=lf
+examples/detention/** text eol=lf
+examples/detention/school/fonts/*.woff2 -text
+tools/release/*.mjs text eol=lf

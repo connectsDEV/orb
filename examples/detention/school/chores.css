@@ -1,0 +1,703 @@
+.chores .chore-game {
+  display: grid;
+  gap: 0.5rem;
+  min-width: 0;
+  color: var(--ink, #182733);
+  font-family: Atkinson, system-ui, sans-serif;
+  font-size: 0.93rem;
+  line-height: 1.25;
+}
+
+.chores .chore-game[data-chore="paint"] {
+  --workbench: #fae0cf;
+  --workedge: #b87159;
+}
+.chores .chore-game[data-chore="science"] {
+  --workbench: #ddf2ec;
+  --workedge: #4c9d94;
+}
+.chores .chore-game[data-chore="plants"] {
+  --workbench: #e7edcd;
+  --workedge: #7e9966;
+}
+.chores .chore-game[data-chore="books"] {
+  --workbench: #f4e0b5;
+  --workedge: #a46c42;
+}
+.chores .chore-game[data-chore="music"] {
+  --workbench: #eae0f6;
+  --workedge: #8d75b5;
+}
+
+.chores .chore-instructions {
+  margin: 0;
+}
+
+.chores .chore-row {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(44px, 1fr);
+  align-items: stretch;
+  gap: clamp(3px, 1.5vw, 12px);
+  padding: clamp(4px, 1.5vw, 9px);
+  background-color: var(--workbench);
+  border: 1px solid var(--workedge);
+  border-radius: 0.7rem;
+}
+
+.chores .chore-control {
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: 0.2rem;
+  min-width: 44px;
+  min-height: 44px;
+  margin: 0;
+  padding: 0.25rem 0.125rem;
+  color: inherit;
+  border: 1px solid #394553;
+  border-radius: 0.55rem;
+  background: var(--paper, #fffbec);
+  box-shadow: 0 2px 0 #394553;
+  font: inherit;
+  font-weight: 700;
+  text-align: center;
+  line-height: 1.08;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+@media (hover: hover) {
+  .chores .chore-control:hover:not([aria-disabled="true"]) {
+    background-color: #fff;
+  }
+}
+
+.chores .chore-control:focus-visible {
+  position: relative;
+  z-index: 1;
+  outline: 3px solid #245eff;
+  outline-offset: 2px;
+}
+
+.chores .chore-control:active:not([aria-disabled="true"]) {
+  box-shadow: 0 0 0 #394553;
+}
+
+.chores .chore-control[aria-pressed="true"],
+.chores .chore-control.chore-checked {
+  background-color: #e0f6dd;
+  box-shadow:
+    inset 0 0 0 2px #394553,
+    0 2px 0 #394553;
+}
+
+.chores .chore-control[aria-disabled="true"] {
+  cursor: default;
+}
+.chores .chore-response {
+  min-height: 1.25em;
+  font-weight: 700;
+}
+.chores .chore-game[data-complete="true"] .chore-response {
+  color: #256341;
+}
+
+/* Paint card and the enamel mixing tray */
+.chores .chore-mix-card {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.35rem 0.55rem;
+  border: 1px dashed var(--workedge);
+  border-radius: 0.5rem;
+  background: #fff1e6;
+}
+
+.chores .chore-sample,
+.chores .chore-dot,
+.chores .chore-paint-well {
+  display: grid;
+  place-items: center;
+  flex: none;
+  background-color: var(--dye);
+  color: #28343d;
+}
+
+.chores .chore-sample {
+  width: 2.1rem;
+  aspect-ratio: 1;
+  border: 1px solid #544866;
+  border-radius: 48% 40% 52% 43%;
+  background-image: radial-gradient(ellipse at 34% 22%, #fff8 0 10%, transparent 11%);
+  font-size: 1.1rem;
+  transform: rotate(-9deg);
+}
+
+.chores .chore-recipe {
+  min-width: 0;
+}
+.chores .chore-recipe strong {
+  font-family: Bricolage, system-ui, sans-serif;
+}
+.chores .chore-recipe-drops {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.12rem 0.55rem;
+}
+.chores .chore-ingredient {
+  display: flex;
+  align-items: center;
+  gap: 0.2rem;
+  font-size: 0.78rem;
+}
+.chores .chore-dot {
+  width: 1rem;
+  height: 1rem;
+  border: 1px solid #503b49;
+  border-radius: 50%;
+  font-size: 0.65rem;
+}
+
+.chores .chore-palette {
+  background-image: repeating-linear-gradient(110deg, #fff4 0 5px, transparent 5px 13px);
+}
+
+.chores .chore-pigment {
+  font-size: 0.81rem;
+}
+.chores .chore-paint-well {
+  width: 1.65rem;
+  height: 1.45rem;
+  border: 1px solid #503b49;
+  border-radius: 45% 54% 55% 45%;
+  box-shadow:
+    inset 0 -3px 0 #26324831,
+    inset 0 3px 0 #fffa;
+  font-size: 1rem;
+}
+
+.chores .chore-mix {
+  justify-self: center;
+  padding-inline: 1rem;
+  background-color: var(--sun, #ffce49);
+}
+
+/* Graduated cylinders in a paper lab rack */
+.chores .chore-flask-rack {
+  background-image:
+    repeating-linear-gradient(0deg, #4c9d941e 0 1px, transparent 1px 12px),
+    repeating-linear-gradient(90deg, #4c9d941e 0 1px, transparent 1px 12px);
+}
+
+.chores .chore-flask {
+  --flask-shape: polygon(
+    34% 2%,
+    66% 2%,
+    66% 32%,
+    94% 83%,
+    96% 91%,
+    92% 97%,
+    8% 97%,
+    4% 91%,
+    6% 83%,
+    34% 32%
+  );
+  position: relative;
+  display: block;
+  width: 50px;
+  max-width: 100%;
+  height: 65px;
+  background: #35525d;
+  clip-path: var(--flask-shape);
+}
+
+.chores .chore-flask::before {
+  content: "";
+  position: absolute;
+  inset: 2px 3px;
+  background: #e8f8f4;
+  clip-path: var(--flask-shape);
+}
+
+.chores .chore-liquid {
+  position: absolute;
+  inset: auto 4px 4px;
+  height: calc(var(--level, 0) * 10px);
+  border-radius: 45% 48% 0 0 / 2px 2px 0 0;
+  background: var(--dye);
+  box-shadow: inset 0 -2px 0 #1727352a;
+  clip-path: inset(0 0 0 0 round 2px);
+}
+
+.chores .chore-fill-line {
+  position: absolute;
+  inset: auto 6px calc(3px + var(--target) * 10px);
+  border-top: 2px dashed #385769;
+}
+
+.chores .chore-glass-shine {
+  position: absolute;
+  top: 30px;
+  left: 13px;
+  width: 4px;
+  height: 20px;
+  border-radius: 50%;
+  background: #fffc;
+  transform: rotate(29deg);
+}
+
+.chores .chore-readout {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Paper-clay pots under the greenhouse glass */
+.chores .chore-potting-bench {
+  background-image:
+    linear-gradient(115deg, #fff6 15%, transparent 15% 22%, #fff6 22% 35%, transparent 35%),
+    linear-gradient(to top, #9b79543a 0 1rem, transparent 1rem);
+}
+
+.chores .chore-pot-control {
+  overflow: hidden;
+}
+.chores .chore-pot {
+  position: relative;
+  display: block;
+  width: min(100%, 3.45rem);
+}
+.chores .chore-sprout {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.chores .chore-stem {
+  fill: none;
+  stroke: #376947;
+  stroke-width: 3;
+  stroke-linecap: round;
+}
+.chores .chore-leaves {
+  fill: #7abe76;
+  stroke: #376947;
+  stroke-width: 1.5;
+  transform-origin: 32px 34px;
+}
+.chores .chore-pot-rim {
+  fill: #e8a478;
+  stroke: #6f4741;
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+}
+.chores .chore-pot-body {
+  fill: #d48562;
+  stroke: #6f4741;
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+}
+.chores .chore-pot-shine {
+  fill: none;
+  stroke: #ffd6a3;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+.chores .chore-soil {
+  font-size: 0.75rem;
+}
+.chores .chore-pot-control[data-dry="true"] .chore-leaves {
+  fill: #cca161;
+  transform: scaleY(0.72) rotate(22deg) translateY(5px);
+}
+.chores .chore-pot-control[data-dry="true"] .chore-pot-rim {
+  fill: #edbd8d;
+  stroke-dasharray: 3 1;
+}
+.chores .chore-water-drop {
+  position: absolute;
+  top: 2px;
+  right: 0;
+  color: #0e6b94;
+  opacity: 0;
+}
+.chores .chore-watered .chore-water-drop {
+  opacity: 1;
+}
+/* Clothbound books sliding along a wood shelf */
+.chores .chore-bookshelf {
+  background-image: repeating-linear-gradient(4deg, #9e63291d 0 1px, transparent 1px 11px);
+  border-bottom: 0.35rem solid var(--workedge);
+}
+
+.chores .chore-book {
+  min-height: 6rem;
+  align-content: end;
+}
+
+.chores .chore-book-spine {
+  position: relative;
+  display: grid;
+  place-items: start center;
+  width: min(44px, 84%);
+  height: calc(24px + var(--size) * 11px);
+  border: 1px solid #514253;
+  border-radius: 5px 3px 3px 5px;
+  background-image:
+    linear-gradient(90deg, #33304038 0 14%, transparent 14% 85%, #fff5 85%),
+    repeating-linear-gradient(117deg, #473c4119 0 1px, transparent 1px 4px);
+  background-color: var(--dye);
+  box-shadow:
+    inset 0 3px 0 #fff5,
+    inset 0 -3px 0 #33304038;
+}
+
+.chores .chore-book-label {
+  width: 42%;
+  height: 0.65rem;
+  margin-top: 6px;
+  border: 1px solid #514253;
+  border-radius: 2px;
+  background: repeating-linear-gradient(to bottom, #fbebc8 0 2px, #6e585490 2px 3px);
+}
+.chores .chore-size-tag {
+  font-variant-numeric: tabular-nums;
+  font-size: 0.78rem;
+}
+
+/* Hanging chime paddles and their shape recipe */
+.chores .chore-pattern {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  margin: 0;
+  padding: 0.25rem;
+  list-style: none;
+  background: #f7f0ff;
+  border: 1px dashed var(--workedge);
+  border-radius: 0.5rem;
+}
+
+.chores .chore-pattern-cell {
+  position: relative;
+  border: 2px solid transparent;
+  border-radius: 0.4rem;
+  padding: 1px;
+}
+
+.chores .chore-pattern-cell[aria-current="step"] {
+  border-color: #523e79;
+}
+.chores .chore-pattern-cell.chore-played::after {
+  content: "";
+  position: absolute;
+  right: 1px;
+  bottom: 0;
+  width: 0.35rem;
+  height: 0.6rem;
+  border: solid #1b613f;
+  border-width: 0 2px 2px 0;
+  transform: rotate(38deg);
+}
+
+.chores .chore-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.chores .chore-pattern-mark,
+.chores .chore-chime-bar {
+  display: grid;
+  place-items: center;
+  border: 1px solid #53496a;
+  background: var(--dye);
+  color: #332b47;
+  font-family: system-ui, sans-serif;
+}
+
+.chores .chore-pattern-mark {
+  width: 1.5rem;
+  height: 1.45rem;
+  border-radius: 0.25rem;
+}
+.chores .chore-chime-rail {
+  padding-top: 0.8rem;
+  background-image: linear-gradient(#9c78bc69 0.35rem, transparent 0.35rem);
+}
+.chores .chore-chime-bar {
+  position: relative;
+  width: min(80%, 2rem);
+  height: 2.45rem;
+  margin-top: 0.3rem;
+  border-radius: 0.32rem 0.32rem 0.55rem 0.55rem;
+  box-shadow:
+    inset 2px 0 #fff7,
+    inset -3px 0 #3c2c5a2e;
+  font-size: 1.12rem;
+  transform-origin: center top;
+}
+
+.chores .chore-chime-bar::before {
+  content: "";
+  position: absolute;
+  bottom: 100%;
+  width: 2px;
+  height: 0.55rem;
+  background: #6b5e79;
+}
+
+/* Finishing benches keep the object, its marks, and the controls in the same reading order. */
+.chores .chore-finish-heading {
+  margin: 0;
+  font: 700 1.05rem Bricolage, system-ui, sans-serif;
+}
+
+.chores .chore-instructions:focus-visible {
+  outline: 2px solid #245eff;
+  outline-offset: 2px;
+}
+
+.chores .chore-finish-small {
+  font-size: 0.78rem;
+}
+
+.chores .chore-finish-arrow {
+  font-size: 1.2rem;
+  line-height: 1;
+}
+
+/* The four tack marks sit against fixed dashed guides. */
+.chores .chore-alignment {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.35rem clamp(1.5rem, 14vw, 6rem);
+  padding: 0.35rem;
+  border: 1px solid var(--workedge);
+  border-radius: 0.5rem;
+  background: var(--workbench);
+}
+
+.chores .chore-poster-ink {
+  position: absolute;
+  inset: 0.6rem 24%;
+  z-index: -1;
+  display: grid;
+  place-items: center;
+  border: 1px dashed currentColor;
+  rotate: -4deg;
+  background: var(--dye);
+  color: #324635;
+}
+
+.chores .chore-poster-ink svg {
+  width: 76%;
+}
+
+.chores .chore-registration {
+  display: grid;
+  place-items: center;
+  gap: 0.1rem;
+  min-height: 3rem;
+  padding: 0.2rem 0.1rem;
+  border: 2px solid transparent;
+  border-radius: 0.4rem;
+  background: var(--paper, #fffbec);
+  text-align: center;
+}
+
+.chores .chore-registration[aria-current="step"] {
+  border-color: currentColor;
+}
+
+.chores .chore-register-mark {
+  display: grid;
+  place-items: center;
+  width: 0.95rem;
+  height: 0.95rem;
+  border: 1px dashed currentColor;
+  border-radius: 50%;
+}
+
+.chores .chore-register-mark::before {
+  content: "";
+  width: 0.43rem;
+  height: 0.43rem;
+  border: 2px solid currentColor;
+  background: #d98769;
+  border-radius: 50%;
+}
+
+.chores .chore-register-mark[data-offset="left"]::before { translate: -5px; }
+.chores .chore-register-mark[data-offset="right"]::before { translate: 5px; }
+.chores .chore-register-mark[data-offset="up"]::before { translate: 0 -5px; }
+.chores .chore-register-mark[data-offset="down"]::before { translate: 0 5px; }
+
+/* Paper tags carry the same shapes etched into the glass rack. */
+.chores .chore-finish-ticket {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.35rem 0.55rem;
+  border: 1px dashed var(--workedge);
+  border-radius: 0.45rem;
+  background: var(--workbench);
+}
+
+.chores .chore-tag,
+.chores .chore-shelf-sign {
+  display: grid;
+  place-items: center;
+  width: 1.85rem;
+  height: 1.45rem;
+  border: 1px solid currentColor;
+  border-radius: 0.2rem;
+  background: var(--dye, #ffefbb);
+}
+
+.chores .chore-tag {
+  border-radius: 0.65rem 0.2rem 0.2rem 0.65rem;
+  box-shadow: inset 4px 0 #5a49313d;
+}
+
+.chores .chore-finish-flask {
+  display: grid;
+  place-items: center;
+  width: 2.1rem;
+  height: 2.65rem;
+  border: 1px solid #284e50;
+  border-radius: 0.35rem 0.35rem 0.65rem 0.65rem;
+  background: linear-gradient(to top, var(--dye) 64%, #eef9f6 64%);
+  box-shadow: inset 4px 0 #fff6;
+}
+
+.chores .chore-finish-flask[data-tagged="true"] {
+  border-style: double;
+  border-width: 3px;
+}
+
+/* Each tray is connected to a notched, numbered handwheel. */
+.chores .chore-outlet-bench {
+  background-image: repeating-linear-gradient(0deg, #456c5530 0 1px, transparent 1px 9px);
+}
+
+.chores .chore-valve {
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  border: 3px double currentColor;
+  border-radius: 50%;
+  background: #b6d4a5;
+}
+
+.chores .chore-valve::before {
+  content: "";
+  height: 1.35rem;
+  border-left: 3px solid currentColor;
+  transform: rotate(var(--turn));
+}
+
+.chores .chore-book-cart {
+  border-bottom: 0.3rem double var(--workedge);
+  background-image: repeating-linear-gradient(90deg, #9e632919 0 2px, transparent 2px 15px);
+}
+
+.chores .chore-book-cart .chore-book-spine {
+  --size: 1;
+}
+
+.chores .chore-book-cart .chore-book-spine[hidden] {
+  display: none;
+}
+
+.chores .chore-library-shelves .chore-control {
+  min-height: 3.5rem;
+}
+
+/* The striker's needle uses position and a pointer as well as the written reading. */
+.chores .chore-tuning {
+  display: grid;
+  place-items: center;
+  padding: 0.35rem;
+  border: 1px solid var(--workedge);
+  border-radius: 0.6rem;
+  background: var(--workbench);
+}
+
+.chores .chore-tuning-scale {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(16px, 1.3rem));
+  padding-top: 0.4rem;
+  margin-bottom: 0.2rem;
+  border-bottom: 1px solid currentColor;
+  text-align: center;
+}
+
+.chores .chore-tuning-tick {
+  position: relative;
+}
+
+.chores .chore-tuning-tick[data-needle="true"]::before {
+  content: "";
+  position: absolute;
+  top: -0.4rem;
+  left: calc(50% - 0.2rem);
+  width: 0.4rem;
+  height: 0.4rem;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  rotate: 45deg;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :where(body:not([data-motion="off"])) .chores .chore-control {
+    transition:
+      transform 0.12s ease,
+      box-shadow 0.12s ease,
+      background-color 0.12s ease;
+  }
+  :where(body:not([data-motion="off"])) .chores .chore-control:active:not([aria-disabled="true"]) {
+    transform: translateY(2px);
+  }
+  :where(body:not([data-motion="off"])) .chores .chore-liquid {
+    transition: height 0.18s cubic-bezier(0.25, 0.75, 0.5, 1.3);
+  }
+  :where(body:not([data-motion="off"])) .chores .chore-leaves {
+    transition:
+      transform 0.22s ease,
+      fill 0.22s ease;
+  }
+  :where(body:not([data-motion="off"])) .chores .chore-watered .chore-water-drop {
+    animation: chore-water 0.32s ease-out;
+  }
+  :where(body:not([data-motion="off"])) .chores .chore-book-spine,
+  :where(body:not([data-motion="off"])) .chores .chore-chime-bar {
+    transition: transform 0.15s ease;
+  }
+  :where(body:not([data-motion="off"])) .chores .chore-book[aria-pressed="true"] .chore-book-spine {
+    transform: translateY(-0.2rem) rotate(-5deg);
+  }
+  :where(body:not([data-motion="off"])) .chores .chore-chime:active .chore-chime-bar {
+    transform: rotate(-13deg);
+  }
+
+  @keyframes chore-water {
+    from {
+      opacity: 0;
+      transform: translate(-5px, -7px);
+    }
+  }
+}
+
+@media (forced-colors: active) {
+  .chores .chore-control:is([aria-pressed="true"], .chore-checked) {
+    border: 4px double ButtonText;
+  }
+}

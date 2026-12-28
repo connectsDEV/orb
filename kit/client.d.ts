@@ -20,9 +20,9 @@ export interface DecisionScope extends SeatScope {
 }
  export interface DecisionView extends PublicView, DecisionScope { readonly turn: number }
 export type DecisionStatus =
-  | (SeatScope & { readonly status: 'idle' })
+   | (SeatScope & { readonly status: 'idle'; readonly claimed?: boolean })
   | (DecisionScope & { readonly status: 'waiting' | 'pending'; readonly submissionId?: string })
-  | (DecisionScope & { readonly status: 'accepted'; readonly submissionId: string; readonly commitment?: string; readonly context?: string })
+   | (DecisionScope & { readonly status: 'accepted'; readonly submissionId: string; readonly commitment?: string; readonly context?: string; readonly sealHash?: string })
   | (SeatScope & { readonly status: 'rejected'; readonly reason: string; readonly submissionId?: string; readonly meetingId?: string; readonly revision?: number; readonly deadline?: number });
 export interface Proposal extends DecisionScope {
   readonly submissionId: string;
@@ -64,7 +64,7 @@ export interface Room {
    status(lease: Lease): Promise<DecisionStatus>;
    revoke(lease: Lease): Promise<{ ok: true }>;
   seal(input: { meetingId: string; points: FirstPoints }): Promise<Seal>;
-  confirmSeal(input: { meetingId: string }): Promise<{ confirmed: boolean }>;
+   confirmSeal(input: { meetingId: string }): Promise<{ confirmed: boolean; hash?: string }>;
   prove(input: { meetingId: string; finalChoice: Exclude<ChoiceId, 'seat-4'>; outcome: Point }): Promise<VerdictProof>;
   abandon(input: { meetingId: string }): Promise<{ ok: true }>;
   close(): Promise<void>;

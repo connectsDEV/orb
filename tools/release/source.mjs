@@ -1,17 +1,26 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, open, readFile, readdir, rmdir, unlink } from 'node:fs/promises';
-import { join } from 'node:path';
+import { lstat, mkdir, open, readFile, readdir, realpath, rmdir, unlink } from 'node:fs/promises';
+import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { verifyKitPack } from './kit-pack.mjs';
+import { kitPathspecs, kitPaths, kitToolPaths, liveReceipt, localReceipt } from './kit-policy.mjs';
 import { review, select, sha256, upstream } from './policy.mjs';
 import { zip } from './zip.mjs';
 
 const usage = `Private source rehearsal (Node 26, Git, from the source checkout):
   node tools/release/source.mjs stage <revision> <new-output-directory>
   node tools/release/source.mjs verify <revision> <output-directory>
-Use the printed full commit ID to verify. Only committed blobs are used; local edits and
-file timestamps are not inputs. Use a private output location outside the checkout.
+  node tools/release/source.mjs stage-kit <revision> <new-output-directory>
+  node tools/release/source.mjs verify-kit <revision> <output-directory>
+  node tools/release/source.mjs verify-kit-pack <revision> <output-directory> <unpacked-directory> <private-pack-directory>
+The private pack directory must contain exactly the tarball and its npm pack --json
+output (pack.json). Pack from the verified unpack with --offline and --ignore-scripts.
+Use the printed full commit ID to verify. Only committed blobs are archived. The kit
+profile also requires the checkout's exporter, policies, and ZIP code to match the
+named revision. Use a private output location outside the checkout.
 Creates bagle-source.zip, bagle-source.zip.sha256 and manifest.json.
-No publication, release or licensing approval, build verification, or live evidence.`;
+No publication, release or licensing approval, build verification, or ledger checks.`;
 const scope = 'private source-only rehearsal; not a release, rights approval, build result, or live evidence';
 const archiveName = 'bagle-source.zip';
 const maxBuffer = 32 * 1024 * 1024;
@@ -23,19 +32,20 @@ const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => 
 Object.assign(gitEnv, { GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1' });
 
 function git(args, input) {
-  const result = spawnSync('git', ['--no-replace-objects', '--no-lazy-fetch', ...args], {
+  const result = spawnSync('git', ['--no-replace-objects', '--no-lazy-fetch', '--literal-pathspecs', ...args], {
     env: gitEnv, input, maxBuffer, windowsHide: true,
   });
   if (result.status !== 0) throw new Error(`git ${args[0]} failed${result.error ? ` (${result.error.code ?? 'I/O error'})` : ''}`);
   return result.stdout;
 }
 
-function readRevision(ref) {
+function readRevision(ref, kit) {
   const revision = git(['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`]).toString('ascii').trim();
   if (!new RegExp(`^${oid}$`, 'u').test(revision)) throw new Error('Revision did not resolve to a commit');
   const paths = new Set();
   const selected = [];
-  const listing = decoder.decode(git(['ls-tree', '-rz', '--full-tree', revision])).split('\0');
+  const listing = decoder.decode(git(['ls-tree', '-rz', '--full-tree', revision,
+    ...(kit ? ['--', ...kitPathspecs] : [])])).split('\0');
   if (listing.pop() !== '') throw new Error('Malformed committed tree');
   for (const line of listing) {
     const match = treeEntry.exec(line);
@@ -50,10 +60,15 @@ function readRevision(ref) {
     const key = path.toLowerCase();
     if (paths.has(key)) throw new Error(`Duplicate committed path: ${JSON.stringify(path)}`);
     paths.add(key);
-    if (select(path)) selected.push({ path, executable: mode === '100755', object });
+    if (select(path, kit)) selected.push({ path, executable: mode === '100755', object });
+  }
+  if (kit) {
+    const present = new Set(selected.map(({ path }) => path));
+    const missing = [...kitPaths].filter(path => !present.has(path));
+    if (missing.length) throw new Error(`Missing required kit source: ${missing.join(', ')}`);
   }
   if (selected.length === 0) throw new Error('Revision has no allowlisted source');
-  const hasShip = selected.some(({ path }) => path.startsWith('games/ship/'));
+  const hasShip = !kit && selected.some(({ path }) => path.startsWith('games/ship/'));
   if (hasShip && ![upstream.notice, ...upstream.files].every(path => selected.some(entry => entry.path === path))) {
     throw new Error('Ship source requires its adapted rules and upstream MIT notice');
   }
@@ -75,19 +90,53 @@ function readRevision(ref) {
       throw new Error(`${entry.path}: committed blob changed`);
     }
     const digest = sha256(bytes);
-    review(entry.path, bytes, digest);
+    review(entry.path, bytes, digest, kit);
     Object.assign(entry, { bytes, digest });
   }
   if (position !== blobs.length) throw new Error('Unexpected committed blob data');
-  return { revision, selected, hasShip };
+  return { revision, selected, hasShip, kit };
 }
 
-function prepare({ revision, selected, hasShip }) {
+async function checkKitFiles({ revision, selected }, live) {
+  const root = decoder.decode(git(['rev-parse', '--path-format=absolute', '--show-toplevel'])).replace(/\r?\n$/u, '');
+  const invoked = fileURLToPath(import.meta.url);
+  const expected = join(root, 'tools/release/source.mjs');
+  if (relative(await realpath(expected), invoked)) throw new Error('Run the kit exporter from the named source checkout');
+  const checked = live ? [...kitToolPaths, 'kit/package.json', 'kit/package-lock.json',
+    'kit/receipt.mjs', 'kit/ledger.mjs', 'kit/proof.mjs', 'kit/verify.mjs',
+    'kit/parameters/plurality-7-v1/manifest.json', 'kit/parameters/plurality-7-v1/verification_key.json',
+    'kit/parameters/plurality-7-v1/vk-contract.json'] : kitToolPaths;
+  for (const path of checked) {
+    const { bytes } = selected.find(entry => entry.path === path);
+    const file = join(root, path);
+    if (!(await lstat(file)).isFile() || !(await readFile(file)).equals(bytes)) {
+      throw new Error(`${path}: exporter differs from named revision`);
+    }
+  }
+  if (git(['diff-index', '--cached', '--name-only', '-z', revision, '--', ...checked]).length) {
+    throw new Error('Staged exporter differs from named revision');
+  }
+}
+
+async function checkLiveReceipt({ bytes, digest }) {
+  const receipt = JSON.parse(decoder.decode(bytes));
+  if (receipt?.networkPassphrase === 'local' || receipt?.contractId === 'local') {
+    throw new Error('A local proof cannot be exported as a live verdict');
+  }
+  const { verifyReceipt } = await import('../../kit/receipt.mjs');
+  await verifyReceipt(bytes, { digest });
+}
+
+function prepare({ revision, selected, hasShip, kit }, scope) {
   const archive = zip(selected);
   const digest = sha256(archive);
   const manifest = {
     format: 'bagle-source-rehearsal/v1', scope, revision, archive: { name: archiveName, sha256: digest },
     adaptedUpstream: hasShip ? [upstream] : [],
+    ...(kit ? { profile: 'kit', evidence: {
+      local: localReceipt,
+      live: selected.some(({ path }) => path === liveReceipt) ? liveReceipt : null,
+    } } : {}),
     files: selected.map(({ path, object, executable, bytes, digest }) => ({
       path, blob: object, mode: executable ? '100755' : '100644', size: bytes.length, sha256: digest,
     })),
@@ -133,18 +182,33 @@ async function verify(directory, files) {
 }
 
 const args = process.argv.slice(2);
-if (args.length === 1 && ['--help', '-h'].includes(args[0])) {
+const [command, ref, directory, unpackedDirectory, packDirectory] = args;
+const checkingPack = command === 'verify-kit-pack';
+if (args.length === 1 && ['--help', '-h'].includes(command)) {
   console.log(usage);
-} else if (args.length !== 3 || !['stage', 'verify'].includes(args[0]) || !args[1] || !args[2]) {
+} else if ((checkingPack ? args.length !== 5
+  : args.length !== 3 || !['stage', 'verify', 'stage-kit', 'verify-kit'].includes(command)) || args.some(arg => !arg)) {
   console.error(usage);
   process.exitCode = 2;
 } else {
-  const [command, ref, directory] = args;
   try {
-    const source = readRevision(ref);
-    const files = prepare(source);
-    await (command === 'stage' ? stage(directory, files) : verify(directory, files));
-    console.log(`${command === 'stage' ? 'Staged' : 'Verified'} ${source.revision}: ${scope}.`);
+    const kit = checkingPack || command.endsWith('-kit');
+    const source = readRevision(ref, kit);
+    const live = kit ? source.selected.find(({ path }) => path === liveReceipt) : undefined;
+    if (kit) await checkKitFiles(source, live);
+    if (live) await checkLiveReceipt(live);
+    const kitScope = live
+      ? 'private kit source rehearsal; pinned live receipt included; ledger not checked here'
+      : 'LOCAL-ONLY private kit source rehearsal; local proof only, no live Stellar receipt';
+    const description = kit ? `${kitScope}; not a release, rights approval, or build result` : scope;
+    const files = prepare(source, description);
+    const writing = command.startsWith('stage');
+    await (writing ? stage(directory, files) : verify(directory, files));
+    if (checkingPack) {
+      const { filename, sha256: digest } = await verifyKitPack(source.selected, unpackedDirectory, packDirectory);
+      console.log(`Verified ${filename}: sha256 ${digest}; inventory and contents match the verified unpack.`);
+    }
+    console.log(`${writing ? 'Staged' : 'Verified'} ${source.revision}: ${description}.`);
   } catch (error) {
     console.error(`Source rehearsal failed: ${error.message}`);
     process.exitCode = 1;

@@ -8,11 +8,17 @@
   "packageManager": "npm@12.2.3",
   "exports": {
     "./client": { "types": "./client.d.ts", "import": "./client.mjs" },
-    "./server": { "types": "./server.d.ts", "import": "./server.mjs" }
+     "./server": { "types": "./server.d.ts", "import": "./server.mjs" },
+     "./checkout": { "types": "./checkout.d.ts", "import": "./checkout.mjs" }
   },
+   "bin": { "bagle-kit": "./cli.mjs" },
   "files": [
     "client.mjs", "client.d.ts", "server.mjs", "server.d.ts", "demo.mjs",
-    "proof.mjs", "verify.mjs", "examples/council", "evidence/local.json",
+     "proof.mjs", "verify.mjs", "examples/council/index.html", "examples/council/council.css",
+     "examples/council/game.mjs", "examples/council/client.mjs", "evidence/local.json",
+     "cli.mjs", "cli-check.mjs", "author.mjs", "mcp.mjs", "skills/bagle-game-kit/SKILL.md",
+     "sign.html", "sign.css", "sign.mjs", "wallet.mjs", "ledger.mjs", "receipt.mjs", "checkout.mjs",
+     "checkout.d.ts", "LICENSE", "README.md",
     "parameters/plurality-7-v1/manifest.json", "parameters/plurality-7-v1/verification_key.json",
     "parameters/plurality-7-v1/vk-contract.json"
   ],

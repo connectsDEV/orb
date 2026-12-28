@@ -1,0 +1,19 @@
+Detention, Please! · After the Bell — Bagle contest edition
+
+Original game by brianzilla for MozQuest, © 2026 brianzilla. The author's
+original code, art and sound are covered by the accompanying MIT license.
+The three bundled fonts retain their own SIL Open Font Licenses; see
+school/licenses/atkinson-OFL.txt and school/licenses/bricolage-OFL.txt.
+
+Private upstream version: 2be9dd3becc15a25397bc567fcdb9bb695228110
+2026-12-28 21:04:49 +13:00. The original game predates this integration.
+Source selection: git archive --format=tar <version> -- school pack-school.ts
+checks/round.cjs checks/ballots.test.cjs checks/results.test.cjs checks/meetings.test.cjs
+SHA-256 of the unmodified archive:
+a101778157f67e93e0976c2e00c89bbce0d306c3922e76b7da923dd6c945db91
+
+Orbit edition changes: optional one-ballot controller for Rue at the first
+meeting, a pause before the final ballot, local and certificate controls,
+scoped guest views and conformance checks. The original standalone path
+requires neither a Bagle host nor a wallet. This snapshot is not a release
+or acceptance of the separate upstream game.

@@ -2,16 +2,25 @@
 
 Give a guest one bot decision. The game keeps its rules, clock and final say. A room invite joins a running session; it grants no payment rights.
 
-## Run Night Council
+ ## Play locally
 
 From the source root with Node 26.13.1 and npm 12.2.3:
 
 ```sh
 npm ci --prefix kit --ignore-scripts --no-audit --no-fund
-node kit/demo.mjs
+ node kit/cli.mjs demo
 ```
 
-Open http://127.0.0.1:48373/ and start a free council. Invite a guest, open the link in another tab on **this computer**, then open the guest ballot. Seat 1 can cast one ballot. Five other seats use fixed local policies. You vote last as Seat 4. A unique non-Skip leader wins; ties and a leading Skip leave the position vacant. No account, model, wallet or blockchain toolchain required.
+ Open http://127.0.0.1:48373/ on **this computer**. No account, model, wallet or blockchain toolchain required. All invites are loopback links. Do not forward them to an external service.
+ 
+ - **Detention, Please!** (source checkout): select Free, then **Host guest meeting**. Open the guest invite in a separate tab. Start the round in the host tab, press M, pick Meeting bell in the hall and ring after the cooldown. Finish discussion. The guest gets 20 seconds to cast Rue’s ballot, not movement or private notes. Returning the seat or receiving no ballot uses the original policy choice. Five other policies vote. As Seat 4, you lock the final vote only after the first six are fixed. Named ballots belong in the host recap only. Ordinary **Enter school** stays offline. For the portable edition, run `node pack-school.ts` with Node 26.15.1 from `examples/detention` and open `.scratch/after-the-bell.html`.
+ - **Night Council** (also in the package): start a free council, invite a guest, open the link in another tab and open the guest ballot. A unique non-Skip leader wins; ties and a leading Skip leave the position vacant.
+ 
+ ## Try the author workflow
+ 
+ From the root, run `node kit/cli.mjs doctor` and `node kit/cli.mjs check kit/examples/council`. In a new project with the private tarball installed, use `npx --no-install bagle-kit init sample`, then `npx --no-install bagle-kit check sample` and `npx --no-install bagle-kit demo sample`. Check imports and run only trusted game code. The starter needs no private checkout. The package does not include the school, the proving key or a native executable.
+ 
+ For a coding assistant: `npx --no-install bagle-kit install-skill codex` (or `claude`) in your project. Ask: “Let my friend take a bot’s seat, lock everyone else’s votes before I choose, and let anyone check the result without seeing our votes.” For read-only MCP, use `node <absolute-path-to-kit>/cli.mjs mcp` over stdio. The tools inspect public inputs, not wallets, game files or arbitrary receipts. Only the fixed seven-seat profile supports proofs.
 
 ## Attach one decision
 
@@ -40,4 +49,29 @@ From `kit/prover` with Go 1.25.7, run `go test -mod=readonly ./...` and `go buil
 
 Use the checked-in demo parameters. Only to make a different verifier, run `artifacts/verdict-prover.exe setup <new-directory>` from the root. Setup uses fresh randomness; a new key cannot validate an old run. This single-developer setup and the circuit are unaudited. The host sees the ballots. Public verification checks seven legal openings and one exact tally, not the deal, voter identities, when anyone chose or the host’s honesty before commitment. The original host may still reveal votes in its private recap. Do not publish recaps, invites, seeds or logs.
 
+ ### Check the example without a wallet or Go
+ 
+ ```sh
+ node kit/cli.mjs verify kit/evidence/local.json --sha256 73ebf8fbdfc184b81adb805b80e8d124ed9220d4eafbfb6c6e680340766a04c0
+ ```
+ 
+ Expected: “Proof valid; ledger inclusion not checked”. Get a real receipt’s digest and context from an independent source. Use `verify <file> --sha256 <digest> --context <64-hex-context>`; add `--rpc <credential-free-https-url>` for testnet corroboration. A conflict exits 1. Missing RPC history is unavailable (2), not proof of payment. There is no live receipt in this rehearsal.
+ 
+ ## Testnet operator only
+ 
+ No deployment is configured. Testnet transactions are public. Require explicit authorization of the exact source, proof key, deployment, accounts, game, amounts, total fees, expiry and disclosure before proceeding. Never enter a seed in Bagle. Never use mainnet.
+ 
+ 1. From source, use Rust 1.97.1, `wasm32v1-none` and Stellar CLI 30.0.1. Run `cargo test --locked --manifest-path contracts/verdict/Cargo.toml` and `stellar contract build --manifest-path contracts/verdict/Cargo.toml --locked`. Compare the Wasm hash and the parameter manifest with the reviewed candidate. Inspect the compiled constructor using `stellar contract info interface --wasm contracts/verdict/target/wasm32v1-none/release/bagle_verdict.wasm --output rust`.
+ 2. With an approved funded testnet deployer and distinct existing host, author and artist accounts, review this constructor template. The CLI accepts the argument names from the spec. Confirm generated help with the approved identity before use. Preview the upload and creation separately and review the full resource and inclusion fees; if preview is unavailable, stop. Never submit the template automatically.
+ 
+    ```text
+    stellar contract deploy --wasm contracts/verdict/target/wasm32v1-none/release/bagle_verdict.wasm --source-account <approved-local-deployer-alias> --network testnet -- --host <host-G> --xlm_sac CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC --author <author-G> --artist <artist-G> --vk-file-path kit/parameters/plurality-7-v1/vk-contract.json
+    ```
+ 
+ 3. Record the upload if required, successful creation hash, Wasm hash, signer and fee payer. Independently supply `BAGLE_RELEASE_CONFIG`, the path to a private JSON file with exactly `contractId`, `codeHash`, `deployHash`, `host`, `author`, `artist` (public C/G addresses and lowercase SHA-256 hex). Supply matching `BAGLE_CONTRACT_ID`, per-transaction `BAGLE_MAX_FEE_STROOPS` and `BAGLE_EXPIRES_AT` (Unix seconds). `BAGLE_RPC_URL` defaults to `https://soroban-testnet.stellar.org`. Keep `.bagle/checkout.sqlite` in one trusted working directory across restarts. The operator must separately enforce the approved aggregate fee budget.
+ 4. In a testnet meeting, the host opens the signer link separately, reviews and signs the seal. No payment is made at seal. Compare Seat 1’s public commitment with the guest reference and confirmed seal hash before voting. An abandoned pre-lock is not a certificate. Only the accepted final vote and game result can produce a purchase link.
+ 5. The buyer reviews the proof, 0.008 test XLM to the author, 0.002 to the artist and maximum network fee on a separate page. Use Varial on testnet or manually inspect and sign the exact prepared XDR through [Stellar Lab](https://lab.stellar.org/) without submitting it there. Submit once in Bagle. If uncertain, **Check again** reconciles the original hash only. Keep the signer tab and original private link. A failed broadcast can still cost fees. Download a certificate only after confirmation and verify the original hashes independently.
+ 
+ ## Rights
+ 
 Original kit code: MIT, see `LICENSE`. Third-party components retain their own terms; in particular, snarkjs is GPL-3.0. The package is private. No public service or publication is implied.

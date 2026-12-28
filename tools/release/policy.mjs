@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { kitFundingUrls, kitLoopbackTemplates, kitPaths, kitPins, kitPublicUrls, kitRoots, kitTestUrls, liveReceipt } from './kit-policy.mjs';
 
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
@@ -22,7 +23,7 @@ contracts/receiver/Cargo.lock contracts/receiver/Cargo.toml contracts/receiver/r
 tools/sponsor/fixture.mjs tools/sponsor/index.mjs tools/sponsor/otari.mjs tools/sponsor/sponsor.test.mjs
 tools/stellar/accounting.mjs tools/stellar/campaign.mjs tools/stellar/campaign.test.mjs tools/stellar/channel-ops.mjs tools/stellar/channel-ops.test.mjs tools/stellar/fixtures/build-synthetic.mjs tools/stellar/journal.mjs tools/stellar/package-lock.json tools/stellar/package.json tools/stellar/replay.mjs tools/stellar/rpc.mjs tools/stellar/session.mjs tools/stellar/session.test.mjs tools/stellar/verify.mjs tools/stellar/verify.test.mjs tools/stellar/voucher.mjs tools/stellar/voucher.test.mjs tools/stellar/xdr.mjs tools/stellar/xdr.test.mjs
 tools/rooms/room.mjs tools/rooms/native.mjs tools/rooms/room.test.mjs tools/rooms/sponsored.mjs tools/rooms/sponsored.test.mjs
-tools/release/source.mjs tools/release/policy.mjs tools/release/zip.mjs tools/release/source.test.mjs
+tools/release/source.mjs tools/release/policy.mjs tools/release/kit-policy.mjs tools/release/kit-pack.mjs tools/release/zip.mjs tools/release/source.test.mjs
 examples/offline.json examples/runtime/compatible.agent.yaml examples/runtime/dmr.agent.yaml
 examples/crew/crew.json examples/crew/crew.link examples/crew/crew.lock.json examples/crew/marin.json examples/crew/override.json examples/crew/trust.json
 examples/crew/companions/11098c88d6ecaed66798e310fa88ea5a94ae8357814b4b50b919cabab7b781ee.json
@@ -64,10 +65,16 @@ const reviewedRules = new Map([
   [upstream.files[0], '9bc7380934ddb512c0bf86dc0cc011ba4acd4a3547f0bd1e8f0cd697a9fb5d6d'],
 ]);
 
-export function select(path) {
-  if (paths.has(path) || synthetic.has(path)) return true;
-  if (path.startsWith('.agents/') || path.startsWith('artifacts/') ||
-      path === 'docs/adr/0001-public-harness-interface.md') return false;
+export function select(path, kit) {
+  if (kit) {
+    if (kitPaths.has(path)) return true;
+    if (path === liveReceipt) throw new Error(`${path}: no independently reviewed live receipt is pinned`);
+  } else {
+    if (paths.has(path) || synthetic.has(path)) return true;
+    if (path.startsWith('.agents/') || path.startsWith('artifacts/') ||
+        path === 'docs/adr/0001-public-harness-interface.md' ||
+        kitRoots.some(root => path.startsWith(`${root}/`))) return false;
+  }
   throw new Error(`Unclassified committed path: ${JSON.stringify(path)}`);
 }
 
@@ -89,7 +96,7 @@ const publicUrls = new Set([
 ]);
 const marker = /^(?:504b0[357]0[468]|1f8b08|7f454c46|89504e470d0a1a0a|474946383[79]61|255044462d|0061736d|526172211a07|377abcaf271c)/u;
 
-function scan(text, path) {
+function scan(text, path, kit) {
   if (secret.test(text) || bearer.test(text) || envSecret.test(text)) throw new Error(`${path}: possible credential`);
   if (/^\s*(?:-\s*)?["']?(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|password|secret|private[_-]?key|stellar[_-]?seed)["']?\s*:[ \t]*[^\s#]/imu.test(text)
       && /\.ya?ml$/iu.test(path)) throw new Error(`${path}: possible credential`);
@@ -102,6 +109,11 @@ function scan(text, path) {
     const value = raw.replace(/[.,;]+$/u, '');
     if (raw === 'https://...') continue;
     if (publicUrls.has(value) || /^https:\/\/registry\.npmjs\.org\/[\w@./-]+$/u.test(value)) continue;
+    if ((kit || path === 'tools/release/kit-policy.mjs') && kitPublicUrls.has(value)) continue;
+    if (kit && (kitLoopbackTemplates.get(path) === value || kitTestUrls.get(path) === value)) continue;
+    if (path === 'kit/package-lock.json' && kitFundingUrls.has(value)) continue;
+    if (path === 'tools/release/kit-policy.mjs' &&
+        (kitFundingUrls.has(value) || [...kitLoopbackTemplates.values(), ...kitTestUrls.values()].includes(value))) continue;
     const local = 'http:' + '//';
     if (path === 'tools/sponsor/otari.mjs' && value === local + '127.0.0.1:${port') continue;
     if (path === 'games/ship/server.mjs' && [local + '${host', local + '127.0.0.1:${host.address('].includes(value)) continue;
@@ -113,14 +125,18 @@ function scan(text, path) {
   }
 }
 
-export function review(path, bytes, digest) {
+export function review(path, bytes, digest, kit) {
+  if (kitPins.has(path)) {
+    if (!kit || kitPins.get(path) !== digest) throw new Error(`${path}: changed reviewed kit artifact`);
+    if (path.endsWith('.woff2') || path.endsWith('/pk.bin') || path === liveReceipt) return;
+  }
   if (reviewedRules.has(path) && reviewedRules.get(path) !== digest)
     throw new Error(`${path}: changed reviewed rules or notice`);
   if (synthetic.has(path)) {
     if (synthetic.get(path) !== digest) throw new Error(`${path}: changed reviewed synthetic fixture`);
     return;
   }
-  if (path.endsWith('.bin') && !path.endsWith(`/${digest}.bin`)) throw new Error(`${path}: changed crew metadata fixture`);
+  if (!kit && path.endsWith('.bin') && !path.endsWith(`/${digest}.bin`)) throw new Error(`${path}: changed crew metadata fixture`);
   let text;
   try { text = decoder.decode(bytes); }
   catch { throw new Error(`${path}: not UTF-8 source text`); }
@@ -132,8 +148,8 @@ export function review(path, bytes, digest) {
   }
   const unescaped = text.replace(/\\\/\\\/(?=[\da-z.-]+(?:[/:]|["'\s]))/giu, '//')
     .replace(/%([\da-f]{2})/giu, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
-  scan(text, path);
-  if (unescaped !== text) scan(unescaped, path);
+  scan(text, path, kit);
+  if (unescaped !== text) scan(unescaped, path, kit);
   for (const [encoded] of text.matchAll(/[\da-f]{48,}|[a-z\d+/_-]{24,}={0,2}/giu)) {
     if (path === 'tools/stellar/session.test.mjs' && encoded === ['0061736d', '0100000000020152'].join('')) continue;
     const bytes = Buffer.from(encoded, /^(?:[\da-f]{2})+$/iu.test(encoded) ? 'hex' : 'base64');
@@ -142,6 +158,6 @@ export function review(path, bytes, digest) {
       throw new Error(`${path}: embedded binary artifact`);
     }
     if (bytes.length > 512 && control.test(inner)) throw new Error(`${path}: opaque embedded artifact`);
-    scan(inner, path);
+    scan(inner, path, kit);
   }
 }

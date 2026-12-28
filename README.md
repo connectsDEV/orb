@@ -1,6 +1,10 @@
 # Bagle
 
-Bagle lets one person play a private multiplayer round with three AI companions. The browser edition hosts Impostor Ship on the operator’s machine. A player needs only a browser. No game download, account, wallet, model key or third-party room service is required for local play.
+ **Bagle Game Kit** lets game authors hand a bot decision to a guest and optionally prove a private tally. In the kit checkout, start with `kit/README.md`. Detention is the playable showcase; Night Council is the independent author starter. The included kit proof is local, not a testnet receipt.
+ 
+ ## Earlier Ship and inference study
+ 
+ The separate browser edition below hosts Impostor Ship on the operator’s machine for one person and three AI companions. Its campaign tooling, evidence format and permissions are independent of kit room passes. No game download, account, wallet, model key or third-party room service is required for local play.
 
 ## How to run
 

@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="robots" content="noindex,nofollow" />
+    <meta name="theme-color" content="#152c37" />
+    <title>Detention, Please! · After the Bell</title>
+    <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="chores.css" />
+    <link rel="stylesheet" href="arrival.css" />
+  </head>
+  <body data-screen="lobby">
+    <svg aria-hidden="true" width="0" height="0" class="icons" xmlns="http://www.w3.org/2000/svg">
+      <symbol id="sound-on" viewBox="0 0 24 24">
+        <path d="M3 9h4l6-5v16l-6-5H3zM17 8q4 4 0 8m3-11q6 7 0 14" />
+      </symbol>
+      <symbol id="sound-off" viewBox="0 0 24 24">
+        <path d="M3 9h4l6-5v16l-6-5H3zM17 9l6 6m0-6-6 6" />
+      </symbol>
+      <symbol id="pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14" stroke-width="4" /></symbol>
+      <symbol id="map" viewBox="0 0 24 24">
+        <path d="m2 6 7-3 6 3 7-3v15l-7 3-6-3-7 3zm7-3v15m6-12v15" />
+      </symbol>
+      <symbol id="book" viewBox="0 0 24 24">
+        <path d="M5 3h15v18H5q-2 0-2-2V5q0-2 2-2Zm2 0v18m4-12h5m-5 4h3" />
+      </symbol>
+      <symbol id="arrow" viewBox="0 0 24 24"><path d="M3 13Q10 11 21 12m-7-7 7 7-7 7" /></symbol>
+      <symbol id="menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18" /></symbol>
+      <symbol id="clock" viewBox="0 0 24 24">
+        <circle cx="12" cy="13" r="9" />
+        <path d="M12 7v6l4 2M6 2 2 5m16-3 4 3" />
+      </symbol>
+      <symbol id="close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5" /></symbol>
+    </svg>
+    <main id="game">
+      <canvas
+        id="world"
+        tabindex="-1"
+        aria-label="School grounds. Use the arrow keys, WASD, a touch stick, or choose a destination on the map."
+      ></canvas>
+      <div id="shade"></div>
+      <div id="top">
+        <section id="score" hidden aria-label="Open House progress">
+          <canvas id="portrait" aria-hidden="true" width="100" height="100"></canvas>
+          <div>
+            <div class="score-line"><b id="team"></b><strong id="count"></strong></div>
+            <div id="meter"></div>
+          </div>
+        </section>
+        <div id="location" hidden>
+          <b id="where"></b
+          ><span id="timer"
+            ><svg><use href="#clock" /></svg><span></span
+          ></span>
+        </div>
+        <nav>
+          <button id="sound" title="Sound off" aria-label="Sound" aria-pressed="false">
+            <svg><use href="#sound-off" /></svg>
+          </button>
+          <button data-command="help" id="help" title="How to play" aria-label="How to play">
+            ?
+          </button>
+          <button
+            data-command="pause"
+            id="pause-game"
+            title="Pause (Esc)"
+            aria-label="Pause"
+            hidden
+          >
+            <svg><use href="#pause" /></svg>
+          </button>
+        </nav>
+      </div>
+      <section id="lobby" class="arrival" aria-labelledby="arrival-title">
+        <div class="arrival-pass">
+          <header class="arrival-masthead">
+            <p class="arrival-stamp">After the Bell <span>Room 07</span></p>
+            <button type="button" data-command="credits">Settings</button>
+          </header>
+          <h1 id="arrival-title">Detention, <em>Please!</em></h1>
+          <p class="arrival-intro">Five projects. One prankster. <strong>Open House is today.</strong></p>
+          <fieldset id="roles">
+            <legend>Choose your role</legend>
+            <label class="arrival-class">
+              <input
+                type="radio"
+                name="side"
+                value="class"
+                aria-labelledby="class-role"
+                aria-describedby="class-goal"
+                checked
+              />
+              <span class="arrival-role">
+                <svg viewBox="0 0 80 56" aria-hidden="true">
+                  <path class="role-accent" d="M11 39 6 42m59-31 5-4m-3 14 7-1" />
+                  <g transform="rotate(-8 40 28)">
+                    <rect class="role-paper" x="21" y="9" width="38" height="42" rx="4" />
+                    <rect class="role-accent" x="30" y="5" width="20" height="9" rx="3" />
+                    <path d="m28 25 3 3 5-6m-8 15 3 3 5-6m6-8h9m-9 12h9" />
+                  </g>
+                </svg>
+                <strong id="class-role">Classmate</strong>
+                <small id="class-goal">Finish projects or catch the prankster.</small>
+              </span>
+            </label>
+            <label class="arrival-prank">
+              <input
+                type="radio"
+                name="side"
+                value="prank"
+                aria-labelledby="prank-role"
+                aria-describedby="prank-goal"
+              />
+              <span class="arrival-role">
+                <svg viewBox="0 0 80 56" aria-hidden="true">
+                  <path d="M8 44q1-9 13-11m-7 15 8-5" stroke-dasharray="3 4" />
+                  <path class="role-paper" d="m14 21 57-12-20 37-14-13-8 6 2-12z" />
+                  <path class="role-accent" d="m31 27 40-18-34 24-8 6z" />
+                </svg>
+                <strong id="prank-role">Prankster</strong>
+                <small id="prank-goal">Delay Open House or get a classmate detained.</small>
+              </span>
+            </label>
+            <label class="arrival-surprise">
+              <input
+                type="radio"
+                name="side"
+                value="surprise"
+                aria-labelledby="surprise-role"
+                aria-describedby="surprise-goal"
+              />
+              <span class="arrival-role">
+                <svg viewBox="0 0 80 56" aria-hidden="true">
+                  <path class="role-accent" d="m14 7 2 5 5 2-5 2-2 5-2-5-5-2 5-2zm54 30 2 5 5 2-5 2-2 5-2-5-5-2 5-2z" />
+                  <g transform="rotate(10 41 28)">
+                    <path class="role-paper" d="M21 12h40v11a5 5 0 0 0 0 10v11H21V33a5 5 0 0 0 0-10z" />
+                    <path d="M36 22a5 5 0 1 1 8 5q-3 2-3 4m0 5v.1" stroke-width="3" />
+                  </g>
+                </svg>
+                <strong id="surprise-role">Surprise</strong>
+                <small id="surprise-goal">Find out your side on a private role slip.</small>
+              </span>
+            </label>
+          </fieldset>
+          <p id="goal-text" class="sr">Finish five projects or catch the prankster.</p>
+          <div class="arrival-admit">
+            <label class="arrival-round" for="duration">
+              <span><svg aria-hidden="true"><use href="#clock" /></svg> Round length</span>
+              <select id="duration">
+                <option value="150">2:30</option>
+                <option value="210">3:30</option>
+                <option value="0">Untimed</option>
+              </select>
+            </label>
+            <button
+              class="action arrival-enter"
+              type="button"
+              data-command="start"
+              aria-describedby="goal-text"
+              disabled
+            >
+              Enter school <svg aria-hidden="true"><use href="#arrow" /></svg>
+            </button>
+          </div>
+          <div class="arrival-progress">
+            <p id="arrival-status" role="status">Waiting for the school…</p>
+            <a class="arrival-reload" href="">Reload page</a>
+          </div>
+          <noscript><p>Enable JavaScript, then reload to enter school.</p></noscript>
+          <section class="guest-pass" id="guest-setup" aria-labelledby="guest-setup-title" hidden>
+            <h2 id="guest-setup-title">Play one ballot with a guest</h2>
+            <p>Give Rue’s next ballot to someone on this computer. They won’t see your role or private notes.</p>
+            <label for="guest-mode">Meeting mode</label>
+            <select id="guest-mode" aria-describedby="guest-capabilities">
+              <option value="free">Free</option>
+              <option value="local" disabled>Local proof</option>
+              <option value="testnet" disabled>Testnet certificate</option>
+            </select>
+            <button type="button" id="host-guest" data-command="host-guest" disabled>Host guest meeting</button>
+            <p class="hint" id="guest-capabilities"></p>
+            <p class="caution" id="guest-setup-status" role="status"></p>
+          </section>
+          <figure class="arrival-photo">
+            <figcaption>
+              <b>Class photo</b>
+              <span>One human + six local bots · Offline</span>
+            </figcaption>
+            <div id="arrival-photo-sleeve" aria-hidden="true"></div>
+            <ul id="arrival-cast" aria-label="Pupils" hidden></ul>
+          </figure>
+          <p class="arrival-credit">A MozQuest schoolyard study</p>
+        </div>
+      </section>
+      <section id="heads-up" hidden aria-label="Game controls">
+        <button data-command="guide" id="objective">
+          <span id="task-text"></span><span id="task-place"></span>
+        </button>
+        <button type="button" id="emergency" data-command="respond" hidden>Respond to emergency</button>
+        <div class="tools">
+          <button data-command="map" id="map-button" title="School map (M)">
+            <svg><use href="#map" /></svg>Map</button
+          ><button data-command="notes" id="notes-button" title="Notebook (N)">
+            <svg><use href="#book" /></svg>Notes <b id="unread" hidden></b>
+          </button>
+        </div>
+        <div id="control-pad" aria-hidden="true"><div></div></div>
+        <div id="receipts">
+          <div id="actions"></div>
+          <button type="button" id="distraction" data-command="clear" hidden>Clear paper plane</button>
+          <div id="station-condition" class="local-effects"></div>
+          <div id="live-message" role="status" hidden></div>
+        </div>
+        <div id="key-hint">
+          <kbd>WASD</kbd> Walk &nbsp; <kbd>E</kbd> Act &nbsp; <kbd>M</kbd> Map &nbsp;
+          <kbd>N</kbd> Notes
+        </div>
+      </section>
+      <section id="guest-screen" aria-labelledby="guest-title" hidden>
+        <div class="arrival-pass guest-card">
+          <p class="arrival-stamp">After the Bell <span>Rue · Guest seat</span></p>
+          <h1 id="guest-title" tabindex="-1">Joining Rue’s seat…</h1>
+          <p id="guest-status" role="status"></p>
+          <form id="guest-ballot" hidden>
+            <details><summary>Read public discussion</summary><ol id="guest-discussion"></ol></details>
+            <fieldset>
+              <legend>Who should go to detention?</legend>
+              <div id="guest-choices"></div>
+            </fieldset>
+            <button class="action" id="guest-lock" type="submit" disabled>Lock guest ballot</button>
+          </form>
+          <section id="guest-reference" class="guest-pass" aria-labelledby="guest-reference-title" hidden>
+            <h2 id="guest-reference-title">Ballot commitment</h2>
+            <p id="guest-anchor"></p>
+            <dl id="guest-evidence"></dl>
+          </section>
+          <p class="caution" id="guest-error" role="status"></p>
+          <div class="buttons">
+            <button type="button" id="guest-disconnect" hidden>Leave guest seat</button>
+            <a href="/detention/" id="guest-home" hidden>Return to school lobby</a>
+          </div>
+        </div>
+      </section>
+      <span class="sr" aria-live="polite" id="speak"></span>
+    </main>
+    <dialog id="window" aria-labelledby="window-title">
+      <header>
+        <div>
+          <div id="window-tag"></div>
+          <h2 id="window-title" tabindex="-1"></h2>
+        </div>
+        <button data-command="close" id="dismiss" aria-label="Close">
+          <svg><use href="#close" /></svg>
+        </button>
+      </header>
+      <div id="content"></div>
+    </dialog>
+    <script src="arrival.js"></script>
+    <script src="plan.js"></script>
+    <script src="walk.js"></script>
+    <script src="props.js"></script>
+    <script src="stations.js"></script>
+    <script src="scenery.js"></script>
+    <script src="cast.js"></script>
+    <script src="chores.js"></script>
+    <script src="workshop.js"></script>
+    <script src="art.js"></script>
+    <script src="lab.js"></script>
+    <script src="greenhouse.js"></script>
+    <script src="library.js"></script>
+    <script src="music.js"></script>
+    <script src="bell.js"></script>
+    <script src="foley.js"></script>
+    <script src="view.js"></script>
+    <script src="moves.js"></script>
+    <script src="notebook.js"></script>
+    <script src="guest.js"></script>
+    <script src="play.js"></script>
+  </body>
+</html>

@@ -221,6 +221,7 @@ test('standalone client strips the invite, resumes a guest and cancels a revoked
    for (const action of ['revoke', 'pending', 'status']) await assert.rejects(other[action](lease), statusError(403));
    await assert.rejects(other.decide({ lease, meetingId: '1', revision: 1, ttlMs: 5_000, ...publicView }), statusError(403));
    assert.equal((await other.status(itsLease)).status, 'idle');
+   assert.equal((await other.status(itsLease)).claimed, false);
    const online = globalThis.fetch;
    Object.defineProperty(globalThis, 'fetch', { configurable: true, value: async () => { throw new Error('Offline'); } });
    await assert.rejects(other.close(), /Offline/);
@@ -232,6 +233,7 @@ test('standalone client strips the invite, resumes a guest and cancels a revoked
   await client.joinSeat();
   assert.equal(location.hash, '');
   const resumed = await client.joinSeat();
+   assert.equal((await room.status(lease)).claimed, true);
   const running = room.decide({ lease, meetingId: '1', revision: 1, ttlMs: 5_000, ...publicView });
   const guestView = await until(() => resumed.view(), (view) => view.choices);
   await resumed.propose(guestView, 'seat-2');
@@ -256,7 +258,7 @@ test('standalone client strips the invite, resumes a guest and cancels a revoked
   assert.equal(observed.signal.aborted, true);
   assert.equal(await room.pending(policy), null);
   const next = await room.offer({ seat: 1, controller: 'policy', policy: { decide: () => 'skip' } });
-  const replacement = await room.decide({ lease: next, meetingId: '2', revision: 2, ttlMs: 5_000, ...publicView });
+   const replacement = await room.decide({ lease: next, meetingId: '2', revision: 1, ttlMs: 5_000, ...publicView });
   assert.equal(replacement.choiceId, 'skip');
   await room.acknowledge(replacement.submissionId, false);
   assert.equal((await room.status(next)).reason, 'game-rejected');

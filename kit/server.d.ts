@@ -12,7 +12,8 @@ export interface CheckoutAdapter {
   /** Handle quote, submit and order routes after the room's origin check. Authenticate the signer here. */
   handle?(req: IncomingMessage, res: ServerResponse, options: { storePath?: string }): boolean | Promise<boolean>;
   offerSeal?(meeting: MeetingIdentity & Pick<Seal, 'context' | 'commitments'>): Promise<{ signerUrl: string }>;
-  confirmSeal?(seal: { context: string }): Promise<boolean>;
+   sealHash?(seal: { context: string }): Promise<string | null>;
+   abandonSeal?(seal: { context: string }): Promise<void>;
   offerCertificate?(meeting: MeetingIdentity & Pick<VerdictProof, 'proof' | 'publicSignals'> & { context: string }): Promise<{ supporterUrl: string }>;
   close?(): void | Promise<void>;
 }
