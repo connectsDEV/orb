@@ -76,6 +76,13 @@ async function main([file, ...options]) {
     console.log(`Testnet XLM in stroops: allocation ${balance.allocation}, tariff and payout ${balance.authorized}, refund ${balance.refund}, network fees ${balance.fees} (separate).`);
     console.log(`Provider cost reports in USD, per attempt: ${balance.providerCosts.map(usd).join(', ')}. Not verified invoices.`);
     console.log(`Operator assertions: deposit eligibility, campaign assignments and ${run.operator.actions.length} confirmed action link(s). Gateway token counts are reported, not attested. No gameplay or fairness proof.`);
+    const receipts = new Map(run.operator.receipts.map(receipt => [receipt.receiptId, receipt]));
+    const usage = new Map(run.gateway.measurements.map(({attemptId, totals}) => [attemptId, totals]));
+    for (const {receiptId} of run.operator.actions) {
+      const {attemptId, chargeStroops} = receipts.get(receiptId);
+      const {promptTokens, outputTokens} = usage.get(attemptId);
+      console.log(`Action link (operator assertion), receipt ${receiptId.slice(0, 12)}: ${promptTokens} prompt and ${outputTokens} output tokens (gateway report); tariff charge ${chargeStroops} stroops.`);
+    }
     console.log(`Fresh transaction and event corroboration: ${fresh}. Offline replay alone does not establish ledger inclusion.`);
     return 0;
   } catch (error) {

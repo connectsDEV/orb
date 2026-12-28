@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomInt } from 'node:crypto';
 
 const opaqueId = /^[0-9a-f]{32}$/;
 const seatKey = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -6,17 +6,61 @@ const voteKey = /^vote:[a-z0-9][a-z0-9_-]{0,63}$/;
 const guid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const amount = /^(0|[1-9][0-9]{0,38})$/;
 const newId = () => randomBytes(16).toString('hex');
+const disclosure = 'public-ballot-v1';
 
-function ballot(choices) {
-  if (!Array.isArray(choices) || choices.length < 2 || choices.length > 9) return null;
+function formatPrompt(why, options, skip, mark) {
+  const meeting = why === 'body' ? 'Body report' : 'Emergency';
+  return `${meeting}. Vote ${options};${skip}=skip. Strike claim:${mark} (not proof). One digit; skip if unsure.`;
+}
+
+// Upper bound for the four-seat game; the mark and absence marker are both one byte.
+export const maximumBallotPrompt = formatPrompt('body', '1,2,3', 4, '-');
+
+export function settlement(state, capStroops) {
+  const reconciled = state.phase === 'reconciled';
+  const paid = reconciled || Boolean(state.observations?.close || state.observations?.close_start);
+  return {
+    paidStroops: paid ? state.authorizedStroops : null,
+    returnedStroops: reconciled ? String(BigInt(capStroops) - BigInt(state.authorizedStroops)) : null,
+  };
+}
+
+function ballot({ why, choices }) {
+  if (
+    (why !== 'body' && why !== 'button') ||
+    !Array.isArray(choices) ||
+    choices.length < 2 ||
+    choices.length > 9
+  )
+    return null;
   const votes = new Set();
+  let accused;
   for (const choice of choices) {
-    if (typeof choice?.id !== 'string' || !voteKey.test(choice.id) || votes.has(choice.id)) return null;
+    if (
+      typeof choice?.id !== 'string' ||
+      !voteKey.test(choice.id) ||
+      votes.has(choice.id) ||
+      typeof choice.accused !== 'boolean'
+    )
+      return null;
+    if (choice.accused) {
+      if (accused || choice.id === 'vote:skip') return null;
+      accused = choice.id;
+    }
     votes.add(choice.id);
   }
   if (!votes.delete('vote:skip')) return null;
-  // The game may order choices by private relevance. Do not forward that order, labels or targets.
-  return [...votes].sort().concat('vote:skip');
+  // Strip the game's ordering by private relevance; Skip always has its own last number.
+  const numbers = [...votes];
+  for (let i = numbers.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    [numbers[i], numbers[j]] = [numbers[j], numbers[i]];
+  }
+  const mark = accused ? numbers.indexOf(accused) + 1 : '-';
+  const options = numbers.map((_, i) => i + 1).join(',');
+  numbers.push('vote:skip');
+  const prompt = formatPrompt(why, options, numbers.length, mark);
+  return { choices: Object.freeze(numbers), prompt };
 }
 
 function providerUsd(attempts) {
@@ -26,8 +70,20 @@ function providerUsd(attempts) {
   return `${digits.slice(0, -cost.decimalPlaces)}.${digits.slice(-cost.decimalPlaces)}`;
 }
 
-export function acceptsOffer({ consent, fallback }) {
-  return consent === true && (fallback === 'local' || fallback === 'idle');
+export function acceptsOffer(body, offer) {
+  return (
+    Boolean(offer) &&
+    Date.now() < offer.expiresAt &&
+    body?.consent === true &&
+    (body.fallback === 'local' || body.fallback === 'idle') &&
+    body.offerId === offer.offerId &&
+    body.disclosure === disclosure &&
+    body.disclosure === offer.disclosure &&
+    body.provider === offer.provider &&
+    body.sponsorName === offer.name &&
+    body.capStroops === offer.capStroops &&
+    body.expiresAt === offer.expiresAt
+  );
 }
 
 /** Operator only: pass an openSponsor meter, a funded openChannel, and an external signer. */
@@ -50,9 +106,18 @@ export function createSponsorship({ name, meter, channel, authorize, seatId, run
     throw new TypeError('Invalid operator sponsorship configuration.');
   }
 
+  const terms = Object.freeze({
+    name,
+    capStroops: meter.snapshot().capStroops,
+    expiresAt,
+    offerId: newId(),
+    disclosure,
+    provider: meter.provider,
+  });
   let match;
+  let stopped = false;
   function offer() {
-    if (match || Date.now() >= expiresAt) return null;
+    if (match || stopped || Date.now() >= expiresAt) return null;
     const balance = meter.snapshot();
     if (
       balance.stopReason ||
@@ -66,30 +131,45 @@ export function createSponsorship({ name, meter, channel, authorize, seatId, run
     const state = channel.status();
     if (
       state.releaseId !== runId ||
-      state.capStroops !== balance.capStroops ||
+      state.capStroops !== terms.capStroops ||
       state.phase !== 'active' ||
       state.authorizedStroops !== '0'
     )
       return null;
-    return { name, capStroops: balance.capStroops, expiresAt };
+    return terms;
   }
 
-  function claim({ fallback, consent } = {}) {
-    if (!acceptsOffer({ consent, fallback }) || !offer()) return null;
-    match = openMatch({ name, meter, channel, authorize, seatId, expiresAt, fallback });
+  function claim(body) {
+    if (!acceptsOffer(body, offer())) return null;
+    match = openMatch({ name, meter, channel, authorize, seatId, expiresAt, fallback: body.fallback });
     return match;
   }
-  return { offer, claim, evidence: () => match?.evidence() ?? null };
+
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    if (match) match.stop();
+    else meter.stop();
+  }
+
+  return {
+    offer,
+    claim,
+    stop,
+    drain: () => match?.drain() ?? Promise.resolve(),
+    evidence: () => match?.evidence() ?? null,
+  };
 }
 
 function openMatch({ name, meter, channel, authorize, seatId, expiresAt, fallback }) {
-  let selected, cancel, interrupted, timer, action;
+  let selected, ballotData, selectionScope, cancel, interrupted, timer, decision, signer;
   let reason = null;
   let phase = 'ready';
 
   function fence(why) {
     if (reason) return;
     reason = why;
+    ballotData = selectionScope = null;
     clearTimeout(timer);
     try {
       meter.stop();
@@ -123,13 +203,14 @@ function openMatch({ name, meter, channel, authorize, seatId, expiresAt, fallbac
     if (selected || intent?.seatId !== seatId || intent.phase !== 'vote' || intent.dead !== false) return false;
     const live = active();
     if (!live && fallback !== 'idle') return false;
-    const choices = live ? ballot(intent.choices) : null;
+    const data = live ? ballot(intent) : null;
     const { round, ttlMs } = intent;
     if (
-      (live && !choices) ||
+      (live && !data) ||
       !Number.isSafeInteger(intent.revision) ||
       intent.revision <= 0 ||
-      (round !== undefined && (!Number.isSafeInteger(round) || round < 0)) ||
+      !Number.isSafeInteger(round) ||
+      round <= 0 ||
       !Number.isSafeInteger(ttlMs) ||
       ttlMs <= 0 ||
       ttlMs > 2_147_483_647
@@ -137,24 +218,34 @@ function openMatch({ name, meter, channel, authorize, seatId, expiresAt, fallbac
       fence('invalid-ballot');
       return false;
     }
-    selected = { intent: live ? intent : null, choices, round, deadline: Date.now() + ttlMs };
+    selected = { round, deadline: Date.now() + ttlMs };
     if (!live) return false;
     if (ttlMs <= 500) {
       fence('late');
       return false;
     }
+    ballotData = data;
+    selectionScope = new WeakSet([intent]);
     phase = 'selected';
     return true;
   }
 
   async function decide(intent, { signal } = {}) {
     if (reason) return null;
-    if (phase !== 'selected' || intent !== selected.intent) {
+    if (phase !== 'selected' || !selectionScope?.has(intent)) {
       fence(phase === 'selected' || !selected ? 'wrong-scope' : 'duplicate-decision');
       return null;
     }
-    // Only the shape inspected at selection is used; drop the full intent before any async work.
-    selected.intent = null;
+    selectionScope = null;
+    decision = runDecision(signal);
+    try {
+      return await decision;
+    } finally {
+      decision = null;
+    }
+  }
+
+  async function runDecision(signal) {
     if (signal !== undefined && !(signal instanceof AbortSignal)) {
       fence('invalid-signal');
       return null;
@@ -170,18 +261,6 @@ function openMatch({ name, meter, channel, authorize, seatId, expiresAt, fallbac
     );
     timer.unref();
 
-    const { choices } = selected;
-    const skip = choices.length;
-    const votes = choices
-      .slice(0, -1)
-      .map((_, i) => i + 1)
-      .join(',');
-    const messages = [
-      {
-        role: 'user',
-        content: `Vote: ${votes}; ${skip}=skip. Reply with a number; skip if evidence is insufficient.`,
-      },
-    ];
     const decisionId = newId();
     let unsent = false;
     const releaseUnsent = () => {
@@ -201,7 +280,7 @@ function openMatch({ name, meter, channel, authorize, seatId, expiresAt, fallbac
         seatId: newId(),
         decisionId,
         attemptId: newId(),
-        messages,
+        messages: [{ role: 'user', content: ballotData.prompt }],
         signal: cancel.signal,
       });
       if (measured.status !== 'measured') {
@@ -209,9 +288,11 @@ function openMatch({ name, meter, channel, authorize, seatId, expiresAt, fallbac
         return null;
       }
       if (!active()) return null;
-      const reply = measured.text.trim();
-      const choiceId = /^[1-9]$/.test(reply) ? choices[Number(reply) - 1] : undefined;
-      if (!choiceId || measured.chargeStroops === '0') {
+      const { text, chargeStroops, receiptId } = measured;
+      const reply = text.trim();
+      const choiceId = /^[1-9]$/.test(reply) ? ballotData.choices[Number(reply) - 1] : undefined;
+      ballotData = null;
+      if (!choiceId || chargeStroops === '0') {
         fence(choiceId ? 'missing-charge' : 'invalid-choice');
         return null;
       }
@@ -232,13 +313,13 @@ function openMatch({ name, meter, channel, authorize, seatId, expiresAt, fallbac
       const stopped = new Promise((resolve) =>
         cancel.signal.addEventListener('abort', () => resolve(null), { once: true }),
       );
-      const verified = (async () => {
+      signer = (async () => {
         try {
           const credential = await authorize(request, cancel.signal);
           const live = active();
           const accepted = channel.accept(meter, credential);
           if (!live) return null;
-          if (accepted.phase !== 'active' || accepted.authorizedStroops !== measured.chargeStroops) {
+          if (accepted.phase !== 'active' || accepted.authorizedStroops !== chargeStroops) {
             fence('wrong-authorization');
             return null;
           }
@@ -260,7 +341,12 @@ function openMatch({ name, meter, channel, authorize, seatId, expiresAt, fallbac
                 return false;
               }
               confirmationUsed = true;
-              action = { actionId, decisionId, receiptId: measured.receiptId };
+              try {
+                meter.recordAction({ actionId, decisionId, receiptId });
+              } catch {
+                fence('confirmation-unavailable');
+                return false;
+              }
               phase = 'confirmed';
               clearTimeout(timer);
               if (meter.snapshot().stopReason === 'exhausted') fence('exhausted');
@@ -271,8 +357,10 @@ function openMatch({ name, meter, channel, authorize, seatId, expiresAt, fallbac
           fence('authorization-uncertain');
           return null;
         }
-      })();
-      return await Promise.race([verified, stopped]);
+      })().finally(() => {
+        signer = null;
+      });
+      return await Promise.race([signer, stopped]);
     } catch {
       fence(phase === 'authorizing' ? 'authorization-uncertain' : 'channel-unavailable');
       if (unsent) releaseUnsent();
@@ -288,8 +376,8 @@ function openMatch({ name, meter, channel, authorize, seatId, expiresAt, fallbac
     const { capStroops, heldStroops, authorizedStroops, availableStroops, pendingAuthorization } =
       meter.snapshot();
     const state = channel.status();
-    const reconciled = state.phase === 'reconciled';
-    const paid = reconciled || Boolean(state.observations?.close || state.observations?.close_start);
+    const operator = ended === true ? meter.evidence().operator : null;
+    const action = operator?.actions[0];
     return {
       name,
       capStroops,
@@ -307,16 +395,23 @@ function openMatch({ name, meter, channel, authorize, seatId, expiresAt, fallbac
               ? 'authorization-uncertain'
               : 'stopped'
             : 'active',
-      paidStroops: paid ? state.authorizedStroops : null,
-      returnedStroops: reconciled ? String(BigInt(capStroops) - BigInt(state.authorizedStroops)) : null,
-      providerUsd: ended && selected ? providerUsd(meter.evidence().operator.attempts) : null,
+      ...settlement(state, capStroops),
+      providerUsd: operator ? providerUsd(operator.attempts) : null,
+      ...(operator && {
+        ballotStatus: action ? 'accepted' : operator.attempts.length ? 'unconfirmed' : 'unused',
+        receiptRef: action ? action.receiptId.slice(0, 12) : null,
+      }),
     };
   }
 
-  function evidence() {
-    const result = meter.evidence();
-    result.operator.actions = action ? [{ ...action }] : [];
-    return result;
+  async function drain() {
+    // Stop lets the room proceed without the signer. A bounded signer can still
+    // return a credential for reconciliation before the operator closes the store.
+    try {
+      await decision;
+    } finally {
+      await signer;
+    }
   }
 
   function idle(id, round) {
@@ -325,10 +420,20 @@ function openMatch({ name, meter, channel, authorize, seatId, expiresAt, fallbac
       id === seatId &&
       Boolean(selected) &&
       phase !== 'confirmed' &&
-      (selected.round === undefined ? Date.now() < selected.deadline : round === selected.round) &&
+      round === selected.round &&
       !active()
     );
   }
 
-  return { select, decide, active, stop: () => fence('operator-stop'), snapshot, evidence, idle };
+  return {
+    select,
+    decide,
+    active,
+    stop: () => fence('operator-stop'),
+    finish: () => meter.finishMatch(),
+    snapshot,
+    evidence: () => meter.evidence(),
+    idle,
+    drain,
+  };
 }

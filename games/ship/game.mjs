@@ -156,6 +156,7 @@ export function createGame({ roster, clock = Date.now, random = Math.random }) {
   const rules = openRules({ players, tasks: nativeStations, button, clock: () => now, random });
   const publicDeaths = new Set();
   let patrolOrder = 0;
+  let accusedId = null;
   for (const seat of players) seat.assigned = rules.remaining(seat.id);
 
   function phase(g = rules.game()) {
@@ -178,6 +179,7 @@ export function createGame({ roster, clock = Date.now, random = Math.random }) {
   function sync(before) {
     const after = rules.game();
     if (before.ph === after.ph) return;
+    if (before.ph === 'meet' || after.ph === 'meet') accusedId = null;
     for (const seat of players) {
       stop(seat);
       if (after.ph === 'play') seat.witness = null;
@@ -351,6 +353,11 @@ export function createGame({ roster, clock = Date.now, random = Math.random }) {
     };
   }
 
+  function publicBallot(round) {
+    const g = rules.game();
+    return g.mn === round && phase(g) === 'vote' ? { why: g.mt.why, accusedId } : null;
+  }
+
   function intent(id) {
     const seat = seats.get(id);
     if (!seat?.ai) return null;
@@ -452,6 +459,7 @@ export function createGame({ roster, clock = Date.now, random = Math.random }) {
               ? updates[seat.id]
               : `${seats.get(target).name}, which rooms did you pass?`;
         if (!nativeAction(seat, 'chat', text)) return false;
+        if (seat.ai && seen?.id === target) accusedId = target;
         seat.spoke = g.mn;
         return true;
       }
@@ -463,5 +471,5 @@ export function createGame({ roster, clock = Date.now, random = Math.random }) {
     }
   }
 
-  return { tick, view, act, intent, move, say };
+  return { tick, view, act, intent, move, say, publicBallot };
 }

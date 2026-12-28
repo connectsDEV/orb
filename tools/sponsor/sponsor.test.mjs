@@ -31,7 +31,7 @@ test('competing seats cannot reserve the last credit; measured 37 is held until 
   assert.equal(meter.snapshot().authorizedStroops, '37');
   assert.equal(meter.snapshot().heldStroops, '0');
   assert.deepEqual(meter.evidence(), { gateway: { measurements: [{ attemptId: id(301), totals: { promptTokens: '22', outputTokens: '3' } }] },
-    operator: { tariffVersion: 'xlm-stroops-tokens-v1', decisions: [{ decisionId: id(201), seatId: id(101) }],
+    operator: { tariffVersion: 'xlm-stroops-tokens-v1', actions: [], decisions: [{ decisionId: id(201), seatId: id(101) }],
       attempts: [{ attemptId: id(301), decisionId: id(201), status: 'measured', reservationStroops: '100',
         maximumTokens: { promptTokens: '25', outputTokens: '15' }, providerCost: null }],
       receipts: [{ receiptId: measured.receiptId, attemptId: id(301), chargeStroops: '37', authorizationId: intent.authorizationId }],
@@ -39,6 +39,35 @@ test('competing seats cannot reserve the last credit; measured 37 is held until 
   assert.deepEqual(meter.diagnostics()[0].gatewayCost, { units: '12', decimalPlaces: 6 });
   assert.equal(meter.diagnostics()[0].usage.cacheReadTokens, '4');
   assert.equal(meter.diagnostics()[0].usage.cacheWriteTokens, '2');
+});
+
+test('a game acknowledgment binds only its paid decision, even after Stop; completion survives independently', async t => {
+  const { meter, reopen } = await fixture(t);
+  const { receiptId } = await meter.run(turn(1));
+  const action = { actionId: id(401), decisionId: id(201), receiptId };
+  const intent = meter.beginAuthorization();
+  assert.throws(() => meter.recordAction(action));
+  meter.acknowledgeAuthorization(intent);
+  meter.stop();
+  assert.throws(() => meter.recordAction({ ...action, decisionId: id(202) }));
+  assert.throws(() => meter.recordAction({ ...action, receiptId: id(502) }));
+  assert.deepEqual(meter.evidence().operator.actions, []);
+  meter.recordAction({ ...action, target: 'vote:pilot', chat: 'private' });
+  assert.equal(meter.matchFinished(), false);
+  meter.close();
+
+  const restored = reopen();
+  assert.equal(restored.matchFinished(), false);
+  assert.throws(() => restored.recordAction(action));
+  assert.throws(() => restored.recordAction({ ...action, actionId: id(402) }));
+  restored.finishMatch();
+  restored.close();
+  const finished = reopen();
+  assert.equal(finished.matchFinished(), true);
+  const evidence = finished.evidence();
+  assert.deepEqual(evidence.operator.actions, [action]);
+  assert.deepEqual(evidence.operator.receipts.map(row => row.receiptId), [receiptId]);
+  assert.doesNotMatch(JSON.stringify(evidence), /vote:pilot|private|table|reply|local-example-token/);
 });
 
 test('uses exact large allocations, queues increments and keeps the signed cumulative total across clean restarts', async t => {
@@ -81,6 +110,17 @@ test('an offered but unacknowledged intent survives replacement as a quarantine,
   assert.equal(recovered.snapshot().authorizedStroops, '74');
   assert.equal(recovered.snapshot().heldStroops, '0');
   assert.equal(recovered.pendingAuthorization(), null);
+});
+
+test('credential-free settlement reopens only the original allocation and fences unissued work', async t => {
+  const { meter, reopen, calls } = await fixture(t);
+  const { receiptId } = await meter.run(turn(1));
+  meter.acknowledgeAuthorization(meter.beginAuthorization());
+  meter.close();
+  const restored = reopen({ settlementOnly: true, requireExisting: true, otari: { apiKey: undefined } });
+  assert.equal(restored.evidence().operator.receipts[0].receiptId, receiptId);
+  assert.deepEqual(await restored.run(turn(2)), { status: 'stopped' });
+  assert.equal(calls.length, 1);
 });
 
 test('a fenced signer can confirm an exact intent unsigned without inflating acknowledged totals', async t => {
@@ -178,6 +218,7 @@ test('explicit zero usage creates a zero receipt and no authorization, without g
   assert.equal(meter.beginAuthorization(), null);
   const [receipt] = meter.evidence().operator.receipts;
   assert.equal(receipt.authorizationId, null);
+  assert.throws(() => meter.recordAction({ actionId: id(401), decisionId: id(201), receiptId: receipt.receiptId }));
   assert.equal(meter.snapshot().availableStroops, '100');
 });
 

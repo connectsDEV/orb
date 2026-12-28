@@ -880,8 +880,9 @@ dialog .primary {
 }
 #billing .amounts {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 4px;
+  overflow-wrap: anywhere;
   font-variant-numeric: tabular-nums;
 }
 #billing .amounts div {
@@ -891,6 +892,37 @@ dialog .primary {
 }
 #billing strong {
   overflow-wrap: anywhere;
+}
+#billing .ballot-status {
+  padding-bottom: 8px;
+  border-bottom: 1px solid #52617c;
+}
+.ballot-status code {
+  color: var(--green);
+}
+#layer.outcome:has(.outcome-details) {
+  overflow-y: auto;
+  justify-content: safe center;
+  padding-block: 100px 24px;
+}
+#layer.outcome:has(.outcome-details) > * {
+  flex-shrink: 0;
+}
+.outcome-details {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 12px;
+  width: min(720px, 100%);
+  text-align: left;
+}
+.outcome-details .results {
+  width: 100%;
+}
+.outcome-details #billing {
+  margin: 0;
+  padding: 12px;
+  font-size: 14px;
 }
 .playing:has(#billing:not([hidden])):is([data-phase='discuss'], [data-phase='vote']) .meeting {
   padding-left: max(287px, calc((100% - 720px) / 2));
@@ -1181,11 +1213,14 @@ dialog .primary {
   #billing .counter {
     font-size: 9px;
   }
-  .playing:not([data-phase='play']) #billing:not([hidden]) {
+  .playing:not([data-phase='play']) aside #billing:not([hidden]) {
     display: block;
   }
   #billing .amounts {
     font-size: 10px;
+  }
+  .outcome-details #billing .amounts {
+    font-size: 13px;
   }
   .playing:not([data-phase='play']) .display:has(#stop:not([hidden])) #layer {
     padding-top: 138px !important;
@@ -1197,6 +1232,11 @@ dialog .primary {
   }
   .scope {
     white-space: nowrap;
+  }
+}
+@media (max-width: 550px) {
+  .outcome-details {
+    grid-template-columns: 1fr;
   }
 }
 @media (max-height: 570px) {

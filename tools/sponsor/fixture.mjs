@@ -43,7 +43,7 @@ async function fixture(t, handler, options = {}) {
       maximumPromptTokens: 25, maximumOutputTokens: 15, framingTokens: 20, timeoutMs: 1500, ...options.otari } };
   const stores = [];
   const reopen = (overrides = {}) => {
-    const meter = openSponsor({ ...config, ...overrides });
+    const meter = openSponsor({ ...config, ...overrides, otari: { ...config.otari, ...overrides.otari } });
     stores.push(meter);
     return meter;
   };

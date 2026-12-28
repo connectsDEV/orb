@@ -1,0 +1,187 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join, parse, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { StrKey } from '@stellar/stellar-sdk';
+import { openFiles } from './operator-files.mjs';
+
+const release = '1'.repeat(32);
+const anotherRelease = '2'.repeat(32);
+const digest = '3'.repeat(64);
+const deposit = '4'.repeat(64);
+const secondDeposit = '5'.repeat(64);
+const freshDeposit = '6'.repeat(64);
+const instance = StrKey.encodeContract(Buffer.alloc(32,7));
+
+const windows = process.platform === 'win32';
+function runPowerShell(code,input) {
+  const shell = join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
+  return spawnSync(shell,['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(code,'utf16le').toString('base64')],{
+    input:Buffer.from(JSON.stringify(input),'utf16le').toString('base64'), windowsHide:true,
+  }).status;
+}
+
+function makeFixturePrivate(path) {
+  assert.equal(runPowerShell(`
+$ErrorActionPreference = 'Stop'
+$path = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd())) | ConvertFrom-Json
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$acl = [Security.AccessControl.DirectorySecurity]::new()
+$acl.SetOwner($identity)
+$acl.SetAccessRuleProtection($true, $false)
+$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($identity, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+Set-Acl -LiteralPath $path -AclObject $acl
+`,path),0);
+}
+
+function setup(t) {
+  const temp = realpathSync(tmpdir());
+  // The host can grant other accounts write access to the entire Windows profile, including Temp.
+  const parent = mkdtempSync(join(windows ? parse(temp).root : temp,'bagle-operator-'));
+  const root = join(parent, 'private');
+  const opened = [];
+  t.after(() => {
+    for (const files of opened) files.close();
+    rmSync(parent, {recursive:true,force:true});
+  });
+  if (windows) makeFixturePrivate(parent);
+  function open(id = release, pin = digest, directory = root) {
+    const files = openFiles(directory, id, pin);
+    opened.push(files);
+    return files;
+  }
+  return {parent,root,open};
+}
+
+function initializeRun(files) {
+  for (const path of [files.campaignPath,files.path('channel.sqlite')]) {
+    const ready = new DatabaseSync(path);
+    try { ready.exec('CREATE TABLE IF NOT EXISTS example (value TEXT)'); }
+    finally { ready.close(); }
+  }
+}
+
+test('the private root has one operator across all runs, including from a second process', t => {
+  const {root,open} = setup(t);
+  const files = open();
+  assert.equal(files.campaignPath,join(root,'campaign.sqlite'));
+  const moduleUrl = new URL('./operator-files.mjs', import.meta.url).href;
+  const command = 'const {openFiles} = await import(process.argv[1]); try { openFiles(...process.argv.slice(2)).close(); } catch { process.exitCode = 2; }';
+  const child = () => spawnSync(process.execPath, ['--input-type=module','-e',command,moduleUrl,root,anotherRelease,digest]);
+  assert.equal(child().status,2);
+  files.close();
+  assert.equal(child().status,0);
+});
+
+test('run files are at fixed paths, immutable, and reopen only under the same approved digest', t => {
+  const {root,open} = setup(t);
+  const files = open();
+  const channelPath = files.path('channel.sqlite');
+  initializeRun(files);
+  assert.ok(isAbsolute(channelPath));
+  assert.equal(channelPath,join(root,release,'channel.sqlite'));
+  assert.equal(files.read('release.operation.json'),null);
+  const bytes = Buffer.from('unsigned operation\n');
+  files.write('release.operation.json',bytes);
+  assert.throws(() => files.write('release.operation.json',Buffer.from('different operation')));
+  assert.deepEqual(files.read('release.operation.json'),bytes);
+  files.close();
+  assert.throws(() => open(release,'5'.repeat(64)));
+  const resumed = open();
+  assert.deepEqual(resumed.read('release.operation.json'),bytes);
+  resumed.close();
+  writeFileSync(channelPath,'');
+  assert.throws(() => open());
+  rmSync(channelPath);
+  assert.throws(() => open());
+});
+
+test('deposit pairs and channels are exclusive across runs without consuming half a conflicting pair', t => {
+  const {open} = setup(t);
+  const files = open();
+  initializeRun(files);
+  assert.throws(() => files.bindPair(deposit,deposit));
+  files.bindPair(deposit,secondDeposit);
+  files.bindChannel(instance);
+  files.close();
+  const other = open(anotherRelease);
+  initializeRun(other);
+  assert.throws(() => other.bindPair(freshDeposit,deposit));
+  assert.throws(() => other.bindChannel(instance));
+  const badInstance = instance.slice(0,-1)+(instance.endsWith('A') ? 'B' : 'A');
+  assert.throws(() => other.bindChannel(badInstance));
+  other.close();
+  const resumed = open();
+  resumed.bindPair(deposit,secondDeposit);
+  resumed.bindPair(freshDeposit,secondDeposit);
+  resumed.bindChannel(instance);
+  resumed.close();
+  writeFileSync(files.campaignPath,'');
+  assert.throws(() => open());
+  rmSync(files.campaignPath);
+  assert.throws(() => open('7'.repeat(32)));
+});
+
+test('operator files reject unknown, escaping, linked, and checkout paths', t => {
+  const {parent,root,open} = setup(t);
+  const files = open();
+  for (const name of ['../channel.sqlite','channel.sqlite:alt','CHANNEL.SQLITE','private.json','./started']) {
+    assert.throws(() => files.path(name));
+    assert.throws(() => files.read(name));
+    assert.throws(() => files.write(name,Buffer.from('data')));
+  }
+  assert.throws(() => files.bindPair('../'+deposit,secondDeposit));
+  const shared = join(parent,'outside');
+  writeFileSync(shared,'outside');
+  const destination = files.path('started');
+  linkSync(shared,destination);
+  assert.throws(() => files.read('started'));
+  assert.throws(() => files.write('started',Buffer.from('spent')));
+  files.close();
+  assert.throws(() => open());
+  const alias = join(parent,'alias');
+  symlinkSync(root,alias,process.platform === 'win32' ? 'junction' : 'dir');
+  assert.throws(() => open(release,digest,join(alias,'child')));
+  assert.throws(() => open(release,digest,resolve('tools','stellar','private')));
+});
+
+test('POSIX directories and immutable files are private and an unsafe existing root is refused', {skip:process.platform === 'win32'}, t => {
+  const {root,open} = setup(t);
+  mkdirSync(root,{mode:0o700});
+  chmodSync(root,0o775);
+  assert.throws(() => open());
+  chmodSync(root,0o700);
+  const files = open();
+  files.write('recorded.json',Buffer.from('{}'));
+  for (const path of [root,join(root,'deposits'),join(root,release)]) assert.equal(statSync(path).mode & 0o777,0o700);
+  for (const path of [join(root,'owner.sqlite'),files.path('recorded.json')]) assert.equal(statSync(path).mode & 0o777,0o600);
+  chmodSync(files.path('recorded.json'),0o644);
+  assert.throws(() => files.read('recorded.json'));
+});
+
+test('Windows directories and immutable files grant access only to the current SID', {skip:process.platform !== 'win32'}, t => {
+  const {root,open} = setup(t);
+  const files = open();
+  initializeRun(files);
+  files.write('recorded.json',Buffer.from('{}'));
+  const script = `
+$ErrorActionPreference = 'Stop'
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$paths = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd())) | ConvertFrom-Json
+foreach ($path in $paths) {
+  $acl = Get-Acl -LiteralPath $path
+  if ((Get-Item -LiteralPath $path).PSIsContainer -and $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $sid) { exit 2 }
+  $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+  if ($rules.Count -eq 0 -or @($rules | Where-Object { $_.IdentityReference.Value -ne $sid }).Count -ne 0) { exit 3 }
+}
+`;
+  const paths = [root,join(root,'deposits'),join(root,'channels'),join(root,release),join(root,'owner.sqlite'),files.path('recorded.json')];
+  assert.equal(runPowerShell(script,paths),0);
+  files.close();
+  const icacls = join(process.env.SystemRoot,'System32','icacls.exe');
+  assert.equal(spawnSync(icacls,[root,'/grant','*S-1-5-11:(RX)'],{windowsHide:true}).status,0);
+  assert.throws(() => open());
+});

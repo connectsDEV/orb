@@ -8,6 +8,7 @@ import { verifyCapture } from './verify.mjs';
 
 const example = new URL('../../evidence/stellar-synthetic.json', import.meta.url);
 const raw = readFileSync(example, 'utf8');
+const syntheticPin = '8c250c86b1e6e1dfe089fe76a7cc211754de3f834dc91c8c51a7c21628aadd74';
 const sample = () => JSON.parse(raw);
 function verify(input, ...args) {
   return spawnSync(process.execPath, ['verify.mjs', '-', ...args], {
@@ -15,13 +16,16 @@ function verify(input, ...args) {
   });
 }
 
-test('real decoder and the independent CLI accept the synthetic capture without claiming live inclusion', () => {
-  const result = verify(raw);
+test('the independent CLI matches the synthetic pin and reports its action receipt without claiming live inclusion', () => {
+  const result = verify(raw, '--sha256', syntheticPin);
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /synthetic/i);
+  assert.match(result.stdout, /^Capture: synthetic.*\(matched pin\)$/m);
+  assert.match(result.stdout, /allocation 100, tariff and payout 37, refund 63/);
+  const actionLinks = result.stdout.split(/\r?\n/).filter(line => line.startsWith('Action link'));
+  assert.deepEqual(actionLinks, [
+    'Action link (operator assertion), receipt 000000000000: 22 prompt and 3 output tokens (gateway report); tariff charge 37 stroops.',
+  ]);
   assert.match(result.stdout, /not queried/i);
-  assert.match(result.stdout, /operator assertions/i);
-  assert.match(result.stdout, /refund/i);
 });
 
 for (const [label, mutate] of [
@@ -29,8 +33,6 @@ for (const [label, mutate] of [
   ['route IDs exchanged', op => { [op.routes[0].routeId, op.routes[1].routeId] = [op.routes[1].routeId, op.routes[0].routeId]; }],
   ['missing hosted attempt', op => { op.attempts.length = 0; }],
   ['duplicate authorization', op => op.authorizations.push(op.authorizations[0])],
-  ['valid payment without a game action', op => { op.actions = []; }],
-  ['action using another decision', op => { op.actions[0].decisionId = 'f'.repeat(32); }],
   ['receipt charged twice', op => op.actions.push({ ...op.actions[0], actionId: 'f'.repeat(32) })],
   ['unmeasured output', (_, run) => { delete run.gateway.measurements[0].totals.outputTokens; }],
   ['different measured quantity', (_, run) => { run.gateway.measurements[0].totals.outputTokens = '42'; }],
@@ -45,6 +47,21 @@ for (const [label, mutate] of [
     mutate(run.operator, run);
     assert.throws(() => verifyCapture(Buffer.from(JSON.stringify(run))), error =>
       !error.message.includes('secret-example') && !error.cause?.message.includes('Native reader unavailable'));
+  });
+}
+
+for (const [label, mutate] of [
+  ['missing action', op => { op.actions = []; }],
+  ['swapped decision', op => { op.actions[0].decisionId = 'f'.repeat(32); }],
+  ['swapped receipt', op => { op.actions[0].receiptId = 'f'.repeat(32); }],
+]) {
+  test(`the unpinned CLI rejects a settled payment with a ${label}`, () => {
+    const run = sample();
+    mutate(run.operator);
+    const result = verify(JSON.stringify(run));
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.doesNotMatch(result.stderr, /digest|f{32}/i);
   });
 }
 
@@ -79,7 +96,10 @@ test('comparing a capture with a caller-supplied digest fails closed', () => {
 });
 
 test('synthetic evidence cannot be sent to an RPC as a real run', () => {
-  assert.match(verify(raw, '--rpc', 'https://example.invalid').stderr, /synthetic/i);
+  const result = verify(raw, '--rpc', 'https://example.invalid');
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /cannot corroborate synthetic/i);
 });
 
 function rpcFixture(run, override = {}) {

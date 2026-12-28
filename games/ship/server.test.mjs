@@ -8,7 +8,10 @@ async function fixture(t, sponsorship) {
   const server = createHost({ clock: () => now, sponsorship });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => new Promise((resolve) => server.close(resolve)));
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    await server.drain();
+  });
   const url = `http://127.0.0.1:${server.address().port}`;
   const call = async (path, token, data, origin = url) => {
     const headers = { origin };
@@ -60,41 +63,74 @@ test('an abandoned browser loses its private session', async (t) => {
   assert.equal((await call('seat', token)).status, 401);
 });
 
-test('optional offer is separate from the crew; consent is scoped and stop outranks movement', async (t) => {
-  const offer = { name: 'Test treasury', capStroops: '100', expiresAt: Date.now() + 20000 };
+test('optional sponsorship requires the reviewed offer and never carries consent into a rematch', async (t) => {
+  const offer = {
+    offerId: '7bbf1de29e2d4275a918928c54dbd959',
+    disclosure: 'public-ballot-v1',
+    provider: 'otari-test',
+    name: 'Test treasury',
+    capStroops: '100',
+    expiresAt: Date.now() + 20000,
+  };
+  let currentOffer = { ...offer, offerId: '6d59c72f161b47e3bca4c88c0b6c5173' };
   let stopped = false;
-  let claimed = false;
   const { call, offer: crew } = await fixture(t, {
-    offer: () => (claimed ? null : offer),
-    claim({ consent, fallback }) {
-      assert.equal(consent, true);
-      assert.equal(fallback, 'local');
-      claimed = true;
+    offer: () => currentOffer,
+    claim(body) {
+      assert.deepEqual(body, approved);
+      currentOffer = null;
       return {
         stop() {
           stopped = true;
         },
-        snapshot: () => ({ ...offer, stopped }),
+        snapshot: () => ({ name: offer.name, stopped }),
       };
     },
+    stop() {
+      currentOffer = null;
+    },
+    async drain() {},
   });
-  const choice = {
+  const stale = (await (await call('crew')).json()).offer;
+  currentOffer = offer;
+  assert.deepEqual((await (await call('crew')).json()).offer, offer);
+  const approved = {
     ...crew,
     mode: 'sponsored',
+    consent: true,
+    fallback: 'local',
+    offerId: offer.offerId,
+    disclosure: offer.disclosure,
+    provider: offer.provider,
     sponsorName: offer.name,
     capStroops: offer.capStroops,
     expiresAt: offer.expiresAt,
   };
-  for (const body of [
-    choice,
-    { ...choice, consent: true },
-    { ...choice, consent: true, fallback: 'local', capStroops: '101' },
+  for (const changes of [
+    { consent: undefined },
+    { consent: 'true' },
+    { fallback: undefined },
+    { fallback: 'none' },
+    { offerId: undefined },
+    { offerId: stale.offerId },
+    { disclosure: undefined },
+    { disclosure: 'numbered-choices-v0' },
+    { provider: undefined },
+    { provider: 'other-provider' },
+    { sponsorName: 'Other sponsor' },
+    { capStroops: '101' },
+    { expiresAt: offer.expiresAt - 1 },
   ])
-    assert.equal((await call('start', null, body)).status, 409);
-  const approved = { ...choice, consent: true, fallback: 'local' };
-  const { token } = await (await call('start', null, approved)).json();
-  assert.ok(token);
+    assert.equal((await call('start', null, { ...approved, ...changes })).status, 409);
+  const started = await call('start', null, approved);
+  assert.equal(started.status, 201);
+  const { token } = await started.json();
   assert.equal((await call('start', null, approved)).status, 409);
-  assert.equal((await call('input', token, { type: 'stop', sequence: 0 })).status, 200);
+  assert.equal((await (await call('crew')).json()).offer, null);
+  assert.equal((await call('input', token, { type: 'move', sequence: 2, x: 0, y: 0 })).status, 200);
+  assert.deepEqual(await (await call('input', token, { type: 'stop', sequence: 1 })).json(), { accepted: true });
   assert.equal((await (await call('seat', token)).json()).sponsor.stopped, true);
+  const replay = await call('start', token, crew);
+  assert.equal(replay.status, 201);
+  assert.equal('sponsor' in (await replay.json()).seat, false);
 });

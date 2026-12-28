@@ -42,7 +42,10 @@ games/ship/crew/.gitattributes games/ship/crew/crew.json games/ship/crew/crew.li
 games/ship/crew/companions/3dbc441c51b8040818a9b512c81a63f253f7112ee46d0be89dd204790b11c29b.json
 games/ship/crew/companions/2ddd53dd90c5e5fdcbe5bec55198915e4a4b973a5fed55d7585988e85e95b06a.json
 games/ship/crew/companions/be9cecb27f53c01af306146f41d4c44ba6cf4c06e56d3f3ff14da3a74c1a19d4.json
-games/ship/crew/artifacts/a524c4b257170f251e4dd06b4ee252e6650db0efc08cf21b87e4941907899763.bin
+games/ship/crew/artifacts/efd7d004f12c282e27cebbdd2c6d6f124a06bdec1584b8588ba55df35be5734e.bin
+tools/stellar/capture.mjs tools/stellar/capture.test.mjs tools/stellar/fixtures/capture-rpc.mjs
+tools/stellar/operator.mjs tools/stellar/operator.test.mjs tools/stellar/operator-files.mjs tools/stellar/operator-files.test.mjs
+tools/stellar/operator-controls.mjs tools/stellar/operator-controls.test.mjs
 games/ship/crew/artifacts/bd7fd15d624313e0347babad8cb7e6ccd7d9c6038029ce8fdd3775429e514956.bin
 `.trim().split(/\s+/));
 

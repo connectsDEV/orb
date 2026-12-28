@@ -25,19 +25,40 @@ export function openRoom({ game, roster, controllers, clock = Date.now, onConfir
       ]),
   );
   const lifetime = new AbortController();
+  const pending = new Set();
   function stopPaidWork() {
     if (!sponsor || lifetime.signal.aborted) return;
     lifetime.abort();
     sponsor.stop();
   }
   let closed = false,
-    failed = false;
+    failed = false,
+    finished = false;
   let humanActions = 0;
+  let closing;
+  function drain() {
+    return Promise.allSettled(pending);
+  }
   function close() {
-    if (closed) return;
+    if (closing) return closing;
     closed = true;
-    stopPaidWork();
-    controllers.close();
+    try {
+      stopPaidWork();
+    } catch {
+      // Room authority is already revoked even if the meter could not persist Stop.
+      failed = true;
+    }
+    // Do not revoke the native submission while an already-applied effect is
+    // still awaiting its acknowledgement.
+    closing = drain().finally(() => controllers.close());
+    return closing;
+  }
+  function finishIfOver() {
+    if (sponsor && !finished && game.view(human).phase === 'over') {
+      stopPaidWork();
+      sponsor.finish();
+      finished = true;
+    }
   }
   function fail() {
     if (!closed) failed = true;
@@ -74,39 +95,49 @@ export function openRoom({ game, roster, controllers, clock = Date.now, onConfir
       if (paid) stopPaidWork();
       return;
     }
-    if (!answer.ok || answer.seatId !== intent.seatId || !answer.submissionId)
+    if (!answer.ok || !answer.submissionId || (!paid && answer.seatId !== intent.seatId))
       throw new Error('Invalid controller claim.');
     const { seatId, submissionId, controller, generation, choiceId } = answer;
-    const live = game.view(seatId);
-    const confirmed =
-      clock() < expires &&
-      (!paid || (!lifetime.signal.aborted && sponsor.active())) &&
-      live.phase === intent.phase &&
-      live.dead === intent.dead &&
-      live.round === worker.round &&
-      intent.choices.some((c) => c.id === choiceId) &&
-      game.act(seatId, choiceId);
-    const ack = await controllers.send({ op: 'ack', submissionId, confirmed });
+    const matchesPaid =
+      !paid || (seatId === intent.seatId && controller === 'external' && choiceId === paid.choiceId);
+    let confirmed = false;
+    if (matchesPaid && clock() < expires && (!paid || (!lifetime.signal.aborted && sponsor.active()))) {
+      const live = game.view(seatId);
+      confirmed =
+        live.phase === intent.phase &&
+        live.dead === intent.dead &&
+        live.round === worker.round &&
+        intent.choices.some((c) => c.id === choiceId) &&
+        game.act(seatId, choiceId);
+    }
+    let ack;
+    try {
+      if (confirmed) finishIfOver();
+      else if (paid) stopPaidWork();
+    } finally {
+      ack = await controllers.send({ op: 'ack', submissionId, confirmed });
+    }
     if (!ack.ok) throw new Error('Unconfirmed seat acknowledgment.');
     // Live model activity is not part of the public per-seat status.
     if (!paid) worker.controller = controller;
     worker.generation = generation;
     if (confirmed) {
-      if (paid && !paid.confirm(submissionId)) throw new Error('Vote receipt mismatch.');
+      if (paid) paid.confirm(submissionId);
       worker.effects++;
       if (!paid && worker.swaps) worker.afterSwap++;
       onConfirmed?.({ seatId, submissionId, generation, controller, kind: choiceId.split(':', 1)[0] });
     } else {
       worker.rejected++;
-      if (paid) stopPaidWork();
     }
   }
   function tick() {
     if (closed) return;
     game.tick();
-    if (sponsor && !lifetime.signal.aborted && game.view(human).phase === 'over') stopPaidWork();
+    finishIfOver();
     const decisions = [];
     const now = clock();
+    let publicBallot;
+    let accusedVote;
     for (const [seatId, worker] of workers) {
       if (worker.busy || worker.next > now) continue;
       const intent = game.intent(seatId);
@@ -117,6 +148,10 @@ export function openRoom({ game, roster, controllers, clock = Date.now, onConfir
       let sponsored;
       if (sponsor && intent.phase === 'vote') {
         // The game owns the deadline. Reserve a short window for native confirmation.
+        if (publicBallot === undefined) {
+          publicBallot = game.publicBallot(round);
+          accusedVote = publicBallot?.accusedId ? `vote:${publicBallot.accusedId}` : null;
+        }
         const ballot = {
           seatId,
           round,
@@ -124,7 +159,8 @@ export function openRoom({ game, roster, controllers, clock = Date.now, onConfir
           revision: intent.revision,
           dead: intent.dead,
           ttlMs: Math.max(1, intent.ttlMs - 200),
-          choices: intent.choices.map(({ id }) => ({ id })),
+          why: publicBallot?.why,
+          choices: intent.choices.map(({ id }) => ({ id, accused: id === accusedVote })),
         };
         const selected = sponsor.select(ballot);
         if (selected && !lifetime.signal.aborted) sponsored = ballot;
@@ -135,19 +171,22 @@ export function openRoom({ game, roster, controllers, clock = Date.now, onConfir
       }
       worker.next = now + worker.interval;
       worker.busy = true;
-      decisions.push(
-        decide(worker, intent, sponsored)
-          .catch(fail)
-          .finally(() => {
-            worker.busy = false;
-          }),
-      );
+      const task = decide(worker, intent, sponsored)
+        .catch(fail)
+        .finally(() => {
+          worker.busy = false;
+          pending.delete(task);
+        });
+      pending.add(task);
+      decisions.push(task);
     }
     if (decisions.length) return Promise.all(decisions);
   }
   async function swap(seatId) {
+    const phase = game.view(human).phase;
+    if (phase === 'over' || (sponsor && phase === 'vote')) return false;
     const worker = workers.get(seatId);
-    if (!worker || worker.busy || closed || !worker.effects || game.view(human).phase === 'over') return false;
+    if (!worker || worker.busy || closed || !worker.effects) return false;
     worker.busy = true;
     try {
       const result = await controllers.send({ op: 'swap', seatId });
@@ -204,8 +243,11 @@ export function openRoom({ game, roster, controllers, clock = Date.now, onConfir
         ok = typeof message.text === 'string' && game.say(human, message.text);
         break;
     }
-    if (ok && message.type === 'action') humanActions++;
+    if (ok && message.type === 'action') {
+      humanActions++;
+      finishIfOver();
+    }
     return ok;
   }
-  return { tick, view, dispatch, close, inspect };
+  return { tick, view, dispatch, close, drain, inspect };
 }

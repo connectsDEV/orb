@@ -160,6 +160,13 @@ export class CampaignBook {
     }, 'BEGIN');
   }
 
+  allocation(releaseId) {
+    return this.#atomic(() => {
+      const allocation = this.#allocation(releaseId);
+      return allocation ? this.#releaseView(allocation, this.#campaign(allocation.campaign_id), false) : null;
+    }, 'BEGIN');
+  }
+
   /** Credit a decoded deposit to its mapped campaign. Exact replays return applied: false. */
   credit(decoded) {
     const transfer = this.#transfer(decoded);

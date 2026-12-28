@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { configureOtari } from './otari.mjs';
+import { statSync } from 'node:fs';
+import { configureOtari, describeOtari } from './otari.mjs';
 
 const TARIFF = 'xlm-stroops-tokens-v1';
 const MAX_AMOUNT = (1n << 127n) - 1n;
@@ -8,7 +9,7 @@ const MAX_TIMER = 2_147_483_647;
 const ID = /^[0-9a-f]{32}$/;
 const DECIMAL = /^(0|[1-9]\d{0,38})$/;
 const id = () => randomBytes(16).toString('hex');
-const charge = (prompt, output) => BigInt(prompt) + 5n * BigInt(output);
+export const charge = (prompt, output) => BigInt(prompt) + 5n * BigInt(output);
 const isId = value => typeof value === 'string' && ID.test(value);
 const isAmount = value => typeof value === 'string' && DECIMAL.test(value) && BigInt(value) <= MAX_AMOUNT;
 
@@ -32,15 +33,23 @@ const SCHEMA = `
     status TEXT NOT NULL
   ) STRICT;
   CREATE UNIQUE INDEX IF NOT EXISTS one_handoff ON authorizations(status) WHERE status = 'offered';
+  CREATE TABLE IF NOT EXISTS confirmed_action (
+    action_id TEXT PRIMARY KEY, decision_id TEXT NOT NULL UNIQUE REFERENCES decisions(id),
+    receipt_id TEXT NOT NULL UNIQUE REFERENCES attempts(receipt_id)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS match_completion (
+    singleton INTEGER PRIMARY KEY REFERENCES session(singleton)
+  ) STRICT;
 `;
 
 /** One operator-owned persistent store per funded allocation; capStroops is the effective funded cap. */
-export function openSponsor({ path, sessionId, capStroops, expiresAt, otari }) {
+export function openSponsor({ path, sessionId, capStroops, expiresAt, otari, settlementOnly = false, requireExisting = false }) {
   if (typeof path !== 'string' || !path || path === ':memory:' || !isId(sessionId) ||
       !isAmount(capStroops) || capStroops === '0' || !Number.isSafeInteger(expiresAt) || expiresAt <= 0) {
     throw new TypeError('invalid funded sponsor session');
   }
-  const gateway = configureOtari(otari);
+  const gateway = settlementOnly ? describeOtari(otari) : configureOtari(otari);
+  if (requireExisting && !statSync(path).size) throw new Error('Missing funded store.');
   const pin = createHash('sha256').update(gateway.pin).digest('hex');
   const cap = BigInt(capStroops);
   const maximumTokens = { promptTokens: String(gateway.maximumPromptTokens), outputTokens: String(gateway.maximumOutputTokens) };
@@ -93,14 +102,24 @@ export function openSponsor({ path, sessionId, capStroops, expiresAt, otari }) {
       decisions: 'SELECT * FROM decisions ORDER BY rowid',
       attempts: 'SELECT * FROM attempts ORDER BY rowid',
       authorizations: 'SELECT * FROM authorizations ORDER BY rowid',
+      confirm: `INSERT INTO confirmed_action (action_id, decision_id, receipt_id)
+                SELECT ?, a.decision_id, a.receipt_id FROM attempts a
+                JOIN authorizations z ON z.attempt_id = a.id
+                WHERE a.decision_id = ? AND a.receipt_id = ? AND a.status = 'measured'
+                AND z.status = 'acknowledged' AND z.increment = a.charge AND a.charge <> '0'`,
+      actions: 'SELECT action_id AS actionId, decision_id AS decisionId, receipt_id AS receiptId FROM confirmed_action ORDER BY rowid',
+      finish: 'INSERT OR IGNORE INTO match_completion VALUES (1)',
+      finished: 'SELECT 1 FROM match_completion',
     }).map(([key, sql]) => [key, db.prepare(sql)]));
     atomic(() => {
       const stored = statements.session.get();
+      if (!stored && requireExisting) throw new Error('Missing funded allocation.');
       if (!stored) statements.insertSession.run(sessionId, capStroops, expiresAt, pin);
       else if (stored.id !== sessionId || stored.cap !== capStroops || stored.expires_at !== expiresAt || stored.pin !== pin) {
         throw new Error('sponsor store belongs to a different funded configuration');
       }
       if (!current().stop_reason && stored && stored.held !== '0') fence('interrupted-restart');
+      if (settlementOnly) fence('operator-stop');
     });
   } catch (error) {
     db.close();
@@ -295,6 +314,24 @@ export function openSponsor({ path, sessionId, capStroops, expiresAt, otari }) {
     };
   }
 
+  // The native acknowledgment can arrive after Stop. Never treat a charge as a game effect.
+  function recordAction({ actionId, decisionId, receiptId }) {
+    if (!isId(actionId) || actionId === '0'.repeat(32) || !isId(decisionId) || !isId(receiptId))
+      throw new TypeError('Expected opaque action identifiers.');
+    atomic(() => {
+      if (statements.confirm.run(actionId, decisionId, receiptId).changes !== 1)
+        throw new Error('Action requires an acknowledged receipt for this decision.');
+    });
+  }
+
+  function finishMatch() {
+    atomic(() => statements.finish.run());
+  }
+
+  function matchFinished() {
+    return Boolean(statements.finished.get());
+  }
+
   function evidence() {
     return atomic(() => {
       current();
@@ -319,7 +356,8 @@ export function openSponsor({ path, sessionId, capStroops, expiresAt, otari }) {
           chargeStroops: row.charge, authorizationId: accepted.get(row.id) ?? null });
       }
       const decisions = statements.decisions.all().map(row => ({ decisionId: row.id, seatId: row.seat_id }));
-      return { gateway: { measurements }, operator: { tariffVersion: TARIFF, decisions, attempts, receipts, authorizations } };
+      const actions = statements.actions.all().map(row => ({ ...row }));
+      return { gateway: { measurements }, operator: { tariffVersion: TARIFF, actions, decisions, attempts, receipts, authorizations } };
     });
   }
 
@@ -348,7 +386,8 @@ export function openSponsor({ path, sessionId, capStroops, expiresAt, otari }) {
     db.close();
   }
 
-  return { sessionId, run, beginAuthorization, acknowledgeAuthorization: pair => finishAuthorization(pair, true),
+  return { sessionId, provider: gateway.provider, run, recordAction, finishMatch, matchFinished,
+    beginAuthorization, acknowledgeAuthorization: pair => finishAuthorization(pair, true),
     // Only after the external signer is fenced and confirms this exact intent can never be claimed.
     abandonUnsignedAuthorization: pair => finishAuthorization(pair, false),
     offeredAuthorization, pendingAuthorization, snapshot, evidence, diagnostics, stop, close };

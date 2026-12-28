@@ -46,11 +46,10 @@ function opaque(value) {
   return typeof value === 'string' && OPAQUE.test(value) ? value : null;
 }
 
-export function configureOtari({ port, origin, apiKey, provider, model, servedModel,
+export function describeOtari({ port, origin, provider, model, servedModel,
   maximumPromptTokens, maximumOutputTokens, framingTokens, timeoutMs }) {
   if (typeof provider !== 'string' || !PROVIDER.test(provider) ||
       typeof servedModel !== 'string' || !MODEL.test(servedModel) || model !== `${provider}:${servedModel}` ||
-      typeof apiKey !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(apiKey) ||
       !integer(maximumPromptTokens, 2, 131_072) || !integer(maximumOutputTokens, 1, 32_768) ||
       !integer(framingTokens, 1, maximumPromptTokens - 1) || !integer(timeoutMs, 1, 120_000)) {
     throw new TypeError('invalid operator Otari configuration');
@@ -65,9 +64,6 @@ export function configureOtari({ port, origin, apiKey, provider, model, servedMo
   } else {
     throw new TypeError('expected a loopback port or fixed HTTPS Otari origin');
   }
-  const send = endpoint.protocol === 'https:' ? httpsRequest : httpRequest;
-  endpoint.pathname = '/api/v1/chat/completions';
-  const headers = { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json', accept: 'application/json' };
 
   function shape(messages) {
     if (!Array.isArray(messages) || messages.length < 1 || messages.length > 2) return null;
@@ -83,6 +79,21 @@ export function configureOtari({ port, origin, apiKey, provider, model, servedMo
     }
     return JSON.stringify({ model, messages: shaped, stream: false, max_completion_tokens: maximumOutputTokens });
   }
+
+  return { shape, timeoutMs, maximumPromptTokens, maximumOutputTokens, endpoint,
+    pin: JSON.stringify([endpoint.origin, provider, model, servedModel, maximumPromptTokens, maximumOutputTokens, framingTokens]),
+    provider, servedModel };
+}
+
+export function configureOtari(options) {
+  const { apiKey } = options;
+  if (typeof apiKey !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(apiKey))
+    throw new TypeError('invalid operator Otari credential');
+  const { endpoint, ...gateway } = describeOtari(options);
+  const { provider, servedModel } = gateway;
+  const send = endpoint.protocol === 'https:' ? httpsRequest : httpRequest;
+  endpoint.pathname = '/api/v1/chat/completions';
+  const headers = { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json', accept: 'application/json' };
 
   async function complete(body, signal) {
     const result = { status: 'uncertain', reason: 'gateway-interrupted', requestId: null, generationId: null,
@@ -157,7 +168,5 @@ export function configureOtari({ port, origin, apiKey, provider, model, servedMo
     });
   }
 
-  return { shape, complete, timeoutMs, maximumPromptTokens, maximumOutputTokens,
-    pin: JSON.stringify([endpoint.origin, provider, model, servedModel, maximumPromptTokens, maximumOutputTokens, framingTokens]),
-    provider, servedModel };
+  return { ...gateway, complete };
 }

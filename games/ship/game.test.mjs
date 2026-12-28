@@ -177,6 +177,7 @@ test('filters hidden deaths, direct witnesses, ghost actions, and meeting intent
 
   assert.equal(game.intent('beacon').choices[0].id, 'chat:tess');
   assert.equal(game.intent('moth').choices[0].id, 'chat:skip');
+  assert.equal(game.publicBallot(1), null, 'there is no ballot during discussion');
   assert.equal(game.act('beacon', 'chat:tess'), true);
   assert.equal(game.act('moth', 'chat:tess'), true);
   assert.equal(game.intent('moth'), null);
@@ -190,7 +191,12 @@ test('filters hidden deaths, direct witnesses, ghost actions, and meeting intent
 
   game.advance(CONFIG.talkMs);
   assert.equal(game.view('beacon').phase, 'vote');
+  assert.deepEqual(game.publicBallot(1), { why: 'body', accusedId: 'tess' });
+  assert.equal(game.publicBallot(0), null);
+  assert.equal(game.publicBallot(2), null);
   assert.equal(game.intent('beacon').choices[0].id, 'vote:tess');
+  assert.ok(!ids(game.intent('tess')).includes('vote:tess'), 'the accused cannot be its own ballot option');
+  assert.equal(game.intent('pilot'), null);
   assert.equal(game.intent('moth').choices[0].id, 'vote:skip');
   assert.equal(game.act('pilot', 'vote:tess'), false);
   assert.equal(game.act('beacon', 'vote:tess'), true);
@@ -199,6 +205,7 @@ test('filters hidden deaths, direct witnesses, ghost actions, and meeting intent
   assert.equal(game.act('moth', 'vote:tess'), true);
   assert.equal(game.act('tess', 'vote:skip'), true);
   assert.deepEqual(game.view('pilot').ejection, { id: 'tess', impostor: true, tie: false });
+  assert.equal(game.publicBallot(1), null);
   game.advance(CONFIG.ejectMs);
   assert.deepEqual(game.view('pilot').result, { winner: 'crew', reason: 'caught', impostors: ['tess'] });
 });
@@ -217,7 +224,9 @@ test('expires voting, preserves tied rounds and enforces emergency and kill cool
   assert.equal(report.id, 'beacon');
   assert.match(report.text, /Atrium/);
   assert.equal(game.act('beacon', 'chat:skip'), false);
+  assert.equal(game.say('pilot', 'I saw tess strike a crewmate in Atrium.'), true);
   game.advance(CONFIG.talkMs);
+  assert.deepEqual(game.publicBallot(1), { why: 'button', accusedId: null });
   assert.equal(game.act('pilot', 'vote:beacon'), true);
   assert.equal(game.act('tess', 'vote:beacon'), true);
   assert.equal(game.act('beacon', 'vote:pilot'), true);
@@ -239,6 +248,56 @@ test('expires voting, preserves tied rounds and enforces emergency and kill cool
   assert.equal(game.view('pilot').phase, 'play');
   assert.equal(game.view('pilot').round, 2);
   assert.equal(game.view('pilot').result, null);
+});
+
+test('a silent witness and a question do not qualify for a public ballot', () => {
+  const game = match();
+  game.advance(CONFIG.introMs);
+  game.walk('moth', stations[0]);
+  game.walk('tess', { x: 550, y: 390 });
+  game.advance(CONFIG.killCooldown);
+  assert.equal(game.act('tess', 'kill:pilot'), true);
+  game.walk('beacon', { x: 575, y: 380 });
+  assert.equal(game.act('beacon', 'report:pilot'), true);
+  assert.equal(game.intent('beacon').choices[0].id, 'chat:tess');
+  assert.equal(game.act('moth', 'chat:tess'), true);
+  game.advance(CONFIG.talkMs);
+  assert.equal(game.act('beacon', 'chat:tess'), false, 'a rejected statement never contributes a claim');
+  assert.deepEqual(game.publicBallot(1), { why: 'body', accusedId: null });
+});
+
+test('an accepted claim survives the chat display limit but not a tied meeting or rematch', () => {
+  const game = match();
+  game.advance(CONFIG.introMs);
+  game.walk('moth', stations[0]);
+  game.walk('tess', { x: 550, y: 390 });
+  game.advance(CONFIG.killCooldown);
+  assert.equal(game.act('tess', 'kill:pilot'), true);
+  game.walk('beacon', { x: 575, y: 380 });
+  assert.equal(game.act('beacon', 'report:pilot'), true);
+  assert.equal(game.act('beacon', 'chat:tess'), true);
+  for (let i = 0; i < CONFIG.chatLines; i++) assert.equal(game.say('moth', `Where were you? ${i}`), true);
+  assert.ok(game.view('beacon').chat.every(({ text }) => !text.includes('strike')));
+  game.advance(CONFIG.talkMs);
+  assert.deepEqual(game.publicBallot(1), { why: 'body', accusedId: 'tess' });
+  assert.equal(game.act('beacon', 'vote:tess'), true);
+  assert.equal(game.act('moth', 'vote:beacon'), true);
+  assert.equal(game.act('tess', 'vote:skip'), true);
+  assert.equal(game.view('beacon').ejection.tie, true);
+  game.advance(CONFIG.ejectMs + CONFIG.introMs);
+  game.walk('beacon', button);
+  game.advance(CONFIG.buttonDelay);
+  assert.equal(game.act('beacon', 'button'), true);
+  game.advance(CONFIG.talkMs);
+  assert.equal(game.publicBallot(1), null);
+  assert.deepEqual(game.publicBallot(2), { why: 'button', accusedId: null });
+  const rematch = match();
+  rematch.advance(CONFIG.introMs);
+  rematch.walk('pilot', button);
+  rematch.advance(CONFIG.buttonDelay);
+  assert.equal(rematch.act('pilot', 'button'), true);
+  rematch.advance(CONFIG.talkMs);
+  assert.deepEqual(rematch.publicBallot(1), { why: 'button', accusedId: null });
 });
 
 test('interrupts an en-route impostor with legal strikes and ends at native parity', () => {

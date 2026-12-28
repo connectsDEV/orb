@@ -105,9 +105,10 @@ export function openChannel(path, configuration, book) {
     return pending;
   }
 
-  function observe(kind, capture) {
+  function observe(kind, capture, archive) {
     const observation = channelObservation(pins,kind,capture,journal.read().highest);
     journal.observe(kind,observation,state => {
+      archive?.();
       if (kind === 'release') book.confirmRelease(releaseId,observation.transfer);
       if (state.phase === 'reconciled') {
         const paidStroops = state.highest?.cumulativeStroops ?? '0';

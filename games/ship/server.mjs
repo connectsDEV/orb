@@ -51,12 +51,17 @@ export function createHost({ clock = Date.now, sponsorship = null } = {}) {
   const preset = loadPreset(nativePath);
   const { title, digest, roster, review } = preset;
   const rooms = new Map();
+  const closingRooms = new Set();
   function expired(session, now) {
     return now - session.seen > 90000 || now - session.birth > 1800000;
   }
   function remove(key) {
-    rooms.get(key)?.room.close();
+    const session = rooms.get(key);
+    if (!session) return;
     rooms.delete(key);
+    const closing = session.room.close();
+    closingRooms.add(closing);
+    void closing.then(() => closingRooms.delete(closing));
   }
   const heartbeat = setInterval(() => {
     const now = clock();
@@ -132,18 +137,12 @@ export function createHost({ clock = Date.now, sponsorship = null } = {}) {
         body.digest !== digest ||
         body.review !== review.id ||
         body.version !== roomVersion ||
-        (wantsSponsor
-          ? !offer ||
-            !acceptsOffer(body) ||
-            body.capStroops !== offer.capStroops ||
-            body.sponsorName !== offer.name ||
-            body.expiresAt !== offer.expiresAt
-          : body.mode !== 'local')
+        (wantsSponsor ? !acceptsOffer(body, offer) : body.mode !== 'local')
       )
         return send(409, { error: 'The crew setup changed. Review it again.' });
       if (rooms.size >= 8 && !session) return send(429, { error: 'All rooms are busy.' });
       const receipt = preset.accept(body.review);
-      const sponsor = wantsSponsor ? sponsorship.claim({ consent: true, fallback: body.fallback }) : null;
+      const sponsor = wantsSponsor ? sponsorship.claim(body) : null;
       if (wantsSponsor && !sponsor) return send(409, { error: 'The sponsor offer is no longer available.' });
       if (session) remove(key);
       const token = randomBytes(32).toString('hex');
@@ -181,7 +180,15 @@ export function createHost({ clock = Date.now, sponsorship = null } = {}) {
   server.on('close', () => {
     clearInterval(heartbeat);
     for (const key of rooms.keys()) remove(key);
+    sponsorship?.stop();
   });
+  // Called after Stop or HTTP shutdown, once no new paid actions may start.
+  server.drain = async () => {
+    const pending = [...closingRooms];
+    for (const { room } of rooms.values()) pending.push(room.drain());
+    await Promise.all(pending);
+    await sponsorship?.drain();
+  };
   return server;
 }
 
