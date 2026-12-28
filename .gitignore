@@ -2,6 +2,7 @@
 **/obj/
 **/TestResults/
 /artifacts/
+ /examples/detention/.scratch/
 /.bagle/
 **/node_modules/
 **/target/

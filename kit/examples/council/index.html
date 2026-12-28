@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Night Council · Bagle Game Kit</title>
+  <link rel="stylesheet" href="./council.css">
+  <script type="module" src="./client.mjs"></script>
+</head>
+<body>
+  <header class="site-header">
+    <a class="wordmark" href="./"><span class="mark" aria-hidden="true">✦</span> Night Council</a>
+    <span class="tag">A Bagle Game Kit demo</span>
+  </header>
+  <main class="layout">
+    <aside class="brief">
+      <p class="eyebrow">The decision room</p>
+      <h1>Seven seats.<br>One decision.</h1>
+      <p id="intro" class="intro">The council meets tonight to appoint a delegate. Cast the final ballot, or invite someone to cast Seat 1’s ballot.</p>
+      <ol id="stages" class="steps" aria-label="Meeting stages">
+        <li><span>01</span> Choose a controller for Seat 1</li>
+        <li><span>02</span> Lock the first six ballots</li>
+        <li><span>03</span> Cast the final ballot</li>
+      </ol>
+      <p class="rule">A seat is appointed only if it receives more votes than every other option. A tie or a leading Skip leaves the position vacant.</p>
+    </aside>
+    <section class="card" aria-label="Council controls">
+      <p id="context" class="eyebrow">Setting up</p>
+      <h2 id="title" tabindex="-1">Opening the chamber…</h2>
+      <p id="description" class="description"></p>
+      <p id="notice" class="notice" role="status" hidden></p>
+      <p id="error" class="error" role="alert" hidden></p>
+      <form id="setup" hidden>
+        <fieldset class="modes">
+          <legend>Meeting mode</legend>
+          <label class="mode"><input type="radio" name="mode" value="free" checked><span><strong>Free play</strong><small>All seven ballots, no proof required.</small></span></label>
+          <label class="mode"><input id="local-mode" type="radio" name="mode" value="local" disabled><span><strong>Local proof</strong><small id="local-note">Checking for the local prover…</small></span></label>
+        </fieldset>
+        <button class="primary">Start a council</button>
+      </form>
+      <div id="controllers" class="actions" hidden>
+        <button id="offer" class="primary">Invite a guest</button>
+        <button id="policy">Use the local policy</button>
+      </div>
+      <div id="invite" class="invite" hidden>
+        <label for="invite-url">Guest link</label>
+        <div class="link-row"><input id="invite-url" type="url" readonly spellcheck="false"><button id="copy">Copy link</button></div>
+        <small>This loopback link works only on this computer. Open it in another tab or browser.</small>
+        <div class="actions">
+          <button id="begin" class="primary">Open guest ballot</button>
+          <button id="return">Return seat to policy</button>
+        </div>
+      </div>
+      <ul id="observations" class="observations" hidden></ul>
+      <form id="ballot" hidden>
+        <fieldset>
+          <legend>Choose one option</legend>
+          <div id="choices" class="choices"></div>
+        </fieldset>
+        <button id="cast" class="primary" disabled>Lock ballot</button>
+      </form>
+      <div id="evidence" class="evidence" hidden>
+        <p id="proof-status"></p>
+         <a id="download" download="council-local.json" hidden>Download local proof</a>
+        <details id="seal-details" hidden><summary>View commitment reference</summary><code id="seal-reference"></code></details>
+        <details id="proof-details" hidden><summary>View proof and public signals</summary><pre id="proof-data"></pre></details>
+      </div>
+      <div id="continue" class="actions" hidden><button id="abandon" class="primary">Continue without certification</button></div>
+      <div id="replay" class="actions" hidden><button id="again" class="primary">New meeting</button></div>
+      <noscript>This demo needs JavaScript and the local Bagle launcher.</noscript>
+    </section>
+  </main>
+  <footer>Anonymous seats · One meeting per room · No wallet required</footer>
+</body>
+</html>

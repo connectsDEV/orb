@@ -1,0 +1,8 @@
+{
+  "rules": "plurality-7-v1",
+  "sha256": {
+    "pk.bin": "ad2eeea960186b9cd9b2d97e2b3af94a6e414dd7e32a353dfdcf772314f40271",
+    "verification_key.json": "8a16ff213bffa250d57dc37b9a3b05a5d74adac63c81846f1a95a7f47be212e0",
+    "vk-contract.json": "b5a63714ad17f1dd6371fcf975b6c141d10d1caada813e16c9851fe6146bea40"
+  }
+}

@@ -1,0 +1,15 @@
+Bagle Verdict
+
+The BN254 Groth16 pairing check and point encodings are adapted from the
+Stellar Development Foundation's soroban-examples repository, licensed under
+Apache License 2.0 (see LICENSE):
+https://github.com/stellar/soroban-examples/tree/2c482d3eafba836731fcde04569bf07aeac0aeaa/groth16_verifier/contracts/bn254_verifier
+
+Bagle modifications: fixed the plurality-7-v1 statement layout and scalar
+encoding, pinned the verification key at construction, added deployment
+checks and applied the example's encoding to the kit's real Gnark receipt.
+Original Bagle portions are licensed under MIT (see LICENSE-MIT).
+
+This is an unaudited demonstration using a single-developer setup, not a
+production trusted setup ceremony. A valid proof checks tally consistency
+with committed ballots, not the honesty of the game host or its policies.
