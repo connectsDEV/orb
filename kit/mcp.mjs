@@ -3,7 +3,7 @@ import { serveStdio, StdioServerTransport } from '@modelcontextprotocol/server/s
 import { z } from 'zod';
 import { validateView } from '@bagle/game-kit/client';
 import { doctor, template, verifyExample } from './author.mjs';
-import { bindProject, ProjectError } from './project.mjs';
+import { bindProject, ProjectError, releaseTargets } from './project.mjs';
 
 const empty = z.strictObject({});
 const view = z.strictObject({
@@ -12,7 +12,7 @@ const view = z.strictObject({
   observations: z.array(z.string().max(512)).max(128),
 });
 
-const target = z.enum(['self', 'cloudflare', 'managed']);
+const target = z.enum(releaseTargets);
 const id = z.string().regex(/^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/);
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
 const path = z.string().min(1).max(160);

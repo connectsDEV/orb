@@ -126,7 +126,7 @@ test('verify refuses unpinned evidence and credential-bearing RPC endpoints befo
 
 const preview = '<!doctype html><title>Lane</title>';
 const server = 'throw new Error("do-not-load-marker");';
-const secret = 'private-project-marker';
+const marker = 'private-project-marker';
 const scope = { tenantId: 'studio', gameId: 'lane' };
 const files = [{ path: 'index.html', visibility: 'public' }, { path: 'server.mjs', visibility: 'server' }];
 const descriptor = { protocol: 'bagle/room/v2', scope, entry: 'server.mjs', preview: 'index.html', files, base: null };
@@ -137,7 +137,7 @@ async function project(t) {
   await mkdir(dir);
   await writeFile(join(dir, 'index.html'), preview);
   await writeFile(join(dir, 'server.mjs'), server);
-  await writeFile(join(dir, '.env'), secret);
+  await writeFile(join(dir, '.env'), marker);
   const run = args => command(args, { cwd });
   return {
     cwd, dir,
@@ -240,10 +240,10 @@ test('unsigned plans retain each exact target and compare only the bytes changed
 test('project commands distinguish malformed usage and refuse invalid descriptors without echoing their input', async t => {
   const p = await project(t);
   for (const args of [
-    ['import'], ['import', 'my game', secret],
+    ['import'], ['import', 'my game', marker],
     ['release-plan', 'my game'], ['release-plan', 'my game', '--target', 'preview'],
-    ['release-plan', 'my game', '--target', 'self', secret],
-    ['mcp', '--project'], ['mcp', '--project', 'my game', secret],
+    ['release-plan', 'my game', '--target', 'self', marker],
+    ['mcp', '--project'], ['mcp', '--project', 'my game', marker],
   ]) {
     const result = await p.run(args);
     assert.equal(result.code, 2);
@@ -256,15 +256,15 @@ test('project commands distinguish malformed usage and refuse invalid descriptor
   projectRefusal(await p.inspect(), /server\.mjs.*bagle\.json/i, p.dir);
   const file = join(p.dir, 'bagle.json');
   for (const malformed of [
-    `{"protocol":"${secret}",`, '{"scope":null,"scope":null}',
+    `{"protocol":"${marker}",`, '{"scope":null,"scope":null}',
     Buffer.from([0xff]), ' '.repeat(64 * 1024 + 1),
   ]) {
     await writeFile(file, malformed);
     projectRefusal(await p.plan(), /bagle\.json/i, p.dir);
   }
-  await p.save({ ...descriptor, password: secret });
+  await p.save({ ...descriptor, password: marker });
   projectRefusal(await p.plan(), /bagle\.json/i, p.dir);
-  await p.save({ ...descriptor, protocol: secret });
+  await p.save({ ...descriptor, protocol: marker });
   projectRefusal(await p.plan(), /Unsupported room protocol; expected bagle\/room\/v2\./, p.dir);
 });
 
@@ -272,8 +272,8 @@ test('project planning refuses unsafe files and aggregate quota overflow', async
   const p = await project(t);
   const asset = path => ({ path, visibility: 'public' });
   const withAsset = path => p.save({ ...descriptor, files: [...files, asset(path)] });
-  await writeFile(join(p.cwd, 'outside.js'), secret);
-  await writeFile(join(p.dir, 'credentials.json'), secret);
+  await writeFile(join(p.cwd, 'outside.js'), marker);
+  await writeFile(join(p.dir, 'credentials.json'), marker);
   for (const path of ['../outside.js', 'credentials.json', '.env', 'index.html:stream', 'c:outside.js', 'index.html']) {
     await withAsset(path);
     projectRefusal(await p.plan(), /Invalid project file list\./, p.dir);
@@ -281,7 +281,7 @@ test('project planning refuses unsafe files and aggregate quota overflow', async
 
   const outside = join(p.cwd, 'other');
   await mkdir(outside);
-  await writeFile(join(outside, 'private.js'), secret);
+  await writeFile(join(outside, 'private.js'), marker);
   await symlink(outside, join(p.dir, 'linked'), 'junction');
   await withAsset('linked/private.js');
   projectRefusal(await p.plan(), /Invalid project file list\./, p.dir);

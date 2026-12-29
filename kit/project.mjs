@@ -7,6 +7,8 @@ import {
   projectManifest, record, releaseDefaults, scopeOf, sha256,
 } from './release-policy.mjs';
 
+export const releaseTargets = Object.freeze(['self', 'cloudflare', 'managed']);
+
 const roomProtocol = 'bagle/room/v2';
 const descriptorName = 'bagle.json';
 const descriptorLimit = 64 * 1024;
@@ -178,10 +180,6 @@ function descriptorJSON(bytes) {
   return value;
 }
 
-function isTarget(target) {
-  return target === 'self' || target === 'cloudflare' || target === 'managed';
-}
-
 function definitionFor(target, entry, preview) {
   return projectManifest({ runtime: target === 'self' ? 'tenant-vm' : 'managed-js', entry, preview });
 }
@@ -210,7 +208,7 @@ function readBase(base, scope, destination) {
   if (base === null) return null;
   return validate(invalidBase, () => {
     record(base, ['target', 'scope', 'definition', 'manifest', 'id']);
-    requireProject(isTarget(base.target), invalidBase);
+    requireProject(releaseTargets.includes(base.target), invalidBase);
     const baseScope = scopeOf(base.scope);
     const definition = projectManifest(base.definition);
     requireProject(baseScope.key === scope.key &&
@@ -267,16 +265,11 @@ async function assetLocation(root, path, directories, recheck = false) {
 }
 
 async function assetRecords(project, descriptor, definition, signal, changed) {
-  const paths = new Set(descriptor.files.map(file => file.path));
-  requireProject(paths.size === descriptor.files.length, invalidFiles);
   const directories = new Map();
   const inspected = [];
   let budget = releaseDefaults.artifactBytes;
   for (const file of descriptor.files) {
     cancel(signal);
-    for (let i = file.path.indexOf('/'); i !== -1; i = file.path.indexOf('/', i + 1)) {
-      requireProject(!paths.has(file.path.slice(0, i)), invalidFiles);
-    }
     const location = await assetLocation(project.root, file.path, directories);
     const info = await inspectPath(location, invalidFiles);
     const bytes = regular(info, budget, invalidFiles);
@@ -285,7 +278,8 @@ async function assetRecords(project, descriptor, definition, signal, changed) {
   }
   const files = inspected.map(item => item.file);
   // Fixed-length placeholders account for the exact normalized manifest size
-  // and check entry/preview visibility before reading even the first asset.
+  // and let candidateManifest reject path conflicts and invalid entry/preview
+  // visibility before reading even the first asset.
   validate(invalidFiles, () => candidateManifest({ version: placeholderDigest, dependencies: [], files }, definition, releaseDefaults));
   const chunk = Buffer.allocUnsafe(releaseDefaults.readBytes);
   for (const { info, file } of inspected) {
@@ -331,7 +325,7 @@ async function inspect(project, pinned, target, signal) {
 }
 
 function requireTarget(target) {
-  requireProject(isTarget(target), 'Invalid release target; choose self, cloudflare or managed.');
+  requireProject(releaseTargets.includes(target), 'Invalid release target; choose self, cloudflare or managed.');
 }
 
 export async function inspectProject(directory, { signal } = {}) {

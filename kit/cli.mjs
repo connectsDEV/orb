@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { readFile } from 'node:fs/promises';
 import { doctor, init, installSkill } from './author.mjs';
-import { inspectProject, planRelease, ProjectError } from './project.mjs';
+import { inspectProject, planRelease, ProjectError, releaseTargets } from './project.mjs';
 
 const help = `Usage: bagle-kit <command>
   init <new-directory>              Copy the Council starter without overwriting files
@@ -11,7 +11,7 @@ const help = `Usage: bagle-kit <command>
   verify <receipt.json> --sha256 <digest> [--context <hex>] [--rpc <https-url>]
   install-skill <codex|claude>        Install the skill in this project only
   import <game-directory>            Inspect a trusted project or propose bagle.json without writing it
-  release-plan <game-directory> --target <self|cloudflare|managed>
+  release-plan <game-directory> --target <${releaseTargets.join('|')}>
                                      Compare an unsigned release with a reviewed baseline
   mcp [--project <game-directory>]    Serve read-only author tools over stdio, optionally bound to one trusted project
   player-mcp <loopback-url>           Serve paired player tools over stdio (BAGLE_PLAYER_PAIR_CODE)
@@ -20,7 +20,6 @@ For an import proposal, set the scope IDs (tenantId and gameId), list any other 
 Release planning cannot build, run, preview, sign or deploy; rollback identifies a prior reviewed snapshot, not a deployed build.`;
 
 const hex = /^[0-9a-f]{64}$/;
-const releaseTargets = ['self', 'cloudflare', 'managed'];
 const projectPath = value => Boolean(value && !value.startsWith('-'));
 const settingNames = ['BAGLE_CONTRACT_ID', 'BAGLE_RELEASE_CONFIG', 'BAGLE_MAX_FEE_STROOPS', 'BAGLE_EXPIRES_AT'];
 

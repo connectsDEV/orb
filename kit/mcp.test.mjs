@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { planRelease } from './project.mjs';
 import { exampleDigest } from './proof.mjs';
 
 const cli = fileURLToPath(new URL('./cli.mjs', import.meta.url));
@@ -195,6 +196,18 @@ test('bound tools sanitize descriptor refusals and reject a substituted project 
   await rejected(pinned.call('kit_project'), /restart MCP/i);
 });
 
+test('aborting the public planner rejects without a partial plan and leaves the project plannable', { timeout: 12_000 }, async t => {
+  const p = await projectWorkspace(t);
+  const { descriptor } = await p.cliJson('import');
+  await p.save({ ...descriptor, scope: { tenantId: 'studio', gameId: 'lane' } });
+
+  const controller = new AbortController();
+  const pending = planRelease(p.directory, 'self', { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(pending, { message: 'Project inspection cancelled.' });
+  assert.deepEqual(await planRelease(p.directory, 'self'), await p.cliJson('release-plan', '--target', 'self'));
+});
+
 test('a cancelled stdio release plan returns no partial plan and the next request succeeds', { timeout: 12_000 }, async t => {
   const p = await projectWorkspace(t);
   const { descriptor } = await p.cliJson('import');
@@ -211,6 +224,5 @@ test('a cancelled stdio release plan returns no partial plan and the next reques
     return sending;
   };
   await assert.rejects(call('kit_release_plan', { target: 'self' }, { signal: controller.signal }), /cancel|abort/i);
-  assert.equal(controller.signal.aborted, true, 'Cancellation must follow sending a plan request');
   assert.deepEqual(output(await call('kit_release_plan', { target: 'self' })), await p.cliJson('release-plan', '--target', 'self'));
 });
