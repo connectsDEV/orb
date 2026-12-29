@@ -113,7 +113,12 @@ async function perform(path, input) {
     }
   } catch (error) {
     if (path === 'action') effect.textContent = `Refused or unavailable: ${error.message}. Do not retry an unknown action.`;
-    else if (epoch === requestEpoch) status.textContent = `Refused or unavailable: ${error.message}.`;
+    else if (epoch === requestEpoch) {
+      delete status.dataset.pairing;
+      status.textContent = path === 'revoke'
+        ? 'Withdrawal not confirmed. Check the controller and use Stop again if needed.'
+        : `Refused or unavailable: ${error.message}.`;
+    }
   } finally {
     if (path === 'action') pendingAction = false;
     if (epoch === requestEpoch) {
