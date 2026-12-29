@@ -31,20 +31,25 @@ async function readBody(request) {
  * One trusted local player UI for an already admitted human and seat. `authorizeHuman`
  * must revalidate the current player session and return its immutable participant ID.
  * `connectAgent` returns a fresh participant client bound to this scope, not an operator.
- * `seatAuthority` reads the host's current binding without extending member activity.
+ * `seatAuthority`, `surrenderSeat`, and `surrenderedSeat` are trusted RoomHost methods.
+ * `reconnectHuman` resumes or readmits the same principal as a participant, never
+ * claims a seat, and checks current identity before any fresh admission.
  * No identity/room credentials are accepted from the UI or passed to the stdio bridge.
  */
 export async function listenPlayerPairing({ scope, selection, seatId, participantId, authorizeHuman,
-  operator, human, admit, connectAgent, seatAuthority, clock = Date.now, codeTtlMs = 45_000, leaseTtlMs = 120_000,
+  operator, human, admit, connectAgent, seatAuthority, surrenderSeat, surrenderedSeat, reconnectHuman,
+  clock = Date.now, codeTtlMs = 45_000, leaseTtlMs = 120_000,
 }) {
-  if (typeof seatAuthority !== 'function' || !Number.isSafeInteger(codeTtlMs) || codeTtlMs < 1 || codeTtlMs > 60_000 ||
+  if ([seatAuthority, surrenderSeat, surrenderedSeat, reconnectHuman].some(hook => typeof hook !== 'function') ||
+      !Number.isSafeInteger(codeTtlMs) || codeTtlMs < 1 || codeTtlMs > 60_000 ||
       !Number.isSafeInteger(leaseTtlMs) || leaseTtlMs < 1 || leaseTtlMs > 300_000) refuse('malformed');
   const ownsSession = async () => {
     try { return await authorizeHuman() === participantId; }
     catch { return false; }
   };
   if (!participantId || !await ownsSession()) refuse('forbidden');
-  const initial = await human.request('snapshot', {});
+  let player = human;
+  const initial = await player.request('snapshot', {});
   let humanBinding = initial.result.authority;
   if (humanBinding?.seatId !== seatId || ['projectId', 'buildId', 'roomId'].some(key => initial.scope[key] !== scope[key])) refuse('forbidden');
   scope = Object.freeze({ projectId: scope.projectId, buildId: scope.buildId, roomId: scope.roomId });
@@ -83,6 +88,27 @@ export async function listenPlayerPairing({ scope, selection, seatId, participan
     check(record);
   }
 
+  async function humanSnapshot() {
+    try {
+      return await player.request('snapshot', {});
+    } catch (error) {
+      if (!['forbidden', 'revoked', 'closed'].includes(error?.code)) throw error;
+    }
+    if (!await ownsSession()) refuse('forbidden');
+    const previous = player;
+    const replacement = await reconnectHuman({ scope, selection, participantId, memberId: previous.memberId, cursor: previous.cursor });
+    try {
+      if (!await ownsSession()) refuse('forbidden');
+      const snapshot = await replacement.request('snapshot', {}, scope);
+      player = replacement;
+      await previous.disconnect().catch(() => {});
+      return snapshot;
+    } catch (error) {
+      await replacement.disconnect().catch(() => {});
+      throw error;
+    }
+  }
+
   async function claim(client, expiresAtMs, authorizeClaim) {
     const { result: offer } = await operator.request('offer', { seatId, memberId: client.memberId, expiresAtMs }, scope);
     if (authorizeClaim) await authorizeClaim();
@@ -103,12 +129,16 @@ export async function listenPlayerPairing({ scope, selection, seatId, participan
       await record.agent.disconnect().catch(() => {});
       record.agent = null;
     }
+    if (record.surrender && record.displacedHuman === undefined) {
+      try { record.displacedHuman = await surrenderedSeat(scope, record.surrender); }
+      catch { return 'draining'; }
+    }
     if (!record.displacedHuman || !await ownsSession()) {
       record.done = true;
       return 'left';
     }
     try {
-      humanBinding = (await human.request('snapshot', {})).result.authority ?? await claim(human, clock() + 5000, async () => {
+      humanBinding = (await humanSnapshot()).result.authority ?? await claim(player, clock() + 5000, async () => {
         if (!await ownsSession()) refuse('forbidden');
       });
       if (humanBinding.seatId !== seatId) return 'draining';
@@ -132,11 +162,14 @@ export async function listenPlayerPairing({ scope, selection, seatId, participan
       const admission = await admit(scope, record.agentId, record.expiresAtMs);
       await record.agent.request('join', { ...selection, admission }, scope);
       await ensure(record);
-      // Only the currently bound human may surrender the generation consented to.
-      // Host revocation accepts an already vacant generation; it cannot prove this transfer.
-      const { result } = await human.request('revoke', offer.humanBinding, scope);
+      // The room records this operation's displacement before confirming the game fence.
+      // An already vacant generation cannot produce a receipt for this operation.
+      record.surrender = { ...offer.humanBinding, surrenderId: randomUUID() };
+      const { status } = await surrenderSeat(scope, {
+        ...record.surrender, memberId: offer.humanMemberId, principal: participantId,
+      });
       record.displacedHuman = true;
-      if (result.status !== 'vacant') refuse('pending_effect');
+      if (status !== 'vacant') refuse('pending_effect');
       await ensure(record);
       record.binding = await claim(record.agent, record.expiresAtMs, () => ensure(record));
       await ensure(record);
@@ -223,27 +256,30 @@ export async function listenPlayerPairing({ scope, selection, seatId, participan
       if (!await ownsSession()) refuse('forbidden');
       if (path === '/ui/pair') {
         if (session && !session.done) refuse('unavailable');
-        const current = (await human.request('snapshot', {})).result.authority;
+        const current = (await humanSnapshot()).result.authority;
         if (current?.seatId !== seatId || requestedEpoch !== consentEpoch) refuse('revoked');
         humanBinding = current;
         const pairCode = secret();
-        pending = { code: digest(pairCode), agentId: randomUUID(), expiresAtMs: clock() + codeTtlMs, consentEpoch, humanBinding };
+        pending = { code: digest(pairCode), agentId: randomUUID(), expiresAtMs: clock() + codeTtlMs, consentEpoch,
+          humanBinding, humanMemberId: player.memberId };
         return { pairCode, ...scopeOf(pending), seatId };
       }
       if (path === '/ui/action') {
-        const projection = (await human.request('snapshot', {})).result;
+        const projection = (await humanSnapshot()).result;
         if (!equal(projection.authority, humanBinding) || !projection.authority) refuse('revoked');
         if (!await ownsSession()) refuse('forbidden');
-        return (await human.request('action', { ...input, ...humanBinding })).result;
+        return (await player.request('action', { ...input, ...humanBinding })).result;
       }
-      const { result: projection } = await human.request('snapshot', {});
+      const { result: projection } = await humanSnapshot();
       if (session && !session.ended) {
         const live = await seatAuthority(scope, seatId);
         if (session.expiresAtMs <= clock()) end(session, 'expired');
         else if (!equal(live, session.binding)) end(session, 'revoked');
       }
       const active = session && !session.ended ? { ...scopeOf(session), authority: session.binding } : null;
-      return { scope, seatId, projection, active, draining: !!(session?.ended && !session.done) };
+      const pendingConsent = pending != null && pending.expiresAtMs > clock() &&
+        pending.consentEpoch === consentEpoch && equal(projection.authority, pending.humanBinding);
+      return { scope, seatId, projection, active, pendingConsent, draining: !!(session?.ended && !session.done) };
     });
   }
 

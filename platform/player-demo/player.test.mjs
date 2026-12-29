@@ -194,7 +194,7 @@ test('independent host revocation cannot be reclaimed by a pending code', { time
   for (const revokeDuringRedemption of [false, true]) {
     await t.test(revokeDuringRedemption ? 'host revokes before the bound surrender reaches the room' : 'host revokes before redemption', async sub => {
       const { origin, ui, revokeHuman } = await setup(sub, {
-        beforeHumanSurrender: revokeDuringRedemption ? revoke => revoke() : undefined,
+        humanSurrender: revokeDuringRedemption ? async (send, revoke) => { await revoke(); return send(); } : undefined,
       });
       const { projection } = await ui('state');
       const consent = await ui('pair');
@@ -222,6 +222,63 @@ test('a draining human surrender is restored only after the game reconciles', { 
   const { projection: restored } = await eventually(() => ui('state'), state => !!state.projection.authority);
   assert.ok(restored.authority.generation > projection.authority.generation);
   assert.equal(restored.public.turns, 1);
+});
+
+test('a lost surrender reply preserves draining until the trusted receipt and game outcome are known', { timeout: 10_000 }, async t => {
+  let defer = true;
+  let evidenceReady = false;
+  const { origin, ui } = await setup(t, {
+    deferOutcome: () => defer,
+    humanSurrender: async send => {
+      await send();
+      throw new TypeError('Trusted room surrender reply was lost');
+    },
+    surrenderEvidence: read => {
+      if (!evidenceReady) throw new TypeError('Trusted room evidence read failed');
+      return read();
+    },
+  });
+  const { projection } = await ui('state');
+  assert.equal((await ui('action', { key: 'pending-before-lost-surrender', revision: projection.revision, choice: 'push' })).status, 'proposed');
+  const consent = await ui('pair');
+  await tryPair(origin, consent.pairCode, /^bagle-kit player-mcp: unavailable/m);
+  assert.deepEqual(await ui('revoke'), { status: 'draining' });
+  const suspended = await ui('state');
+  assert.equal(suspended.active, null);
+  assert.equal(suspended.projection.authority, null);
+  assert.equal(suspended.draining, true);
+  assert.deepEqual(await ui('pair'), { error: 'unavailable' });
+  evidenceReady = true;
+  assert.deepEqual(await ui('revoke'), { status: 'draining' });
+  defer = false;
+  const { projection: resumed } = await eventually(() => ui('state'), state => !!state.projection.authority);
+  assert.ok(resumed.authority.generation > projection.authority.generation);
+  assert.equal(resumed.public.turns, 1);
+  assert.deepEqual(await ui('revoke'), { status: 'left' });
+  await tryPair(origin, consent.pairCode, /forbidden/);
+});
+
+test('handback recovers the same human after the player UI is suspended', { timeout: 10_000 }, async t => {
+  for (const idleAge of [65_000, 76_000]) {
+    await t.test(idleAge === 65_000 ? 'resume within grace' : 'fresh spectator admission after grace', async sub => {
+      let time = Date.now();
+      const { origin, ui } = await setup(sub, { clock: () => time });
+      const { pairCode } = await ui('pair');
+      const { call } = await bridge(sub, origin, pairCode);
+      const agent = result(await call('game_observe'));
+      time += 40_000;
+      result(await call('game_observe'));
+      time += idleAge - 40_000;
+      assert.equal(result(await call('game_observe')).agentId, agent.agentId);
+      assert.deepEqual(result(await call('game_leave')), { status: 'left' });
+      const recovered = await ui('state');
+      assert.equal(recovered.projection.authority.seatId, agent.projection.authority.seatId);
+      assert.ok(recovered.projection.authority.generation > agent.projection.authority.generation);
+      assert.equal(recovered.projection.private.marker, 'private-L');
+      assert.equal((await ui('action', { key: 'after-idle', revision: recovered.projection.revision, choice: 'push' })).status, 'proposed');
+      assert.equal((await ui('state')).projection.public.lastGeneration, recovered.projection.authority.generation);
+    });
+  }
 });
 
 test('trusted UI polling does not keep the player agent alive after room idle and grace', { timeout: 10_000 }, async t => {

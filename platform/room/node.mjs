@@ -119,6 +119,39 @@ export function createRoomHost({ filename = ':memory:', clock = Date.now, graceM
         return { seatId, generation: seat.generation };
       });
     },
+    surrenderSeat(scope, request) {
+      const room = existing(scope);
+      check(fields(request, ['memberId', 'principal', 'seatId', 'generation', 'surrenderId']));
+      const { memberId, principal, seatId, generation, surrenderId } = request;
+      check([memberId, principal, seatId, surrenderId].every(id) && int(generation, 1));
+      return room.order(async () => {
+        check(room.ready && !room.state.closed, 'closed');
+        await room.settleClock();
+        const member = room.state.members.get(memberId);
+        check(member?.principal === principal && room.members.get(memberId)?.connection, 'forbidden');
+        const seat = room.state.seats.get(seatId);
+        check(seat?.memberId === memberId && seat.generation === generation, 'revoked');
+        const binding = { seatId, generation };
+        room.startRevoke(memberId, binding, false);
+        seat.surrender = { generation, surrenderId };
+        room.save(); // The displacement and its attribution are one durable cut.
+        return room.revoke(null, binding);
+      });
+    },
+    surrenderedSeat(scope, locator) {
+      const room = existing(scope);
+      check(fields(locator, ['seatId', 'generation', 'surrenderId']));
+      const { seatId, generation, surrenderId } = locator;
+      check(id(seatId) && int(generation, 1) && id(surrenderId));
+      return room.order(() => {
+        const snapshot = store.load(scope);
+        check(snapshot, 'unavailable');
+        const matches = surrender => surrender?.generation === generation && surrender.surrenderId === surrenderId;
+        if (matches(snapshot.state.seats.get(seatId)?.surrender)) return true;
+        check(!matches(room.state.seats.get(seatId)?.surrender), 'unavailable');
+        return false;
+      });
+    },
     checkpoint(scope) {
       const room = existing(scope);
       return room.order(async () => { await room.settleClock(); return room.checkpoint(); });

@@ -90,7 +90,7 @@ function game({ scope, clock }, { store, allowCommit, deferOutcome, reportable, 
 }
 
 export async function openPlayerFixture({ clock = Date.now, codeTtlMs, leaseTtlMs, allowCommit, deferOutcome,
-  turnMs, beforeHumanSurrender, agentRequest,
+  turnMs, humanSurrender, surrenderEvidence, agentRequest,
 } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'bagle-player-'));
   let identity, host, room, operator, pairing, scope, closed, reports, gameStore;
@@ -128,23 +128,49 @@ export async function openPlayerFixture({ clock = Date.now, codeTtlMs, leaseTtlM
     ({ scope } = await operator.request('create', selection));
     const admit = (target, principal, expiresAtMs) => host.admit(target, principal, expiresAtMs);
     const revokeHuman = binding => operator.request('revoke', binding, scope);
-    async function joinSeat(principal, seatId, send) {
-      const client = connect('participant', principal, scope, send);
+    async function joinSeat(principal, seatId) {
+      const client = connect('participant', principal, scope);
       await client.request('join', { ...selection, admission: admit(scope, principal, clock() + 5000) }, scope);
       const { result } = await operator.request('offer', { seatId, memberId: client.memberId, expiresAtMs: clock() + 5000 }, scope);
       await client.request('claim', { offerId: result.offerId });
       return client;
     }
-    const human = await joinSeat(participantId, seatId, beforeHumanSurrender && (async (url, init) => {
-      const command = init.body && JSON.parse(init.body);
-      if (command?.op === 'revoke') await beforeHumanSurrender(() => revokeHuman(command.data));
-      return fetch(url, init);
-    }));
+    const human = await joinSeat(participantId, seatId);
+    async function reconnectHuman({ scope, selection, participantId, memberId, cursor }) {
+      const verifyPlayer = () => {
+        if (authorizeHuman() !== participantId) throw Object.assign(new Error('forbidden'), { code: 'forbidden' });
+      };
+      verifyPlayer();
+      const replacement = connect('participant', participantId, scope);
+      try {
+        if (memberId) {
+          try {
+            await replacement.request('resume', { ...selection, memberId, after: cursor }, scope);
+            return replacement;
+          } catch (error) { if (error?.code !== 'forbidden') throw error; }
+        }
+        verifyPlayer();
+        const admission = admit(scope, participantId, clock() + 5000);
+        await replacement.request('join', { ...selection, admission }, scope);
+        return replacement;
+      } catch (error) {
+        await replacement.disconnect().catch(() => {});
+        throw error;
+      }
+    }
     const opponent = await joinSeat('offline-opponent', 'R');
     pairing = await listenPlayerPairing({ scope, selection, seatId, participantId, authorizeHuman, operator, human, admit,
       connectAgent: (principal, target) => connect('participant', principal, target, agentRequest && ((url, init) =>
         agentRequest(init.body ? JSON.parse(init.body).op : url.pathname, () => fetch(url, init)))),
-      seatAuthority: host.seatAuthority, clock, codeTtlMs, leaseTtlMs });
+      seatAuthority: host.seatAuthority, reconnectHuman,
+      surrenderSeat: humanSurrender ? (target, request) => humanSurrender(
+        () => host.surrenderSeat(target, request),
+        () => revokeHuman({ seatId: request.seatId, generation: request.generation }),
+      ) : host.surrenderSeat,
+      surrenderedSeat: surrenderEvidence ? (target, locator) => surrenderEvidence(
+        () => host.surrenderedSeat(target, locator),
+      ) : host.surrenderedSeat,
+      clock, codeTtlMs, leaseTtlMs });
     let reporting = false;
     reports = setInterval(async () => {
       if (reporting || !reportable.size || deferOutcome?.()) return;

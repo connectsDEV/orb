@@ -65,6 +65,11 @@ export interface RoomHost {
   advance(scope: Scope): Promise<void>;
   /** Trusted host-only. Returns the live connected binding without refreshing member activity. */
   seatAuthority(scope: Scope, seatId: string): Promise<Authority | null>;
+  /** Compare the current connected human principal, member and generation before recording displacement. */
+  surrenderSeat(scope: Scope, request: Authority & { memberId: string; principal: string; surrenderId: string }):
+    Promise<{ status: 'vacant' | 'draining' }>;
+  /** Reads the latest durable displacement receipt for this seat and matches the exact operation. */
+  surrenderedSeat(scope: Scope, locator: Authority & { surrenderId: string }): Promise<boolean>;
   checkpoint(scope: Scope): Promise<Checkpoint>;
   restore(scope: Scope): Promise<void>;
   /** Game-only. Report an already durable terminal result; never use this to apply it. */

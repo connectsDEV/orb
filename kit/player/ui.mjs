@@ -31,11 +31,15 @@ function render(state) {
   show('observation', projection.private);
   show('authority', { scope, seatId, controller: active ? 'player agent' : isHuman ? 'human' : draining ? 'draining' : 'vacant',
     ...(active ? { agentId: active.agentId, expires: time(active.expiresAtMs), authority: active.authority } : { authority: projection.authority }) });
-  if (active || (displayedCode && displayedCode.expiresAtMs <= Date.now())) displayedCode = null;
+  if (!state.pendingConsent) displayedCode = null;
+  if (status.dataset.offline) {
+    delete status.dataset.offline;
+    status.textContent = state.pendingConsent ? 'Pairing still pending. Stop to withdraw the code.' : 'Connection restored.';
+  }
   code.hidden = !displayedCode;
   code.textContent = displayedCode ? `Agent: ${displayedCode.agentId}\nCode expires: ${time(displayedCode.expiresAtMs)}\nSet BAGLE_PLAYER_PAIR_CODE privately for this launch:\n${displayedCode.pairCode}\nRun: bagle-kit player-mcp ${location.origin}` : '';
   pair.disabled = busy || !isHuman || draining || !!active;
-  stop.disabled = !active && !displayedCode && !draining;
+  stop.disabled = !active && !state.pendingConsent && !draining;
   const signature = JSON.stringify([projection.revision, projection.authority, projection.choices]);
   if (signature !== current) {
     current = signature;
@@ -52,6 +56,8 @@ function render(state) {
 
 async function refresh() { render(await request('state')); }
 function showUnavailable() {
+  current = undefined;
+  status.dataset.offline = 'true';
   status.textContent = 'Player UI unavailable. Check authority before continuing.';
   element('controller').textContent = 'Controller not verified';
   for (const name of ['authority', 'board', 'observation', 'choices']) element(name).replaceChildren();
