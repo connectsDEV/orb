@@ -385,6 +385,35 @@ test('equal-time covered and deficit observations block the whole lane in either
   }
 });
 
+test('an interleaved reverse observation cannot mask equal-time forward readiness conflicts', t => {
+  const f = fixture(t);
+  const p = f.principals;
+  const initial = propose(f, 'its', 'need');
+  reconcile(f, initial, settlement(dispatch(f, initial, 'initial')));
+  f.now += DAY;
+
+  const first = evidence(f, 'its', 'forward-a', { sourceAvailable: '10000000', targetAvailable: '30000000', ready: false });
+  const reverse = evidence(f, 'its', 'need', { direction: 'reverse' });
+  const second = { ...first, obligation: 'forward-b', ready: true };
+  const request = { lane: 'its', obligation: reverse.obligation, direction: reverse.direction };
+  f.host.observe(p.observer, first);
+  f.host.observe(p.observer, reverse);
+  const plan = f.host.propose(p.proposer, request);
+  approve(f, plan, 'reverse-grant');
+  f.host.observe(p.observer, second);
+  f.host.observe(p.observer, reverse);
+
+  f.host.close();
+  f.host = f.open();
+  assert.deepEqual(f.host.propose(p.proposer, request), { status: 'abstain', reason: 'ambiguous-lane-evidence' });
+  assert.throws(() => f.host.reserve(p.operator, plan.planId, 'reverse-grant'), /no longer matches fresh treasury evidence/);
+
+  f.now++;
+  f.host.observe(p.observer, { ...reverse, at: f.now });
+  f.host.reserve(p.operator, plan.planId, 'reverse-grant');
+  assert.equal(f.host.dispatch(p.operator, plan.planId, 'reverse-grant').plan.direction, 'reverse');
+});
+
 test('Stop, recipient withdrawal, grant expiry and revalidation fence a reserved but undispatched leg', async t => {
   for (const condition of ['stop', 'withdrawn', 'expired', 'stale', 'covered']) await t.test(condition, sub => {
     const f = fixture(sub);

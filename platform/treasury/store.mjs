@@ -32,6 +32,7 @@ export function openJournal(path, readOnly = false) {
         root TEXT NOT NULL REFERENCES need(root), leg TEXT NOT NULL, observed_at INTEGER NOT NULL,
         evidence TEXT NOT NULL, PRIMARY KEY(root, leg)
       ) STRICT;
+      CREATE INDEX IF NOT EXISTS snapshot_time ON snapshot(observed_at);
       CREATE TABLE IF NOT EXISTS lane_observation (
         lane TEXT PRIMARY KEY, root TEXT NOT NULL, leg TEXT NOT NULL, ambiguous INTEGER NOT NULL,
         FOREIGN KEY(root, leg) REFERENCES snapshot(root, leg)

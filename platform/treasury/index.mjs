@@ -48,6 +48,8 @@ export function openTreasury({ path, principals, clock }) {
   const evidenceFor = db.prepare('SELECT * FROM snapshot WHERE root = ? AND leg = ?');
   const laneObservation = db.prepare(`SELECT root, leg, observed_at, evidence, ambiguous FROM lane_observation
     JOIN snapshot USING(root, leg) WHERE lane = ?`);
+  const sameTimeEvidence = db.prepare(`SELECT snapshot.root, snapshot.leg, snapshot.evidence
+    FROM snapshot JOIN need USING(root) WHERE need.lane = ? AND snapshot.observed_at = ?`);
   const grantFor = db.prepare('SELECT * FROM permission WHERE id = ?');
   const pending = db.prepare("SELECT 1 FROM leg WHERE status IN ('reserved', 'unknown', 'held') LIMIT 1");
   let closed = false;
@@ -90,10 +92,16 @@ export function openTreasury({ path, principals, clock }) {
       insist(!latest || latest.observed_at <= evidence.at, 'Treasury evidence must advance.');
       let ambiguous = false;
       if (latest?.observed_at === evidence.at) {
-        ambiguous = !!latest.ambiguous || laneStateConflicts(JSON.parse(latest.evidence), evidence);
+        ambiguous = !!latest.ambiguous;
         if (!ambiguous) {
-          const previous = evidenceFor.get(root, evidence.direction);
-          ambiguous = previous?.observed_at === evidence.at && !same(JSON.parse(previous.evidence), evidence);
+          for (const row of sameTimeEvidence.iterate(evidence.lane, evidence.at)) {
+            const current = JSON.parse(row.evidence);
+            const sameNeedAndDirection = row.root === root && row.leg === evidence.direction;
+            if (sameNeedAndDirection ? !same(current, evidence) : laneStateConflicts(current, evidence)) {
+              ambiguous = true;
+              break;
+            }
+          }
         }
       }
       db.prepare(`INSERT INTO snapshot VALUES (?, ?, ?, ?) ON CONFLICT(root, leg)
