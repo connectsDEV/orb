@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { Keypair } from '@stellar/stellar-sdk';
 import { Challenge, Credential } from 'mppx';
-import { meteringFixture, firstChunk, followingChunk, secondDecision, tokenUsage, providerReport } from '../metering-fixture.mjs';
+import { meteringFixture, firstChunk, followingChunk, secondDecision, competingDecision, tokenUsage, providerReport } from '../metering-fixture.mjs';
 import { openHost } from './local-rpc.mjs';
 import { openChannel } from './channel.mjs';
 
@@ -12,8 +12,14 @@ async function exercise(t) {
   const host = await openHost(key.rawPublicKey().toString('hex'));
   let f;
   t.after(() => { host.dispose(); f?.sdk?.dispose(); });
-  f = meteringFixture(t, { capStroops: '100' });
-  const open = () => openChannel({ path: `${f.path}.sdk`, host, key, meter: f.meter, principals: f.principals });
+  const { channel, currency, recipient, funder, balance } = host.pins;
+  f = meteringFixture(t, { capStroops: balance, allocationId: channel, fundingId: currency,
+    sponsorId: key.publicKey(), recipientId: recipient, returnRecipientId: funder });
+  const registryId = f.initial.id;
+  const open = (approval = f.approval) => openChannel({ path: `${f.path}.sdk`, host, key,
+    meter: f.meter, principals: f.principals, approval, registryId });
+  assert.throws(() => open({ ...f.approval, recipientId: funder }), /binding/);
+  await host.checkState(balance);
   f.host = host;
   f.sdk = open();
   f.restart = () => {
@@ -23,11 +29,11 @@ async function exercise(t) {
     f.sdk = open();
   };
   f.meter.fund(f.sponsor);
-  f.consent(f.meter, 'grant', 'second');
+  f.consent(f.meter, 'grant', 'second', 'competing');
   f.offer = (request, prompt, output) => {
     const step = f.meter.dispatchStep(f.operator, f.meter.reserve(f.operator, request));
     f.meter.observe(f.provider, step, providerReport(step, tokenUsage(prompt, output)));
-    return f.sdk.challenge(step);
+    return f.sdk.challenge(f.signer, step);
   };
   return f;
 }
@@ -38,30 +44,38 @@ test('SDK channel: two bounded steps, interrupted handoff, second decision, Wasm
   const next = followingChunk(one.intent.authorizationId);
   const altered = Challenge.deserialize(one.header);
   altered.request.amount = '21';
-  await assert.rejects(f.sdk.authorize({ ...one, header: Challenge.serialize(altered) }), /binding/);
+  await assert.rejects(f.sdk.authorize(f.operator, one), /binding/);
+  await assert.rejects(f.sdk.authorize(f.signer, { ...one, header: Challenge.serialize(altered) }), /binding/);
   for (const changes of [{ generation: 'other' }, { chunkId: 'next' }, { sequence: 2 }]) {
-    await assert.rejects(f.sdk.authorize({ ...one, intent: { ...one.intent, ...changes } }), /binding/);
+    await assert.rejects(f.sdk.authorize(f.signer, { ...one, intent: { ...one.intent, ...changes } }), /binding/);
   }
-  const first = await f.sdk.authorize(one);
+  const first = await f.sdk.authorize(f.signer, one);
   assert.equal(Credential.deserialize(first).payload.amount, '20');
   f.restart();
-  await assert.rejects(f.sdk.authorize(one), /binding/);
-  assert.throws(() => f.sdk.reconcile(one), /binding/);
+  await assert.rejects(f.sdk.authorize(f.signer, one), /binding/);
+  assert.throws(() => f.sdk.reconcile(f.operator, one), /binding/);
   assert.throws(() => f.meter.reserve(f.operator, next), /unresolved|continuation/);
-  await f.sdk.verify(one, first);
-  await assert.rejects(f.sdk.verify(one, first), /replay/i);
-  f.sdk.reconcile(one);
+  await assert.rejects(f.sdk.verify(f.operator, one, first), /binding/);
+  await f.sdk.verify(f.observer, one, first);
+  await assert.rejects(f.sdk.verify(f.observer, one, first), /replay/i);
+  assert.throws(() => f.sdk.record(f.operator, one), /binding/);
+  assert.throws(() => f.sdk.reconcile(f.operator, one), /observation/);
+  f.sdk.record(f.observer, one);
+  assert.throws(() => f.sdk.reconcile(f.auditor, one), /binding/);
+  f.sdk.reconcile(f.operator, one);
   const two = await f.offer(next, '0', '3');
-  const second = await f.sdk.authorize(two);
+  const second = await f.sdk.authorize(f.signer, two);
   assert.equal(Credential.deserialize(second).payload.amount, '35');
-  await assert.rejects(f.sdk.verify(two, first), /binding/);
-  await f.sdk.verify(two, second);
-  f.sdk.reconcile(two);
+  await assert.rejects(f.sdk.verify(f.observer, two, first), /binding/);
+  await f.sdk.verify(f.observer, two, second);
+  f.sdk.record(f.observer, two);
+  f.sdk.reconcile(f.operator, two);
   assert.throws(() => f.meter.reserve(f.operator, next), /claimed|already/);
   const last = await f.offer(secondDecision, '1', '1');
-  const third = await f.sdk.authorize(last);
-  await f.sdk.verify(last, third);
-  f.sdk.reconcile(last);
+  const third = await f.sdk.authorize(f.signer, last);
+  await f.sdk.verify(f.observer, last, third);
+  f.sdk.record(f.observer, last);
+  f.sdk.reconcile(f.operator, last);
   const { amount, signature } = Credential.deserialize(third).payload;
   assert.equal(amount, '41');
   f.meter.stop(f.player);
@@ -93,9 +107,23 @@ test('SDK channel: two bounded steps, interrupted handoff, second decision, Wasm
 test('Stop between submission and SDK signing prevents a voucher', async t => {
   const f = await exercise(t);
   const offer = await f.offer(firstChunk, '10', '2');
-  const pending = f.sdk.authorize(offer);
+  const pending = f.sdk.authorize(f.signer, offer);
   f.meter.stop(f.player);
   await assert.rejects(pending, /stopped/i);
   assert.equal(f.meter.snapshot(f.auditor).authorizedStroops, '0');
-  assert.throws(() => f.sdk.reconcile(offer), /binding/);
+  assert.throws(() => f.sdk.reconcile(f.operator, offer), /binding/);
+});
+
+test('confirmed absence before signing permits a fresh decision at the same cumulative total', async t => {
+  const f = await exercise(t);
+  const { intent } = await f.offer(firstChunk, '10', '2');
+  const absent = { authorizationId: intent.authorizationId, result: 'absent', evidenceId: 'never-handed-to-client' };
+  f.meter.recordAuthorization(f.observer, intent, absent);
+  f.meter.reconcileAuthorization(f.operator, intent, absent);
+  const fresh = await f.offer(competingDecision, '10', '2');
+  const voucher = await f.sdk.authorize(f.signer, fresh);
+  await f.sdk.verify(f.observer, fresh, voucher);
+  f.sdk.record(f.observer, fresh);
+  f.sdk.reconcile(f.operator, fresh);
+  assert.equal(f.meter.snapshot(f.auditor).authorizedStroops, '20');
 });

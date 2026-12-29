@@ -39,6 +39,7 @@ export async function openHost(publicKey) {
     dispose();
     throw error;
   }
+  Object.freeze(pins);
   const contract = Address.fromString(pins.channel).toScAddress();
   async function read(method, params) {
     if (method !== 'simulateTransaction') throw new Error('Only local channel reads are supported.');
@@ -78,7 +79,7 @@ export async function openHost(publicKey) {
       const result = await call({ op: 'getter', name });
       return scValToNative(xdr.ScVal.fromXDR(result.xdr, 'base64'));
     }
-    if (await getter('token') !== pins.currency || await getter('to') !== pins.recipient ||
+    if (await getter('token') !== pins.currency || await getter('from') !== pins.funder || await getter('to') !== pins.recipient ||
         await getter('balance') < BigInt(total)) throw new Error('Unfunded or mismatched channel.');
   }
   return { pins, call, checkState, dispose };

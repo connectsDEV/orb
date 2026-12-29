@@ -184,8 +184,11 @@ test('lost service dispatch and absent authorization cannot be replayed or used 
   assert.throws(() => recovered.recordDiscard(operator, step, 'discard'), /role/);
   assert.throws(() => recovered.discardStep(operator, step, 'discard'), /independent observation/);
   recovered.recordDiscard(observer, step, 'discard');
+  assert.throws(() => meter.observe(provider, step, report(step, tokenUsage('10', '2'))), /fenced/);
+  assert.equal(meter.snapshot(auditor).heldStroops, '31');
   assert.throws(() => recovered.discardStep(auditor, step, 'discard'), /role/);
   recovered.discardStep(operator, step, 'discard');
+  assert.equal(meter.snapshot(auditor).heldStroops, '11');
   assert.throws(() => meter.observe(provider, step, report(step, tokenUsage('10', '2'))), /issued/);
   assert.throws(() => recovered.reserve(operator, { ...first, grantId: 'alternate' }), /already claimed/);
   const other = recovered.dispatchStep(operator, nextHold);
@@ -226,16 +229,21 @@ test('a stopped unknown authorization can be reconciled passively but cannot res
   assert.equal(recovered.snapshot(auditor).paidStroops, '20');
 });
 
-test('Stop after the handoff but before the final sign gate leaves only independent recovery', t => {
+test('an unchecked handoff cannot be confirmed or unlock its continuation, even after Stop', t => {
   const f = fixture(t);
   const { meter, sponsor, operator, player, signer, observer, auditor } = f;
   meter.fund(sponsor);
   f.consent(meter, 'grant');
   const { step } = measure(f, first, tokenUsage('10', '2'));
   const intent = meter.beginAuthorization(signer, step);
+  const confirmed = outcome(intent);
+  assert.throws(() => meter.recordAuthorization(observer, intent, confirmed), /final sign gate/);
+  assert.throws(() => meter.reconcileAuthorization(operator, intent, confirmed), /final sign gate/);
+  assert.throws(() => meter.reserve(operator, next(intent.authorizationId)), /continuation/);
+  assert.equal(meter.snapshot(auditor).heldStroops, '20');
   meter.stop(player);
   assert.throws(() => meter.checkAuthorization(signer, intent), /stopped/);
-  assert.equal(meter.snapshot(auditor).heldStroops, '20');
+  assert.throws(() => meter.recordAuthorization(observer, intent, confirmed), /final sign gate/);
   const result = outcome(intent, 'absent');
   meter.recordAuthorization(observer, intent, result);
   meter.reconcileAuthorization(operator, intent, result);

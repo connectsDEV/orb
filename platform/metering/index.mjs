@@ -232,6 +232,7 @@ function openAllocation({ id, sql, exec, transact }, { approval: terms, approved
       const row = boundStep(step);
       checkActive(status, now, row.expires_at);
       insist(row.phase === 'issued', 'Only a still-issued step accepts one provider observation.');
+      insist(!recorded('discard', row.step_id), 'The independent discard observation already fenced this issued step.');
       const observed = measurement(JSON.parse(row.step), providerId, catalogRatesUsd, report);
       evidence(observed.evidenceId);
       sql("UPDATE meter_step_v1 SET phase = 'measured', amount = ?, measurement = ? WHERE step_id = ?")
@@ -303,9 +304,10 @@ function openAllocation({ id, sql, exec, transact }, { approval: terms, approved
   }
 
   function pendingAuthorization(intent, result) {
-    const { pending } = pendingIntent(intent);
+    const { row, pending } = pendingIntent(intent);
     insist(exact(result, ['authorizationId', 'result', 'evidenceId']) &&
       result.authorizationId === pending.authorizationId && ['confirmed', 'absent'].includes(result.result), 'Authorization outcome mismatch.');
+    insist(result.result === 'absent' || row.authorization_checked, 'A confirmed authorization requires the final sign gate.');
     return pending;
   }
 

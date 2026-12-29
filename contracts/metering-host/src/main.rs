@@ -148,6 +148,7 @@ impl Fixture {
     fn opened(&self) -> Refusable<Value> {
         Ok(json!({
             "channel": self.channel.to_string().to_string(),
+            "funder": self.funder.to_string().to_string(),
             "recipient": self.recipient.to_string().to_string(),
             "currency": self.currency.to_string().to_string(),
             "balance": self.balance(&self.channel)?.to_string(),

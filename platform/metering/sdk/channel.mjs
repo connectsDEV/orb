@@ -5,6 +5,7 @@ import { channel as clientChannel } from '@stellar/mpp/channel/client';
 import { channel as serverChannel } from '@stellar/mpp/channel/server';
 import { Challenge, Credential } from 'mppx';
 import { rpcUrl } from './local-rpc.mjs';
+import { meteringApprovalDigest } from '../index.mjs';
 
 const network = 'stellar:testnet'; // The isolated ledger uses the SDK's test passphrase.
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -38,13 +39,18 @@ function storage(db, role) {
 
 // One controlled allocation and one ephemeral signer per local channel. A lost
 // reply fences the next handoff; the operator never signs a replacement.
-export function openChannel({ path, host, key, meter, principals }) {
+export function openChannel({ path, host, key, meter, principals, registryId, approval }) {
   const { pins } = host;
-  const { channel, recipient, currency } = pins;
+  const { channel, recipient, currency, funder } = pins;
   const { signer, operator, auditor, observer } = principals;
+  const book = meter.snapshot(auditor);
+  requireMatch(book.approvalDigest === meteringApprovalDigest(registryId, approval) &&
+    approval.allocationId === channel && approval.fundingId === currency &&
+    approval.recipientId === recipient && approval.returnRecipientId === funder &&
+    approval.sponsorId === key.publicKey() && approval.capStroops === pins.balance);
   const db = new DatabaseSync(path);
   db.exec(`CREATE TABLE IF NOT EXISTS sdk(role TEXT, key TEXT, value TEXT, PRIMARY KEY(role,key));
-    CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY, total TEXT UNIQUE, binding TEXT, receipt TEXT);`);
+    CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY, binding TEXT, receipt TEXT);`);
   const server = serverChannel({ channel, recipient, currency, network, rpcUrl, decimals: 0, checkOnChainState: false,
     commitmentKey: key.publicKey(), store: storage(db, 'server') });
   const clientStore = storage(db, 'client');
@@ -56,12 +62,13 @@ export function openChannel({ path, host, key, meter, principals }) {
     return book;
   }
 
-  async function challenge(step) {
-    const intent = meter.beginAuthorization(signer, step);
+  async function challenge(actor, step) {
+    requireMatch(actor === signer);
+    const intent = meter.beginAuthorization(actor, step);
     const request = await server.request({ request: { channel, amount: intent.incrementStroops, externalId: intent.authorizationId } });
     const issued = Challenge.from({ id: intent.authorizationId, method: 'stellar', intent: 'channel', realm: 'bagle.local', request });
     const header = Challenge.serialize(issued);
-    db.prepare('INSERT INTO handoffs VALUES(?,?,?,NULL)').run(intent.authorizationId, intent.cumulativeStroops, hash([intent, header]));
+    db.prepare('INSERT INTO handoffs VALUES(?,?,NULL)').run(intent.authorizationId, hash([intent, header]));
     return { intent, header };
   }
 
@@ -75,7 +82,8 @@ export function openChannel({ path, host, key, meter, principals }) {
     return issued;
   }
 
-  async function authorize(offer) {
+  async function authorize(actor, offer) {
+    requireMatch(actor === signer);
     const { intent } = offer;
     const issued = validate(offer);
     const book = pending(intent);
@@ -92,7 +100,8 @@ export function openChannel({ path, host, key, meter, principals }) {
     return client.createCredential({ challenge: issued, context: { cumulativeAmount: intent.cumulativeStroops } });
   }
 
-  async function verify(offer, header) {
+  async function verify(actor, offer, header) {
+    requireMatch(actor === observer);
     const issued = validate(offer);
     const { intent } = offer;
     pending(intent);
@@ -106,15 +115,21 @@ export function openChannel({ path, host, key, meter, principals }) {
     requireMatch(db.prepare("UPDATE handoffs SET receipt=? WHERE id=? AND receipt='pending'").run(hash(receipt), intent.authorizationId).changes === 1);
   }
 
-  function reconcile(offer) {
+  function outcomeFor(offer) {
     validate(offer);
     const { intent } = offer;
     pending(intent);
     const { receipt } = db.prepare('SELECT receipt FROM handoffs WHERE id=?').get(intent.authorizationId);
     requireMatch(receipt && receipt !== 'pending');
-    const outcome = { authorizationId: intent.authorizationId, result: 'confirmed', evidenceId: receipt };
-    meter.recordAuthorization(observer, intent, outcome);
-    meter.reconcileAuthorization(operator, intent, outcome);
+    return { authorizationId: intent.authorizationId, result: 'confirmed', evidenceId: receipt };
   }
-  return { challenge, authorize, verify, reconcile, dispose: () => db.close() };
+  function record(actor, offer) {
+    requireMatch(actor === observer);
+    meter.recordAuthorization(actor, offer.intent, outcomeFor(offer));
+  }
+  function reconcile(actor, offer) {
+    requireMatch(actor === operator);
+    meter.reconcileAuthorization(actor, offer.intent, outcomeFor(offer));
+  }
+  return { challenge, authorize, verify, record, reconcile, dispose: () => db.close() };
 }
