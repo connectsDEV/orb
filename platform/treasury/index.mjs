@@ -8,6 +8,17 @@ export const treasuryRoles = Object.freeze(['owner', 'proposer', 'operator', 'ob
   ...Object.keys(routes).flatMap(lane => [`${lane}:sponsor`, `${lane}:recipient`]),
   ...Object.keys(BATCH).flatMap(network => [`${network}:asset-signer`, `${network}:fee-signer`])]);
 
+const EXPOSURE_REFUSALS = Object.freeze({
+  'rolling-debit-limit': 'Rolling 24-hour debit limit reached.',
+  'gross-principal-cap': 'Gross principal cap exceeded.',
+  'initial-dispatch-used': 'This fixture lane has already used its initial dispatch.',
+  'gross-fee-cap': 'Gross fee cap exceeded.',
+});
+
+function bindPlan(proposal, operation) {
+  return { ...proposal, operation, project: PROJECT, exercise: EXERCISE, artifact: ARTIFACT };
+}
+
 function approvalsFor(plan) {
   return [`${plan.lane}:sponsor`, `${plan.lane}:recipient`, `${plan.source.network}:asset-signer`,
     ...new Set(plan.fees.map(fee => `${fee.network}:fee-signer`))];
@@ -26,6 +37,8 @@ export function openTreasury({ path, principals, clock }) {
   const legFor = db.prepare('SELECT * FROM leg WHERE root = ? AND leg = ?');
   const byPlan = db.prepare('SELECT * FROM leg WHERE plan_id = ?');
   const evidenceFor = db.prepare('SELECT * FROM snapshot WHERE root = ? AND leg = ?');
+  const laneObservation = db.prepare(`SELECT root, leg, observed_at FROM lane_observation
+    JOIN snapshot USING(root, leg) WHERE lane = ?`);
   const grantFor = db.prepare('SELECT * FROM permission WHERE id = ?');
   const pending = db.prepare("SELECT 1 FROM leg WHERE status IN ('reserved', 'unknown', 'held') LIMIT 1");
   let closed = false;
@@ -65,12 +78,24 @@ export function openTreasury({ path, principals, clock }) {
         'Only a reconciled original credit can support a return.');
       if (!old) db.prepare('INSERT INTO need VALUES (?, ?, ?)').run(evidence.obligation, root, evidence.lane);
       const previous = evidenceFor.get(root, evidence.direction);
-      insist(!previous || previous.observed_at < evidence.at, 'Treasury evidence must advance.');
+      const latest = laneObservation.get(evidence.lane);
+      insist((!previous || previous.observed_at < evidence.at) && (!latest || latest.observed_at <= evidence.at),
+        'Treasury evidence must advance.');
       db.prepare(`INSERT INTO snapshot VALUES (?, ?, ?, ?) ON CONFLICT(root, leg)
         DO UPDATE SET observed_at = excluded.observed_at, evidence = excluded.evidence`)
         .run(root, evidence.direction, evidence.at, JSON.stringify(evidence));
+      db.prepare(`INSERT INTO lane_observation VALUES (?, ?, ?) ON CONFLICT(lane)
+        DO UPDATE SET root = excluded.root, leg = excluded.leg`).run(evidence.lane, root, evidence.direction);
       return root;
     });
+  }
+
+  function assess(root, direction, lane, now) {
+    const row = evidenceFor.get(root, direction);
+    insist(row, 'No independent evidence for this direction.');
+    const latest = laneObservation.get(lane);
+    if (latest.root !== root || latest.leg !== direction) return { status: 'abstain', reason: 'superseded-lane-evidence' };
+    return proposalFor(JSON.parse(row.evidence), now);
   }
 
   function propose(actor, request) {
@@ -87,11 +112,11 @@ export function openTreasury({ path, principals, clock }) {
       const previous = legFor.get(root, direction);
       if (pending.get()) return { status: 'abstain', reason: 'prior-delivery-unresolved', operation: root };
       if (previous && previous.status !== 'proposed') return { status: 'abstain', reason: 'obligation-already-used', operation: root };
-      const row = evidenceFor.get(root, direction);
-      insist(row, 'No independent evidence for this direction.');
-      const proposal = proposalFor(JSON.parse(row.evidence), now);
+      const proposal = assess(root, direction, need.lane, now);
       if (proposal.status === 'abstain') return proposal;
-      const plan = { ...proposal, operation: root, project: PROJECT, exercise: EXERCISE, artifact: ARTIFACT };
+      const plan = bindPlan(proposal, root);
+      const exposure = exposureRefusal(plan, now);
+      if (exposure) return { status: 'abstain', reason: exposure };
       const planId = digest(journal.id, plan);
       db.prepare(`INSERT INTO leg (root, leg, plan_id, plan, status) VALUES (?, ?, ?, ?, 'proposed')
         ON CONFLICT(root, leg) DO UPDATE SET plan_id = excluded.plan_id, plan = excluded.plan`)
@@ -112,7 +137,10 @@ export function openTreasury({ path, principals, clock }) {
         terms.expiresAt - terms.issuedAt <= GRANT_WINDOW && terms.expiresAt <= terms.fixtureEndsAt &&
         terms.expiresAt <= JSON.parse(entry.plan).dueAt, 'Grant is stopped, expired or outside its fixture window.');
       insist(!grantFor.get(terms.id), 'Grant identity already used.');
-      db.prepare('INSERT INTO permission VALUES (?, ?, ?)').run(terms.id, terms.planId, terms.expiresAt);
+      const plan = currentPlan(entry, now);
+      checkExposure(plan, now);
+      db.prepare('INSERT INTO permission VALUES (?, ?, ?, ?)')
+        .run(terms.id, terms.planId, terms.expiresAt, JSON.stringify(approvalsFor(plan)));
       return terms.id;
     });
   }
@@ -125,7 +153,8 @@ export function openTreasury({ path, principals, clock }) {
       insist(!stopped && terms?.plan_id === planId && terms.expires > now && entry?.status === 'proposed',
         'No active grant for this proposal.');
       const role = roleOf.get(actor);
-      insist(approvalsFor(JSON.parse(entry.plan)).includes(role), 'This principal cannot consent to that grant.');
+      insist(JSON.parse(terms.roles).includes(role), 'This principal cannot consent to that grant.');
+      currentPlan(entry, now);
       const prior = db.prepare('SELECT withdrawn FROM consent WHERE permission = ? AND role = ?').get(grantId, role);
       insist(!prior?.withdrawn, 'Consent was withdrawn for this grant.');
       db.prepare('INSERT OR IGNORE INTO consent VALUES (?, ?, 0)').run(grantId, role);
@@ -135,12 +164,11 @@ export function openTreasury({ path, principals, clock }) {
   function withdraw(actor, grantId, planId) {
     insist(!closed && id(grantId) && id(planId), 'Exact grant and proposal required.');
     return run(() => {
-      const entry = byPlan.get(planId);
       const grant = grantFor.get(grantId);
-      insist(grant?.plan_id === planId && ['proposed', 'reserved'].includes(entry?.status),
-        'No undispatched grant for this proposal.');
+      const dispatched = db.prepare('SELECT 1 FROM leg WHERE grant_id = ? AND dispatch_at IS NOT NULL').get(grantId);
+      insist(grant?.plan_id === planId && !dispatched, 'No undispatched grant for this proposal.');
       const role = roleOf.get(actor);
-      insist(approvalsFor(JSON.parse(entry.plan)).includes(role), 'This principal cannot withdraw consent to that grant.');
+      insist(JSON.parse(grant.roles).includes(role), 'This principal cannot withdraw consent to that grant.');
       db.prepare(`INSERT INTO consent VALUES (?, ?, 1) ON CONFLICT(permission, role)
         DO UPDATE SET withdrawn = 1`).run(grantId, role);
     });
@@ -148,25 +176,24 @@ export function openTreasury({ path, principals, clock }) {
 
   function currentPlan(entry, now) {
     const plan = JSON.parse(entry.plan);
-    const row = evidenceFor.get(entry.root, entry.leg);
-    const fresh = proposalFor(JSON.parse(row.evidence), now);
-    insist(fresh.status === 'proposed' && digest(journal.id, { ...fresh, operation: entry.root, project: PROJECT,
-      exercise: EXERCISE, artifact: ARTIFACT }) === entry.plan_id, 'Proposal no longer matches fresh treasury evidence.');
+    const fresh = assess(entry.root, entry.leg, plan.lane, now);
+    insist(fresh.status === 'proposed' && digest(journal.id, bindPlan(fresh, entry.root)) === entry.plan_id,
+      'Proposal no longer matches fresh treasury evidence.');
     if (entry.leg === 'reverse') insist(legFor.get(entry.root, 'forward')?.status === 'credited',
       'Original credit has not been independently reconciled.');
     return plan;
   }
 
-  function activeGrant(grantId, entry, plan, now) {
+  function activeGrant(grantId, entry, now) {
     const grant = grantFor.get(grantId);
     insist(grant?.plan_id === entry.plan_id && grant.expires > now, 'Fresh exact grant required.');
     const consents = new Set(db.prepare('SELECT role FROM consent WHERE permission = ? AND withdrawn = 0')
       .all(grantId).map(row => row.role));
-    insist(approvalsFor(plan).every(role => consents.has(role)), 'Sponsor, recipient and independent signers must consent.');
+    insist(JSON.parse(grant.roles).every(role => consents.has(role)), 'Sponsor, recipient and independent signers must consent.');
     return grant;
   }
 
-  function checkExposure(plan, now) {
+  function exposureRefusal(plan, now) {
     const lane = laneFor(plan.lane);
     const batch = new Map();
     const perAction = new Map();
@@ -182,17 +209,23 @@ export function openTreasury({ path, principals, clock }) {
       const prior = JSON.parse(row.plan);
       const final = row.status === 'credited' || row.status === 'not-applied';
       if (prior.lane === plan.lane) {
-        insist(now - row.dispatch_at >= DAY, 'Rolling 24-hour debit limit reached.');
+        if (now - row.dispatch_at < DAY) return 'rolling-debit-limit';
         if (prior.direction === 'forward') initialUsed = true;
         if (row.status !== 'not-applied') principal += amount(prior.canonical);
       }
       const fees = final ? JSON.parse(row.outcome).fees : prior.fees;
       for (const fee of fees) saveFee(prior.lane, fee.network, fee.kind, final ? fee.amount : fee.max);
     }
-    insist(principal <= 2n * amount(lane.sharedUnit), 'Gross principal cap exceeded.');
-    insist(!initialUsed || plan.direction === 'reverse', 'This fixture lane has already used its initial dispatch.');
-    insist(lane.fees.every(fee => (perAction.get(fee.kind) ?? 0n) <= 2n * amount(fee.cap)) &&
-      Object.entries(BATCH).every(([network, cap]) => (batch.get(network) ?? 0n) <= amount(cap)), 'Gross fee cap exceeded.');
+    if (principal > 2n * amount(lane.sharedUnit)) return 'gross-principal-cap';
+    if (initialUsed && plan.direction === 'forward') return 'initial-dispatch-used';
+    if (lane.fees.some(fee => (perAction.get(fee.kind) ?? 0n) > 2n * amount(fee.cap)) ||
+      Object.entries(BATCH).some(([network, cap]) => (batch.get(network) ?? 0n) > amount(cap))) return 'gross-fee-cap';
+    return null;
+  }
+
+  function checkExposure(plan, now) {
+    const refusal = exposureRefusal(plan, now);
+    insist(!refusal, EXPOSURE_REFUSALS[refusal]);
   }
 
   function reserve(actor, planId, grantId) {
@@ -203,7 +236,7 @@ export function openTreasury({ path, principals, clock }) {
       const entry = byPlan.get(planId);
       insist(entry?.status === 'proposed', 'Only one reservation is permitted per operation leg.');
       const plan = currentPlan(entry, now);
-      activeGrant(grantId, entry, plan, now);
+      activeGrant(grantId, entry, now);
       checkExposure(plan, now);
       db.prepare("UPDATE leg SET status = 'reserved', grant_id = ? WHERE plan_id = ?").run(grantId, planId);
       return { operation: entry.root, leg: entry.leg, status: 'reserved' };
@@ -218,7 +251,7 @@ export function openTreasury({ path, principals, clock }) {
       insist(!stopped && entry?.status === 'reserved' && entry.grant_id === grantId,
         'Treasury is stopped or this exact reservation is not dispatchable.');
       const plan = currentPlan(entry, now);
-      const grant = activeGrant(grantId, entry, plan, now);
+      const grant = activeGrant(grantId, entry, now);
       checkExposure(plan, now);
       const envelope = dispatchEnvelope(journal.id, planId, plan, grantId, grant.expires, now);
       db.prepare("UPDATE leg SET status = 'unknown', dispatch_at = ?, envelope = ? WHERE plan_id = ?")
@@ -241,17 +274,16 @@ export function openTreasury({ path, principals, clock }) {
     return run(() => { db.prepare('UPDATE treasury SET stopped = 1').run(); });
   }
 
-  const inputFor = db.prepare('SELECT id, evidence, audit FROM settlement_input WHERE root = ? AND leg = ?');
+  const inputFor = db.prepare('SELECT id, evidence FROM settlement_input WHERE root = ? AND leg = ?');
 
   function recordSettlement(actor, operation, direction, evidence) {
     allowed(actor, 'observer');
     return run(now => {
-      const { envelope, previous } = dispatchFrom(db, operation, direction);
+      const { envelope, previous, published } = dispatchFrom(db, operation, direction);
       const report = inspectSettlement(envelope, evidence);
       insist(evidence.observedAt <= now, 'Observation is in the future.');
-      const latest = inputFor.get(operation, direction);
-      const audit = evidenceContinuity(evidence, report, latest ? JSON.parse(latest.audit) : previous);
-      if (latest?.id === audit.evidenceId) return latest.id;
+      const audit = evidenceContinuity(evidence, report, published ?? previous);
+      if (published?.evidenceId === audit.evidenceId) return audit.evidenceId;
       db.prepare(`INSERT INTO settlement_input VALUES (?, ?, ?, ?, ?) ON CONFLICT(root, leg)
         DO UPDATE SET id = excluded.id, evidence = excluded.evidence, audit = excluded.audit`)
         .run(operation, direction, audit.evidenceId, JSON.stringify(evidence), JSON.stringify({ ...report, ...audit }));

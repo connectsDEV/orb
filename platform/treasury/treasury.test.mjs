@@ -272,6 +272,66 @@ test('trusted structured route evidence and all independent people are required'
   assert.throws(() => host.reserve(p.operator, plan.planId, 'grant'), /must consent/);
 });
 
+test('superseding a proposal does not remove the recipient’s right to withdraw its original grant', t => {
+  const f = fixture(t);
+  const p = f.principals;
+  const original = propose(f, 'its', 'quote-change');
+  approve(f, original, 'original-grant');
+  f.now++;
+  const amended = propose(f, 'its', 'quote-change', { dueAt: original.dueAt,
+    fees: { ...INITIAL_FEES.its, 'stellar-relay': '900000' } });
+  assert.notEqual(amended.planId, original.planId);
+  assert.throws(() => f.host.withdraw(p['oft:recipient'], 'original-grant', original.planId), /cannot withdraw/);
+  f.host.withdraw(p['its:recipient'], 'original-grant', original.planId);
+
+  f.host.close();
+  f.host = f.open();
+  f.now++;
+  const restored = propose(f, 'its', 'quote-change', { dueAt: original.dueAt });
+  assert.equal(restored.planId, original.planId);
+  assert.throws(() => f.host.consent(p['its:recipient'], 'original-grant', restored.planId), /withdrawn/);
+  assert.throws(() => f.host.reserve(p.operator, restored.planId, 'original-grant'), /must consent/);
+  dispatch(f, restored, 'fresh-grant');
+});
+
+test('a stale proposal needs fresh owner review even if the terms and plan ID are restored', t => {
+  const f = fixture(t);
+  const plan = propose(f, 'oft', 'prompt-review');
+  f.now += 60_001;
+  assert.throws(() => approve(f, plan, 'stale-grant'), /Fresh structured treasury evidence/);
+  const restored = propose(f, 'oft', 'prompt-review', { dueAt: plan.dueAt });
+  assert.equal(restored.planId, plan.planId);
+  assert.throws(() => f.host.reserve(f.principals.operator, restored.planId, 'stale-grant'), /Fresh exact grant/);
+  dispatch(f, restored, 'fresh-grant');
+});
+
+test('a different need reporting the same lane covered fences prior review and reservation', async t => {
+  for (const stage of ['review', 'dispatch']) await t.test(stage, sub => {
+    const f = fixture(sub);
+    const p = f.principals;
+    const plan = propose(f, 'its', 'older-deficit');
+    if (stage === 'dispatch') {
+      approve(f, plan, 'old-grant');
+      f.host.reserve(p.operator, plan.planId, 'old-grant');
+    }
+    f.now++;
+    f.host.observe(p.observer, evidence(f, 'its', 'covered-later', { targetAvailable: '20000000' }));
+    f.host.close();
+    f.host = f.open();
+
+    if (stage === 'review') {
+      assert.deepEqual(f.host.propose(p.proposer, { obligation: 'older-deficit', lane: 'its', direction: 'forward' }),
+        { status: 'abstain', reason: 'superseded-lane-evidence' });
+      assert.deepEqual(f.host.propose(p.proposer, { obligation: 'covered-later', lane: 'its', direction: 'forward' }),
+        { status: 'abstain', reason: 'reserve-covered' });
+      assert.throws(() => approve(f, plan, 'old-grant'), /no longer matches fresh treasury evidence/);
+    } else {
+      assert.throws(() => f.host.dispatch(p.operator, plan.planId, 'old-grant'), /no longer matches fresh treasury evidence/);
+      assert.match(cli(f, plan, {}).stderr, /No durable synthetic dispatch/);
+    }
+  });
+});
+
 test('Stop, recipient withdrawal, grant expiry and revalidation fence a reserved but undispatched leg', async t => {
   for (const condition of ['stop', 'withdrawn', 'expired', 'stale', 'covered']) await t.test(condition, sub => {
     const f = fixture(sub);
@@ -359,9 +419,8 @@ test('rebalancing and a verified obligation are bounded; reverse needs fresh sur
   assert.deepEqual(propose(f, 'its', 'returnable', { direction: 'reverse', sourceAvailable: '20000000' }),
     { status: 'abstain', reason: 'source-floor-after-fees' });
   f.now++;
-  const tooSoon = propose(f, 'its', 'returnable', { direction: 'reverse' });
-  approve(f, tooSoon, 'too-soon');
-  assert.throws(() => f.host.reserve(p.operator, tooSoon.planId, 'too-soon'), /Rolling 24-hour/);
+  assert.deepEqual(propose(f, 'its', 'returnable', { direction: 'reverse' }),
+    { status: 'abstain', reason: 'rolling-debit-limit' });
   f.now += 120_000;
   const reverse = propose(f, 'its', 'returnable', { direction: 'reverse' });
   assert.equal(reverse.operation, plan.operation);
@@ -369,9 +428,26 @@ test('rebalancing and a verified obligation are bounded; reverse needs fresh sur
   const returned = dispatch(f, reverse, 'new-return');
   reconcile(f, reverse, settlement(returned));
   f.now += DAY + 1;
-  const excess = propose(f, 'its', 'third-debit', { purpose: 'rebalance' });
-  approve(f, excess, 'excess');
-  assert.throws(() => f.host.reserve(p.operator, excess.planId, 'excess'), /Gross principal cap/);
+  assert.deepEqual(propose(f, 'its', 'third-debit', { purpose: 'rebalance' }),
+    { status: 'abstain', reason: 'gross-principal-cap' });
+});
+
+test('the CLI holds a published pending debit and rejects conflicting source absence before operator review', t => {
+  const f = fixture(t);
+  const p = f.principals;
+  const plan = propose(f, 'its', 'pending-debit');
+  const envelope = dispatch(f, plan, 'pending-grant');
+  const pending = settlement(envelope, 'pending');
+  f.host.recordSettlement(p.observer, plan.operation, 'forward', pending);
+  f.now++;
+  const absent = settlement(envelope, 'source-rejected');
+  absent.observedAt = f.now;
+  const conflict = cli(f, plan, absent);
+  assert.equal(conflict.status, 1, conflict.stderr);
+  assert.match(conflict.stderr, /Final source or terminal evidence/);
+  const confirmed = cli(f, plan, pending);
+  assert.equal(confirmed.status, 2, confirmed.stderr);
+  assert.equal(JSON.parse(confirmed.stdout).status, 'held');
 });
 
 test('a final source rejection is not a debit or delivery, and its independent fees remain charged', t => {
@@ -380,7 +456,18 @@ test('a final source rejection is not a debit or delivery, and its independent f
   const plan = propose(f, 'oft', 'quote-and-send');
   const envelope = dispatch(f, plan, 'grant-rejected');
   const rejected = settlement(envelope, 'source-rejected');
-  const report = reconcile(f, plan, rejected);
+  const observationId = f.host.recordSettlement(p.observer, plan.operation, 'forward', rejected);
+  f.now++;
+  const contradiction = settlement(envelope);
+  contradiction.observedAt = f.now;
+  const conflict = cli(f, plan, contradiction);
+  assert.equal(conflict.status, 1, conflict.stderr);
+  assert.match(conflict.stderr, /Final source or terminal evidence/);
+  const matching = cli(f, plan, rejected);
+  assert.equal(matching.status, 0, matching.stderr);
+  assert.equal(JSON.parse(matching.stdout).status, 'not-applied');
+  const report = f.host.reconcile(p.operator, plan.operation, 'forward', observationId);
+  assert.equal(cli(f, plan, contradiction).status, 1);
   assert.equal(report.status, 'not-applied');
   assert.equal(report.spendableCredit, '0');
   assert.equal(report.sourceDebit, '0');

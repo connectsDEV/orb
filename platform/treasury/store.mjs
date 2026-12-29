@@ -32,13 +32,17 @@ export function openJournal(path, readOnly = false) {
         root TEXT NOT NULL REFERENCES need(root), leg TEXT NOT NULL, observed_at INTEGER NOT NULL,
         evidence TEXT NOT NULL, PRIMARY KEY(root, leg)
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS lane_observation (
+        lane TEXT PRIMARY KEY, root TEXT NOT NULL, leg TEXT NOT NULL,
+        FOREIGN KEY(root, leg) REFERENCES snapshot(root, leg)
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS leg (
         root TEXT NOT NULL REFERENCES need(root), leg TEXT NOT NULL, plan_id TEXT NOT NULL UNIQUE, plan TEXT NOT NULL,
         status TEXT NOT NULL, grant_id TEXT UNIQUE, dispatch_at INTEGER, envelope TEXT, outcome TEXT,
         PRIMARY KEY(root, leg)
       ) STRICT;
       CREATE TABLE IF NOT EXISTS permission (
-        id TEXT PRIMARY KEY, plan_id TEXT NOT NULL, expires INTEGER NOT NULL
+        id TEXT PRIMARY KEY, plan_id TEXT NOT NULL, expires INTEGER NOT NULL, roles TEXT NOT NULL
       ) STRICT;
       CREATE TABLE IF NOT EXISTS consent (
         permission TEXT NOT NULL REFERENCES permission(id), role TEXT NOT NULL,
@@ -64,7 +68,9 @@ export function openJournal(path, readOnly = false) {
 }
 
 export function dispatchFrom(db, root, leg) {
-  const entry = db.prepare('SELECT envelope, outcome FROM leg WHERE root = ? AND leg = ?').get(root, leg);
+  const entry = db.prepare(`SELECT leg.envelope, leg.outcome, settlement_input.audit
+    FROM leg LEFT JOIN settlement_input USING(root, leg) WHERE leg.root = ? AND leg.leg = ?`).get(root, leg);
   insist(entry?.envelope, 'No durable synthetic dispatch for this operation and leg.');
-  return { envelope: JSON.parse(entry.envelope), previous: entry.outcome && JSON.parse(entry.outcome) };
+  return { envelope: JSON.parse(entry.envelope),
+    previous: entry.outcome && JSON.parse(entry.outcome), published: entry.audit && JSON.parse(entry.audit) };
 }

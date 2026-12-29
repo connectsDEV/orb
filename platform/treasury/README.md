@@ -21,6 +21,8 @@ Expose `propose` alone to the proposing agent, injecting the proposer principal 
 3. The owner calls `grant(owner, { id, project: PROJECT, exercise: EXERCISE, artifact: ARTIFACT, planId, issuedAt, expiresAt, fixtureEndsAt })`. `issuedAt` records when the owner issues the grant. Expiry can be no later than 15 minutes from issuance, fixture end, or the proposal's due time. Each exact sponsor, recipient, source asset signer and applicable network fee signer calls `consent(principal, id, planId)` separately. They may call `withdraw(principal, id, planId)` before dispatch; withdrawn consent cannot be reinstated on that grant. Other exercises and other proposals cannot authorize this one.
 4. Only `reserve(operator, planId, id)` and then `dispatch(operator, planId, id)` commit a synthetic dispatch. `stop(ownerOrOperator)` durably fences new dispatches, including after reservation or restart. `cancel(operator, operation, direction)` releases a never-dispatched reservation and does not recycle its operation. Only one initial debit and at most one separately approved reverse are available per fixture lane. Debits in a lane must be at least 24 hours apart. Returns use the original operation ID, need independently reconciled credit, and cost gross principal and fees; no automatic renewal or resend. Unresolved delivery continues to block new reservations after expiry, Stop and restart.
 
+Owner review and dispatch both require current evidence. A newer observation on the same lane supersedes the older one even if it names a different obligation. The proposer abstains when the lane's debit rate or gross budget would be exceeded. A participant can still withdraw consent for an undispatched grant after the proposal has been superseded.
+
 | Lane | One principal unit (source → target) | Quoted fees |
 |---|---|---|
 | CCTP | 1,000,000 USDC subunits → 10,000,000 SAC subunits | Source `arc-approval`/`arc-execution` at most 10¹⁶ native units each, or reverse source `stellar-approval`/`stellar-execution` at most 1,000,000 stroops each. Destination `*-execution` uses its corresponding cap. Protocol fee zero. |
@@ -30,6 +32,8 @@ Expose `propose` alone to the proposing agent, injecting the proposer principal 
 All permitted fee actions must appear in `fees`, even if an approval has a zero maximum. Maximum gross principal is two units per lane. Gross project fees are capped at 12,000,000 stroops, 4×10¹⁶ Arc native units and 8×10¹⁵ Sepolia wei, with tighter action and lane limits. A failed action's independently observed fees count; unknown fees retain their reservation. The ceilings are not prices, and actual exposure is zero.
 
 ## Independently reconcile
+
+The CLI checks the file against the latest published independent observation as well as the operator's applied result; evidence that contradicts either is invalid.
 
 Give an auditor read access to the journal and a separately obtained controlled evidence file. The file must contain `{ dispatch, observedAt, source, packet, destination, fees }` for one dispatch. The simulated envelope returned from dispatch provides expected coordinates, **not proof of any effect**. The observed data must come from the independent fixture, not be reconstructed from approval data.
 

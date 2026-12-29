@@ -11,9 +11,10 @@ try {
   const journal = openJournal(path, true);
   try {
     const evidence = JSON.parse(readFileSync(evidencePath, 'utf8'));
-    const { envelope, previous } = dispatchFrom(journal.db, operation, leg);
+    const { envelope, previous, published } = dispatchFrom(journal.db, operation, leg);
     const report = inspectSettlement(envelope, evidence);
-    evidenceContinuity(evidence, report, previous);
+    evidenceContinuity(evidence, report, published);
+    if (previous && previous.evidenceId !== published?.evidenceId) evidenceContinuity(evidence, report, previous);
     const claim = journal.db.prepare('SELECT dispatch FROM receipt WHERE coordinate = ?');
     for (const coordinate of report.coordinates) {
       const known = claim.get(coordinate);
