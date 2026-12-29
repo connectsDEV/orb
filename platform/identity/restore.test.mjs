@@ -59,6 +59,58 @@ test('a pre-season database upgrades in place and its returning guest can still 
   }
 });
 
+test('restoring an earlier save does not reissue discarded revisions or let a receipt bind to a different grant', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'bagle-identity-revisions-'));
+  const storePath = join(directory, 'identity.sqlite');
+  const three = join(directory, 'revision-three.sqlite');
+  const beforePurchase = join(directory, 'before-purchase.sqlite');
+  let identity = openIdentity({ storePath, clock });
+  t.after(async () => {
+    identity?.host.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  async function restore(archive) {
+    identity.host.close();
+    identity = undefined;
+    await copyFile(archive, storePath);
+    identity = openIdentity({ storePath, clock });
+  }
+
+  const { projectId } = identity.host.createProject({ progressKeys: ['level'], itemIds: ['crest'] });
+  const otherProject = identity.host.createProject({ progressKeys: [], itemIds: [] }).projectId;
+  assert.equal(identity.host.hasItem(projectId, 'crest'), true);
+  assert.equal(identity.host.hasItem(otherProject, 'crest'), false);
+  assert.equal(identity.host.hasItem('missing-project', 'crest'), false);
+  const { participantId, sessionToken } = identity.players.createGuest(projectId);
+  for (let revision = 0; revision < 3; revision++) {
+    assert.equal(identity.host.saveProgress(projectId, sessionToken, revision, { level: revision }), revision + 1);
+  }
+  await identity.host.backup(three);
+  assert.equal(identity.host.saveProgress(projectId, sessionToken, 3, { level: 41 }), 4);
+  await restore(three);
+  assert.equal(identity.host.saveProgress(projectId, sessionToken, 3, { level: 52 }), 5);
+  assert.throws(() => identity.host.savePlayer(projectId, sessionToken, 4, { progress: { level: 99 }, inventory: {} }), { code: 'stale' });
+  assert.deepEqual(identity.players.readPlayer(projectId, sessionToken), { revision: 5, progress: { level: 52 }, inventory: {} });
+  await identity.host.backup(beforePurchase);
+
+  const grant = { projectId, participantId, source: 'purchase', grantId: 'order-1', itemId: 'crest', quantity: 1,
+    evidence: { receiptId: 'a'.repeat(64), productPin: 'b'.repeat(64), context: 'c'.repeat(64), payer: `G${'A'.repeat(55)}` } };
+  assert.deepEqual(identity.host.grantInventory(grant), { status: 'granted', revision: 6 });
+  await restore(beforePurchase);
+  assert.throws(() => identity.host.grantInventory({ ...grant, grantId: 'another-order' }), { code: 'conflict' });
+  assert.throws(() => identity.host.grantInventory({ ...grant, quantity: 2 }), { code: 'conflict' });
+  assert.deepEqual(identity.host.grantInventory(grant), { status: 'granted', revision: 7 });
+  assert.deepEqual(identity.host.grantInventory(grant), { status: 'duplicate', revision: 7 });
+  assert.throws(() => identity.host.saveProgress(projectId, sessionToken, 6, { level: 99 }), { code: 'stale' });
+  assert.deepEqual(identity.players.readPlayer(projectId, sessionToken), {
+    revision: 7, progress: { level: 52 }, inventory: { crest: 1 },
+  });
+  assert.deepEqual(identity.host.inventoryGrant(projectId, sessionToken, 'purchase', 'order-1'), {
+    source: 'purchase', grantId: 'order-1', itemId: 'crest', quantity: 1, evidence: grant.evidence, revision: 7,
+  });
+});
+
 test('restoring cannot revive a deleted account, and a snapshot without its original fence fails closed', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'bagle-identity-fence-'));
   t.after(() => rm(directory, { recursive: true, force: true }));

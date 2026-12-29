@@ -246,6 +246,34 @@ test('a completed event and independent creator grant survive restart and backup
   assert.equal(f.season.players.readEvent(project, returned.sessionToken, opening.eventId).status, 'completed');
 });
 
+test('removing a player from a group keeps its leaderboard private after restart and rejects an older backup', async t => {
+  const f = await fixture(t);
+  const { projectId: project, admin, identity, season } = f;
+  const guest = identity.players.createGuest(project);
+  const groupId = 'sparrows';
+  const seasonId = spring.seasonId;
+  f.configure();
+  season.creator.createGroup(project, admin, groupId);
+  season.creator.setGroupMembership(project, admin, groupId, guest.participantId, true);
+  assert.deepEqual(season.players.leaderboard(project, guest.sessionToken, seasonId, { groupId }), []);
+
+  const before = join(f.directory, 'before-removal.sqlite');
+  const after = join(f.directory, 'after-removal.sqlite');
+  await identity.host.backup(before);
+  season.creator.setGroupMembership(project, admin, groupId, guest.participantId, false);
+  await identity.host.backup(after);
+  season.creator.setGroupMembership(project, admin, groupId, guest.participantId, false);
+  await f.restore();
+  const assertRemoved = () => {
+    assert.deepEqual(f.season.players.groups(project, guest.sessionToken), []);
+    assert.throws(() => f.season.players.leaderboard(project, guest.sessionToken, seasonId, { groupId }), notAllowed);
+  };
+  assertRemoved();
+  await assert.rejects(f.restore(before), { code: 'unsafe_restore' });
+  await f.restore(after);
+  assertRemoved();
+});
+
 test('UTC cutoffs, rejected outcomes, Stop and rollover fence unrecorded scores and rewards', async t => {
   const f = await fixture(t);
   const { projectId: project, admin, jobs, season, identity } = f;

@@ -9,7 +9,7 @@ export function attachRestoreFence(db, sql, storePath, requireThat) {
   const hasGuard = sql.get`SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'identity_recovery_cut'`;
   requireThat(!hasGuard || existsSync(guardPath), 'unsafe_restore');
   db.prepare('ATTACH DATABASE ? AS restore_fence').run(guardPath);
-  db.exec('PRAGMA restore_fence.journal_mode = DELETE; PRAGMA restore_fence.synchronous = FULL;');
+  db.exec('PRAGMA restore_fence.journal_mode = DELETE; PRAGMA restore_fence.synchronous = FULL; PRAGMA restore_fence.secure_delete = ON;');
 }
 
 export function verifyRestoreFence(db, sql, requireThat) {
@@ -30,6 +30,26 @@ export function verifyRestoreFence(db, sql, requireThat) {
     return;
   }
   requireThat(main && guard && main.lineage === guard.lineage && main.fence === guard.fence, 'unsafe_restore');
+}
+
+// Seed write history before the first backup from this version.
+export function initializeWriteHistory(db, sql, bindGrant) {
+  if (sql.get`SELECT 1 FROM restore_fence.sqlite_schema WHERE type = 'table' AND name = 'save_revisions'`) return;
+  db.exec(`
+    CREATE TABLE restore_fence.save_revisions (
+      participant_id TEXT PRIMARY KEY, revision INTEGER NOT NULL
+    ) STRICT;
+    INSERT INTO restore_fence.save_revisions
+      SELECT id, revision FROM main.participants WHERE revision > 0;
+    CREATE TABLE restore_fence.inventory_bindings (
+      grant_digest BLOB PRIMARY KEY, payload_digest BLOB NOT NULL, receipt_digest BLOB UNIQUE
+    ) STRICT;
+  `);
+  for (const row of sql.iterate`SELECT g.*, c.receipt_digest FROM inventory_grants g
+    JOIN inventory_claims c USING (project_id, source, grant_id)`) {
+    bindGrant(row.project_id, row.source, row.grant_id, row.participant_id, row.item_id, row.quantity,
+      row.evidence, row.receipt_digest);
+  }
 }
 
 export function advanceRestoreFence(sql) {

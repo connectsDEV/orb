@@ -94,7 +94,7 @@ export function openSeason({ identity, roomHost, loopback } = {}) {
   const store = identityStores.get(identity);
   requireThat(store && typeof roomHost?.admit === 'function' && typeof roomHost.evidence === 'function' &&
     typeof loopback?.credential === 'function' && typeof loopback.url === 'string');
-  const { atomic, now, sql, exec, staffSession, playerSession, itemAllowed, fenceRestore, grantSeasonReward } = store;
+  const { atomic, now, sql, exec, staffSession, playerSession, fenceRestore, grantSeasonReward } = store;
   atomic(() => exec(seasonSchema));
 
   function staff(projectId, token, role, operation) {
@@ -188,7 +188,7 @@ export function openSeason({ identity, roomHost, loopback } = {}) {
         requireThat(at < closes, 'closed');
         const promotion = sql.get`SELECT version FROM season_promotions WHERE project_id = ${projectId}`;
         requireThat(promotion, 'not_found');
-        if (reward) itemAllowed(projectId, reward.itemId);
+        if (reward) requireThat(identity.host.hasItem(projectId, reward.itemId));
         const { changes } = sql.run`INSERT INTO season_events
           (project_id, event_id, season_id, content_version, opens_at, closes_at, reward_item, reward_quantity, minimum_score)
           VALUES (${projectId}, ${eventId}, ${seasonId}, ${promotion.version}, ${opens}, ${closes},
@@ -242,8 +242,9 @@ export function openSeason({ identity, roomHost, loopback } = {}) {
         if (member) {
           sql.run`INSERT INTO season_group_players VALUES (${projectId}, ${groupId}, ${participantId}) ON CONFLICT DO NOTHING`;
         } else {
-          sql.run`DELETE FROM season_group_players WHERE project_id = ${projectId} AND group_id = ${groupId}
+          const { changes } = sql.run`DELETE FROM season_group_players WHERE project_id = ${projectId} AND group_id = ${groupId}
             AND participant_id = ${participantId}`;
+          if (changes) fenceRestore();
         }
       });
     },

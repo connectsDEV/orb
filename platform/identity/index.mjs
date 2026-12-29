@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { closeSync, openSync, rmSync } from 'node:fs';
 import { backup, DatabaseSync } from 'node:sqlite';
-import { advanceRestoreFence, attachRestoreFence, verifyRestoreFence } from './restore.mjs';
+import { advanceRestoreFence, attachRestoreFence, initializeWriteHistory, verifyRestoreFence } from './restore.mjs';
 import { identityStores } from './store.mjs';
 
 const administrator = 'project-administrator';
@@ -131,6 +131,7 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
     atomic(() => {
       verifyRestoreFence(db, sql, requireThat);
       db.exec(schema);
+      initializeWriteHistory(db, sql, bindGrant);
     });
   } catch (error) {
     db.close();
@@ -188,10 +189,28 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
     return row;
   }
 
-  function itemAllowed(projectId, itemId) {
+  function hasItem(projectId, itemId) {
+    if (typeof projectId !== 'string' || typeof itemId !== 'string' || !idPattern.test(itemId)) return false;
     const project = sql.get`SELECT item_ids FROM projects WHERE id = ${projectId}`;
-    requireThat(project);
-    requireThat(JSON.parse(project.item_ids).includes(itemId), 'malformed');
+    return !!project && JSON.parse(project.item_ids).includes(itemId);
+  }
+
+  function nextSaveRevision(participantId, current) {
+    const high = sql.get`SELECT revision FROM restore_fence.save_revisions WHERE participant_id = ${participantId}`;
+    const revision = Math.max(current, high?.revision ?? 0) + 1;
+    requireThat(validCount(revision), 'limit');
+    sql.run`INSERT INTO restore_fence.save_revisions VALUES (${participantId}, ${revision})
+      ON CONFLICT(participant_id) DO UPDATE SET revision = excluded.revision`;
+    return revision;
+  }
+
+  function bindGrant(projectId, source, grantId, participantId, itemId, quantity, proof, receiptDigest) {
+    const grant = credentialDigest(JSON.stringify([projectId, source, grantId]));
+    const payload = credentialDigest(JSON.stringify([participantId, itemId, quantity, proof]));
+    sql.run`INSERT INTO restore_fence.inventory_bindings VALUES (${grant}, ${payload}, ${receiptDigest})
+      ON CONFLICT DO NOTHING`;
+    requireThat(sql.get`SELECT 1 FROM restore_fence.inventory_bindings
+      WHERE grant_digest = ${grant} AND payload_digest = ${payload}`, 'conflict');
   }
 
   function grantInventory(data, source) {
@@ -223,8 +242,9 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
     requireThat(JSON.parse(player.item_ids).includes(itemId), 'malformed');
     const inventory = JSON.parse(player.inventory);
     const balance = (Object.hasOwn(inventory, itemId) ? inventory[itemId] : 0) + quantity;
-    const revision = player.revision + 1;
-    requireThat(validCount(balance) && validCount(revision), 'limit');
+    requireThat(validCount(balance), 'limit');
+    bindGrant(projectId, source, grantId, participantId, itemId, quantity, proof, receiptDigest);
+    const revision = nextSaveRevision(participantId, player.revision);
     inventory[itemId] = balance;
     const claim = sql.run`INSERT INTO inventory_claims VALUES (${projectId}, ${source}, ${grantId}, ${receiptDigest})
       ON CONFLICT(receipt_digest) DO NOTHING`;
@@ -418,6 +438,7 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
         requireThat(guest);
         retireHandoffs(guest.recovery);
         dropPlayerSessions(participantId);
+        sql.run`DELETE FROM restore_fence.save_revisions WHERE participant_id = ${participantId}`;
         sql.run`DELETE FROM participants WHERE id = ${participantId}`;
         advanceRestoreFence(sql);
       });
@@ -439,6 +460,8 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
         const source = digest(recoveryCode);
         const accountId = getAccount(source);
         retireHandoffs(source);
+        sql.run`DELETE FROM restore_fence.save_revisions
+          WHERE participant_id IN (SELECT id FROM participants WHERE account_id = ${accountId})`;
         sql.run`DELETE FROM accounts WHERE id = ${accountId}`;
         advanceRestoreFence(sql);
       });
@@ -513,6 +536,8 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
       return { participantId: playerSession(projectId, token, now()) };
     },
 
+    hasItem,
+
     savePlayer(projectId, token, expectedRevision, data) {
       requireThat(hasFields(data, 'progress', 'inventory'), 'malformed');
       return save(projectId, token, expectedRevision, data.progress, data);
@@ -570,11 +595,12 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
       const participantId = playerSession(projectId, token, now());
       const project = sql.get`SELECT progress_keys, item_ids FROM projects WHERE id = ${projectId}`;
       const progress = counts(values, JSON.parse(project.progress_keys), 0);
-      const nextRevision = expectedRevision + 1;
+      const row = sql.get`SELECT revision FROM participants WHERE id = ${participantId}`;
+      requireThat(row.revision === expectedRevision, 'stale');
+      const nextRevision = nextSaveRevision(participantId, expectedRevision);
       if (replacement) {
         const inventory = counts(replacement.inventory, JSON.parse(project.item_ids), 1);
-        const current = sql.get`SELECT inventory, revision FROM participants WHERE id = ${participantId}`;
-        requireThat(current.revision === expectedRevision, 'stale');
+        const current = sql.get`SELECT inventory FROM participants WHERE id = ${participantId}`;
         const before = JSON.parse(current.inventory);
         const after = JSON.parse(inventory);
         for (const { item_id: itemId } of sql.iterate`SELECT DISTINCT item_id FROM inventory_grants
@@ -584,15 +610,14 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
         sql.run`UPDATE participants SET revision = ${nextRevision}, progress = ${progress}, inventory = ${inventory}
           WHERE id = ${participantId}`;
       } else {
-        requireThat(sql.run`UPDATE participants SET revision = ${nextRevision}, progress = ${progress}
-          WHERE id = ${participantId} AND revision = ${expectedRevision}`.changes === 1, 'stale');
+        sql.run`UPDATE participants SET revision = ${nextRevision}, progress = ${progress} WHERE id = ${participantId}`;
       }
       return nextRevision;
     });
   }
 
   const identity = Object.freeze({ players, host });
-  identityStores.set(identity, { atomic, now, sql, exec: statement => db.exec(statement), staffSession, playerSession, itemAllowed,
+  identityStores.set(identity, { atomic, now, sql, exec: statement => db.exec(statement), staffSession, playerSession,
     fenceRestore: () => advanceRestoreFence(sql),
     grantSeasonReward: data => grantInventory({ ...data, source: 'season-reward' }, 'season-reward') });
   return identity;
