@@ -1,4 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { lstat, mkdtemp, opendir, rename, rmdir, unlink } from 'node:fs/promises';
 import { createServer as httpServer } from 'node:http';
 import { createConnection, createServer as ipcServer } from 'node:net';
 import { extname } from 'node:path';
@@ -59,17 +61,38 @@ export async function listenPreview(files, preview, read) {
 }
 
 // Local IPC only. No address from the project or tool arguments, no request
-// payload and no persisted process IDs, URLs, credentials or project files.
+// payload and no persisted URLs, credentials or project files.
+const filesystemIPC = !['linux', 'win32'].includes(process.platform);
+const unavailable = 'Preview status unavailable. Stop any existing preview for this directory and retry.';
+
 function endpoint(channel) {
   const name = `bagle-preview-${channel}`;
   if (process.platform === 'win32') return `\\\\.\\pipe\\${name}`;
-  return process.platform === 'linux' ? `\0${name}` : `/tmp/${name}`;
+  if (process.platform === 'linux') return `\0${name}`;
+  // Keep the directory plus a per-run UUID below Unix socket path limits.
+  return `/tmp/bagle-${channel.slice(0, 40)}`;
 }
 
-export async function previewStatus(project, { signal }) {
-  const identity = await project.previewIdentity({ signal });
-  if (!identity) return { status: 'unconfigured' };
-  const socket = createConnection({ path: endpoint(identity.channel), signal });
+async function publishedSocket(directory) {
+  const info = await lstat(directory);
+  if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o077)) throw new ProjectError(unavailable);
+  const entries = await opendir(directory);
+  try {
+    const entry = await entries.read();
+    if (!entry) return null;
+    const match = /^([1-9]\d{0,9})-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.exec(entry.name);
+    if (!match || Number(match[1]) > 0x7fffffff || await entries.read()) throw new ProjectError(unavailable);
+    const path = `${directory}/${entry.name}`;
+    const socket = await lstat(path);
+    if (!socket.isSocket() || socket.uid !== info.uid || socket.nlink !== 1) throw new ProjectError(unavailable);
+    return { path, pid: Number(match[1]) };
+  } finally {
+    await entries.close();
+  }
+}
+
+async function observe(path, reviewId, signal) {
+  const socket = createConnection({ path, signal });
   const timeout = setTimeout(() => socket.destroy(new Error('Timeout')), 1000);
   let digest = '';
   try {
@@ -78,13 +101,89 @@ export async function previewStatus(project, { signal }) {
       digest += part.toString('latin1');
     }
     if (!/^[0-9a-f]{64}$/.test(digest)) return { status: 'unavailable' };
-    return { status: digest === identity.reviewId ? 'running' : 'stale' };
+    return { status: digest === reviewId ? 'running' : 'stale' };
   } catch (error) {
     if (signal?.aborted) throw new ProjectError('Project inspection cancelled.');
-    return { status: ['ENOENT', 'ECONNREFUSED'].includes(error.code) ? 'stopped' : 'unavailable' };
+    if (error.code === 'ECONNREFUSED') return { status: 'stopped' };
+    throw error;
   } finally {
     clearTimeout(timeout);
     socket.destroy();
+  }
+}
+
+export async function previewStatus(project, { signal }) {
+  const identity = await project.previewIdentity({ signal });
+  if (!identity) return { status: 'unconfigured' };
+  const address = endpoint(identity.channel);
+  try {
+    const path = filesystemIPC ? (await publishedSocket(address))?.path : address;
+    return path ? await observe(path, identity.reviewId, signal) : { status: 'stopped' };
+  } catch (error) {
+    if (signal?.aborted) throw new ProjectError('Project inspection cancelled.');
+    return { status: error.code === 'ENOENT' ? 'stopped' : 'unavailable' };
+  }
+}
+
+async function publish(channel, reviewId) {
+  const server = ipcServer(socket => {
+    socket.on('error', () => socket.destroy());
+    socket.setTimeout(1000, () => socket.destroy());
+    socket.end(reviewId);
+  });
+  server.maxConnections = releaseDefaults.concurrent;
+  const address = endpoint(channel);
+  let staging, published;
+  async function close() {
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+    if (published) {
+      await unlink(published);
+      // A competing start can already have replaced the now-empty directory.
+      try {
+        await rmdir(address);
+      } catch (error) {
+        if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
+      }
+    }
+    if (staging) await rmdir(staging);
+  }
+  try {
+    if (filesystemIPC) {
+      // Publish only *after* listen succeeds. A refused connection then means
+      // an interrupted run, not a live socket between bind and listen. Only
+      // that run's unique name may be removed; rename cannot replace a
+      // non-empty directory even if two developers race to recover it.
+      staging = await mkdtemp('/tmp/bagle-preview-');
+      const id = `${process.pid}-${randomUUID()}`;
+      await once(server.listen(`${staging}/${id}`), 'listening');
+      let previous;
+      try {
+        previous = await publishedSocket(address);
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+      if (previous) {
+        // A live or ambiguous owner (including PID reuse) wins even if the
+        // socket refused a connection under load. Signal 0 only checks existence.
+        try {
+          process.kill(previous.pid, 0);
+          throw new ProjectError(unavailable);
+        } catch (error) {
+          if (error.code !== 'ESRCH') throw error;
+        }
+        if ((await observe(previous.path, reviewId)).status !== 'stopped') throw new ProjectError(unavailable);
+        await unlink(previous.path);
+      }
+      await rename(staging, address);
+      published = `${address}/${id}`;
+      staging = undefined;
+    } else {
+      await once(server.listen(address), 'listening');
+    }
+    return close;
+  } catch {
+    await close();
+    throw new ProjectError(unavailable);
   }
 }
 
@@ -95,7 +194,14 @@ export async function preview(directory) {
   console.error(`Review the trusted public files. To serve this snapshot on loopback, type: ${approval}`);
   let line = '';
   let listener;
-  let status;
+  let closeStatus;
+  let stopping = false;
+  const stop = () => {
+    stopping = true;
+    process.stdin.destroy();
+  };
+  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+  for (const signal of signals) process.on(signal, stop);
   try {
     for await (const chunk of process.stdin) {
       if (listener) return;
@@ -104,23 +210,19 @@ export async function preview(directory) {
       if (!line.includes('\n')) continue;
       if (line !== `${approval}\n` && line !== `${approval}\r\n`) break;
       listener = await listenPreview(files, preview, path => assets[path]);
-      status = ipcServer(socket => {
-        socket.on('error', () => socket.destroy());
-        socket.setTimeout(1000, () => socket.destroy());
-        socket.end(reviewId);
-      });
-      status.maxConnections = releaseDefaults.concurrent;
-      try {
-        await once(status.listen(endpoint(channel)), 'listening');
-      } catch {
-        throw new ProjectError('Preview status unavailable. Stop any existing preview for this directory and retry.');
-      }
+      closeStatus = await publish(channel, reviewId);
+      if (stopping) return;
       console.log(JSON.stringify({ status: 'running', reviewId, url: listener.url }));
       console.error('Open the URL locally. Press Enter to stop.');
     }
     if (!listener) throw new ProjectError('Preview cancelled. Review the snapshot and enter the exact approval line.');
+  } catch (error) {
+    if (!stopping || error.code !== 'ERR_STREAM_PREMATURE_CLOSE') throw error;
   } finally {
-    if (status?.listening) status.close();
-    await listener?.close();
+    try {
+      await Promise.all([listener?.close(), closeStatus?.()]);
+    } finally {
+      for (const signal of signals) process.off(signal, stop);
+    }
   }
 }

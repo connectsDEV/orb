@@ -97,9 +97,9 @@ async function projectWorkspace(t) {
   await writeFile(join(directory, 'server.mjs'), 'throw new Error("never-execute-marker");');
   await writeFile(join(directory, '.env'), 'private-project-marker');
 
-  async function connect() {
+  async function connect(project = directory) {
     const transport = new StdioClientTransport({
-      command: process.execPath, args: [...args, '--project', directory], stderr: 'pipe',
+      command: process.execPath, args: [...args, '--project', project], stderr: 'pipe',
     });
     const client = new Client({ name: 'bagle-bound-author-test', version: '1.0.0' });
     sessions.add(client);
@@ -242,6 +242,45 @@ test('developer approval serves only captured public bytes; MCP observes the bou
   await status('stopped');
   assert.doesNotMatch(errors, /never-execute-marker|private-project-marker/);
   await assert.rejects(fetch(url), /fetch failed/);
+});
+
+test('one preview per directory identity survives a competing start and recovers after interruption', { timeout: 15_000 }, async t => {
+  const p = await projectWorkspace(t);
+  const { descriptor } = await p.cliJson('import');
+  await p.save({ ...descriptor, scope: { tenantId: 'studio', gameId: 'lane' } });
+  const bound = await p.connect(process.platform === 'win32' ? join(p.root, 'MY GAME') : p.directory);
+  const status = async expected => assert.deepEqual(output(await bound.call('kit_preview_status')), { status: expected });
+
+  async function approve() {
+    const child = spawn(process.execPath, [cli, 'preview', p.directory]);
+    const closed = once(child, 'close');
+    t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); });
+    child.stderr.resume();
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    const review = JSON.parse((await lines.next()).value);
+    child.stdin.write(`preview ${review.reviewId}\n`);
+    return { child, closed, ready: (await lines.next()).value };
+  }
+
+  const original = await approve();
+  const { url } = JSON.parse(original.ready);
+  await status('running');
+  const competing = await approve();
+  assert.equal(competing.ready, undefined);
+  assert.deepEqual(await competing.closed, [1, null]);
+  await status('running');
+  assert.equal(await (await fetch(url)).text(), '<!doctype html><title>Lane</title>');
+
+  original.child.kill('SIGKILL');
+  await original.closed;
+  await status('stopped');
+  const restarted = await approve();
+  assert.equal(JSON.parse(restarted.ready).status, 'running');
+  await status('running');
+  if (process.platform === 'win32') restarted.child.stdin.end();
+  else restarted.child.kill('SIGTERM');
+  assert.deepEqual(await restarted.closed, [0, null]);
+  await status('stopped');
 });
 
 test('bound tools sanitize descriptor refusals and reject a substituted project directory', { timeout: 12_000 }, async t => {

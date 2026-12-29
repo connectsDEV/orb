@@ -359,7 +359,7 @@ export async function captureProject(directory, target, { signal } = {}) {
 
 function previewIdentity(project, { descriptor, files }) {
   const { dev, ino, birthtimeNs } = project.directories.get(project.root);
-  const channel = sha256(JSON.stringify([project.root, String(dev), String(ino), String(birthtimeNs), descriptor.scope]));
+  const channel = sha256(JSON.stringify([String(dev), String(ino), String(birthtimeNs), descriptor.scope]));
   const reviewId = sha256(JSON.stringify(['bagle/static-preview/v1', channel, descriptor, files]));
   return { channel, reviewId };
 }
