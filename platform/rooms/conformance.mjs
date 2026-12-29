@@ -9,7 +9,7 @@ import { exerciseAlarms, exerciseHibernation } from './physical.mjs';
 
 const pin = JSON.parse(await readFile(new URL('../../docs/beacon-v2.json', import.meta.url), 'utf8'));
 const [target, origin, reportPath] = process.argv.slice(2);
-const bundle = process.env.BAGLE_ROOMS_CLIENT_BUNDLE ?? new URL('./dist/client.mjs', import.meta.url);
+const bundle = process.env.BAGLE_ROOMS_CLIENT_BUNDLE || new URL('./dist/client.mjs', import.meta.url);
 const peers = [...new Set([pin.initial.L.split(':')[0], pin.initial.R.split(':')[0], ...pin.watchers])];
 const readReport = async path => JSON.parse(await readFile(path, 'utf8'));
 
