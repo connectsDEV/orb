@@ -2,6 +2,12 @@
 
 Run the existing [#121 fleet exercise](../README.md) to capture observations from its real Protocol 30 Soroban host. This is unaudited local evidence, not testnet evidence. The reader never submits, signs, calls an endpoint, reads credentials or opens the operation gate. It does not accept a testnet source, establish the origin of an arbitrary JSON file, or issue an independent on-chain verdict.
 
+## Rehearse dispatch without sending
+
+`openFleetDispatch` in [dispatch.mjs](../dispatch.mjs) uses a separate local SQLite book for one synthetic factory policy. The owner approves one action; signer and fee payer consent separately, with a reviewer for activation or issuer for rollback. The operator reserves and simulates dispatch. Stop before dispatch prevents it. After dispatch, retain the unknown and its full fee exposure across restarts; look it up instead of sending again.
+
+Use `attestFleetCapture` with an independent auditor and the verified all-Wasm observations below, then reconcile as operator. Confirm activation before reserving rollback for the same release. The release ID is a synthetic reference, not a proposal ID observed on-chain. The capture replays selected cuts; it does not show the book operating the host. Fee units are nonredeemable and asset and USD exposure are zero.
+
 ## Capture and compare
 
 From the repository root in a POSIX shell, with Rust 1.97.1 (`wasm32v1-none`), Stellar CLI 30.0.1, Node 26.13.1 and the existing Cargo cache. No installation or network access is needed. The manifests pin Soroban SDK 30.1.0.
