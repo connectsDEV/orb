@@ -37,10 +37,10 @@ function fixture(t) {
 }
 
 function observe(f, { direction = 'forward', covered = false, surplus = true, dueAt = f.now + 300_000,
-  change = () => {} } = {}) {
+  messagingFee, change = () => {} } = {}) {
   const { source, target } = direction === 'forward' ? routes.oft : { source: routes.oft.target, target: routes.oft.source };
   const amountLd = LEDGERS[source.network].one;
-  const nativeFee = LIMITS[source.network];
+  const nativeFee = messagingFee ?? LIMITS[source.network];
   const recipient = direction === 'forward' ? `${'00'.repeat(12)}${'61'.repeat(20)}` : '60'.repeat(32);
   const evidence = { at: f.now, pair: structuredClone(controlledOftPair), canSend: true, quote: { amountLd,
     sentLd: amountLd, receivedLd: amountLd, minAmountLd: amountLd, tokenFeeLd: '0', zroFee: '0', nativeFee,
@@ -144,6 +144,18 @@ for (const [name, reason, change] of [
     assert.deepEqual(f.host.status(f.roles.auditor, plan.operation).legs, [{ leg: 'forward', status: 'cancelled' }]);
   });
 }
+
+test('OFT invalidates a reserved quote across restart when both the new quote and snapshot exceed the messaging cap', t => {
+  const f = fixture(t);
+  observe(f);
+  const plan = propose(f);
+  approve(f, plan, 'oft-initial');
+  f.host.reserve(f.roles.operator, plan.planId, 'oft-initial');
+  f.now += 1;
+  assert.throws(() => observe(f, { messagingFee: '1000001', dueAt: plan.dueAt }), /Per-action fee cap exceeded/);
+  f.reopen();
+  assert.throws(() => f.host.dispatch(f.roles.operator, plan.planId, 'oft-initial'), /no longer matches/);
+});
 
 test('OFT quote is not a source debit: a final source rejection reconciles only the charged execution fee', t => {
   const f = fixture(t);

@@ -9,11 +9,7 @@ function requireThat(condition, message) {
   if (!condition) throw new Error(message);
 }
 
-/** Review decoded unsigned burn arguments before publishing an offline reserve observation.
- * The public operator still validates the snapshot, grants, reservations, and settlement.
- * These are synthetic identities: this function does not check deployed state or authorize a transaction.
- */
-export function observeCctpReserve(treasury, observer, { snapshot, burn, standardFee }) {
+function reviewedSnapshot({ snapshot, burn, standardFee }) {
   requireThat(snapshot.lane === 'cctp' && snapshot.direction === 'forward' && snapshot.purpose === 'reserve',
     'CCTP preflight requires the forward Arc to Stellar reserve fixture.');
   requireThat(burn && Object.keys(burn).length === BURN_FIELDS.length && BURN_FIELDS.every(field => Object.hasOwn(burn, field)),
@@ -36,5 +32,18 @@ export function observeCctpReserve(treasury, observer, { snapshot, burn, standar
     'Stellar shortfall is not representable in CCTP six-decimal units.');
   requireThat(burn.amount === sharedUnit, 'CCTP burn amount must match the approved one-unit principal.');
 
-  return treasury.observe(observer, snapshot);
+  return snapshot;
+}
+
+/** Review decoded unsigned burn arguments before publishing an offline reserve observation.
+ * The public operator still validates the snapshot, grants, reservations, and settlement.
+ * These are synthetic identities: this function does not check deployed state or authorize a transaction.
+ */
+export function observeCctpReserve(treasury, observer, input) {
+  try {
+    return treasury.observe(observer, reviewedSnapshot(input));
+  } catch (error) {
+    treasury.refuseLane(observer, 'cctp');
+    throw error;
+  }
 }

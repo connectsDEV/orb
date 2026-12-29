@@ -65,7 +65,12 @@ export function observeOftPreflight(treasury, observer, snapshot, evidence) {
     throw new Error('An exact controlled OFT direction is required.');
   }
   const reason = refusal(snapshot, evidence);
-  // A new negative observation must fence an earlier ready proposal, not leave it spendable.
-  const operation = treasury.observe(observer, { ...snapshot, ready: reason === null });
-  return { operation, ready: reason === null, reason };
+  // A negative observation must fence an earlier quote even if policy rejects the snapshot itself.
+  try {
+    const operation = treasury.observe(observer, { ...snapshot, ready: reason === null });
+    return { operation, ready: reason === null, reason };
+  } catch (error) {
+    treasury.refuseLane(observer, 'oft');
+    throw error;
+  }
 }

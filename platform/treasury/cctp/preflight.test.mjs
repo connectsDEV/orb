@@ -129,8 +129,32 @@ test('CCTP preflight refuses incorrect burn intent before a treasury proposal ex
   assert.throws(() => review(f, overCap), /Per-action fee cap/);
   assert.throws(() => f.host.propose(f.principals.proposer, REQUEST), /No independent evidence/);
 
+  f.now++;
   review(f, snapshot(f, { targetAvailable: '20000000' }));
   assert.deepEqual(f.host.propose(f.principals.proposer, REQUEST), { status: 'abstain', reason: 'reserve-covered' });
+});
+
+test('CCTP refusal fences an earlier reservation across restart', async t => {
+  for (const [name, refuse, reason] of [
+    ['protocol fee', (f, current) => review(f, current, BURN, '1'), /protocol fee/],
+    ['forwarding hook', (f, current) => review(f, current, { ...BURN, hookData: `${HOOK}00` }), /recipient hook/],
+    ['decimal remainder', (f, current) => review(f, { ...current, targetAvailable: '9999999' }), /not representable/],
+    ['native fee', (f, current) => review(f, { ...current, fees: { ...current.fees,
+      'arc-execution': '10000000000000001' } }), /Per-action fee cap/],
+  ]) await t.test(name, sub => {
+    const f = fixture(sub);
+    const p = f.principals;
+    const operation = review(f);
+    const plan = f.host.propose(p.proposer, REQUEST);
+    grant(f, plan, 'initial');
+    f.host.reserve(p.operator, plan.planId, 'initial');
+
+    f.now++;
+    assert.throws(() => refuse(f, snapshot(f, { dueAt: plan.dueAt })), reason);
+    f.restart();
+    assert.throws(() => f.host.dispatch(p.operator, plan.planId, 'initial'), /no longer matches fresh treasury evidence/);
+    assert.match(f.verify(operation, {}).stderr, /No durable synthetic dispatch/);
+  });
 });
 
 test('CCTP restart holds the original burn until usable credit and refuses attestation replay', t => {

@@ -78,6 +78,14 @@ export function openTreasury({ path, principals, clock }) {
     return result.value;
   }
 
+  // A failed preflight must supersede even a still-fresh positive snapshot.
+  // Never store the rejected fee or route as approved evidence.
+  function refuseLane(actor, lane) {
+    allowed(actor, 'observer');
+    laneFor(lane);
+    run(now => db.prepare('INSERT OR REPLACE INTO lane_refusal VALUES (?, ?)').run(lane, now));
+  }
+
   function observe(actor, evidence) {
     allowed(actor, 'observer');
     return run(now => {
@@ -116,6 +124,9 @@ export function openTreasury({ path, principals, clock }) {
 
   function assess(root, direction, lane, now) {
     const latest = laneObservation.get(lane);
+    if (db.prepare('SELECT 1 FROM lane_refusal WHERE lane = ? AND at >= ?').get(lane, latest.observed_at)) {
+      return { status: 'abstain', reason: 'failed-preflight' };
+    }
     if (latest.ambiguous) return { status: 'abstain', reason: 'ambiguous-lane-evidence' };
     if (latest.root !== root || latest.leg !== direction) {
       insist(evidenceFor.get(root, direction), 'No independent evidence for this direction.');
@@ -356,7 +367,7 @@ export function openTreasury({ path, principals, clock }) {
       ORDER BY leg`).all(operation).map(row => ({ ...row })) };
   }
 
-  return Object.freeze({ observe, propose, grant, consent, withdraw, reserve, dispatch, cancel, stop,
+  return Object.freeze({ observe, refuseLane, propose, grant, consent, withdraw, reserve, dispatch, cancel, stop,
     recordSettlement, reconcile, audit, status,
     close() { if (!closed) { journal.close(); closed = true; } } });
 }
