@@ -11,7 +11,14 @@ const revisions = new Map([['1.0.0', 'L'], ['1.0.1', 'R']]);
 const lifetime = 30 * 60_000;
 
 function reviewed({ path, digest }) {
-  const source = readFileSync(new URL(path, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+  const file = new URL(path, import.meta.url);
+  let source;
+  try { source = readFileSync(file, 'utf8'); }
+  catch (error) {
+    if (error.syscall !== 'open' && error.syscall !== 'read') throw error;
+    throw new ReleaseError('fixture_changed');
+  }
+  source = source.replaceAll('\r\n', '\n');
   requireThat(sha256(source) === digest, 'fixture_changed');
   return source;
 }
@@ -131,8 +138,8 @@ export function openStudio() {
       }
       case 'build': {
         requireThat(pending, 'review_required');
-        releases.approve(reviewer, scope, pending, value);
         const { inputs } = candidate(pending.version);
+        releases.approve(reviewer, scope, pending, value);
         const result = releases.build(creator, scope, pending, inputs);
         project.artifact = result.artifact;
         project.pending = null;
