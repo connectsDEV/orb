@@ -105,15 +105,19 @@ export function makeCaptureRpc({run = buildSynthetic(), overrides = {}, settleme
     const tx = transactions.find(t => t.hash === deposit.transactionHash);
     return Address.fromScAddress(operation(tx).events[deposit.eventIndex].body.v0.topics[1].value).toString();
   }))];
+  const openTx = transactions.find(tx => tx.hash === accounting.movements[0].evidence.transactionHash);
+  const openEnvelope = xdr.TransactionEnvelope.fromXDR(openTx.envelopeXdr, 'base64').value;
+  const constructor = openEnvelope.tx.operations[0].body.value.hostFunction.value;
+  const salt = Buffer.from(constructor.contractIdPreimage.value.salt.value).toString('hex');
   const config = {pins:{...channel, networkPassphrase:chain.networkPassphrase, xlmSac:chain.xlmSac,
     receivingContract:chain.receivingContract, resetAnchor:chain.resetAnchor, authority:StrKey.encodeEd25519PublicKey(Buffer.alloc(32, 0x66)),
     receiverCodeHash, campaignId:accounting.campaignId, routeId:routes[0].routeId, releaseId:run.manifest.runId},
-  routes, allowedSources, depositStroops:credits[0].amountStroops, salt:'99'.repeat(32)};
+  routes, allowedSources, depositStroops:credits[0].amountStroops, salt};
   const hashes = {'deposit-a':credits[0].deposit.transactionHash, 'deposit-b':credits[1].deposit.transactionHash,
     release:accounting.release.transactionHash, open:accounting.movements[0].evidence.transactionHash, close:accounting.closeTransactionHash};
   const snapshots = {'deposit-a':[receiverInstance, receiverCode], 'deposit-b':[receiverInstance, receiverCode],
-    release:[receiverInstance, receiverCode, marker], open:[receiverInstance, receiverCode, marker, ...openingEntries(),
-      snapshotBalance(transactions.find(t => t.hash === hashes.open), chain.xlmSac)], close:entries};
+    release:[receiverInstance, receiverCode, marker], open:[receiverInstance, receiverCode, marker, ...openingEntries(run),
+      snapshotBalance(openTx, chain.xlmSac)], close:entries};
   const refs = [...credits.map(c => c.deposit), accounting.release, ...accounting.movements.map(m => m.evidence)];
   const byHash = new Map(transactions.map(tx => [tx.hash, tx]));
   if (settlement !== 'immediate') {

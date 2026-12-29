@@ -94,12 +94,43 @@ export function validateDeposits(config, captures) {
   return deposits;
 }
 
+/** Shared structural replay for a full or partial staged capture. Individual XDR must be checked separately. */
+export function orderedCaptureHistory(captures) {
+  const { 'deposit-a': depositA, 'deposit-b': depositB, release, open, close, close_start: closeStart, refund } = captures;
+  const deposits = [depositA, depositB].filter(Boolean);
+  requireThat(!(close && closeStart) && (!release || deposits.length === 2) && (!open || release) &&
+    (!(close || closeStart) || open) && (!refund || close || closeStart), 'missing or conflicting capture stages');
+  const prior = (a, b) => {
+    const left = Number(a.transaction.ledger), right = Number(b.transaction.ledger);
+    return left < right || (left === right && a.coordinates[0] && b.coordinates[0] &&
+      a.coordinates[0].eventId < b.coordinates[0].eventId);
+  };
+  const closed = close ?? closeStart;
+  requireThat((!release || deposits.every(deposit => prior(deposit, release))) && (!open || prior(release, open)) &&
+    (!closed || Number(open.chain.evidenceLedger) < Number(closed.transaction.ledger)) &&
+    (!refund || prior(closed, refund)), 'ledger movements are missing, duplicated, or out of order');
+  const sorted = [...deposits, release, open, closed, refund].filter(Boolean);
+  if (!sorted.length) return { sorted, last: null };
+  const last = refund ?? closed ?? open ?? release ??
+    deposits.reduce((latest, capture) => Number(capture.chain.evidenceLedger) > Number(latest.chain.evidenceLedger) ? capture : latest);
+  const anchors = new Map(), transactions = new Set(), latest = Number(last.chain.evidenceLedger);
+  for (const { chain: { evidenceLedger, evidenceLedgerHash }, transaction: { hash } } of sorted) {
+    requireThat(Number(evidenceLedger) <= latest && (!anchors.has(evidenceLedger) || anchors.get(evidenceLedger) === evidenceLedgerHash),
+      'conflicting capture ledger anchors');
+    requireThat(!transactions.has(hash), 'reused transaction in different capture stages');
+    transactions.add(hash);
+    anchors.set(evidenceLedger, evidenceLedgerHash);
+  }
+  if (deposits.length === 2 && prior(depositB, depositA)) [sorted[0], sorted[1]] = [sorted[1], sorted[0]];
+  return { sorted, last };
+}
+
 /** Independent funding diagnostic, deliberately not a receipt or settlement replay. */
 export function replayFunding(config, captures) {
   const {pins, routes, allowedSources, depositStroops} = config;
   const deposits = validateDeposits(config, captures);
   const {transfer} = validateStage(config, 'release', captures.release);
-  requireThat(deposits.every(deposit => deposit.eventId < transfer.eventId), 'release precedes an approved deposit');
+  orderedCaptureHistory({ 'deposit-a': captures['deposit-a'], 'deposit-b': captures['deposit-b'], release: captures.release });
   const {releaseId, campaignId, capStroops} = pins;
   using book = new CampaignBook(':memory:', {...pins, routes, allowedSources});
   for (const deposit of deposits) book.credit(deposit);
@@ -190,28 +221,9 @@ export function assembleRun({config, captures, meterEvidence, capturedAt, inputs
   const returned = captures.refund ? validateStage(config, 'refund', captures.refund).transfer : closeReturn;
   const closeTransfers = decodeTransfers(captures.close.chain, captures.close.transaction, captures.close.coordinates);
   const payout = closeTransfers.find(transfer => transfer.from === pins.instance && transfer.to === pins.recipient);
-  requireThat(payout && deposits.every(deposit => deposit.eventId < release.eventId) &&
-    release.eventId < funding.eventId && funding.eventId < payout.eventId && !(closeReturn && captures.refund) &&
-    (!returned || payout.eventId < returned.eventId) &&
-    Number(captures.open.chain.evidenceLedger) < Number(captures.close.transaction.ledger),
-  'ledger movements are missing, duplicated, or out of order');
-
-  const last = captures.refund ?? captures.close;
-  const anchors = new Map();
-  for (const kind of kinds) {
-    const {evidenceLedger, evidenceLedgerHash} = captures[kind].chain;
-    requireThat(Number(evidenceLedger) <= Number(last.chain.evidenceLedger) &&
-      (!anchors.has(evidenceLedger) || anchors.get(evidenceLedger) === evidenceLedgerHash), 'conflicting capture ledger anchors');
-    anchors.set(evidenceLedger, evidenceLedgerHash);
-  }
-  const sorted = kinds.map(kind => captures[kind]).sort((a, b) => {
-    const byLedger = Number(a.transaction.ledger) - Number(b.transaction.ledger);
-    if (byLedger) return byLedger;
-    const aId = a.coordinates[0].eventId, bId = b.coordinates[0].eventId;
-    return aId < bId ? -1 : aId > bId ? 1 : 0;
-  });
-  requireThat(new Set(sorted.map(capture => capture.transaction.hash)).size === sorted.length,
-    'reused transaction in different capture stages');
+  requireThat(payout && funding.eventId < payout.eventId && !(closeReturn && captures.refund) &&
+    (!returned || payout.eventId < returned.eventId), 'ledger movements are missing, duplicated, or out of order');
+  const { sorted, last } = orderedCaptureHistory(captures);
   const transactions = sorted.map(({transaction:{hash, ledger, envelopeXdr, resultXdr, metaXdr, feeStroops}}) =>
     ({hash, ledger, envelopeXdr, resultXdr, metaXdr, feeStroops}));
   const entries = last.entries.map(({keyXdr, entryXdr, lastModifiedLedger}) => ({keyXdr, entryXdr, lastModifiedLedger}));

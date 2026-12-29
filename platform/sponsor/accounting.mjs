@@ -1,6 +1,9 @@
 export const TARIFF = 'xlm-stroops-tokens-v1';
 export const SCHEMA = 'bagle/sponsor/v1';
 export const SOURCE = 'synthetic-offline';
+export const DEPOSIT_STAGES = Object.freeze(['deposit-a', 'deposit-b']);
+export const CHANNEL_STAGES = Object.freeze(['release', 'open', 'close', 'close_start', 'refund']);
+export const STAGES = Object.freeze([...DEPOSIT_STAGES, ...CHANNEL_STAGES]);
 export const exact = (value, keys) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 export const amount = value => typeof value === 'string' && /^(0|[1-9]\d{0,38})$/.test(value) && BigInt(value) < 1n << 127n;

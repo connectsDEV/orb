@@ -7,6 +7,7 @@ import { isAbsolute, join, parse, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { StrKey } from '@stellar/stellar-sdk';
 import { openFiles } from './operator-files.mjs';
+import { ChannelJournal } from './journal.mjs';
 
 const release = '1'.repeat(32);
 const anotherRelease = '2'.repeat(32);
@@ -48,8 +49,8 @@ function setup(t) {
     rmSync(parent, {recursive:true,force:true});
   });
   if (windows) makeFixturePrivate(parent);
-  function open(id = release, pin = digest, directory = root) {
-    const files = openFiles(directory, id, pin);
+  function open(id = release, pin = digest, directory = root, flags) {
+    const files = openFiles(directory, id, pin, flags);
     opened.push(files);
     return files;
   }
@@ -74,6 +75,35 @@ test('the private root has one operator across all runs, including from a second
   assert.equal(child().status,2);
   files.close();
   assert.equal(child().status,0);
+});
+
+test('live and offline modes cannot share campaign or identity files, even across release IDs', t => {
+  const {parent,root,open} = setup(t);
+  const fixtureRoot = join(parent,'fixture');
+  const mode = {mode:'synthetic-offline'};
+  const pins = {capStroops:'100',resetAnchor:{ledger:'1'}};
+  const historical = open();
+  new ChannelJournal(historical.path('channel.sqlite'),pins).close();
+  initializeRun(historical);
+  historical.close();
+  assert.throws(() => open(anotherRelease,digest,root,mode));
+  assert.equal(statSync(join(root,anotherRelease),{throwIfNoEntry:false}),undefined);
+  // Legacy live stores had no root pin, but their established journals are live.
+  rmSync(join(root,'operator.mode'));
+  assert.throws(() => open(anotherRelease,digest,root,mode));
+  open(anotherRelease).close();
+
+  const fixture = open(release,digest,fixtureRoot,mode);
+  new ChannelJournal(fixture.path('channel.sqlite'),{...pins,syntheticFixture:true}).close();
+  initializeRun(fixture);
+  fixture.close();
+  assert.throws(() => open(anotherRelease,digest,fixtureRoot));
+  assert.equal(statSync(join(fixtureRoot,anotherRelease),{throwIfNoEntry:false}),undefined);
+  open(anotherRelease,digest,fixtureRoot,mode).close();
+  // A pre-marker fixture journal must not be mistaken for a legacy live root.
+  rmSync(join(fixtureRoot,'operator.mode'));
+  assert.throws(() => open('7'.repeat(32),digest,fixtureRoot));
+  assert.equal(statSync(join(fixtureRoot,'7'.repeat(32)),{throwIfNoEntry:false}),undefined);
 });
 
 test('run files are at fixed paths, immutable, and reopen only under the same approved digest', t => {

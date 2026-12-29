@@ -197,11 +197,46 @@ function boundTo(dir, names, pattern, releaseBytes) {
   return false;
 }
 
-export function openFiles(directory, releaseId, approvedDigest) {
+function pinMode(root, files, name, mode) {
+  const marker = join(root,name);
+  const required = Buffer.from(mode,'ascii');
+  if (files.has(name)) {
+    if (!readFileSync(marker).equals(required)) throw failure();
+    return;
+  }
+  const names = readdirSync(root);
+  if (mode === 'synthetic-offline') {
+    // Unmarked roots might predate the mode marker. Never adopt them for fixtures.
+    if (names.some(name => name !== 'owner.sqlite' && !sidecars('owner.sqlite').includes(name))) throw failure();
+  } else {
+    // Legacy live roots can migrate in place. A previous synthetic journal
+    // still identifies itself, even if the root marker was never present.
+    for (const run of names.filter(name => runId.test(name))) {
+      const dir = join(root,run);
+      if (!stat(dir)?.isDirectory()) throw failure();
+      const db = 'channel.sqlite';
+      const channels = checkFiles(dir,[db,...sidecars(db)],() => true);
+      if (!channels.has(db)) {
+        if (channels.size) throw failure();
+        continue;
+      }
+      if (!channels.get(db).size) throw failure();
+      using channel = new DatabaseSync(join(dir,db),{readOnly:true,timeout:0});
+      const row = channel.prepare('SELECT pins FROM channel WHERE id = 1').get();
+      if (!row || Object.hasOwn(JSON.parse(row.pins),'syntheticFixture')) throw failure();
+    }
+  }
+  exclusive(marker,required);
+}
+
+// The historical operator uses the live storage mode, including when it checks
+// captures through an offline test boundary. Only the fixture adapter opts out.
+export function openFiles(directory, releaseId, approvedDigest, {mode = 'live'} = {}) {
   let lock;
   try {
     if (typeof releaseId !== 'string' || !runId.test(releaseId) ||
-        typeof approvedDigest !== 'string' || !digest.test(approvedDigest)) throw failure();
+        typeof approvedDigest !== 'string' || !digest.test(approvedDigest) ||
+        (mode !== 'live' && mode !== 'synthetic-offline')) throw failure();
     const root = privateRoot(directory);
     const owner = 'owner.sqlite';
     const campaign = 'campaign.sqlite';
@@ -215,7 +250,10 @@ export function openFiles(directory, releaseId, approvedDigest) {
     lock = new DatabaseSync(ownerDb,{timeout:0});
     // Keep this transaction open for the lifetime of the interactive operator, not a single command.
     lock.exec('BEGIN EXCLUSIVE');
-    const campaignFiles = checkFiles(root,[campaign,...sidecars(campaign)],() => true);
+    const modeFile = 'operator.mode';
+    const rootFiles = checkFiles(root,[modeFile,campaign,...sidecars(campaign)],name => name !== modeFile);
+    pinMode(root,rootFiles,modeFile,mode);
+    const campaignFileCount = rootFiles.size - Number(rootFiles.has(modeFile));
     const deposits = join(root,'deposits');
     const channels = join(root,'channels');
     const run = join(root,releaseId);
@@ -225,11 +263,11 @@ export function openFiles(directory, releaseId, approvedDigest) {
     const releaseBytes = Buffer.from(releaseId,'ascii');
     const history = [...found.keys()].some(name => name !== config);
     const channelReady = (found.get('channel.sqlite')?.size ?? 0) > 0;
-    const campaignReady = (campaignFiles.get(campaign)?.size ?? 0) > 0;
+    const campaignReady = (rootFiles.get(campaign)?.size ?? 0) > 0;
     if (history && (!found.has(config) || !channelReady || !campaignReady)) throw failure();
     if (!channelReady || !campaignReady) {
       const depositNames = readdirSync(deposits), channelNames = readdirSync(channels);
-      if (!campaignReady && (depositNames.length || channelNames.length || campaignFiles.size || runHistory(root))) throw failure();
+      if (!campaignReady && (depositNames.length || channelNames.length || campaignFileCount || runHistory(root))) throw failure();
       if (!channelReady && (boundTo(deposits,depositNames,digest,releaseBytes) ||
           boundTo(channels,channelNames,contractId,releaseBytes))) throw failure();
     }

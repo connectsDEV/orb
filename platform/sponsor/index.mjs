@@ -1,21 +1,20 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { CampaignBook } from '../../tools/stellar/campaign.mjs';
-import { replayFunding, validateDeposits, validateStage } from '../../tools/stellar/capture.mjs';
+import { orderedCaptureHistory, replayFunding, validateDeposits, validateStage } from '../../tools/stellar/capture.mjs';
 import { openFiles } from '../../tools/stellar/operator-files.mjs';
 import { openSyntheticChannel } from '../../tools/stellar/session.mjs';
 import { decodeTransfers } from '../../tools/stellar/xdr.mjs';
 import { charge, openSponsor } from '../../tools/sponsor/index.mjs';
 import { describeOtari } from '../../tools/sponsor/otari.mjs';
-import { amount, exact, hexId, insist, itemize, opaque, positive, same, SCHEMA, scopeKeys, SOURCE,
-  TARIFF, usd, validatePricing } from './accounting.mjs';
+import { amount, CHANNEL_STAGES, DEPOSIT_STAGES, exact, hexId, insist, itemize, opaque, positive, same, SCHEMA,
+  scopeKeys, SOURCE, STAGES, TARIFF, usd, validatePricing } from './accounting.mjs';
 
 const bytes = value => Buffer.from(JSON.stringify(value));
 export const digest = value => createHash('sha256').update(bytes(value)).digest('hex');
 const isDigest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const id = () => randomBytes(16).toString('hex');
 const alias = (...values) => digest(values).slice(0, 32);
-const stages = ['deposit-a', 'deposit-b', 'release', 'open', 'close', 'close_start', 'refund'];
 const bindingKeys = ['memberId', 'seatId', 'generation', 'revision'];
 const effectBinding = [...scopeKeys, ...bindingKeys];
 const principal = value => value !== null && typeof value === 'object';
@@ -34,8 +33,8 @@ export function openSponsorship({ directory, approval, approvedDigest }, {
     routes.every(route => hexId(route.campaignId) && amount(route.routeId)) && routes[0].campaignId === pins.campaignId &&
     amount(pins.capStroops) && pins.capStroops !== '0' && hexId(pins.releaseId) &&
     exact(otari, ['port', 'provider', 'model', 'servedModel', 'maximumPromptTokens', 'maximumOutputTokens', 'framingTokens', 'timeoutMs']) &&
-    Object.keys(pinsOfStages).every(kind => stages.includes(kind) && isDigest(pinsOfStages[kind])) &&
-    stages.slice(0, 4).every(kind => Object.hasOwn(pinsOfStages, kind)) &&
+    Object.keys(pinsOfStages).every(kind => STAGES.includes(kind) && isDigest(pinsOfStages[kind])) &&
+    [...DEPOSIT_STAGES, 'release', 'open'].every(kind => Object.hasOwn(pinsOfStages, kind)) &&
     Number(Object.hasOwn(pinsOfStages, 'close')) + Number(Object.hasOwn(pinsOfStages, 'close_start')) <= 1 &&
     (!pinsOfStages.refund || pinsOfStages.close || pinsOfStages.close_start) &&
     principal(operator) && principal(sponsor) && operator !== sponsor &&
@@ -46,7 +45,7 @@ export function openSponsorship({ directory, approval, approvedDigest }, {
   const maximumTokens = { promptTokens: String(maximumPromptTokens), outputTokens: String(maximumOutputTokens) };
   const maximumLiabilityStroops = String(charge(maximumPromptTokens, maximumOutputTokens));
   insist(BigInt(maximumLiabilityStroops) <= BigInt(pins.capStroops), 'Reservation exceeds the funded allocation.');
-  const files = openFiles(directory, pins.releaseId, approvedDigest);
+  const files = openFiles(directory, pins.releaseId, approvedDigest, { mode: SOURCE });
   let book, channel, meter, closed = false, stopped = false;
   const lifetime = new AbortController();
   const grants = new WeakMap();
@@ -69,7 +68,10 @@ export function openSponsorship({ directory, approval, approvedDigest }, {
     book = new CampaignBook(files.campaignPath, { ...pins, routes, allowedSources });
     channel = openSyntheticChannel(files.path('channel.sqlite'), pins, book, routes);
     if (channel.status().phase !== 'initial') files.bindChannel(pins.instance);
-    if (files.read('started') || existsSync(files.path('meter.sqlite'))) openMeter(true);
+    if (files.read('started') || existsSync(files.path('meter.sqlite'))) {
+      openMeter(true);
+      stopped = true; // A stopped or interrupted allocation is settlement-only, even before funding.
+    }
   } catch (error) { dispose(); throw error; }
 
   function usable() { insist(!closed, 'Sponsorship is closed.'); }
@@ -96,11 +98,17 @@ export function openSponsorship({ directory, approval, approvedDigest }, {
     const prior = saved(kind);
     if (!prior) files.write(`${kind}.json`, bytes(capture));
   }
-  function capturesOf(kinds) { return Object.fromEntries(kinds.map(kind => [kind, saved(kind)])); }
+  function captured(observations) {
+    const history = Object.fromEntries([...DEPOSIT_STAGES, ...Object.keys(observations)].map(kind => [kind, saved(kind)]));
+    insist(Object.entries(observations).every(([kind, hash]) => history[kind]?.transaction.hash === hash),
+      'Missing approved journal capture.');
+    return history;
+  }
   function credited(actor, first, second) {
     operating(actor);
     const captures = { 'deposit-a': approvedCapture('deposit-a', first), 'deposit-b': approvedCapture('deposit-b', second) };
     const deposits = validateDeposits(funding, captures);
+    orderedCaptureHistory(captures);
     files.bindPair(...deposits.map(deposit => deposit.transactionHash));
     for (const [kind, capture] of Object.entries(captures)) archive(kind, capture);
     return deposits.map(deposit => ({ campaignId: routes.find(route => route.routeId === deposit.routeId).campaignId,
@@ -109,8 +117,9 @@ export function openSponsorship({ directory, approval, approvedDigest }, {
   function prepare(actor, kind) {
     operating(actor);
     if (kind === 'release') {
+      insist(!stopped && Date.now() < expiresAt, 'Sponsorship is stopped.');
       const first = saved('deposit-a'), second = saved('deposit-b');
-      insist(!stopped && Date.now() < expiresAt && first && second, 'Approved credits required.');
+      insist(first && second, 'Approved credits required.');
       credited(actor, first, second); // Cover interruption between archiving the pair and crediting both routes.
       files.bindChannel(pins.instance);
       return channel.prepareRelease();
@@ -131,15 +140,17 @@ export function openSponsorship({ directory, approval, approvedDigest }, {
   }
   function observe(actor, kind, capture) {
     operating(actor);
-    insist(stages.slice(2).includes(kind), 'Unknown fixture observation.');
+    insist(CHANNEL_STAGES.includes(kind), 'Unknown fixture observation.');
     approvedCapture(kind, capture);
-    if (kind === 'release') replayFunding(funding, { ...capturesOf(stages.slice(0, 2)), release: capture });
-    if (kind === 'refund' && channel.status().phase === 'refund-pending') {
+    const previous = channel.status();
+    const history = { ...captured(previous.observations), [kind]: capture };
+    if (kind === 'release') replayFunding(funding, history);
+    else orderedCaptureHistory(history);
+    if (kind === 'refund' && previous.phase === 'refund-pending') {
       validateStage(funding, kind, capture);
       archive(kind, capture);
       prepare(actor, 'refund');
     }
-    const previous = channel.status();
     if (previous.observations[kind] === capture.transaction.hash && saved(kind)) {
       if (kind === 'open' && previous.phase === 'active' && !meter) openMeter(false);
       return previous.phase;
@@ -190,12 +201,15 @@ export function openSponsorship({ directory, approval, approvedDigest }, {
   async function projected(client, binding) {
     try {
       if (client?.memberId !== binding.memberId || !same(client.scope, scope, scopeKeys)) return null;
+      const requestedAt = Date.now();
       const { result, serverTimeMs } = await client.request('snapshot', {}, { ...scope });
       if (client.memberId !== binding.memberId || !same(client.scope, scope, scopeKeys) ||
           !same(result?.authority, binding, ['seatId', 'generation']) || result.revision !== binding.revision ||
           !positive(result.deadlineMs) || !Number.isSafeInteger(serverTimeMs) || serverTimeMs >= result.deadlineMs ||
           !result.choices?.length) return null;
-      return { publicState: result.public, deadline: Date.now() + result.deadlineMs - serverTimeMs };
+      // The sampled server time occurred after the call started, not at receipt.
+      // Use the lower bound so transport time never extends the decision window.
+      return { publicState: result.public, deadline: requestedAt + (result.deadlineMs - serverTimeMs) };
     } catch { return null; }
   }
   function attempt(actor, playerActor, offerId) {
@@ -225,20 +239,25 @@ export function openSponsorship({ directory, approval, approvedDigest }, {
     const result = status => ({ attemptId, status });
     if (measured.status !== 'measured') return result(measured.status);
     if (measured.chargeStroops === '0') return result('no-charge');
+    const noDelivery = status => { meter.noteRoomDelivery(attemptId, status); return result(status); };
     const authorization = authorizing.then(async () => {
-      if (!active()) return false;
+      if (!active()) return 'unreconciled';
+      if (signal.aborted || Date.now() >= Math.min(first.deadline, expiresAt)) {
+        fence();
+        return 'late';
+      }
       // A lost response leaves the exact intent unresolved; Stop prevents new work, not reconciliation.
       try {
         const intent = channel.request(meter, attemptId);
-        if (!intent) return false;
+        if (!intent) return 'unreconciled';
         channel.acceptFixture(meter, await authorizeFixture(Object.freeze({ ...intent }), lifetime.signal));
-        return true;
-      } catch { fence(); return false; }
+        return 'acknowledged';
+      } catch { fence(); return 'unreconciled'; }
     });
-    authorizing = authorization.catch(() => false);
-    if (!await authorization) return result('unreconciled');
+    authorizing = authorization.catch(() => {});
+    const status = await authorization;
+    if (status !== 'acknowledged') return status === 'late' ? noDelivery(status) : result(status);
     const current = await projected(client, binding);
-    const noDelivery = status => { meter.noteRoomDelivery(attemptId, status); return result(status); };
     if (stopped || signal.aborted || !current || !player(actor, binding) || Date.now() >= Math.min(first.deadline, current.deadline, expiresAt)) {
       return noDelivery(stopped ? 'stopped' : 'late');
     }
@@ -287,22 +306,21 @@ export function openSponsorship({ directory, approval, approvedDigest }, {
   function money(includeOtherCampaign) {
     const state = channel.status();
     const admitted = meter?.platformEvidence();
-    const history = capturesOf([...stages.slice(0, 2), ...Object.keys(state.observations)]);
-    insist(Object.keys(state.observations).every(kind => history[kind]?.transaction.hash === state.observations[kind]),
-      'Missing approved journal capture.');
+    const history = captured(state.observations);
+    orderedCaptureHistory(history);
     const fundingReplay = history.release ? replayFunding(funding, history) : null;
     const close = history.close ?? history.close_start;
     const payout = history.close ? decodeTransfers(history.close.chain, history.close.transaction, history.close.coordinates)
       .find(transfer => transfer.from === pins.instance && transfer.to === pins.recipient)?.amountStroops : close ? '0' : null;
-    const refund = history.refund ? validateStage(funding, 'refund', history.refund).transfer.amountStroops : history.close
-      ? validateStage(funding, 'close', history.close).transfer?.amountStroops ?? null : null;
-    const recovered = refund ?? (state.phase === 'reconciled' ? '0' : null);
+    const refundStage = history.refund ? 'refund' : history.close ? 'close' : null;
+    const refund = refundStage ? validateStage(funding, refundStage, history[refundStage]).transfer : null;
+    const recovered = refund?.amountStroops ?? (state.phase === 'reconciled' ? '0' : null);
     const fees = Object.entries(history).filter(([kind, capture]) => capture && (includeOtherCampaign || kind !== 'deposit-b')).map(([kind, capture]) =>
       ({ kind, transactionId: alias(pins.releaseId, capture.transaction.hash), feeStroops: capture.transaction.feeStroops }));
     const settlement = { phase: state.phase, currency: 'XLM:stroop', provenance: SOURCE, closeObserved: Boolean(close),
       effectiveAt: state.effectiveAt, authorizedStroops: admitted?.authorizedStroops ?? '0',
       channelAuthorizedStroops: state.authorizedStroops, pendingHoldStroops: admitted?.heldStroops ?? '0',
-      payoutStroops: payout, refundStroops: recovered,
+      payoutStroops: payout, refundStroops: recovered, refundSource: refund ? refundStage : null,
       unrecoveredStroops: state.observations.open ? String(BigInt(pins.capStroops) - BigInt(payout ?? 0) - BigInt(recovered ?? 0)) : null,
       fees, totalFeesStroops: String(fees.reduce((sum, fee) => sum + BigInt(fee.feeStroops), 0n)) };
     return { admitted, fundingReplay, settlement };
@@ -330,7 +348,8 @@ export function openSponsorship({ directory, approval, approvedDigest }, {
         requestGenerationId: diagnostic.generationId && alias(pins.releaseId, 'generation', diagnostic.generationId),
         usage: diagnostic.usage, providerReportedUsd, gatewayEstimateUsd: providerReportedUsd === usd(diagnostic.gatewayCost)
           ? null : usd(diagnostic.gatewayCost), tariffStroops: receipt?.chargeStroops ?? null,
-        receiptId: receipt?.receiptId ?? null, dispatchClaimed, deliveryNote, lateResult, submissionId, effectStatus };
+        receiptId: receipt?.receiptId ?? null, authorizationId: receipt?.authorizationId ?? null,
+        dispatchClaimed, deliveryNote, lateResult, submissionId, effectStatus };
       return { ...raw, costs: itemize(raw, catalog, services) };
     });
     const campaigns = routes.filter(route => actor === operator || route.campaignId === pins.campaignId).map(route => {
@@ -339,7 +358,10 @@ export function openSponsorship({ directory, approval, approvedDigest }, {
       return { campaignId: route.campaignId, routeId: route.routeId, treasuryHeldStroops, spentStroops, creditedStroops,
         reservedStroops, releasedStroops, releasableStroops, stopped };
     });
-    const base = { schema: SCHEMA, source: SOURCE, scope: { ...scope }, allocationId: pins.releaseId,
+    const bookAllocation = book.allocation(pins.releaseId);
+    const allocation = bookAllocation && { campaignId: bookAllocation.campaignId, amountStroops: bookAllocation.amountStroops,
+      state: bookAllocation.state };
+    const base = { schema: SCHEMA, source: SOURCE, scope: { ...scope }, allocationId: pins.releaseId, allocation,
       campaignId: pins.campaignId, routeId: pins.routeId,
       capStroops: pins.capStroops, provider, servedModel, activity, tariff: TARIFF, expiresAt, stopReason: admitted?.stopReason ?? null,
       catalog: { ...catalog }, services: structuredClone(services), attempts: rows, increments: admitted?.authorizations ?? [],
