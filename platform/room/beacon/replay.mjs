@@ -10,7 +10,7 @@ const startMs = 1_700_000_000_000;
 const participant = binding => binding.split(':')[0];
 const isOffer = event => event.result.name === 'offer';
 
-async function runCase(pin, { browserFactory, openLocal }, play) {
+async function runCase(pin, { browserFactory, browserPeers, openLocal }, play) {
   const directory = await mkdtemp(join(tmpdir(), 'beacon-v2-'));
   let local;
   let elapsed = 0;
@@ -32,7 +32,8 @@ async function runCase(pin, { browserFactory, openLocal }, play) {
       try { return (await operation()).result; }
       catch (error) { if (typeof error.code === 'string') return error.code; throw error; }
     };
-    const connect = peer => local.connect(peer.name, event => peer.inbox.push(event), peer.name === 'Dee' ? browserFactory : undefined);
+    const connect = peer => local.connect(peer.name, event => peer.inbox.push(event),
+      browserPeers.includes(peer.name) && browserFactory ? options => browserFactory(options, peer.name) : undefined);
 
     function projection(peer, view) {
       assert.deepEqual(Object.keys(view.public).sort(), boardKeys);
@@ -196,14 +197,18 @@ async function runCase(pin, { browserFactory, openLocal }, play) {
             assert.equal(await local.commit(scope, attempts.get(a).submissionId), 'applied');
             result = [a];
             break;
-          case 'restart':
+          case 'restart': {
+            const carriers = [];
             for (const peer of peers.values()) {
               peer.cursor = peer.client.cursor;
+              if (peer.client.waitForDrop) carriers.push(peer.client.waitForDrop);
               peer.client = null;
             }
             await local.restart(scope);
+            for (const waitForDrop of carriers) await waitForDrop();
             result = [];
             break;
+          }
           case 'disconnect': {
             const peer = peers.get(a);
             peer.cursor = peer.client.cursor;
@@ -233,11 +238,11 @@ async function runCase(pin, { browserFactory, openLocal }, play) {
     for (const name of names) {
       const peer = { name, inbox: [], offered: new Set(), recorded: new Set(), outcomes: new Set() };
       peer.client = connect(peer);
-      const admission = local.admit(scope, name, startMs + pin.turnMs * pin.maxTurns);
+      const admission = await local.admit(scope, name, startMs + pin.turnMs * pin.maxTurns);
       const reply = await peer.client.request('join', { ...beacon, admission }, scope);
       peer.id = reply.result.memberId;
       peers.set(name, peer);
-      local.label(peer.id, name);
+      await local.label(peer.id, name);
       projection(peer, (await peer.client.request('observe', {}, scope)).result);
     }
     for (const seat of ['L', 'R']) {
@@ -265,8 +270,8 @@ async function runCase(pin, { browserFactory, openLocal }, play) {
   }
 }
 
-export async function replayBeacon(pin, { browserFactory, onCase, openLocal = openLocalBeacon } = {}) {
-  const options = { browserFactory, openLocal };
+export async function replayBeacon(pin, { browserFactory, browserPeers = ['Dee'], onCase, openLocal = openLocalBeacon } = {}) {
+  const options = { browserFactory, browserPeers, openLocal };
   await onCase?.('main');
   const main = await runCase(pin, options, async ({ rows, effects }) => ({ steps: await rows(pin.steps), effects: await effects() }));
   const variants = [];

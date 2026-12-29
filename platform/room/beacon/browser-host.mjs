@@ -10,16 +10,28 @@ const json = (response, body) => {
   response.end(JSON.stringify(body));
 };
 
-function expectedSurface({ public: { position, turn, L, R, winner } }) {
-  return { cell: position, position, turn, L, R, winner, authority: 'spectator', intent: '—', choices: '—' };
+function expectedSurface({ public: { position, turn, L, R, winner }, authority, private: observation, choices }) {
+  const intent = observation?.intent;
+  return { cell: position, position, turn, L, R, winner,
+    authority: authority ? `${authority.seatId}:${authority.generation}` : 'spectator',
+    intent: intent ? `${intent.choice} (${intent.status})` : '—', choices: choices.join(', ') || '—' };
 }
 
-export async function serveBeaconBrowser(pin, { replay = replayBeacon, reportPath } = {}) {
+export async function serveBeaconBrowser(pin, { replay = replayBeacon, reportPath, clientModule, workersOrigin } = {}) {
   const files = new Map(await Promise.all([
     ['/', './browser.html', 'text/html'], ['/browser.mjs', './browser.mjs', 'text/javascript'],
     ['/client.mjs', '../client.mjs', 'text/javascript'], ['/protocol.mjs', '../protocol.mjs', 'text/javascript'],
   ].map(async ([route, file, type]) => [route, { type, body: await readFile(new URL(file, import.meta.url)) }])));
+  if (clientModule) files.set('/client.mjs', { type: 'text/javascript', body: await readFile(clientModule) });
+  if (workersOrigin) {
+    const url = new URL(workersOrigin);
+    assert.equal(workersOrigin, url.origin);
+    assert.equal(url.protocol, 'http:');
+    assert.equal(url.hostname, '127.0.0.1');
+  }
+  const connectPolicy = `connect-src 'self' http://127.0.0.1:*${workersOrigin ? ` ${workersOrigin.replace(/^http:/, 'ws:')}` : ''}`;
   let pending, waiting, finished, currentCase, mainSurface, started = false;
+  let commands = Promise.resolve(), instruction = 0;
   const rendered = new Map();
 
   function deliver() {
@@ -32,42 +44,42 @@ export async function serveBeaconBrowser(pin, { replay = replayBeacon, reportPat
     waiting = undefined;
   }
 
-  function dispatch(op, args) {
-    assert(!pending, 'Only one browser exercise instruction may be in flight');
-    return new Promise((resolve, reject) => {
+  function dispatch(op, args, peer) {
+    const job = commands.then(() => new Promise((resolve, reject) => {
       const deadline = setTimeout(() => {
         pending = undefined;
         reject(new Error('The browser peer did not return its observed result'));
       }, 10_000);
       deadline.unref();
-      pending = { command: { op, args }, resolve(value) { clearTimeout(deadline); resolve(value); } };
+      pending = { command: { id: ++instruction, op, args, peer }, resolve(value) { clearTimeout(deadline); resolve(value); } };
       deliver();
-    });
+    }));
+    commands = job.catch(() => {});
+    return job;
   }
 
-  function browserFactory({ url, token, onEvent }) {
+  function browserFactory({ url, token, onEvent }, peer) {
     let connected = false, cursor;
     async function run(op, args) {
       if (!connected) {
-        const answer = await dispatch('connect', [{ url, token }]);
+        const answer = await dispatch('connect', [{ url, token }], peer);
         if (answer.error) throw Object.assign(new Error(answer.error.message), { code: answer.error.code });
         connected = true;
       }
-      const answer = await dispatch(op, args);
+      const answer = await dispatch(op, args, peer);
       cursor = answer.cursor;
       assert.deepEqual(answer.pushedSurfaces, answer.events.filter(event => event.result.name === 'projection')
         .map(event => expectedSurface(event.result.value)));
       rendered.get(currentCase).pushes += answer.pushedSurfaces.length;
+      if (currentCase === 'main' && answer.pushedSurfaces.length) mainSurface = answer.pushedSurfaces.at(-1);
       for (const event of answer.events) onEvent(event);
       if (answer.error) throw Object.assign(new Error(answer.error.message), { code: answer.error.code });
       if (op === 'request') {
         const projection = answer.value.result.projection ?? (['observe', 'snapshot'].includes(args[0]) ? answer.value.result : null);
         if (projection) {
           assert.deepEqual(answer.surface, expectedSurface(projection));
-          if (args[0] === 'snapshot') {
-            rendered.get(currentCase).snapshots++;
-            if (currentCase === 'main') mainSurface = answer.surface;
-          }
+          if (currentCase === 'main') mainSurface = answer.surface;
+          if (args[0] === 'snapshot') rendered.get(currentCase).snapshots++;
         }
       }
       return answer.value;
@@ -77,6 +89,7 @@ export async function serveBeaconBrowser(pin, { replay = replayBeacon, reportPat
       request: (...args) => run('request', args),
       poll: () => run('poll', []),
       disconnect: () => run('disconnect', []),
+      ...(workersOrigin && { waitForDrop: () => run('wait-for-drop', []) }),
     };
   }
 
@@ -120,7 +133,7 @@ export async function serveBeaconBrowser(pin, { replay = replayBeacon, reportPat
       if (file) {
         response.writeHead(200, {
           'Content-Type': `${file.type}; charset=utf-8`,
-          'Content-Security-Policy': "default-src 'self'; style-src 'unsafe-inline'; connect-src 'self' http://127.0.0.1:*; frame-ancestors 'none'",
+          'Content-Security-Policy': `default-src 'self'; style-src 'unsafe-inline'; ${connectPolicy}; frame-ancestors 'none'`,
           'Cache-Control': 'no-store',
         }).end(file.body);
       } else if (request.method === 'POST' && request.url === '/start' && !started) {
@@ -142,7 +155,7 @@ export async function serveBeaconBrowser(pin, { replay = replayBeacon, reportPat
         }
         const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         const answer = pending;
-        if (!answer) throw new Error('Browser exercise response timed out');
+        if (!answer || answer.command.id !== value.id) throw new Error('Browser exercise response no longer matches');
         pending = undefined;
         json(response, {});
         answer.resolve(value);

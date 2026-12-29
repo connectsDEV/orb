@@ -1,0 +1,9 @@
+{
+  "name": "@bagle/cf-project",
+  "private": true,
+  "type": "module",
+  "packageManager": "npm@12.2.3",
+  "engines": { "node": ">=26.13.1" },
+  "scripts": { "stage": "node project.mjs" },
+  "devDependencies": { "cf": "1.4.0" }
+}

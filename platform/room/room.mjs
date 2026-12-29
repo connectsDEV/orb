@@ -36,7 +36,7 @@ export class Room {
     this.exchangeTimeoutMs = exchangeTimeoutMs;
     this.scope = this.state.scope;
     this.members = new Map();
-    this.admissions = new Map();
+    this.admissions = this.state.admissions ?? new Map();
     this.pending = new Map(store.pending(this.scope).map(row => [row.seat_id, row.submission_id]));
     this.tail = Promise.resolve();
     this.ready = false;
@@ -121,14 +121,31 @@ export class Room {
     return { ...cut };
   }
 
-  async restore() {
+  async restore(carriers = []) {
     await this.connectGame();
     check(this.state.checkpoint !== null, 'unavailable');
     const response = await this.call('restore', this.state.checkpoint);
     check(fields(response, ['restored']) && response.restored === true, 'unavailable');
+    const active = new Map();
+    for (const connection of carriers) {
+      const { memberId, epoch, context } = connection;
+      const member = this.state.members.get(memberId);
+      if (this.state.closed || !member || member.disconnectedAt !== null ||
+        member.epoch !== epoch || member.principal !== context.principal || context.role !== 'participant' ||
+        !scopeEqual(connection.scope, this.scope) || active.has(memberId)) {
+        connection.fenced = true;
+        continue;
+      }
+      active.set(memberId, connection);
+    }
     for (const [memberId, member] of this.state.members) {
-      if (member.disconnectedAt === null) member.disconnectedAt = this.time;
-      this.members.set(memberId, runtimeState());
+      const live = runtimeState();
+      live.connection = active.get(memberId) ?? null;
+      if (live.connection) {
+        live.gap = true;
+        if (authorityEqual(member.authority, live.connection.authority)) live.lastFrame = live.connection.lastFrame ?? -1;
+      } else if (member.disconnectedAt === null) member.disconnectedAt = this.time;
+      this.members.set(memberId, live);
     }
     this.save();
     await this.cleanDepartures();
@@ -357,10 +374,12 @@ export class Room {
   }
 
   async join(connection, admissionId) {
-    const admission = this.admissions.get(admissionId);
+    const key = this.state.admissions ? this.store.fingerprint(admissionId) : admissionId;
+    const admission = this.admissions.get(key);
     check(admission?.principal === connection.context.principal, 'forbidden');
     if (this.time >= admission.expiresAtMs) {
-      this.admissions.delete(admissionId);
+      this.admissions.delete(key);
+      if (this.state.admissions) this.save();
       throw new RoomError('expired');
     }
     const memberId = randomUUID();
@@ -368,7 +387,11 @@ export class Room {
     this.save();
     let accepted;
     try { accepted = await this.membership(memberId, 'join', null); }
-    catch (error) { this.admissions.delete(admissionId); throw error; }
+    catch (error) {
+      this.admissions.delete(key);
+      if (this.state.admissions) this.save();
+      throw error;
+    }
     if (!accepted) {
       this.state.departures.delete(memberId);
       this.save();
@@ -376,7 +399,7 @@ export class Room {
     }
     try {
       const projection = await this.project(memberId, null);
-      this.admissions.delete(admissionId);
+      this.admissions.delete(key);
       this.state.members.set(memberId, memberState(connection.context.principal));
       this.members.set(memberId, runtimeState());
       this.state.departures.delete(memberId);

@@ -16,6 +16,9 @@
     "node.d.mts",
     "protocol.mjs",
     "room.mjs",
+    "definition.mjs",
+    "snapshot.mjs",
+    "journal.mjs",
     "store.mjs",
     "beacon/"
   ]

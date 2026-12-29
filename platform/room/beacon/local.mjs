@@ -3,28 +3,10 @@ import { createRoomClient } from '@bagle/room';
 import { createRoomHost, listenLoopback } from '@bagle/room/node';
 import { createBeaconGame } from './game.mjs';
 import { openBeaconGameStore } from './game-store.mjs';
+import { beacon, beaconBuild, beaconDefinition } from './definition.mjs';
 
-export const beacon = Object.freeze({ gameId: 'beacon', definitionVersion: '2.1' });
-const projectId = 'beacon-example';
-const buildId = 'beacon-2.1';
-const oneOf = (...values) => ({ enum: values });
-const integer = (minimum, maximum) => ({ type: 'integer', minimum, maximum });
-const object = properties => ({ type: 'object', properties, required: Object.keys(properties), additionalProperties: false });
-const label = { type: 'string', maxLength: 64 };
-const seat = oneOf('L', 'R');
-const choice = oneOf('push', 'hold');
-const turn = integer(1, 15);
-const nullable = schema => ({ anyOf: [{ type: 'null' }, schema] });
-const intentRecorded = { submissionId: { type: 'string', maxLength: 256 }, seatId: seat, turn };
-
-const schemas = {
-  public: object({ turn, resolvedTurn: integer(0, 15), position: integer(0, 8), L: label, R: label, winner: oneOf(null, 'L', 'R', 'tie') }),
-  private: nullable(object({
-    distanceToHome: integer(0, 8),
-    intent: nullable(object({ submissionId: intentRecorded.submissionId, choice, status: oneOf('applied') })),
-  })),
-  choice, input: { type: 'null' }, events: { intentRecorded: object(intentRecorded) },
-};
+export { beacon };
+const { projectId, buildId } = beaconBuild;
 
 function openGame(options) {
   const store = openBeaconGameStore(join(options.directory, `game-${encodeURIComponent(options.scope.roomId)}.sqlite`));
@@ -48,9 +30,8 @@ export async function openLocalBeacon({
 
   async function open(scope) {
     const activeGames = games = new Map();
-    host = await createRoomHost({ filename, clock, graceMs, idleMs, games: [{
-      ...beacon, projectId, buildId, maxInputAgeMs: 100, schemas,
-      exchange: async ({ scope, clock: gameClock, signal }) => {
+    host = createRoomHost({ filename, clock, graceMs, idleMs, games: [beaconDefinition(
+      async ({ scope, clock: gameClock, signal }) => {
         const game = await gameFactory({
           directory, scope, startMs, clock: gameClock, signal,
           label: memberId => labels.get(memberId) ?? memberId,
@@ -67,7 +48,7 @@ export async function openLocalBeacon({
           return { version, scope, messageId, result: await game[op](data, options) };
         });
       },
-    }] });
+    )] });
     try {
       loopback = await listenLoopback(host);
       operator = client('host', 'beacon-operator', { scope });

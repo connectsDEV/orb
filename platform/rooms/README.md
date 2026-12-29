@@ -1,0 +1,27 @@
+# PartyServer carrier for private room v2
+
+Use `createBoundPartyRooms` from `./worker.mjs` with a trusted game factory, a server-side credential verifier, the **exact** HTTPS server origin and an explicit list of browser origins. See `worker.d.mts`. Bind the room class to SQLite storage. Use one server-issued room scope across the host and clients. Import `createPartyRoomClient` from `./client.mjs` in the browser. Transport changes do not change game rules, seat authority or the [public protocol](../../docs/room-v2.md). The [Beacon Worker](beacon-worker.mjs) is a loopback-only conformance application, not an authenticated deployment preset.
+
+A participant uses its own private short-lived token, not the host or game token. Join once with a fresh admission. On physical loss, keep the last contiguous cursor, dispose the old carrier, reconnect with a valid session and explicitly `resume`. Re-read current authority and deadline. Do not resend inputs or interpret a WebSocket upgrade as a successful action. Resolve uncertain submissions before transferring an occupied seat. A reconnect is not evidence of durable event replay.
+
+## Reproducible local comparison
+
+This exercise requires a supported, isolated host with permission to install and run the toolchains. Do not run a migration or start Cloudflare services from the evidence checkout. Use Node 26.13.1, npm 12.2.3 and separate locked dependencies in this directory and `../cf`. The control lock keeps its historical metadata name; this directory contains the maintained transport, not the archived prototype. `cf` 1.4.0 is primary. Its local delegate needs a declared Wrangler installation. The staging command links the reviewed installations into a fresh local project, without changing either lock. Do not copy that project as a release. Wrangler 4.177.0 and its `wrangler.jsonc` remain an independent control. The two use different configuration formats. Never apply either fixture configuration to a managed account.
+
+After separate provisioning, from this directory:
+
+```sh
+npm test
+npm run build
+node ../cf/project.mjs ../cf-local
+npm run conformance -- node node.json
+```
+
+Open the local URL, run the transcript and retain the host report privately. For a separately authorized runtime run, give each target a **new** persistence directory, an ephemeral local-only `BAGLE_FIXTURE_TOKEN` and `BAGLE_FIXTURE_CLOCK=seeded` in its private `.dev.vars`; the driver needs the same fixture token. Never place secrets in the repository. Bind loopback only. Launch `node node_modules/cf/bin/cf dev -- --ip 127.0.0.1` from the staged project or `npx --no-install wrangler dev --local --ip 127.0.0.1` from this directory. Do not run them against the same state. With the selected local URL, run:
+
+```sh
+npm run conformance -- cf http://127.0.0.1:8787 cf.json
+npm run conformance -- compare node.json cf.json
+```
+
+Repeat for `wrangler` with a distinct report. Repeat on fresh state with `BAGLE_FIXTURE_CLOCK=wall` and `npm run conformance -- wall http://127.0.0.1:8787` for real alarm behavior. Retain failure evidence and independently checked delivery, deadline, accepted effect and physical socket observations. Test relay loss and record storage, memory and latency independently on each host. No network credentials are needed for the offline unit checks. The installed binary, hibernation and actual browser results on each host must be verified before claiming parity. No standalone workerd or managed availability result is implied.

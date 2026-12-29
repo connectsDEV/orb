@@ -1,16 +1,15 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import {
   MAX_MESSAGE_BYTES, ROOM_VERSION, RoomError, canonical, check, decode, errorCodes, fields, id, int,
-  outcomeValid, record, requestValid, schemaCheck, scopeEqual, scopeValid,
+  outcomeValid, requestValid, scopeEqual, scopeValid,
 } from './protocol.mjs';
 import { Room, envelope, newState } from './room.mjs';
+import { bindingId, gameDefinition } from './definition.mjs';
 import { openStore } from './store.mjs';
 
 const controls = new WeakMap();
-const reservedEvents = new Set(['projection', 'offer', 'outcome']);
-const bindingId = ({ projectId, buildId }) => JSON.stringify([projectId, buildId]);
 const token = () => randomBytes(32).toString('base64url');
 const wireCode = error => error instanceof RoomError && errorCodes.has(error.code) ? error.code : 'unavailable';
 
@@ -18,23 +17,6 @@ function carrierOrder(connection, work) {
   const operation = connection.tail.then(work);
   connection.tail = operation.catch(() => {});
   return operation;
-}
-
-function gameDefinition(game) {
-  const { projectId, buildId, gameId, definitionVersion, maxInputAgeMs, schemas, exchange } = game;
-  check([projectId, buildId, gameId, definitionVersion].every(id) && int(maxInputAgeMs, 1) && maxInputAgeMs <= 250 && typeof exchange === 'function');
-  check(fields(schemas, ['public', 'private', 'choice', 'input', 'events']));
-  const pinned = decode(canonical(schemas));
-  check(record(pinned.events));
-  const events = new Map(Object.entries(pinned.events).map(([name, schema]) => {
-    check(id(name) && !reservedEvents.has(name));
-    return [name, schemaCheck(schema)];
-  }));
-  const publicDefinition = { projectId, buildId, gameId, definitionVersion, maxInputAgeMs, schemas: pinned };
-  const stamp = createHash('sha256').update(canonical(publicDefinition)).digest('hex');
-  return { public: publicDefinition, stamp, exchange,
-    validate: { public: schemaCheck(pinned.public), private: schemaCheck(pinned.private), choice: schemaCheck(pinned.choice),
-      input: schemaCheck(pinned.input), events } };
 }
 
 export function createRoomHost({ filename = ':memory:', clock = Date.now, graceMs = 15_000, idleMs = 60_000,

@@ -1,0 +1,12 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "bagle-room-conformance",
+  "main": "./dist/worker.mjs",
+  "no_bundle": true,
+  "compatibility_date": "2026-12-23",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "durable_objects": { "bindings": [{ "name": "Room", "class_name": "RoomServer" }] },
+  "migrations": [{ "tag": "room-v1", "new_sqlite_classes": ["RoomServer"] }],
+  "vars": { "BAGLE_MODE": "loopback" }
+}

@@ -46,10 +46,12 @@ async function call(path, data) {
 }
 
 async function run() {
-  let client, events, pushedSurfaces, main;
+  const clients = new Map();
+  let events, pushedSurfaces, main;
   await call('/start', {});
   for (;;) {
-    const { op, args } = await call('/next');
+    const { id, op, args, peer } = await call('/next');
+    let client = clients.get(peer);
     if (op === 'finish') {
       element('status').textContent = args[0];
       return;
@@ -63,6 +65,7 @@ async function run() {
           if (element('current-case').textContent === '1' && lastProjection) {
             main = { projection: lastProjection, history: [...element('history').children] };
           }
+          clients.clear();
           element('current-case').textContent = args[0];
           element('history').replaceChildren();
           lastBoard = undefined;
@@ -82,6 +85,7 @@ async function run() {
               pushedSurfaces.push(readSurface());
             }
           } });
+          clients.set(peer, client);
           break;
         case 'request': {
           value = await client.request(...args);
@@ -93,11 +97,20 @@ async function run() {
           break;
         }
         case 'poll': value = await client.poll(); break;
-        case 'disconnect': await client.disconnect(); break;
+        case 'wait-for-drop': {
+          const deadline = performance.now() + 5000;
+          while (!client.transportClosed && performance.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+          if (!client.transportClosed) throw new Error('Physical room socket did not drop');
+          break;
+        }
+        case 'disconnect':
+          await client.disconnect();
+          clients.delete(peer);
+          break;
         default: throw new Error(`Unknown exercise instruction: ${op}`);
       }
     } catch (cause) { error = { message: cause.message, code: cause.code }; }
-    await call('/answer', { value, error, surface, events, pushedSurfaces, cursor: client?.cursor });
+    await call('/answer', { id, value, error, surface, events, pushedSurfaces, cursor: client?.cursor });
   }
 }
 
