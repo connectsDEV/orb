@@ -12,9 +12,12 @@ const controls = {
   console: 'https://console.bagle.example', identity: 'https://identity.bagle.example',
   signer: 'https://signer.bagle.example', operator: 'https://operator.bagle.example',
 };
-const definition = { runtime: 'managed-js', entry: 'game.mjs', preview: 'index.html' };
+const definition = { runtime: 'managed-js', entry: 'server/game.mjs', preview: 'index.html' };
 const council = new URL('../../kit/examples/council/', import.meta.url);
+const bagleClient = new URL('../../kit/client.mjs', import.meta.url);
+const publicImport = 'bagle/client.mjs';
 const pins = {
+  [publicImport]: '2d9247be708ce7472e1becdfb6e110533853856dac1056308301f4e4670f8d57',
   'index.html': '0fb0480ab857cacfd80083c448ec1f5aa559dad0d5e46cd26033575126cd8fe0',
   'game.mjs': 'c36f5f803c8fe605672a12498b55e7c190c2226d22c42070410a181724f90839',
   'client.mjs': 'e984dc281d824c0ee4ece75549393bf0bd8368f1c4c7d41065a598439b92028e',
@@ -27,14 +30,17 @@ const entry = (bytes, fields) => ({ ...fields, bytes: bytes.length, sha256: hash
 function fixture(version, marker = '') {
   // Use exact existing Council bytes as inert input; don't import a game module or open an HTML page.
   const files = Object.fromEntries(Object.entries(pins).map(([path, expected]) => {
-    const bytes = Buffer.from(readFileSync(new URL(path, council), 'utf8').replaceAll('\r\n', '\n'));
+    const source = path === publicImport ? bagleClient : new URL(path, council);
+    const bytes = Buffer.from(readFileSync(source, 'utf8').replaceAll('\r\n', '\n'));
     assert.equal(hash(bytes), expected, path);
     return [path, bytes];
   }));
   if (marker) files['index.html'] = Buffer.concat([files['index.html'], Buffer.from(`\n<!-- ${marker} -->\n`)]);
+  // Council imports this definition on the browser side; its identical server entry is a separate private path.
+  files[definition.entry] = files['game.mjs'];
   return {
     manifest: { version, files: Object.entries(files).map(([path, bytes]) =>
-      entry(bytes, { path, visibility: path === 'game.mjs' ? 'server' : 'public' })), dependencies: [] },
+      entry(bytes, { path, visibility: path === definition.entry ? 'server' : 'public' })), dependencies: [] },
     inputs: { files, dependencies: {} },
   };
 }
@@ -66,24 +72,32 @@ function localRead(releases, scope, ticket, path = 'index.html') {
   return Buffer.from(releases.invoke(ticket.token, scope, { origin: ticket.origin, op: 'read', path }));
 }
 
-function stage(releases, scope, actor, id, expected) {
+function readPublic(releases, scope, preview, data, skip) {
+  for (const { path, visibility } of data.manifest.files) {
+    if (visibility === 'public' && path !== skip) {
+      assert.deepEqual(localRead(releases, scope, preview, path), data.inputs.files[path], path);
+    }
+  }
+}
+
+function stage(releases, scope, actor, id, data) {
   const preview = releases.preview(actor.creator, scope, id);
-  assert.deepEqual(localRead(releases, scope, preview), expected);
+  readPublic(releases, scope, preview, data);
   releases.stage(actor.operator, scope, id);
   return preview;
 }
 
-function checkAndPromote(releases, scope, actor, id, expected) {
+function checkAndPromote(releases, scope, actor, id, data) {
   const preview = releases.preview(actor.creator, scope, id);
-  assert.deepEqual(localRead(releases, scope, preview), expected);
+  readPublic(releases, scope, preview, data);
   releases.promote(actor.operator, scope, id);
   return preview;
 }
 
 function active(releases, scope, actor, data) {
   const id = build(releases, scope, actor, data);
-  stage(releases, scope, actor, id, data.inputs.files['index.html']);
-  checkAndPromote(releases, scope, actor, id, data.inputs.files['index.html']);
+  stage(releases, scope, actor, id, data);
+  checkAndPromote(releases, scope, actor, id, data);
   return id;
 }
 
@@ -105,10 +119,10 @@ test('reviewed Council revisions recover a failed promotion across restart witho
   host.authority.revoke(alpha, revokedPreview.token);
   deny('forbidden', () => localRead(releases, alpha, revokedPreview));
   deny('invalid_transition', () => releases.stage(a.operator, alpha, one));
-  const oldPreview = stage(releases, alpha, a, one, first.inputs.files['index.html']);
+  const oldPreview = stage(releases, alpha, a, one, first);
   deny('forbidden', () => localRead(releases, alpha, oldPreview));
   deny('invalid_transition', () => releases.promote(a.operator, alpha, one));
-  checkAndPromote(releases, alpha, a, one, first.inputs.files['index.html']);
+  checkAndPromote(releases, alpha, a, one, first);
   const liveA = releases.admit(a.player, alpha);
   const liveB = releases.admit(b.player, beta);
   const review = releases.plan(a.creator, alpha, second.manifest);
@@ -121,9 +135,9 @@ test('reviewed Council revisions recover a failed promotion across restart witho
   deny('not_found', () => releases.preview(b.creator, beta, two));
   deny('forbidden', () => localRead(releases, alpha, liveB));
   deny('forbidden', () => localRead(releases, alpha, { ...liveA, origin: liveB.origin }));
-  stage(releases, alpha, a, two, second.inputs.files['index.html']);
+  stage(releases, alpha, a, two, second);
   assert.equal(releases.admit(a.player, alpha).artifact, one);
-  const staged = checkAndPromote(releases, alpha, a, two, second.inputs.files['index.html']);
+  const staged = checkAndPromote(releases, alpha, a, two, second);
   const liveCandidate = releases.admit(a.player, alpha);
   assert.equal(liveCandidate.artifact, two);
   assert.deepEqual(localRead(releases, alpha, liveA), first.inputs.files['index.html']);
@@ -151,7 +165,7 @@ test('a staged refusal does not switch admission; explicit rollback drains estab
   const one = active(releases, alpha, a, first);
   const refused = fixture('2', 'rejected at stage');
   const rejected = build(releases, alpha, a, refused);
-  stage(releases, alpha, a, rejected, refused.inputs.files['index.html']);
+  stage(releases, alpha, a, rejected, refused);
   assert.deepEqual(releases.fail(a.operator, alpha, rejected), { active: one });
   deny('invalid_transition', () => releases.promote(a.operator, alpha, rejected));
   const second = fixture('3', 'second release');
@@ -193,14 +207,14 @@ test('only exact reviewed inputs are packaged; no lifecycle scripts, secret read
   const altered = Buffer.from(dependency);
   altered[0] ^= 1;
   deny('input_changed', () => releases.build(a.creator, alpha, withDependency, { ...inputs, dependencies: { '@fixture/data': altered } }));
-  const patch = Buffer.from(data.inputs.files['game.mjs']);
+  const patch = Buffer.from(data.inputs.files[definition.entry]);
   patch[0] ^= 1;
-  deny('input_changed', () => releases.build(a.creator, alpha, withDependency, { ...inputs, files: { ...inputs.files, 'game.mjs': patch } }));
+  deny('input_changed', () => releases.build(a.creator, alpha, withDependency, { ...inputs, files: { ...inputs.files, [definition.entry]: patch } }));
   deny('invalid_input', () => releases.build(a.creator, alpha, withDependency, { ...inputs, files: { ...inputs.files, '.env': dependency } }));
   assert.deepEqual(releases.status(a.creator, alpha).artifacts, []);
   const { artifact: id } = releases.build(a.creator, alpha, withDependency, inputs);
   const ticket = releases.preview(a.creator, alpha, id);
-  deny('not_found', () => localRead(releases, alpha, ticket, 'game.mjs'));
+  deny('not_found', () => localRead(releases, alpha, ticket, definition.entry));
   deny('invalid_input', () => localRead(releases, alpha, ticket, '../../.env'));
   for (const op of ['egress', 'secret', 'write']) {
     deny('capability_denied', () => releases.invoke(ticket.token, alpha, { op, origin: ticket.origin, path: 'index.html' }));
@@ -221,7 +235,7 @@ test('only exact reviewed inputs are packaged; no lifecycle scripts, secret read
 });
 
 test('storage, local work, output, rate, concurrent tickets and expiry are bounded per tenant', t => {
-  const host = local(t, { limits: { artifactBytes: 40_000, storageBytes: 40_000, workBytes: 5_000,
+  const host = local(t, { limits: { artifactBytes: 55_000, storageBytes: 55_000, workBytes: 5_000,
     readBytes: 6_000, requests: 3, windowMs: 50, concurrent: 1, ticketMs: 60 } });
   const { authority, releases } = host;
   const a = credentials(authority, alpha);
@@ -253,6 +267,77 @@ test('storage, local work, output, rate, concurrent tickets and expiry are bound
   deny('forbidden', () => localRead(releases, beta, otherTicket));
   releases.discard(a.operator, alpha, one);
   assert.equal(releases.build(creator, alpha, second.manifest, second.inputs).artifact, review.id);
+});
+
+test('one preview slot can verify Council’s public import closure and promote after restart', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'bagle-releases-'));
+  const host = local(t, { database: join(directory, 'releases.sqlite'), limits: { concurrent: 1, grants: 5 } });
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  let { releases } = host;
+  const a = credentials(host.authority, alpha);
+  const b = credentials(host.authority, beta);
+  const data = fixture('1');
+  const one = build(releases, alpha, a, data);
+  const other = active(releases, beta, b, data);
+  const betaLive = releases.admit(b.player, beta);
+
+  const preview = releases.preview(a.creator, alpha, one);
+  readPublic(releases, alpha, preview, data, publicImport);
+  deny('invalid_transition', () => releases.stage(a.operator, alpha, one));
+  assert.deepEqual(localRead(releases, alpha, preview, publicImport), data.inputs.files[publicImport]);
+  releases.stage(a.operator, alpha, one);
+
+  const staged = releases.preview(a.creator, alpha, one);
+  deny('forbidden', () => localRead(releases, alpha, preview));
+  readPublic(releases, alpha, staged, data, publicImport);
+  deny('invalid_transition', () => releases.promote(a.operator, alpha, one));
+
+  host.restart();
+  ({ releases } = host);
+  assert.equal(releases.status(a.operator, alpha).staged, one);
+  deny('invalid_transition', () => releases.promote(a.operator, alpha, one));
+  assert.deepEqual(localRead(releases, alpha, staged, publicImport), data.inputs.files[publicImport]);
+  releases.promote(a.operator, alpha, one);
+  const live = releases.admit(a.player, alpha);
+  assert.deepEqual(localRead(releases, alpha, live, publicImport), data.inputs.files[publicImport]);
+  deny('forbidden', () => localRead(releases, alpha, staged));
+  assert.equal(releases.status(b.operator, beta).active, other);
+  assert.deepEqual(localRead(releases, beta, betaLive, publicImport), data.inputs.files[publicImport]);
+});
+
+test('failed builds and admission churn spend their own tenant budgets; retired credentials free capacity safely', t => {
+  const host = local(t, { limits: { builds: 2, admissions: 3, grants: 5, windowMs: 50 } });
+  const { authority, releases } = host;
+  const a = credentials(authority, alpha);
+  const b = credentials(authority, beta);
+  const data = fixture('1');
+  const review = releases.plan(a.creator, alpha, data.manifest);
+  releases.approve(a.reviewer, alpha, data.manifest, review.reviewId);
+  const modified = Buffer.from(data.inputs.files[definition.entry]);
+  modified[0] ^= 1;
+  const bad = { ...data.inputs, files: { ...data.inputs.files, [definition.entry]: modified } };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    deny('input_changed', () => releases.build(a.creator, alpha, data.manifest, bad));
+  }
+  deny('build_quota', () => releases.build(a.creator, alpha, data.manifest, data.inputs));
+  const other = build(releases, beta, b, data);
+  host.tick(50);
+  const one = releases.build(a.creator, alpha, data.manifest, data.inputs).artifact;
+  const extra = authority.issue(alpha, 'reviewer', 20_000);
+  deny('grant_quota', () => authority.issue(alpha, 'player', 20_000));
+  deny('grant_quota', () => releases.preview(a.creator, alpha, one));
+  authority.revoke(alpha, extra.token);
+  const first = releases.preview(a.creator, alpha, one);
+  releases.end(first.token, alpha);
+  const second = releases.preview(a.creator, alpha, one);
+  releases.end(second.token, alpha);
+  deny('admission_quota', () => releases.preview(a.creator, alpha, one));
+  assert.deepEqual(localRead(releases, beta, releases.preview(b.creator, beta, other)), data.inputs.files['index.html']);
+  host.tick(50);
+  const next = releases.preview(a.creator, alpha, one);
+  deny('forbidden', () => localRead(releases, alpha, first));
+  deny('forbidden', () => localRead(releases, alpha, second));
+  assert.deepEqual(localRead(releases, alpha, next), data.inputs.files['index.html']);
 });
 
 test('Wasm and self-hosted runtimes require containment the offline controller cannot provide', t => {

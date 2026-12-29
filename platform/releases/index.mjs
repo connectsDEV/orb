@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import {
-  artifactId, candidateManifest, diff, executionRequirements, filePath, originPolicy,
+  artifactId, candidateManifest, diff, executionRequirements, filePath, originPolicy, ReleaseError,
   positive, projectManifest, protocol, record, requireThat, scopeOf, sha256,
 } from './policy.mjs';
 
@@ -10,7 +10,8 @@ export { ReleaseError, protocol } from './policy.mjs';
 const defaults = Object.freeze({
   projects: 16, versions: 1024, entries: 128, artifactBytes: 8 * 1024 * 1024,
   storageBytes: 64 * 1024 * 1024, readBytes: 64 * 1024, workBytes: 64 * 1024,
-  requests: 120, windowMs: 60_000, concurrent: 64, ticketMs: 60_000,
+  requests: 120, admissions: 120, builds: 12, windowMs: 60_000,
+  concurrent: 64, grants: 256, ticketMs: 60_000,
   cpuMs: 10, memoryBytes: 128 * 1024 * 1024,
 });
 const roles = ['creator', 'reviewer', 'operator', 'player'];
@@ -55,14 +56,23 @@ export function openReleaseController({ database, gameDomain, controlOrigins, li
       data BLOB NOT NULL, PRIMARY KEY(scope, id, kind, name),
       FOREIGN KEY(scope, id) REFERENCES release_artifacts(scope, id) ON DELETE CASCADE
     );
+    CREATE TABLE IF NOT EXISTS release_checks (
+      scope TEXT NOT NULL, id TEXT NOT NULL, path TEXT NOT NULL,
+      PRIMARY KEY(scope, id, path),
+      FOREIGN KEY(scope, id) REFERENCES release_artifacts(scope, id) ON DELETE CASCADE
+    );
     CREATE TABLE IF NOT EXISTS release_grants (
       id TEXT PRIMARY KEY, scope TEXT NOT NULL REFERENCES release_projects(scope), role TEXT NOT NULL,
-      artifact TEXT, parent TEXT, expires INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0
+      artifact TEXT, parent TEXT REFERENCES release_grants(id) ON DELETE CASCADE,
+      expires INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS release_projects_tenant ON release_projects(tenant);
     CREATE INDEX IF NOT EXISTS release_grants_scope ON release_grants(scope, role, artifact);
-    CREATE INDEX IF NOT EXISTS release_grants_expiry ON release_grants(expires);
-    CREATE TABLE IF NOT EXISTS release_load (tenant TEXT PRIMARY KEY, window INTEGER NOT NULL, count INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS release_grants_parent ON release_grants(parent);
+    CREATE TABLE IF NOT EXISTS release_load (
+      tenant TEXT NOT NULL, bucket TEXT NOT NULL, window INTEGER NOT NULL, count INTEGER NOT NULL,
+      PRIMARY KEY(tenant, bucket)
+    );
   `);
   const statements = new Map();
   function statement(sql) {
@@ -100,7 +110,32 @@ export function openReleaseController({ database, gameDomain, controlOrigins, li
     requireThat(Number.isSafeInteger(now) && now >= 0 && now <= Number.MAX_SAFE_INTEGER - (2 ** 31 - 1), 'invalid_clock');
     const prior = get('SELECT ms FROM release_clock WHERE id = 1').ms;
     if (now <= prior) return prior;
-    return get('UPDATE release_clock SET ms = max(ms, ?) WHERE id = 1 RETURNING ms', now).ms;
+    run('UPDATE release_clock SET ms = ? WHERE id = 1', now);
+    return now;
+  }
+
+  function timed(preflight, action) {
+    const outcome = tx(() => {
+      const now = time();
+      try {
+        const context = preflight(now);
+        // Persist the clock and a consumed slot on refusal, but never leave partial effects.
+        db.exec('SAVEPOINT release_action');
+        try {
+          const value = action(context, now);
+          db.exec('RELEASE release_action');
+          return { value };
+        } catch (error) {
+          db.exec('ROLLBACK TO release_action; RELEASE release_action');
+          throw error;
+        }
+      } catch (error) {
+        if (!(error instanceof ReleaseError)) throw error;
+        return { error };
+      }
+    });
+    if (outcome.error) throw outcome.error;
+    return outcome.value;
   }
 
   function tokenId(token) {
@@ -116,7 +151,14 @@ export function openReleaseController({ database, gameDomain, controlOrigins, li
     return grant;
   }
 
-  function grant(scope, role, expires, artifact = null, parent = null) {
+  function grant(scope, role, expires, now, artifact = null, parent = null) {
+    // Remove expired/closed grants only in this tenant, including descendants of revoked principals.
+    run(`DELETE FROM release_grants WHERE (expires <= ? OR revoked) AND scope IN
+      (SELECT scope FROM release_projects WHERE tenant = ?)`, now, scope.tenantId);
+    const load = get(`SELECT count(*) AS retained, count(parent) AS tickets FROM release_grants
+      WHERE scope IN (SELECT scope FROM release_projects WHERE tenant = ?)`, scope.tenantId);
+    requireThat(load.retained < quota.grants, 'grant_quota');
+    if (parent) requireThat(load.tickets < quota.concurrent, 'request_quota');
     const token = randomBytes(32).toString('hex');
     run('INSERT INTO release_grants (id, scope, role, artifact, parent, expires) VALUES (?, ?, ?, ?, ?, ?)',
       tokenId(token), scope.key, role, artifact, parent, expires);
@@ -137,15 +179,16 @@ export function openReleaseController({ database, gameDomain, controlOrigins, li
 
   function state(scope, id, next) {
     run('UPDATE release_artifacts SET state = ?, checked = 0 WHERE scope = ? AND id = ?', next, scope.key, id);
+    run('DELETE FROM release_checks WHERE scope = ? AND id = ?', scope.key, id);
   }
 
-  function scoped(token, requested, allowed, action) {
+  function scoped(token, requested, allowed, action, bucket) {
     const scope = scopeOf(requested);
-    const now = time();
-    return tx(() => {
-      const current = Math.max(now, get('SELECT ms FROM release_clock WHERE id = 1').ms);
-      return action(scope, authorize(token, scope, allowed, current), current);
-    });
+    return timed(now => {
+      const principal = authorize(token, scope, allowed, now);
+      if (bucket) consumeLoad(scope, bucket, now);
+      return principal;
+    }, (principal, now) => action(scope, principal, now));
   }
 
   function prepareCandidate(scope, value) {
@@ -156,14 +199,13 @@ export function openReleaseController({ database, gameDomain, controlOrigins, li
     return { ...prepared, id, base: p.active, reviewId: sha256(JSON.stringify([id, p.active])) };
   }
 
-  function consumeLoad(scope, now) {
-    // A rejected request still consumes its slot. Never refund rate on a failed request.
-    const row = get(`INSERT INTO release_load VALUES (?, ?, 1)
-      ON CONFLICT(tenant) DO UPDATE SET window = max(release_load.window, excluded.window),
-        count = CASE WHEN release_load.window >= excluded.window THEN release_load.count + 1 ELSE 1 END
-      WHERE release_load.window < excluded.window OR release_load.count < ? RETURNING count`,
-    scope.tenantId, Math.floor(now / quota.windowMs), quota.requests);
-    requireThat(row, 'request_quota');
+  function consumeLoad(scope, bucket, now) {
+    const row = get(`INSERT INTO release_load VALUES (?, ?, ?, 1)
+      ON CONFLICT(tenant, bucket) DO UPDATE SET window = excluded.window,
+        count = CASE WHEN release_load.window = excluded.window THEN release_load.count + 1 ELSE 1 END
+      WHERE release_load.window <> excluded.window OR release_load.count < ? RETURNING count`,
+    scope.tenantId, bucket, Math.floor(now / quota.windowMs), quota[bucket]);
+    requireThat(row, bucket === 'builds' ? 'build_quota' : bucket === 'admissions' ? 'admission_quota' : 'request_quota');
   }
 
   function openTicket(token, requested, id, channel) {
@@ -172,13 +214,9 @@ export function openReleaseController({ database, gameDomain, controlOrigins, li
       const targetId = channel === 'preview' ? id : project(scope).active;
       const target = targetId && artifact(scope, targetId);
       requireThat(target && (channel === 'preview' ? previewStates.includes(target.state) : target.state === 'active'), 'unavailable');
-      run('DELETE FROM release_grants WHERE expires <= ?', now);
-      const count = get(`SELECT count(*) AS n FROM release_grants g JOIN release_projects r ON r.scope = g.scope
-        JOIN release_grants p ON p.id = g.parent WHERE r.tenant = ? AND NOT g.revoked AND NOT p.revoked`, scope.tenantId).n;
-      requireThat(count < quota.concurrent, 'request_quota');
       return { artifact: target.id, origin: origin(scope, channel),
-        ...grant(scope, channel, Math.min(now + quota.ticketMs, parent.expires), target.id, parent.id) };
-    });
+        ...grant(scope, channel, Math.min(now + quota.ticketMs, parent.expires), now, target.id, parent.id) };
+    }, 'admissions');
   }
 
   function admissionCount(scope, id, now) {
@@ -202,12 +240,7 @@ export function openReleaseController({ database, gameDomain, controlOrigins, li
       const scope = scopeOf(requested);
       requireThat(roles.includes(role));
       positive(ttlMs, 2 ** 31 - 1);
-      const now = time();
-      return tx(() => {
-        project(scope);
-        run('DELETE FROM release_grants WHERE expires <= ?', now);
-        return grant(scope, role, now + ttlMs);
-      });
+      return timed(() => project(scope), (_project, now) => grant(scope, role, now + ttlMs, now));
     },
     revoke(requested, token) {
       const scope = scopeOf(requested);
@@ -262,7 +295,7 @@ export function openReleaseController({ database, gameDomain, controlOrigins, li
         run('INSERT INTO release_versions VALUES (?, ?, ?)', scope.key, candidate.manifest.version, candidate.id);
         run('DELETE FROM release_approvals WHERE scope = ?', scope.key);
         return { artifact: candidate.id, status: 'built', mode: 'local-inert', bytes: candidate.size };
-      });
+      }, 'builds');
     },
     preview(token, scope, id) { return openTicket(token, scope, id, 'preview'); },
     admit(token, scope) { return openTicket(token, scope, null, 'live'); },
@@ -272,13 +305,7 @@ export function openReleaseController({ database, gameDomain, controlOrigins, li
       });
     },
     invoke(token, requested, request) {
-      const scope = scopeOf(requested);
-      const now = time();
-      const allowed = ['preview', 'live'];
-      authorize(token, scope, allowed, now);
-      consumeLoad(scope, now);
-      return tx(() => {
-        const ticket = authorize(token, scope, allowed, Math.max(now, get('SELECT ms FROM release_clock WHERE id = 1').ms));
+      return scoped(token, requested, ['preview', 'live'], (scope, ticket) => {
         record(request, ['origin', 'op', 'path']);
         requireThat(request.origin === origin(scope, ticket.role), 'forbidden');
         requireThat(request.op !== 'execute', 'isolation_unavailable');
@@ -286,19 +313,30 @@ export function openReleaseController({ database, gameDomain, controlOrigins, li
         const a = artifact(scope, ticket.artifact);
         requireThat((ticket.role === 'preview' ? previewStates : ['active', 'draining']).includes(a.state), 'unavailable');
         const path = filePath(request.path);
-        const entry = JSON.parse(a.manifest).files.find(item => item.path === path && item.visibility === 'public');
+        const files = JSON.parse(a.manifest).files;
+        const entry = files.find(item => item.path === path && item.visibility === 'public');
         requireThat(entry, 'not_found');
         requireThat(entry.bytes <= quota.readBytes, 'response_quota');
         // No creator computation. The only content work is one bounded read and one SHA-256.
         requireThat(entry.bytes <= quota.workBytes, 'work_quota');
         const bytes = get(`SELECT data FROM release_blobs WHERE scope = ? AND id = ? AND kind = 'files' AND name = ?`, scope.key, a.id, path)?.data;
         requireThat(bytes?.length === entry.bytes && sha256(bytes) === entry.sha256, 'artifact_changed');
-        if (ticket.role === 'preview' && path === JSON.parse(project(scope).manifest).preview) {
-          if (a.state === 'built') state(scope, a.id, 'previewed');
-          if (a.state === 'staged' && !a.checked) run('UPDATE release_artifacts SET checked = 1 WHERE scope = ? AND id = ?', scope.key, a.id);
+        if (ticket.role === 'preview' && (a.state === 'built' || (a.state === 'staged' && !a.checked))) {
+          const { changes } = run('INSERT OR IGNORE INTO release_checks VALUES (?, ?, ?)', scope.key, a.id, path);
+          if (changes) {
+            const checked = get('SELECT count(*) AS n FROM release_checks WHERE scope = ? AND id = ?', scope.key, a.id).n;
+            const publicFiles = files.reduce((count, file) => count + Number(file.visibility === 'public'), 0);
+            if (checked === publicFiles) {
+              if (a.state === 'built') state(scope, a.id, 'previewed');
+              else {
+                run('UPDATE release_artifacts SET checked = 1 WHERE scope = ? AND id = ?', scope.key, a.id);
+                run('DELETE FROM release_checks WHERE scope = ? AND id = ?', scope.key, a.id);
+              }
+            }
+          }
         }
         return bytes;
-      });
+      }, 'requests');
     },
     stage(token, requested, id) {
       return scoped(token, requested, ['operator'], scope => {
