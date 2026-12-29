@@ -88,6 +88,8 @@ test('named revisions pack byte-identically despite dirty files and changed mtim
   await put(fixture, fixtureBytes);
   await put('AGENTS.md', 'Private contributor index, not for export\n');
   await put('.agents/private.md', 'Not for export\n');
+  await put('docs/room-v2.md', 'Platform contract, not part of the Ship archive\n');
+  await put('docs/beacon-v2.json', '{"fixture":"platform-only"}\n');
   await put('artifacts/live.json', '{"capture":"not for export"}\n');
   const revision = commit();
   git('tag', 'pinned');
@@ -124,6 +126,7 @@ test('named revisions pack byte-identically despite dirty files and changed mtim
 test('rehearsal refuses unknown committed files, private content and replacement evidence', async t => {
   const cases = [
     ['src/Bagle.Cli/Unknown.cs', '// unreviewed', /Unclassified/],
+    ['docs/unreviewed.json', '{}', /Unclassified/],
     ['README.md', `private endpoint: https:${'//'}judges.corp.invalidt/session`, /unapproved URL/],
     ['README.md', `${['api', 'key'].join('_')}: 'not-a-public-fixture'`, /credential/],
     ['examples/runtime/dmr.agent.yaml', `${['api', 'key'].join('_')}: local-only-value`, /credential/],

@@ -10,6 +10,8 @@ The private v1 kit lets a compatible game offer a ballot on loopback. The server
 
 Night Council is an in-house starter, not independent adoption. Detention is a showcase, not the boundary of the product. General multiplayer, hosting, a creator console, markets and cross-network operation are qualification targets, not features of this version.
 
+In the full checkout, `docs/room-v2.md` specifies the portable game harness and `docs/beacon-v2.json` pins the shared conformance exercise. These are design inputs, not v1 package commands or a runtime qualification.
+
 ## How to run
 
 For the kit in a full checkout, start with `kit/README.md`. In the private package, use its included README. For the separate Ship source archive, follow the study below.
