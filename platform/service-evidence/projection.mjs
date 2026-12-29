@@ -7,7 +7,8 @@ export const SERVICE_VERSION = 'bagle/service-evidence/v2';
 export const fingerprint = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export const reportId = (stepId, providerId, usage, charges, result) =>
   createHash('sha256').update(canonical([stepId, providerId, usage, charges, result])).digest('hex');
-export const refusals = Object.freeze(['stale', 'expired', 'revoked', 'already_acted', 'illegal_choice']);
+const stale = ['stale', 'expired', 'revoked', 'already_acted'];
+export const refusals = Object.freeze([...stale, 'illegal_choice', 'pending_effect', 'closed']);
 const withPayer = line => ({ ...line, payer: 'provider-fixture-customer' });
 
 function outcome(event) {
@@ -15,7 +16,7 @@ function outcome(event) {
   const disposition = event?.disposition ?? null;
   const status = event?.outcome === 'applied' ? 'accepted' : event?.outcome === 'rejected' || refusals.includes(disposition)
     ? 'rejected' : disposition === 'claimed' ? 'unknown' : 'not-submitted';
-  return { status, submissionId, disposition, late: disposition === 'late' || refusals.includes(disposition) };
+  return { status, submissionId, disposition, late: disposition === 'late' || stale.includes(disposition) };
 }
 
 function costs(steps, { catalogRatesUsd, service }) {
@@ -63,7 +64,8 @@ export function project({ terms, roles, book, channel, effects, consents }, view
     ...(viewer === 'operator' ? { roles, consents } : { sponsor: roles.sponsorId }),
     charges: { currency: 'XLM:stroop', capStroops, fundedStroops, heldStroops, measuredStroops, authorizedStroops,
       signedStroops: channel && !unknown ? authorizedStroops : null, lastAuthorizationId, paidStroops, returnedStroops,
-      depositEvidenceId: channel?.deposit?.evidenceId ?? null, feeStroops: channel ? '0' : null, closeEvidenceId, returnEvidenceId,
+      depositEvidenceId: channel?.deposit?.evidenceId ?? null, observedDepositStroops: channel?.deposit?.balance ?? null,
+      feeStroops: channel ? '0' : null, closeEvidenceId, returnEvidenceId,
       unrecoveredStroops: returnedStroops === null ? null : String(BigInt(fundedStroops) - BigInt(paidStroops) - BigInt(returnedStroops)),
       providerInvoicesVerified: false, live: false },
     attempts: Array.from(attempts.values(), steps => {

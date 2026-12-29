@@ -13,15 +13,54 @@ if (!import.meta.main || flag !== '--isolated-100' || !output || !isAbsolute(out
   throw new Error('Requires isolated Node permissions, approved local host/Wasm and --isolated-100 <absolute private output directory>.');
 }
 
-test('local SDK: interrupted Beacon service, independent effect, stale response, Stop and Wasm settlement', async t => {
+async function isolated(t, options) {
   const { Keypair } = await import('@stellar/stellar-sdk');
   const { openHost } = await import('./local-rpc.mjs');
   const { openChannel } = await import('./channel.mjs');
   const key = Keypair.random();
   const host = await openHost(key.rawPublicKey().toString('hex'));
   t.after(() => host.dispose());
-  const f = await exercise(t, { pins: host.pins, sponsorId: key.publicKey(),
-    connect: options => openChannel({ ...options, key, host }) });
+  return exercise(t, { pins: host.pins, sponsorId: key.publicKey(),
+    connect: channel => openChannel({ ...channel, key, host }) }, options);
+}
+
+test('Stop while the host balance is being observed leaves a deposit but no funding authority', async t => {
+  const f = await isolated(t, { fund: false });
+  const { sponsor, player, operator } = f.roles;
+  const funding = f.channel.fund(sponsor);
+  f.service.stop(player);
+  await assert.rejects(funding, /stopped/);
+  await f.restart();
+  const { report, observations } = f.service.exportEvidence(operator);
+  const { charges } = reconcile(report, observations, fingerprint(observations));
+  assert.equal(charges.observedDepositStroops, '100');
+  assert.equal(charges.fundedStroops, '0');
+  assert.equal(charges.paidStroops, null);
+  assert.equal(f.service.offer(player, first.grantId).funded, false);
+  await assert.rejects(f.service.issue(operator, first), /stopped/);
+  observations.channel.deposit.balance = '99';
+  assert.throws(() => reconcile(report, observations, fingerprint(observations)));
+});
+
+test('operator restart before the SDK challenge leaves no partial proof and cannot repeat the handoff', async t => {
+  const f = await isolated(t);
+  const { signer, operator } = f.roles;
+  f.consent(first);
+  const step = await f.measure(first);
+  f.meter.beginAuthorization(signer, step);
+  await f.restart();
+  const { report, observations } = f.service.exportEvidence(operator);
+  const result = reconcile(report, observations, fingerprint(observations));
+  assert.equal(result.attempts[0].increments[0].challengeDigest, null);
+  assert.equal(result.charges.heldStroops, '20');
+  assert.equal(result.charges.signedStroops, null);
+  await assert.rejects(f.channel.challenge(signer, step), /unresolved/);
+  observations.channel.handoffs[0] = { externalId: step.stepId };
+  assert.throws(() => reconcile(report, observations, fingerprint(observations)));
+});
+
+test('local SDK: interrupted Beacon service, independent effect, stale response, Stop and Wasm settlement', async t => {
+  const f = await isolated(t);
   const { operator, player, sponsor, signer, observer, provider } = f.roles;
   function capture(name) {
     const { report, observations } = f.service.exportEvidence(operator);

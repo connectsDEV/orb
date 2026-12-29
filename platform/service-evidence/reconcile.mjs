@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
-import { reviewed } from '../metering/index.mjs';
+import { reviewService } from './index.mjs';
 import { exact, measurement, opaque, tariff } from '../metering/pricing.mjs';
 import { SCHEMA, itemize, validUsd } from '../sponsor/accounting.mjs';
 import { reconcile as historical } from '../sponsor/reconcile.mjs';
@@ -57,7 +57,8 @@ function verifySettlement({ terms, book, channel }, last, authorized, held) {
   else {
     check(exact(channel, ['deposit', 'handoffs', 'close']) && Array.isArray(channel.handoffs));
     const deposit = { balance: capStroops, paid: '0', returned: '0', closed: false };
-    same(channel.deposit, book.fundedStroops === '0' ? null : { ...deposit,
+    if (channel.deposit === null) check(book.fundedStroops === '0');
+    else same(channel.deposit, { ...deposit,
       evidenceId: fingerprint(['deposit', approvalDigest, terms.allocationId, terms.fundingId, deposit]) });
     if (channel.close !== null) {
       check(book.stopped && !held && last);
@@ -79,7 +80,7 @@ function verifySettlement({ terms, book, channel }, last, authorized, held) {
 function verify({ terms, roles, book, consents, channel, effects }) {
   check(exact(roles, ['sponsorId', 'playerId', 'recipientId', 'returnRecipientId']) && Object.values(roles).every(digest) &&
     terms.version === SERVICE_VERSION && !Object.keys(roles).some(key => Object.hasOwn(terms, key)));
-  const { decisions, grants } = reviewed({ ...terms, ...roles });
+  const { decisions, grants } = reviewService({ ...terms, ...roles });
   const approved = new Set(), ids = new Set(), progress = new Map(), handed = [];
   check(Array.isArray(consents) && Array.isArray(book.steps) && Array.isArray(effects));
   check(exact(book, ['source', 'evidenceMode', 'approvalDigest', 'allocationId', 'fundingId', 'capStroops', 'fundedStroops',

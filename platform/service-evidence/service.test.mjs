@@ -47,6 +47,36 @@ test('one Beacon decision needs two bounded authorizations and an independent ro
 
 const inputs = ({ report, observations }) => [report, observations, fingerprint(observations)];
 
+for (const refusal of ['pending_effect', 'closed', 'illegal_choice']) {
+  test(`room refusal ${refusal} is terminal without claiming a journal event or a late provider result`, async t => {
+    const f = await exercise(t);
+    const { operator, provider } = f.roles;
+    await f.room.next();
+    f.consent(second);
+    const step = await f.service.issue(operator, second);
+    const choice = refusal === 'illegal_choice' ? 'jump' : 'push';
+    f.service.observe(provider, step, { ...delta(step), choice });
+    f.confirm(step);
+    if (refusal === 'pending_effect') {
+      const { result } = await f.room.client.request('snapshot', {});
+      await f.room.client.request('action', { ...result.authority, revision: result.revision, key: 'other-play', choice: 'hold' });
+    }
+    if (refusal === 'closed') await f.room.close();
+    assert.equal(await f.service.deliver(operator, step, choice), 'rejected');
+    if (refusal !== 'closed') await f.restart();
+    const { report, observations } = f.service.exportEvidence(operator);
+    const result = reconcile(report, observations, fingerprint(observations));
+    assert.deepEqual(result.attempts[0].effect, { status: 'rejected', submissionId: null, disposition: refusal, late: false });
+    assert.equal(result.game.rejected, 1);
+    assert.equal(result.game.unknown, 0);
+    assert.equal(result.charges.authorizedStroops, '6');
+    await assert.rejects(f.service.deliver(operator, step, choice), /claimed/);
+    observations.effects[0].submissionId = 'unrelated-event';
+    observations.effects[0].outcome = 'applied';
+    assert.throws(() => reconcile(report, observations, fingerprint(observations)));
+  });
+}
+
 test('a measured but unapplied result survives restart, Stop and a late response without blocking free play', async t => {
   const f = await exercise(t);
   const { operator, sponsor, signer, player, provider } = f.roles;

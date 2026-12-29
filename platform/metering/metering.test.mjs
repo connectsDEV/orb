@@ -1,11 +1,28 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { Worker } from 'node:worker_threads';
 import { meteringApprovalDigest } from '@bagle/service-metering';
 import { authorizationOutcome as outcome, competingDecision as competing, firstChunk as first, followingChunk as next,
   meteringFixture as fixture, noCharges, providerReport as report, secondDecision as second, syntheticClose, syntheticReturn,
   tokenUsage } from './metering-fixture.mjs';
+
+test('standalone v1 package can reserve and meter without the checkout or room adapters', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'standalone-meter-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const name of ['index.mjs', 'core.mjs', 'pricing.mjs', 'registry.mjs', 'package.json', 'metering-fixture.mjs']) {
+    copyFileSync(new URL(name, import.meta.url), join(root, name));
+  }
+  const { meteringFixture } = await import(pathToFileURL(join(root, 'metering-fixture.mjs')));
+  const f = meteringFixture(t);
+  f.meter.fund(f.sponsor);
+  f.consent(f.meter, first.grantId);
+  assert.equal(measure(f, first, tokenUsage('10', '2')).measurement.tariffStroops, '20');
+});
 
 function measure(f, claim, usage, charges) {
   const reserved = f.meter.reserve(f.operator, claim);

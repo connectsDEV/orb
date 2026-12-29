@@ -1,10 +1,10 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { openMeteringRegistry, meteringApprovalDigest } from '../metering/index.mjs';
+import { meteringApprovalDigest } from '../metering/index.mjs';
 import { createRoomHost, connectLocal } from '../room/node.mjs';
 import { beacon, beaconBuild, beaconDefinition, createBeaconGame, openBeaconGameStore } from '../room/beacon/index.mjs';
-import { SERVICE_VERSION } from './index.mjs';
+import { openServiceRegistry, SERVICE_VERSION } from './index.mjs';
 
 const request = (turn, chunkId) => ({ grantId: `grant-${turn}`, decisionId: `L:${turn}`, generation: `generation-${turn}`,
   chunkId, sequence: 1, previousAuthorizationId: null });
@@ -30,7 +30,7 @@ export function delta({ stepId, chunkId, maximumPromptTokens: promptTokens, maxi
     reportedChargesUsd, gatewayEstimateUsd: start ? '0.19' : null, choice: start ? null : 'push' };
 }
 
-export async function exercise(t, sdk) {
+export async function exercise(t, sdk, { fund = true } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'bagle-service-'));
   const f = { roles: Object.fromEntries(['owner', 'creator', 'sponsor', 'player', 'operator', 'provider', 'signer', 'observer', 'auditor']
     .map(role => [role, Object.freeze({})])) };
@@ -62,6 +62,7 @@ export async function exercise(t, sdk) {
   await client.request('snapshot', {});
   f.room = {
     get client() { return client; },
+    close: () => admin.request('close', {}),
     effects: () => game.effects(), report: id => game.report(id),
     async next() { now = game.nextWake(); await host.advance(scope); },
     async freePlay() {
@@ -81,7 +82,7 @@ export async function exercise(t, sdk) {
         bagleFee: { quantity: '1', rate: '0.01' }, conversion: null } } };
   let approvedDigest;
   function open() {
-    registry = openMeteringRegistry(join(directory, 'meter.sqlite'));
+    registry = openServiceRegistry(join(directory, 'meter.sqlite'));
     approvedDigest ??= meteringApprovalDigest(registry.id, approval);
     f.service = registry.openService({ approval, approvedDigest }, f.roles, clock, { host, client, connect(meter) {
       f.meter = meter;
@@ -90,8 +91,10 @@ export async function exercise(t, sdk) {
     } });
   }
   open();
-  if (sdk) await f.channel.fund(sponsor);
-  else f.meter.fund(sponsor);
+  if (fund) {
+    if (sdk) await f.channel.fund(sponsor);
+    else f.meter.fund(sponsor);
+  }
   f.restart = async () => {
     await shutdown();
     openRoom();

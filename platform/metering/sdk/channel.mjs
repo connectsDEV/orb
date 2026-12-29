@@ -13,6 +13,18 @@ function requireMatch(ok) {
   if (!ok) throw new Error('Metered channel binding mismatch.');
 }
 
+function transaction(db, work) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = work();
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    if (db.isTransaction) db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 // SDK stores are separate. A client high-water mark is not a service receipt.
 function storage(db, role) {
   const get = key => JSON.parse(db.prepare('SELECT value FROM sdk WHERE role=? AND key=?').get(role, key)?.value ?? 'null');
@@ -21,18 +33,13 @@ function storage(db, role) {
   return {
     get, put, delete: remove,
     update(key, change) {
-      db.exec('BEGIN IMMEDIATE');
-      try {
+      return transaction(db, () => {
         const next = change(get(key));
         if (next.op === 'set') put(key, next.value);
         else if (next.op === 'delete') remove(key);
         else requireMatch(next.op === 'noop');
-        db.exec('COMMIT');
         return next.result;
-      } catch (error) {
-        db.exec('ROLLBACK');
-        throw error;
-      }
+      });
     },
   };
 }
@@ -96,12 +103,16 @@ export function openChannel({ path, host, key, meter, principals, registryId, ap
     const issued = Challenge.from({ id: intent.authorizationId, method: 'stellar', intent: 'channel', realm: 'bagle.local', request });
     const header = Challenge.serialize(issued);
     const binding = bindingFor(intent, header);
-    db.prepare('INSERT INTO handoffs VALUES(?,?,NULL)').run(intent.authorizationId, binding);
-    const { request: verified } = validate({ intent, header });
-    retain(intent.authorizationId, { challengeDigest: hash(header), binding,
-      intentDigest: hash(intent), channel: verified.channel, externalId: verified.externalId,
-      amount: verified.amount, previous: verified.methodDetails.cumulativeAmount });
-    return { intent, header };
+    // Leave the registry intent fenced if any part of SDK publication fails.
+    // A reader may see no offer, or the exact validated offer and its proof.
+    return transaction(db, () => {
+      db.prepare('INSERT INTO handoffs VALUES(?,?,NULL)').run(intent.authorizationId, binding);
+      const { request: verified } = validate({ intent, header });
+      retain(intent.authorizationId, { challengeDigest: hash(header), binding,
+        intentDigest: hash(intent), channel: verified.channel, externalId: verified.externalId,
+        amount: verified.amount, previous: verified.methodDetails.cumulativeAmount });
+      return { intent, header };
+    });
   }
 
   function validate({ intent, header }) {
@@ -144,8 +155,10 @@ export function openChannel({ path, host, key, meter, principals, registryId, ap
     const receipt = await server.verify({ credential });
     requireMatch(receipt.status === 'success' && receipt.method === 'stellar' && receipt.externalId === intent.authorizationId &&
       receipt.reference === issued.request.methodDetails.reference);
-    retain(`verified:${intent.authorizationId}`, hash(header));
-    requireMatch(db.prepare("UPDATE handoffs SET receipt=? WHERE id=? AND receipt='pending'").run(hash(receipt), intent.authorizationId).changes === 1);
+    transaction(db, () => {
+      retain(`verified:${intent.authorizationId}`, hash(header));
+      requireMatch(db.prepare("UPDATE handoffs SET receipt=? WHERE id=? AND receipt='pending'").run(hash(receipt), intent.authorizationId).changes === 1);
+    });
   }
 
   function outcomeFor(offer) {

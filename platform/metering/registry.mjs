@@ -50,11 +50,6 @@ export function openStore(path) {
       ) STRICT;
       CREATE INDEX IF NOT EXISTS meter_step_active_v1 ON meter_step_v1 (allocation, phase)
         WHERE phase IN ('reserved', 'issued', 'measured', 'authorization-unknown');
-      CREATE TABLE IF NOT EXISTS meter_delivery_v2 (
-        step_id TEXT PRIMARY KEY REFERENCES meter_step_v1(step_id),
-        action_key TEXT NOT NULL UNIQUE,
-        disposition TEXT CHECK(disposition IN ('claimed','late','stale','expired','revoked','already_acted','illegal_choice'))
-      ) STRICT;
       CREATE TABLE IF NOT EXISTS meter_evidence_v1 (id TEXT PRIMARY KEY) STRICT;
       CREATE TABLE IF NOT EXISTS meter_observation_v1 (
         id TEXT PRIMARY KEY REFERENCES meter_evidence_v1(id), allocation TEXT NOT NULL REFERENCES meter_allocation_v1(id),

@@ -1,13 +1,40 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { RoomError } from '../room/client.mjs';
+import { openRegistry, reviewed } from '../metering/core.mjs';
 import { exact, insist, opaque, tariff, TARIFF } from '../metering/pricing.mjs';
 import { positive, validUsd, validatePricing } from '../sponsor/accounting.mjs';
 import { fingerprint, project, reportId, SERVICE_VERSION, refusals } from './projection.mjs';
 
 export { SERVICE_VERSION };
 
-export function validateService({ service, decisions, catalogRatesUsd, capStroops }) {
+// Install the checkout-only delivery journal in the allocation transaction.
+// Earlier v2 databases constrained disposition to the original refusal set.
+function prepare(sql, exec) {
+  const previous = sql("SELECT sql FROM sqlite_schema WHERE type='table' AND name='meter_delivery_v2'").get();
+  if (previous?.sql.includes("'pending_effect'")) return;
+  if (previous) exec('ALTER TABLE meter_delivery_v2 RENAME TO meter_delivery_previous');
+  exec(`CREATE TABLE meter_delivery_v2 (
+    step_id TEXT PRIMARY KEY REFERENCES meter_step_v1(step_id),
+    action_key TEXT NOT NULL UNIQUE,
+    disposition TEXT CHECK(disposition IN ('claimed','late','${refusals.join("','")}'))
+  ) STRICT;`);
+  if (previous) exec(`INSERT INTO meter_delivery_v2 SELECT step_id, action_key, disposition FROM meter_delivery_previous;
+    DROP TABLE meter_delivery_previous;`);
+}
+
+function bindResult(sql, step, observed, report, result, actionKey) {
+  insist(result && observed.evidenceId === reportId(step.stepId, observed.providerId, observed.usage, report.reportedChargesUsd, result),
+    'Missing service result binding.');
+  observed.result = result;
+  if (result.choiceDigest) sql('INSERT INTO meter_delivery_v2 (step_id, action_key) VALUES(?,?)').run(step.stepId, actionKey);
+}
+
+const serviceAdapter = { version: SERVICE_VERSION, validate: validateService, prepare, bindResult, bind: bindService };
+export const openServiceRegistry = path => openRegistry(path, serviceAdapter);
+export const reviewService = approval => reviewed(approval, serviceAdapter);
+
+function validateService({ service, decisions, catalogRatesUsd, capStroops }) {
   insist(exact(service, ['mode', 'seatId', 'generation', 'servedModel', 'services']) &&
     ['synthetic-not-mpp', 'local-sdk-wasm'].includes(service.mode) && opaque(service.seatId) && positive(service.generation) &&
     opaque(service.servedModel) && (service.mode !== 'local-sdk-wasm' || capStroops === '100'), 'Invalid local service terms.');
@@ -24,7 +51,7 @@ const revisionOf = decisionId => Number(decisionId.slice(decisionId.lastIndexOf(
 
 // Constructed only by the trusted operator at registry.openService. The room client
 // is the joined participant's own session, not a principal from a request body.
-export function bindService({ meter, approval, actors, allowed, sql, current, transact, snapshot, boundStep, decisions, grants, ports }) {
+function bindService({ meter, approval, actors, allowed, sql, current, transact, snapshot, boundStep, decisions, grants, ports }) {
   const { service, projectId, buildId, roomId, allocationId, playerId, providerId } = approval;
   const { seatId, generation, servedModel, mode } = service;
   const scope = { projectId, buildId, roomId };
