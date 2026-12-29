@@ -1,4 +1,9 @@
-mod controls;
+#[path = "audit/capture.rs"]
+mod audit;
+mod controls {
+    include!("controls.rs");
+    include!("audit/control.rs");
+}
 
 use bagle_badge_fleet::{
     BadgeClient, BadgeFactory, BadgeFactoryClient, BadgeIssuer, ClassicBadge, FleetError, FleetRoles,
@@ -138,7 +143,8 @@ fn one_tag_switch_and_rollback_preserve_inventory_and_controls() {
     assert_ne!(v1, v2);
     let roles = FleetRoles { issuer: Address::generate(&env), operator: Address::generate(&env), reviewer: Address::generate(&env) };
     let (issuer, operator, reviewer) = (&roles.issuer, &roles.operator, &roles.reviewer);
-    let factory = if std::env::var_os("BAGLE_FLEET_TEST_WASM").is_some() {
+    let factory_wasm = std::env::var_os("BAGLE_FLEET_TEST_WASM").is_some();
+    let factory = if factory_wasm {
         let wasm = artifact("BAGLE_FLEET_TEST_WASM");
         env.register(wasm.as_slice(), (roles.clone(), v1.clone()))
     } else {
@@ -236,6 +242,11 @@ fn one_tag_switch_and_rollback_preserve_inventory_and_controls() {
     client.set_project_open(&proj_b, &true);
 
     // The release is eligible; only the wrong principal should prevent it.
+    assert_eq!(client.pending().unwrap().phase, ReleasePhase::Reviewed);
+    let mut audit = audit::Capture::start(&env, &factory, &player, &control, &v1, &v2, factory_wasm);
+    if let Some(audit) = &mut audit {
+        audit.snapshot("before", &a, &b, &pinned, None);
+    }
     authorize(&env, &[&cre_a], &factory, "activate", (id, &v2));
     assert!(client.try_activate(&id, &v2).is_err());
     assert_eq!(tag(&env, &factory), v1);
@@ -245,6 +256,10 @@ fn one_tag_switch_and_rollback_preserve_inventory_and_controls() {
         assert_eq!(BadgeClient::new(&env, address).equipped(&player), Some(old_badge.clone()));
     }
     control.assert_unchanged(&env);
+    if let Some(audit) = &mut audit {
+        audit.denied(&cre_a, &v2);
+        audit.snapshot("unauthorized", &a, &b, &pinned, None);
+    }
 
     authorize(&env, &[operator], &factory, "set_stopped", (operator, true));
     client.set_stopped(operator, &true);
@@ -280,6 +295,9 @@ fn one_tag_switch_and_rollback_preserve_inventory_and_controls() {
     client.set_project_open(&proj_b, &true);
     authorize(&env, &[&cre_b], &factory, "create_enrolled", (&proj_b, &late_salt, 1_u32));
     let late = client.create_enrolled(&proj_b, &late_salt, &1);
+    if let Some(audit) = &mut audit {
+        audit.enrolled(&late);
+    }
     for (address, creator) in [(&a, &cre_a), (&b, &cre_b), (&late, &cre_b)] {
         show(address, 2, &foil, &reference, &v2);
         assert_eq!(BadgeClient::new(&env, address).owns(&player, &old_badge), address != &late);
@@ -289,6 +307,9 @@ fn one_tag_switch_and_rollback_preserve_inventory_and_controls() {
     show(&pinned, 1, &classic, &direct, &v1);
     assert!(!BadgeClient::new(&env, &pinned).owns(&player, &new_badge));
     control.assert_unchanged(&env);
+    if let Some(audit) = &mut audit {
+        audit.snapshot("updated", &a, &b, &pinned, Some(&late));
+    }
     room_checkpoint("updated");
 
     // A real badge executable that misrepresents the next release cannot complete rehearsal.
@@ -315,10 +336,13 @@ fn one_tag_switch_and_rollback_preserve_inventory_and_controls() {
     assert_eq!(client.active().epoch, 2);
     authorize(&env, &[issuer, operator], &factory, "rollback", (id, &v2));
     assert_eq!(client.try_rollback(&id, &v2), Err(Ok(FleetError::UnknownRelease)));
-    for address in [&a, &b, &late] {
+    for (role, address) in [("a", &a), ("b", &b), ("late", &late)] {
         show(address, 1, &classic, &reference, &v1);
         if address != &late {
             equip(&env, address, &player, &old_badge);
+            if let Some(audit) = &mut audit {
+                audit.prior_equip(role, address);
+            }
         }
         equip(&env, address, &player, &new_badge);
     }
@@ -326,6 +350,12 @@ fn one_tag_switch_and_rollback_preserve_inventory_and_controls() {
     assert_eq!(BadgeClient::new(&env, &pinned).equipped(&player), Some(old_badge));
     assert!(!BadgeClient::new(&env, &pinned).owns(&player, &new_badge));
     control.assert_unchanged(&env);
+    if let Some(audit) = &mut audit {
+        audit.snapshot("rolledBack", &a, &b, &pinned, Some(&late));
+    }
     room_checkpoint("rolled-back");
     control.certify(&env);
+    if let Some(audit) = audit {
+        audit.finish();
+    }
 }
