@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -35,6 +37,21 @@ function exportOperatorEvidence(nonce) {
     rmSync(directory, { recursive: true, force: true });
   }
 }
+
+test('CLI refuses missing and malformed review files without disclosing path or contents', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'private-review-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const review = join(directory, 'private-path.json');
+  const cli = fileURLToPath(new URL('cli.mjs', import.meta.url));
+  for (const malformed of [false, true]) {
+    if (malformed) writeFileSync(review, 'private-content');
+    const result = spawnSync(process.execPath, [cli, review, path, review], { encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /could not read review/);
+    assert.doesNotMatch(result.stderr, /private-(path|review|content)/);
+  }
+});
 
 const evidence = exportOperatorEvidence('1');
 const ceilings = { maximumTotal: '150', maximumDaily: '100', perResourceFee: '4', perInclusionFee: '2', totalFees: '18' };

@@ -6,15 +6,18 @@ if (!reviewFile || !wasmFile || !bindingFile || extra.length) {
   console.error('Usage: node platform/spending/preflight/cli.mjs <review.json> <policy.wasm> <binding.json>');
   process.exitCode = 2;
 } else {
+  let stage = 'read review';
   try {
-    const result = preflightHybridAccount({
-      review: JSON.parse(readFileSync(reviewFile, 'utf8')),
-      wasm: readFileSync(wasmFile),
-      bindingJson: readFileSync(bindingFile),
-    });
+    const review = JSON.parse(readFileSync(reviewFile, 'utf8'));
+    stage = 'read policy Wasm';
+    const wasm = readFileSync(wasmFile);
+    stage = 'read operator binding';
+    const bindingJson = readFileSync(bindingFile);
+    stage = 'verify offline policy and binding';
+    const result = preflightHybridAccount({ review, wasm, bindingJson });
     console.log(JSON.stringify(result, null, 2));
-  } catch (error) {
-    console.error(`Hybrid preflight refused: ${error.message}`);
+  } catch {
+    console.error(`Hybrid preflight refused: could not ${stage}.`);
     process.exitCode = 1;
   }
 }
