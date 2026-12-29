@@ -147,6 +147,16 @@ test('a clean verifier accepts the private resource budget boundary, not altered
     await writeFile(file, original);
   }
 
+  for (const path of [policyFile, definitionFile]) {
+    const source = await readFile(path, 'utf8');
+    const changed = source.replace(/"version":\s*1\b/, '"version":1.00000000000000001');
+    assert.notEqual(changed, source);
+    assert.deepEqual(JSON.parse(changed), JSON.parse(source));
+    await writeFile(path, changed);
+    await assert.rejects(verifyFile(), failure => /canonical safe integer/.test(failure.stderr) && failure.stdout === '');
+    await writeFile(path, source);
+  }
+
   const { ruleId, version } = binding;
   const record = JSON.parse(bytes);
   const other = registry.bind({ ruleId, version, scope: { ...scope, sessionId: 'shift-4' } });

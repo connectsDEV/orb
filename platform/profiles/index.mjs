@@ -52,7 +52,12 @@ function parsePublicJson(text) {
       members.add(token);
     }
   }
-  return JSON.parse(text);
+  return JSON.parse(text, (_name, value, context) => {
+    if (typeof value === 'number' && (!Number.isSafeInteger(value) || context.source !== String(value))) {
+      throw new Error('Public metadata requires a canonical safe integer.');
+    }
+    return value;
+  });
 }
 
 export function parsePublicProfileJson(bytes) {
