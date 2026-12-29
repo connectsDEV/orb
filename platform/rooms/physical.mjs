@@ -153,9 +153,9 @@ export async function exerciseHibernation(control, restart) {
       assert.deepEqual(reply.result.projection.authority, lease);
       assert(replacement.cursor.epoch > cursor.epoch);
       const resumeMs = performance.now() - start;
-      assert.equal((await replacement.command(scope, 'input', {
-        ...lease, epoch: cursor.epoch, frame: 1, sampleTick: snapshot.tick, value: null,
-      })).error, 'stale');
+      const frame = { ...lease, frame: 1, sampleTick: reply.tick, value: null };
+      assert.equal((await replacement.command(scope, 'input', { ...frame, epoch: cursor.epoch })).error, 'stale');
+      assert.deepEqual((await replacement.command(scope, 'input', { ...frame, epoch: reply.epoch })).result, {});
       assert.deepEqual((await replacement.command(scope, 'action', choice)).result, { submissionId, status: 'applied' });
       assert.deepEqual(await control.fixture(scope, 'effects'), [[submissionId, 'Probe:1']]);
       return { resumeMs, previousEpoch: cursor.epoch, resumedEpoch: replacement.cursor.epoch, effects: 1 };
