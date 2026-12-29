@@ -1,0 +1,11 @@
+{
+  "name": "@bagle/sponsor",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=26.13.1" },
+  "exports": {
+    ".": { "node": "./index.mjs" },
+    "./reconcile": { "node": "./reconcile.mjs" }
+  }
+}

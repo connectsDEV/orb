@@ -12,6 +12,18 @@ const id = () => randomBytes(16).toString('hex');
 export const charge = (prompt, output) => BigInt(prompt) + 5n * BigInt(output);
 const isId = value => typeof value === 'string' && ID.test(value);
 const isAmount = value => typeof value === 'string' && DECIMAL.test(value) && BigInt(value) <= MAX_AMOUNT;
+const ROOM_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
+const roomKeys = ['projectId', 'buildId', 'roomId', 'memberId', 'seatId', 'generation', 'revision'];
+const roomId = value => typeof value === 'string' && ROOM_ID.test(value);
+
+function roomBinding(value) {
+  if (!value || Object.keys(value).some(key => !roomKeys.includes(key)) ||
+      !roomKeys.slice(0, 5).every(key => roomId(value[key])) ||
+      !roomKeys.slice(5).every(key => Number.isSafeInteger(value[key]) && value[key] > 0)) {
+    throw new TypeError('invalid sponsored room binding');
+  }
+  return JSON.stringify(Object.fromEntries(roomKeys.map(key => [key, value[key]])));
+}
 
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS session (
@@ -40,23 +52,37 @@ const SCHEMA = `
   CREATE TABLE IF NOT EXISTS match_completion (
     singleton INTEGER PRIMARY KEY REFERENCES session(singleton)
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS room_attempts (
+    attempt_id TEXT PRIMARY KEY REFERENCES attempts(id),
+    binding TEXT NOT NULL UNIQUE,
+    dispatch_claimed INTEGER NOT NULL DEFAULT 0 CHECK (dispatch_claimed IN (0, 1)),
+    delivery_note TEXT,
+    late_result INTEGER NOT NULL DEFAULT 0 CHECK (late_result IN (0, 1))
+  ) STRICT;
 `;
 
 /** One operator-owned persistent store per funded allocation; capStroops is the effective funded cap. */
-export function openSponsor({ path, sessionId, capStroops, expiresAt, otari, settlementOnly = false, requireExisting = false }) {
+export function openSponsor({ path, sessionId, capStroops, expiresAt, otari, settlementOnly = false, requireExisting = false,
+  platformPin }, { completeSynthetic } = {}) {
   if (typeof path !== 'string' || !path || path === ':memory:' || !isId(sessionId) ||
       !isAmount(capStroops) || capStroops === '0' || !Number.isSafeInteger(expiresAt) || expiresAt <= 0) {
     throw new TypeError('invalid funded sponsor session');
   }
-  const gateway = settlementOnly ? describeOtari(otari) : configureOtari(otari);
+  if ((platformPin !== undefined && (typeof platformPin !== 'string' || !/^[a-f0-9]{64}$/.test(platformPin))) ||
+      (platformPin === undefined && completeSynthetic !== undefined) ||
+      (platformPin !== undefined && !settlementOnly && typeof completeSynthetic !== 'function')) {
+    throw new TypeError('invalid synthetic sponsor boundary');
+  }
+  const gateway = settlementOnly || platformPin !== undefined ? describeOtari(otari) : configureOtari(otari);
   if (requireExisting && !statSync(path).size) throw new Error('Missing funded store.');
-  const pin = createHash('sha256').update(gateway.pin).digest('hex');
+  const pin = createHash('sha256').update(gateway.pin).update(platformPin ?? '').digest('hex');
   const cap = BigInt(capStroops);
   const maximumTokens = { promptTokens: String(gateway.maximumPromptTokens), outputTokens: String(gateway.maximumOutputTokens) };
   const reservation = charge(maximumTokens.promptTokens, maximumTokens.outputTokens);
   const db = new DatabaseSync(path, { timeout: 1000 });
   const controllers = new Map();
   let closed = false;
+  let explicitlyStopped = settlementOnly;
   let timer;
 
   function atomic(fn) {
@@ -94,7 +120,18 @@ export function openSponsor({ path, sessionId, capStroops, expiresAt, otari, set
       complete: `UPDATE attempts SET status = ?, reason = ?, request_id = ?, generation_id = ?, usage = ?,
                  gateway_cost = ?, provider_cost = ?, receipt_id = ?, charge = ? WHERE id = ?`,
       ready: `SELECT id, charge FROM attempts WHERE status = 'ready' ORDER BY rowid LIMIT 1`,
+      readyAttempt: `SELECT id, charge FROM attempts WHERE status = 'ready' AND id = ?`,
       offered: `SELECT * FROM authorizations WHERE status = 'offered'`,
+      boundRoom: 'SELECT * FROM room_attempts WHERE binding = ?',
+      insertRoom: 'INSERT INTO room_attempts(attempt_id, binding) VALUES (?, ?)',
+      rooms: 'SELECT * FROM room_attempts ORDER BY rowid',
+      late: 'UPDATE room_attempts SET late_result = 1 WHERE attempt_id = ?',
+      noteDelivery: `UPDATE room_attempts SET delivery_note = ?
+        WHERE attempt_id = ? AND dispatch_claimed = 0 AND delivery_note IS NULL`,
+      claimDispatch: `UPDATE room_attempts SET dispatch_claimed = 1
+        WHERE attempt_id = ? AND dispatch_claimed = 0 AND delivery_note IS NULL AND EXISTS (
+          SELECT 1 FROM authorizations WHERE attempt_id = ? AND status = 'acknowledged'
+        )`,
       authorization: 'SELECT * FROM authorizations WHERE id = ?',
       insertAuthorization: `INSERT INTO authorizations VALUES (?, ?, ?, ?, 'offered')`,
       updateAuthorization: 'UPDATE authorizations SET status = ? WHERE id = ?',
@@ -157,8 +194,10 @@ export function openSponsor({ path, sessionId, capStroops, expiresAt, otari, set
   }
   scheduleExpiry();
 
-  async function run({ seatId, decisionId, attemptId, messages, signal }) {
+  async function run({ seatId, decisionId, attemptId, messages, signal, room }) {
     if (!isId(seatId) || !isId(decisionId) || !isId(attemptId)) throw new TypeError('expected opaque run-local IDs');
+    if ((platformPin === undefined) !== (room === undefined)) throw new TypeError('missing or unexpected room binding');
+    const binding = room === undefined ? null : roomBinding(room);
     if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('expected AbortSignal');
     if (signal?.aborted) return { status: 'cancelled' };
     const body = gateway.shape(messages);
@@ -166,12 +205,13 @@ export function openSponsor({ path, sessionId, capStroops, expiresAt, otari, set
     const status = atomic(() => {
       const state = current();
       if (state.stop_reason) return 'stopped';
-      if (statements.attempt.get(attemptId)) return 'duplicate';
+      if (statements.attempt.get(attemptId) || (binding && statements.boundRoom.get(binding))) return 'duplicate';
       const decision = statements.decision.get(decisionId);
       if (decision) return decision.seat_id !== seatId ? 'seat-mismatch' : 'decision-used';
       if (BigInt(state.held) + BigInt(state.authorized) + reservation > cap) return 'insufficient';
       statements.insertDecision.run(decisionId, seatId);
       statements.insertAttempt.run(attemptId, decisionId, String(reservation), maximumTokens.promptTokens, maximumTokens.outputTokens);
+      if (binding) statements.insertRoom.run(attemptId, binding);
       statements.held.run(String(BigInt(state.held) + reservation));
       return 'admitted';
     });
@@ -195,7 +235,9 @@ export function openSponsor({ path, sessionId, capStroops, expiresAt, otari, set
     let result;
     try {
       if (Date.now() >= expiresAt) interrupt();
-      result = await gateway.complete(body, combined);
+      result = completeSynthetic
+        ? await completeSyntheticResult(body, combined)
+        : await gateway.complete(body, combined);
     } catch {
       result = { status: 'uncertain', reason: 'gateway-interrupted' };
     } finally {
@@ -222,6 +264,7 @@ export function openSponsor({ path, sessionId, capStroops, expiresAt, otari, set
       ];
       if (state.stop_reason) {
         statements.observe.run(...observed, attemptId);
+        if (binding && observed.some(value => value !== null)) statements.late.run(attemptId);
         return { status: 'stopped' };
       }
       let increment = 0n;
@@ -248,12 +291,72 @@ export function openSponsor({ path, sessionId, capStroops, expiresAt, otari, set
     return reply;
   }
 
+  // The injected boundary is available only for pinned offline platform fixtures. Select
+  // fields explicitly so fixture output, like a gateway reply, cannot persist content.
+  async function completeSyntheticResult(body, signal) {
+    if (signal.aborted) return { status: 'uncertain', reason: 'interrupted' };
+    const result = await completeSynthetic(JSON.parse(body), signal);
+    const opaque = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value) ? value : null;
+    const usd = value => isAmount(value?.units) && value.decimalPlaces === 6
+      ? { units: value.units, decimalPlaces: 6 } : null;
+    const requestId = opaque(result?.requestId), generationId = opaque(result?.generationId);
+    const gatewayCost = usd(result?.gatewayCost), providerCost = usd(result?.providerCost);
+    const base = { requestId, generationId, gatewayCost, providerCost };
+    if (result?.status === 'failed') return { ...base, status: 'failed', reason: 'gateway-refused' };
+    if (!requestId || !generationId || result?.status !== 'measured' || typeof result.text !== 'string') {
+      return { ...base, status: 'uncertain', reason: 'invalid-fixture-completion' };
+    }
+    const { promptTokens, outputTokens, cacheReadTokens = null, cacheWriteTokens = null } = result.usage ?? {};
+    if (!isAmount(promptTokens) || !isAmount(outputTokens) ||
+        ![cacheReadTokens, cacheWriteTokens].every(value => value === null || isAmount(value)) ||
+        BigInt(cacheReadTokens ?? 0) + BigInt(cacheWriteTokens ?? 0) > BigInt(promptTokens)) {
+      return { ...base, status: 'unmeasurable', reason: 'missing-or-invalid-usage' };
+    }
+    return { ...base, status: 'measured', usage: { promptTokens, outputTokens, cacheReadTokens, cacheWriteTokens }, text: result.text };
+  }
+
+  function claimRoomDispatch(attemptId) {
+    if (platformPin === undefined || !isId(attemptId)) throw new TypeError('invalid sponsored dispatch');
+    return atomic(() => {
+      const { stop_reason } = current();
+      // This increment can exhaust the budget, but Stop cannot be bypassed even
+      // if the first stored fence reason happens to be exhaustion.
+      if (stop_reason && (stop_reason !== 'exhausted' || explicitlyStopped)) return false;
+      return statements.claimDispatch.run(attemptId, attemptId).changes === 1;
+    });
+  }
+
+  function noteRoomDelivery(attemptId, note) {
+    if (platformPin === undefined || !isId(attemptId) || !['late', 'invalid-choice', 'stopped'].includes(note)) {
+      throw new TypeError('invalid sponsored delivery note');
+    }
+    if (statements.noteDelivery.run(note, attemptId).changes !== 1) throw new Error('No unset room delivery note.');
+  }
+
+  function platformEvidence() {
+    if (platformPin === undefined) throw new TypeError('invalid platform meter');
+    return atomic(() => {
+      const state = current();
+      return {
+        settlementOnly, stopReason: state.stop_reason, heldStroops: state.held, authorizedStroops: state.authorized,
+        rooms: statements.rooms.all().map(({ attempt_id, binding, dispatch_claimed, delivery_note, late_result }) =>
+          ({ attemptId: attempt_id, binding: JSON.parse(binding), dispatchClaimed: Boolean(dispatch_claimed),
+            deliveryNote: delivery_note, lateResult: Boolean(late_result) })),
+        authorizations: statements.authorizations.all().map(({ id, attempt_id, increment, cumulative, status }) =>
+          ({ authorizationId: id, attemptId: attempt_id, incrementStroops: increment, cumulativeStroops: cumulative, status })),
+      };
+    });
+  }
+
   /** Claim the next measured increment once. Treat it as possibly signed as soon as returned. */
-  function beginAuthorization() {
+  function beginAuthorization(attemptId) {
+    if (attemptId !== undefined && (platformPin === undefined || !isId(attemptId))) {
+      throw new TypeError('invalid targeted authorization');
+    }
     const result = atomic(() => {
       const state = current();
       if (state.stop_reason || statements.offered.get()) return null;
-      const ready = statements.ready.get();
+      const ready = attemptId === undefined ? statements.ready.get() : statements.readyAttempt.get(attemptId);
       if (!ready) return null;
       const authorizationId = id();
       const cumulativeStroops = String(BigInt(state.authorized) + BigInt(ready.charge));
@@ -372,6 +475,7 @@ export function openSponsor({ path, sessionId, capStroops, expiresAt, otari, set
   }
 
   function stop() {
+    explicitlyStopped = true;
     atomic(() => fence('operator-stop'));
     cancelRequests();
   }
@@ -390,5 +494,6 @@ export function openSponsor({ path, sessionId, capStroops, expiresAt, otari, set
     beginAuthorization, acknowledgeAuthorization: pair => finishAuthorization(pair, true),
     // Only after the external signer is fenced and confirms this exact intent can never be claimed.
     abandonUnsignedAuthorization: pair => finishAuthorization(pair, false),
-    offeredAuthorization, pendingAuthorization, snapshot, evidence, diagnostics, stop, close };
+    offeredAuthorization, pendingAuthorization, snapshot, evidence, diagnostics, stop, close,
+    ...(platformPin === undefined ? {} : { claimRoomDispatch, noteRoomDelivery, platformEvidence }) };
 }

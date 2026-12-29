@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { fixture, id, model, response, turn } from './fixture.mjs';
+import { openSponsor } from './index.mjs';
 
 const deferred = () => Promise.withResolvers();
 
@@ -181,6 +185,37 @@ test('a restart fences an in-flight request even when no authorization was hande
   assert.equal(restored.snapshot().stopReason, 'interrupted-restart');
   assert.equal(restored.snapshot().availableStroops, '100');
   assert.deepEqual(restored.evidence().operator.receipts, []);
+});
+
+test('offline room metadata survives interruption without opening a provider or minting a receipt', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'bagle-room-meter-'));
+  const config = { path: join(directory, 'meter.sqlite'), sessionId: id(44), capStroops: '100',
+    expiresAt: Date.now() + 30_000, platformPin: 'ab'.repeat(32),
+    otari: { port: 1, provider: 'approved-host', model, servedModel: 'approved-text-model',
+      maximumPromptTokens: 25, maximumOutputTokens: 15, framingTokens: 20, timeoutMs: 5000 } };
+  const start = deferred(), completion = deferred(), opened = [];
+  t.after(() => {
+    for (const meter of opened) meter.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  assert.throws(() => openSponsor(config), /synthetic sponsor boundary/);
+  const meter = openSponsor(config, { completeSynthetic() { start.resolve(); return completion.promise; } });
+  opened.push(meter);
+  assert.throws(() => openSponsor({ ...config, platformPin: undefined,
+    otari: { ...config.otari, apiKey: 'synthetic-fixture-only' } }), /different funded configuration/);
+  const room = { projectId: 'p', buildId: 'b', roomId: 'r', memberId: 'm', seatId: 'L', generation: 1, revision: 3 };
+  const running = meter.run(turn(1, { room }));
+  await start.promise;
+  const recovered = openSponsor({ ...config, settlementOnly: true });
+  opened.push(recovered);
+  assert.equal(recovered.snapshot().stopReason, 'interrupted-restart');
+  completion.resolve({ status: 'measured', text: 'discarded', requestId: 'r1', generationId: 'g1',
+    usage: { promptTokens: '22', outputTokens: '3' } });
+  assert.deepEqual(await running, { status: 'stopped' });
+  assert.deepEqual(recovered.platformEvidence().rooms,
+    [{ attemptId: id(301), binding: room, dispatchClaimed: false, deliveryNote: null, lateResult: true }]);
+  assert.equal(recovered.claimRoomDispatch(id(301)), false);
+  assert.deepEqual(recovered.evidence().operator.receipts, []);
 });
 
 test('expiry fences a previously measured request before any voucher is handed off', async t => {

@@ -7,7 +7,7 @@ import { hash, StrKey } from '@stellar/stellar-sdk';
 import { CampaignBook } from './campaign.mjs';
 import { buildSynthetic, openingEntries } from './fixtures/build-synthetic.mjs';
 import { channelObservation, decodeTransfers } from './xdr.mjs';
-import { openChannel } from './session.mjs';
+import { openChannel, openSyntheticChannel } from './session.mjs';
 import { ChannelJournal } from './journal.mjs';
 import { fixture, turn } from '../sponsor/fixture.mjs';
 
@@ -57,6 +57,21 @@ for (const [label, changed] of [
     assert.equal(book.balance(pins.campaignId).reservedStroops,'0');
   });
 }
+
+test('synthetic channel mode cannot reopen a live journal or produce an executable operation', t => {
+  const {open, book, path} = setup(t);
+  const live = open();
+  live.close();
+  assert.throws(() => openSyntheticChannel(path, pins, book, routes), /pins mismatch/);
+  assert.throws(() => open({ ...pins, syntheticFixture: true }), /Unexpected channel pin/);
+  const syntheticPath = join(path, '..', 'synthetic.sqlite');
+  const fixture = openSyntheticChannel(syntheticPath, pins, book, routes);
+  try {
+    assert.throws(() => openChannel(syntheticPath, pins, book), /pins mismatch/);
+    assert.throws(() => fixture.accept(null, {}), /cannot accept a voucher/);
+    assert.deepEqual(fixture.prepareRelease(), { kind:'release', source:'synthetic-offline' });
+  } finally { fixture.close(); }
+});
 
 test('an unsigned release can be prepared once and later confirmed; funding requires the pinned treasury and contract', t => {
   const {open, book} = setup(t);
