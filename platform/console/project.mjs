@@ -1,0 +1,240 @@
+import { randomBytes } from 'node:crypto';
+import { openIdentity } from '../identity/index.mjs';
+import { openSeason } from '../season/index.mjs';
+import { createRoomHost, listenLoopback } from '../room/node.mjs';
+import { check, fields, int } from '../room/protocol.mjs';
+import { beacon, beaconDefinition } from '../room/beacon/index.mjs';
+import { createMatch, gameFactory } from './match.mjs';
+
+const versions = ['1.0.0', '1.0.1'];
+const cosmetics = ['crest', 'banner', 'lantern'];
+const permissions = {
+  creator: {
+    build: ['version'], preview: ['artifact'], stage: ['artifact'], promote: ['artifact'], rollback: ['artifact'], retire: ['artifact'],
+    publish: ['artifact', 'version', 'price', 'cosmetic', 'points'], feature: ['version'],
+    schedule: ['seasonId', 'eventId', 'duration'], activate: ['eventId'], cancel: ['eventId'], suspend: [], resume: [],
+    grant: ['grantId', 'itemId', 'quantity'],
+  },
+  operator: { open: ['eventId'], complete: ['eventId'], dispatch: ['eventId'], stop: ['eventId'],
+    investigate: ['eventId'], recover: ['eventId'], handback: ['eventId'] },
+  player: { join: ['eventId'], play: ['eventId', 'turn', 'choice'], return: [], delegate: ['eventId'],
+    consent: ['eventId', 'generation', 'revision'], stop: ['eventId'] },
+};
+const slug = value => typeof value === 'string' && /^[a-z][a-z0-9-]{0,31}$/.test(value);
+const iso = ms => new Date(ms).toISOString();
+
+export async function openProject(name, studio, storePath) {
+  const command = text => studio.command(`${name} ${text}`);
+  // The candidate hashes are fixed by the reviewed studio, not supplied by a client.
+  const builds = await Promise.all(versions.map(async version => (await command(`plan ${version}`)).id));
+  let now = Date.now();
+  const clock = () => now;
+  const identity = openIdentity({ storePath, clock, sessionTtlMs: 900_000 });
+  const { host, players } = identity;
+  const { projectId, administrator } = host.createProject({ progressKeys: ['score'], itemIds: cosmetics });
+  let staff = host.openStaffSession(projectId, administrator.credential);
+  let admin = staff.sessionToken;
+  const jobs = host.grantRole(projectId, admin, 'operator');
+  let operator = host.openStaffSession(projectId, jobs.credential).sessionToken;
+  function advance(time) {
+    now = time;
+    // A sequence of fast-forwarded seasons can cross the identity TTL before
+    // the terminal delegation expires. Never silently renew a guest proof.
+    if (now >= staff.expiresAtMs) {
+      staff = host.openStaffSession(projectId, administrator.credential);
+      admin = staff.sessionToken;
+      operator = host.openStaffSession(projectId, jobs.credential).sessionToken;
+    }
+  }
+  const games = new Map();
+  const roomHost = createRoomHost({ clock, games: builds.map(buildId => ({
+    ...beaconDefinition(gameFactory(games, clock, scope => season.matches.readContent(scope))), projectId, buildId,
+  })) });
+  const loopback = await listenLoopback(roomHost);
+  const season = openSeason({ identity, roomHost, loopback });
+  const { creator } = season;
+  const eventIds = new Set(), matches = new Map(), catalog = new Map(), audit = [], saves = [];
+  const inspect = eventId => creator.inspectEvent(projectId, admin, eventId);
+  let guest, featured, suspended = false, tail = Promise.resolve();
+  const authenticated = () => guest && guest.expiresAtMs > now;
+  const save = () => authenticated() ? players.readPlayer(projectId, guest.sessionToken) : undefined;
+  const stats = seasonId => authenticated() ? season.players.readStats(projectId, guest.sessionToken, seasonId) : undefined;
+  const active = () => [...matches.values()].find(match => !match.closed);
+  const blocked = () => check(!suspended, 'closed');
+  function serial(work) {
+    const result = tail.then(work);
+    tail = result.catch(() => {});
+    return result;
+  }
+  function recordSave(source, revision) {
+    saves.push({ at: Date.now(), source, revision, score: save()?.progress.score ?? saves.at(-1)?.score ?? 0 });
+  }
+
+  async function view({ role, projects }) {
+    const events = [];
+    for (const id of eventIds) {
+      const event = inspect(id);
+      const match = matches.get(id);
+      events.push({ ...event, stats: stats(event.seasonId), room: match && await match.view(role) });
+    }
+    const common = { project: name, projects, role, events, suspended, clock: now, sampledAt: Date.now() };
+    if (role === 'player') return { ...common, hasPlayer: !!guest, save: save() };
+    const releases = await command('status');
+    const visible = role === 'creator' ? audit : audit.filter(entry => entry.action !== 'grant');
+    return { ...common, releases, audit: visible.slice(-60).reverse(), activeUsers: active()?.joined ? 1 : 0,
+      ...(role === 'creator' && { saves, hasPlayer: !!guest, catalog: [...catalog.values()], featured, versions, cosmetics }) };
+  }
+
+  async function release(action, { version, artifact }) {
+    if (action === 'build') {
+      check(versions.includes(version));
+      const plan = await command(`plan ${version}`);
+      const built = await command(`build ${plan.reviewId}`);
+      return { artifact: built.artifact };
+    }
+    check(builds.includes(artifact), 'forbidden');
+    const status = await command(`select ${artifact}`);
+    if (action === 'preview') {
+      if (status.active === artifact) blocked();
+      const pairing = randomBytes(16).toString('hex');
+      const ticket = await command(`${status.active === artifact ? 'admit' : 'preview'} ${pairing}`);
+      return { url: ticket.url, pairing, artifact, expiresAtMs: ticket.expiresAtMs };
+    }
+    if (action === 'retire') {
+      check(![...eventIds].some(id => {
+        const event = inspect(id);
+        return event.content.buildId === artifact && !['completed', 'stopped'].includes(event.status);
+      }), 'draining');
+    }
+    await command(action === 'retire' ? 'drain' : action);
+  }
+
+  async function perform(action, data, role) {
+    const { eventId, seasonId, version, artifact, cosmetic, points, price, duration } = data;
+    switch (action) {
+      case 'build': case 'preview': case 'stage': case 'promote': case 'rollback': case 'retire': return release(action, data);
+      case 'publish': {
+        check(slug(version) && cosmetics.includes(cosmetic) && int(price) && price <= 1_000_000 && int(points, 1) && points <= 1000);
+        check((await command('status')).active === artifact, 'unavailable');
+        const content = { ...beacon, buildId: artifact, version, pointsPerUnit: points, maxUnits: 1, configuration: { price, cosmetic } };
+        creator.publishContent(projectId, admin, content);
+        catalog.set(version, content);
+        break;
+      }
+      case 'feature':
+        check(slug(version) && catalog.has(version));
+        check((await command('status')).active === catalog.get(version).buildId, 'unavailable');
+        creator.promoteContent(projectId, admin, version);
+        featured = version;
+        break;
+      case 'schedule': {
+        blocked();
+        check(slug(eventId) && slug(seasonId) && int(duration, 60) && duration <= 300);
+        check(!eventIds.has(eventId), 'conflict');
+        const content = catalog.get(featured);
+        check(content && content.buildId === (await command('status')).active, 'unavailable');
+        const window = { seasonId, opensAtUtc: iso(now), closesAtUtc: iso(now + duration * 1000) };
+        creator.createSeason(projectId, admin, window);
+        creator.scheduleEvent(projectId, admin, { ...window, eventId, reward: {
+          itemId: content.configuration.cosmetic, minimumScore: content.pointsPerUnit, quantity: 1,
+        } });
+        eventIds.add(eventId);
+        break;
+      }
+      case 'activate': blocked(); creator.activateEvent(projectId, admin, eventId); break;
+      case 'suspend': suspended = true; break;
+      case 'resume': suspended = false; break;
+      case 'grant': {
+        check(slug(data.grantId) && cosmetics.includes(data.itemId) && int(data.quantity, 1) && data.quantity <= 99);
+        check(guest, 'unavailable');
+        const receipt = host.grantCreatorInventory(projectId, admin, { ...data, participantId: guest.participantId });
+        if (receipt.status === 'granted') recordSave('Creator grant', receipt.revision);
+        return receipt;
+      }
+      case 'return': {
+        check(guest, 'unavailable');
+        const { recoveryCode } = players.prepareRecoveryCode(projectId, guest.recoveryCode, 'recover-guest');
+        const returned = players.recoverGuest(projectId, guest.recoveryCode, 'recover-guest', recoveryCode);
+        guest = { ...returned, recoveryCode };
+        break;
+      }
+      case 'open': {
+        blocked();
+        check(!active() && !matches.has(eventId), 'conflict');
+        const match = await season.matches.create(projectId, operator, eventId);
+        matches.set(eventId, createMatch({ match, roomHost, games, season, clock, advance, player: () => guest }));
+        break;
+      }
+      case 'complete': case 'cancel': {
+        const event = inspect(eventId);
+        check(action === 'complete' ? ['open', 'ended'].includes(event.status) : ['scheduled', 'open'].includes(event.status), 'closed');
+        await matches.get(eventId)?.closeRoom();
+        advance(Date.parse(event.closesAtUtc));
+        if (action === 'complete') season.operator.completeEvent(projectId, operator, eventId);
+        else creator.stopEvent(projectId, admin, eventId);
+        break;
+      }
+      default: {
+        const match = matches.get(eventId);
+        check(match && !match.closed, 'closed');
+        if (!['stop', 'investigate', 'recover', 'handback'].includes(action)) {
+          blocked();
+          check(inspect(eventId).status === 'open', 'closed');
+        }
+        if (action === 'join') {
+          guest ??= players.createGuest(projectId);
+          check(guest.expiresAtMs > Date.parse(inspect(eventId).closesAtUtc), 'expired');
+          return match.join();
+        }
+        if (action === 'play') {
+          await match.play(data.turn, data.choice);
+          const { score } = stats(inspect(eventId).seasonId);
+          const revision = host.saveProgress(projectId, guest.sessionToken, save().revision, { score });
+          recordSave('Match progress', revision);
+          break;
+        }
+        return match.control(action, data, role);
+      }
+    }
+  }
+
+  return {
+    run: (session, action, input) => serial(async () => {
+      const { role } = session;
+      check(session.until > Date.now(), 'expired');
+      if (role !== 'player') host.requireRole(projectId, role === 'creator' ? admin : operator,
+        role === 'creator' ? 'project-administrator' : 'operator');
+      if (action === 'state') { check(fields(input, [])); return { state: await view(session) }; }
+      check(typeof action === 'string' && Object.hasOwn(permissions[role], action), 'forbidden');
+      check(fields(input, permissions[role][action]) && (!Object.hasOwn(input, 'eventId') || slug(input.eventId)));
+      const at = Date.now();
+      const entry = { at, role, action, eventId: input.eventId,
+        target: input.eventId ?? input.artifact ?? input.version ?? input.grantId ?? name };
+      try {
+        const result = await perform(action, input, role);
+        audit.push({ ...entry, outcome: result?.status ?? 'done', elapsedMs: Date.now() - at,
+          ...(action === 'recover' && { cost: result }) });
+        return { result, state: await view(session) };
+      } catch (error) {
+        // Invalid input must never become a new text channel in the shared log.
+        if (action === 'recover' || action === 'investigate') audit.push({ ...entry, outcome: 'unresolved', elapsedMs: Date.now() - at });
+        throw error;
+      }
+    }),
+    cut: eventId => serial(() => {
+      const match = matches.get(eventId);
+      check(match, 'unavailable');
+      return { ...match.cut(), interventions: audit.filter(row => row.eventId === eventId) };
+    }),
+    async close() {
+      await tail;
+      try { await Promise.all([...matches.values()].map(match => match.dispose())); }
+      finally {
+        await loopback.close();
+        await roomHost.shutdown();
+        for (const game of games.values()) game.stop();
+        host.close();
+      }
+    },
+  };
+}
