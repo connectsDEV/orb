@@ -106,19 +106,22 @@ export async function replayNativeBeacon(pin, assembly, { browserFactory, onCase
 async function checkLostRefusal(pin, openLocal) {
   const directory = await mkdtemp(join(tmpdir(), 'beacon-dotnet-refusal-'));
   let elapsed = 0;
-  let local, refused, replayed;
+  let local, refused, restoredExchange, firstLookup;
+  let submissions = 0;
   try {
     local = await openLocal({
       directory, startMs: 0, clock: () => elapsed,
       wrapExchange: exchange => async (request, signal) => {
+        if (request.op === 'submit') submissions++;
         if (request.op === 'submit' && !refused) {
           elapsed = pin.turnMs; // The room checked at 2999; the trusted submit reaches the game at 3000.
           refused = { request, reply: await exchange(request, signal) };
           throw new Error('drop the durable pre-dispatch refusal');
         }
         const response = await exchange(request, signal);
-        if (request.op === 'restore' && refused) {
-          replayed = await exchange({ ...refused.request, messageId: randomUUID() }, signal);
+        if (request.op === 'restore') restoredExchange = exchange;
+        if (request.op === 'lookup' && restoredExchange && !firstLookup) {
+          firstLookup = { id: request.data.submissionId, status: response.result.status };
         }
         return response;
       },
@@ -142,11 +145,16 @@ async function checkLostRefusal(pin, openLocal) {
     assert.equal(uncertain.status, 'proposed');
     assert.equal(refused.reply.result.status, 'rejected');
     await local.restart(scope);
-    assert.equal(replayed.result.status, 'rejected', 'same submission with a fresh message ID retains its outcome');
+    assert.equal(submissions, 1, 'restoration must not resubmit an uncertain move');
+    assert.deepEqual(firstLookup, { id: uncertain.submissionId, status: 'rejected' });
     const resumed = connect();
     await resumed.request('resume', { ...beacon, memberId, after: peer.cursor }, scope);
     const { result: recovered } = await resumed.request('action', action, scope);
     assert.deepEqual({ ...recovered }, { submissionId: uncertain.submissionId, status: 'rejected' });
+    assert.equal(submissions, 1, 'caller retry must return the reconciled outcome');
+    // Probe native deduplication only after observing the original lookup.
+    const replayed = await restoredExchange({ ...refused.request, messageId: randomUUID() }, AbortSignal.timeout(1000));
+    assert.equal(replayed.result.status, 'rejected', 'same submission with a fresh message ID retains its outcome');
     assert.deepEqual(await local.effects(scope), []);
     await local.operator.request('close', {}, scope);
   } finally {
