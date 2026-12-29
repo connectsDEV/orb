@@ -9,7 +9,7 @@ export const releaseDefaults = Object.freeze({
   cpuMs: 10, memoryBytes: 128 * 1024 * 1024,
 });
 export const modes = Object.freeze(['managed-js', 'managed-wasm', 'tenant-vm', 'native-vm']);
-const label = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
+export const domainLabel = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 const digest = /^[0-9a-f]{64}$/;
 const revision = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const packageName = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
@@ -46,8 +46,8 @@ export function positive(value, ceiling = Number.MAX_SAFE_INTEGER) {
 
 export function scopeOf(scope) {
   record(scope, ['tenantId', 'gameId']);
-  const tenantId = text(scope.tenantId, label);
-  const gameId = text(scope.gameId, label);
+  const tenantId = text(scope.tenantId, domainLabel);
+  const gameId = text(scope.gameId, domainLabel);
   return { tenantId, gameId, key: `${tenantId}/${gameId}` };
 }
 
@@ -56,26 +56,6 @@ export function filePath(path) {
     /^[a-z0-9_](?:[a-z0-9._-]*[a-z0-9_-])?$/.test(part) &&
     !/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/.test(part)));
   return path;
-}
-
-export function originPolicy(gameDomain, controlOrigins) {
-  const domain = value => {
-    requireThat(typeof value === 'string' && value.length <= 180 && value.split('.').length >= 2 &&
-      value.split('.').every(part => label.test(part)) && /^[a-z]/.test(value.split('.').at(-1)));
-    return value;
-  };
-  // Conservative even for multi-label public suffixes: reject a shared last two labels.
-  const suffix = host => host.split('.').slice(-2).join('.');
-  domain(gameDomain);
-  record(controlOrigins, ['console', 'identity', 'signer', 'operator']);
-  const seen = new Set();
-  for (const raw of Object.values(controlOrigins)) {
-    requireThat(typeof raw === 'string' && raw.startsWith('https://'));
-    const host = domain(raw.slice(8));
-    requireThat(suffix(host) !== suffix(gameDomain) && !seen.has(raw), 'unsafe_origin');
-    seen.add(raw);
-  }
-  return (scope, channel) => `https://${channel}.${scope.gameId}.${scope.tenantId}.${gameDomain}`;
 }
 
 export const sha256 = value => createHash('sha256').update(value).digest('hex');

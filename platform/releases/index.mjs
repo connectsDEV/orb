@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { claimBeaconBinding } from './beacon-binding.mjs';
 import { checkReleaseImports } from './closure.mjs';
 import {
-  artifactId, diff, executionRequirements, filePath, originPolicy, prepareRelease, ReleaseError,
+  artifactId, diff, domainLabel, executionRequirements, filePath, prepareRelease, ReleaseError,
   positive, projectManifest, protocol, record, releaseDefaults, requireThat, scopeOf, sha256,
 } from '../../kit/release-policy.mjs';
 
@@ -13,6 +13,26 @@ export { startBeaconTrial } from './beacon-binding.mjs';
 const roles = ['creator', 'reviewer', 'operator', 'player'];
 const previewStates = ['built', 'previewed', 'staged'];
 const beaconCheck = '@beacon-board'; // Not a legal public file path.
+
+function originPolicy(gameDomain, controlOrigins) {
+  const domain = value => {
+    requireThat(typeof value === 'string' && value.length <= 180 && value.split('.').length >= 2 &&
+      value.split('.').every(part => domainLabel.test(part)) && /^[a-z]/.test(value.split('.').at(-1)));
+    return value;
+  };
+  // Conservative even for multi-label public suffixes: reject a shared last two labels.
+  const suffix = host => host.split('.').slice(-2).join('.');
+  domain(gameDomain);
+  record(controlOrigins, ['console', 'identity', 'signer', 'operator']);
+  const seen = new Set();
+  for (const raw of Object.values(controlOrigins)) {
+    requireThat(typeof raw === 'string' && raw.startsWith('https://'));
+    const host = domain(raw.slice(8));
+    requireThat(suffix(host) !== suffix(gameDomain) && !seen.has(raw), 'unsafe_origin');
+    seen.add(raw);
+  }
+  return (scope, channel) => `https://${channel}.${scope.gameId}.${scope.tenantId}.${gameDomain}`;
+}
 
 /**
  * Trusted local composition root. Keep authority and the database private to the host;
