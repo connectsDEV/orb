@@ -17,7 +17,7 @@ const wire = (op, data = {}, scopeAt = scope) => ({ scope: scopeAt, op, data });
 const link = (identity = grant) => carrier({ grant: identity, memberId: null, epoch: 0, authority: null, lastFrame: -1 }, scope);
 
 // Exercise real SQLite state, with an adapter for the storage call shape. This is not workerd.
-function localStorage(db) {
+function localStorage(db, beforeCommit) {
   return {
     sql: { exec: (statement, ...params) => {
       if (!params.length && /CREATE TABLE IF NOT EXISTS/.test(statement)) {
@@ -35,7 +35,7 @@ function localStorage(db) {
     } },
     transactionSync(work) {
       db.exec('BEGIN IMMEDIATE');
-      try { const result = work(); db.exec('COMMIT'); return result; }
+      try { const result = work(); beforeCommit?.(); db.exec('COMMIT'); return result; }
       catch (error) { db.exec('ROLLBACK'); throw error; }
     },
     async getAlarm() { return db.prepare('SELECT deadline FROM local_alarm').get()?.deadline ?? null; },
@@ -48,19 +48,33 @@ function harness(t) {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
   db.exec(`${gameSchema} CREATE TABLE local_alarm (id INTEGER PRIMARY KEY, deadline INTEGER NOT NULL) STRICT;`);
-  const storage = localStorage(db);
+  let failCommit = false;
+  const storage = localStorage(db, () => {
+    if (!failCommit) return;
+    failCommit = false;
+    throw new Error('Injected SQLite commit failure');
+  });
   let time = startMs;
   const clock = () => time;
-  return { at: offset => { time = startMs + offset; }, adapter: (sockets = new Map()) => new DurableRoom({
-    scope, storage, sockets, graceMs: 15_000, idleMs: 60_000, exchangeTimeoutMs: 1000, maxQueue: 1,
-    openGame() {
-      const store = beaconJournal(db, work => storage.transactionSync(work), () => {});
-      const game = createBeaconGame({ scope, clock, startMs, store, label: () => 'Ada' });
-      return { definition: beaconDefinition(() => request => game.exchange(request)), clock, nextWake: () => null,
-        control: ({ submissionId }, room) => submissionId
-          ? room.acknowledge(submissionId, game.report(submissionId)) : room.settleClock(true) };
-    },
-  }) };
+  const dispatched = [];
+  return {
+    at: offset => { time = startMs + offset; },
+    failNextCommit: () => { failCommit = true; },
+    dispatched,
+    adapter: (sockets = new Map()) => new DurableRoom({
+      scope, storage, sockets, graceMs: 15_000, idleMs: 60_000, exchangeTimeoutMs: 1000, maxQueue: 1,
+      openGame() {
+        const store = beaconJournal(db, work => storage.transactionSync(work), () => {});
+        const game = createBeaconGame({ scope, clock, startMs, store, label: () => 'Ada' });
+        return { definition: beaconDefinition(() => request => {
+          if (request.op === 'submit') dispatched.push(request.data.submissionId);
+          return game.exchange(request);
+        }), clock, nextWake: () => null,
+          control: ({ submissionId }, room) => submissionId
+            ? room.acknowledge(submissionId, game.report(submissionId)) : room.settleClock(true) };
+      },
+    }),
+  };
 }
 
 async function command(room, connection, op, data) {
@@ -187,6 +201,88 @@ test('hibernation retains an unclaimed offer and only the current holder receive
   assert.equal((await command(wokeAgain, recovered.get(right.memberId).link, 'claim', { offerId: offer.offerId })).result.seatId, 'R');
 });
 
+test('a regenerated projection does not displace a full outbox of undelivered offers', async t => {
+  const { adapter, at } = harness(t);
+  const room = adapter();
+  await room.create(beacon);
+  const spectator = link();
+  const admission = await room.admit({ principal: 'Ada', expiresAtMs: startMs + 2500 });
+  const { result: { memberId } } = await command(room, spectator, 'join', { ...beacon, admission });
+  await command(room, spectator, 'observe');
+  const offers = [];
+  for (let n = 0; n < 128; n++) {
+    const { result } = await command(room, host, 'offer', { memberId, seatId: 'L', expiresAtMs: startMs + 2500 });
+    offers.push(result);
+  }
+  const attached = carrier(room.attachment(spectator), scope);
+  at(1);
+  const awake = adapter(new Map([[memberId, { link: attached, expiresAtMs: grant.expiresAtMs }]]));
+  await awake.start();
+  const deliveries = (await awake.poll(attached)).map(reply => reply.result);
+  assert.deepEqual(deliveries.filter(event => event.name === 'offer').map(event => event.value), offers);
+  assert.equal(deliveries.filter(event => event.name === 'projection').length, 1);
+});
+
+test('a rolled-back poll poisons the carrier and preserves its undelivered RPC for a fresh resume', async t => {
+  const { adapter, failNextCommit } = harness(t);
+  const room = adapter();
+  await room.create(beacon);
+  const ada = link();
+  const { lease, memberId } = await claim(room, ada, await room.admit({ principal: 'Ada', expiresAtMs: startMs + 2500 }));
+  const { result: { revision } } = await command(room, ada, 'observe');
+  const { result: { submissionId } } = await command(room, ada, 'action', { ...lease, revision, choice: 'hold', key: 'once' });
+  await room.fixture({ submissionId });
+  await room.fixture({});
+  const cursor = await command(room, ada, 'snapshot');
+  failNextCommit();
+  await assert.rejects(() => room.order(() => room.poll(ada)), { code: 'unavailable' });
+  await assert.rejects(() => room.order(() => room.poll(ada)), { code: 'unavailable' });
+  await assert.rejects(() => room.command(ada, wire('snapshot')), { code: 'unavailable' });
+
+  const awake = adapter();
+  await awake.start();
+  const replacement = link();
+  const resumed = await awake.command(replacement, wire('resume', { ...beacon, memberId,
+    after: { epoch: cursor.epoch, sequence: cursor.sequence } }));
+  assert.deepEqual(resumed.map(reply => reply.result).slice(0, -1), [
+    { name: 'outcome', value: { submissionId, status: 'applied' } },
+    { name: 'intentRecorded', value: { submissionId, seatId: 'L', turn: 1 } },
+  ]);
+  assert.deepEqual(resumed.at(-1).result.projection.authority, lease);
+  assert.deepEqual((await awake.poll(replacement)).filter(reply => reply.result.name !== 'projection'), []);
+});
+
+test('terminal receipt and targeted confirmation roll back together and recover without resubmission', async t => {
+  const { adapter, failNextCommit, dispatched } = harness(t);
+  const room = adapter();
+  await room.create(beacon);
+  const ada = link();
+  const { lease, memberId } = await claim(room, ada, await room.admit({ principal: 'Ada', expiresAtMs: startMs + 2500 }));
+  const { result: { revision } } = await command(room, ada, 'observe');
+  const action = { ...lease, revision, choice: 'hold', key: 'terminal-rollback' };
+  const { epoch, sequence, result: { submissionId } } = await command(room, ada, 'action', action);
+
+  // The game confirms durably first. Abort the room transaction after both SQL
+  // operations run but before commit; the next actor must reconcile, not submit.
+  failNextCommit();
+  await assert.rejects(() => room.order(() => room.fixture({ submissionId })), { code: 'unavailable' });
+  await assert.rejects(() => room.order(() => room.fixture({ submissionId })), { code: 'unavailable' });
+
+  const recovered = adapter();
+  await recovered.start();
+  const replacement = link();
+  const deliveries = await recovered.command(replacement, wire('resume', { ...beacon, memberId, after: { epoch, sequence } }));
+  assert.deepEqual(deliveries.map(reply => reply.result).slice(0, -1), [
+    { name: 'outcome', value: { submissionId, status: 'applied' } },
+    { name: 'intentRecorded', value: { submissionId, seatId: 'L', turn: 1 } },
+  ]);
+  assert.deepEqual(deliveries.at(-1).result.projection.authority, lease);
+  assert.deepEqual((await command(recovered, replacement, 'action', action)).result, { submissionId, status: 'applied' });
+  await recovered.fixture({ submissionId });
+  assert.deepEqual((await recovered.poll(replacement)).filter(reply => reply.result.name !== 'projection'), []);
+  assert.deepEqual(dispatched, [submissionId]);
+});
+
 test('expiry during hibernation starts reconnect grace at the expired grant, without extending it', async t => {
   const { adapter, at } = harness(t);
   const room = adapter();
@@ -218,11 +314,22 @@ test('parity rejects false positives from zeroed private deliveries and omitted 
     main: { Ada: count(1), Bo: count(1), Cy: count(4), Dee: count(0) },
     reverse: { Ada: count(1), Bo: count(1), Cy: count(0), Dee: count(0) },
   }, browserCases: Object.fromEntries(['main', 'reverse-first-turn', 'committed-before-revoke', 'drain-across-deadline',
-    'at-deadline', 'timeout (no push)', 'timeout (L)', 'timeout (R)'].map(name => [name, { snapshots: 2, pushes: 1 }])) };
+    'at-deadline', 'timeout (no push)', 'timeout (L)', 'timeout (R)'].map(name => [name,
+    Object.fromEntries(['Ada', 'Bo', 'Cy', 'Dee'].map(peer => [peer, { snapshots: 2, pushes: 1 }]))])) };
   compareBrowserReports(pin, valid, valid);
   const missing = structuredClone(valid);
   delete missing.browserCases['drain-across-deadline'];
   assert.throws(() => compareBrowserReports(pin, valid, missing), /browser coverage is incomplete/);
+  const deeOnly = structuredClone(valid);
+  for (const observed of Object.values(deeOnly.browserCases)) {
+    delete observed.Ada;
+    delete observed.Bo;
+    delete observed.Cy;
+  }
+  assert.throws(() => compareBrowserReports(pin, valid, deeOnly), /browser peer coverage is incomplete/);
+  const noProjection = structuredClone(valid);
+  noProjection.browserCases['timeout (L)'].Ada.pushes = 0;
+  assert.throws(() => compareBrowserReports(pin, valid, noProjection), /timeout \(L\)\/Ada/);
   const zeroed = structuredClone(valid);
   zeroed.deliveries.main.Cy = count(0);
   assert.throws(() => compareBrowserReports(pin, valid, zeroed), /exact recipients/);

@@ -30,27 +30,36 @@ export class DurableRoom {
   #queued = 0;
   #prepared;
   #room;
+  #poisoned = false;
 
-  constructor({ scope, storage, openGame, sockets, graceMs, idleMs, exchangeTimeoutMs, maxQueue }) {
-    Object.assign(this, { scope, storage, openGame, sockets, graceMs, idleMs, exchangeTimeoutMs, maxQueue });
+  constructor({ scope, storage, openGame, sockets, graceMs, idleMs, exchangeTimeoutMs, maxQueue, onStorageFailure }) {
+    Object.assign(this, { scope, storage, openGame, sockets, graceMs, idleMs, exchangeTimeoutMs, maxQueue, onStorageFailure });
   }
 
   order(work, limited = true) {
     if (limited && this.#queued >= this.maxQueue) return Promise.reject(new RoomError('unavailable'));
     this.#queued++;
-    const job = this.#tail.then(work).finally(() => { this.#queued--; });
+    const job = this.#tail.then(() => {
+      check(!this.#poisoned, 'unavailable');
+      return work();
+    }).finally(() => { this.#queued--; });
     this.#tail = job.catch(() => {});
     return job;
   }
 
   async open(creating = false, recovered = []) {
+    check(!this.#poisoned, 'unavailable');
     if (!this.#prepared) {
       if (!creating && !this.storage.sql.exec("SELECT 1 FROM sqlite_schema WHERE name = 'rooms'").next().value) return null;
       const { definition: game, nextWake, clock = Date.now, control, onAlarm } = await this.openGame(this.scope);
       check(typeof nextWake === 'function' && typeof clock === 'function', 'unavailable');
       const definition = gameDefinition(game);
       check(definition.public.projectId === this.scope.projectId && definition.public.buildId === this.scope.buildId, 'unsupported_game');
-      this.#prepared = { definition, store: openDurableJournal(this.storage), clock, nextWake, control, onAlarm,
+      const store = openDurableJournal(this.storage, () => {
+        this.#poisoned = true;
+        this.onStorageFailure?.();
+      });
+      this.#prepared = { definition, store, clock, nextWake, control, onAlarm,
         graceMs: this.graceMs, idleMs: this.idleMs, exchangeTimeoutMs: this.exchangeTimeoutMs };
     }
     if (this.#room) return this.#room;
@@ -182,6 +191,7 @@ export class DurableRoom {
   }
 
   async schedule() {
+    check(!this.#poisoned, 'unavailable');
     const room = this.#room;
     if (!room) return;
     const now = Date.now();

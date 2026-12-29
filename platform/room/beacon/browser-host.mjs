@@ -17,7 +17,7 @@ function expectedSurface({ public: { position, turn, L, R, winner }, authority, 
     intent: intent ? `${intent.choice} (${intent.status})` : '—', choices: choices.join(', ') || '—' };
 }
 
-export async function serveBeaconBrowser(pin, { replay = replayBeacon, reportPath, clientModule, workersOrigin } = {}) {
+export async function serveBeaconBrowser(pin, { replay = replayBeacon, reportPath, clientModule, workersOrigin, browserPeers } = {}) {
   const files = new Map(await Promise.all([
     ['/', './browser.html', 'text/html'], ['/browser.mjs', './browser.mjs', 'text/javascript'],
     ['/client.mjs', '../client.mjs', 'text/javascript'], ['/protocol.mjs', '../protocol.mjs', 'text/javascript'],
@@ -70,7 +70,10 @@ export async function serveBeaconBrowser(pin, { replay = replayBeacon, reportPat
       cursor = answer.cursor;
       assert.deepEqual(answer.pushedSurfaces, answer.events.filter(event => event.result.name === 'projection')
         .map(event => expectedSurface(event.result.value)));
-      rendered.get(currentCase).pushes += answer.pushedSurfaces.length;
+      const peers = rendered.get(currentCase);
+      let counts = peers.get(peer);
+      if (!counts) peers.set(peer, counts = { pushes: 0, snapshots: 0 });
+      counts.pushes += answer.pushedSurfaces.length;
       if (currentCase === 'main' && answer.pushedSurfaces.length) mainSurface = answer.pushedSurfaces.at(-1);
       for (const event of answer.events) onEvent(event);
       if (answer.error) throw Object.assign(new Error(answer.error.message), { code: answer.error.code });
@@ -79,7 +82,7 @@ export async function serveBeaconBrowser(pin, { replay = replayBeacon, reportPat
         if (projection) {
           assert.deepEqual(answer.surface, expectedSurface(projection));
           if (currentCase === 'main') mainSurface = answer.surface;
-          if (args[0] === 'snapshot') rendered.get(currentCase).snapshots++;
+          if (args[0] === 'snapshot') counts.snapshots++;
         }
       }
       return answer.value;
@@ -96,21 +99,29 @@ export async function serveBeaconBrowser(pin, { replay = replayBeacon, reportPat
   async function browserRun() {
     try {
       const report = await replay(pin, {
-        browserFactory,
+        browserFactory, browserPeers,
         async onCase(name) {
           const answer = await dispatch('case', [rendered.size + 1]);
           if (answer.error) throw new Error(answer.error.message);
           currentCase = name;
-          rendered.set(name, { pushes: 0, snapshots: 0 });
+          rendered.set(name, new Map());
         },
       });
       assert.equal(rendered.size, pin.variants.length + 1);
-      for (const [name, counts] of rendered) assert(counts.snapshots > 0, `No browser snapshot for ${name}`);
+      for (const [name, peers] of rendered) {
+        assert(peers.size > 0, `No browser peer for ${name}`);
+        if (browserPeers) assert.deepEqual([...peers.keys()].sort(), [...browserPeers].sort(), `Missing browser peers for ${name}`);
+        for (const [peer, counts] of peers) {
+          assert(counts.snapshots > 0, `No browser snapshot for ${name}/${peer}`);
+          if (browserPeers) assert(counts.pushes > 0, `No subscribed browser projection for ${name}/${peer}`);
+        }
+      }
       const restored = await dispatch('show-main', []);
       if (restored.error) throw new Error(restored.error.message);
       assert.deepEqual([restored.value, restored.surface], ['1', mainSurface]);
       if (reportPath) {
-        await writeFile(reportPath, `${JSON.stringify({ ...report, browserCases: Object.fromEntries(rendered) })}\n`, { flag: 'wx', mode: 0o600 });
+        const browserCases = Object.fromEntries([...rendered].map(([name, peers]) => [name, Object.fromEntries(peers)]));
+        await writeFile(reportPath, `${JSON.stringify({ ...report, browserCases })}\n`, { flag: 'wx', mode: 0o600 });
         console.log(`Wrote private comparison result to ${reportPath}`);
       }
       const { steps, effects, variants } = report;

@@ -105,7 +105,7 @@ export function createPartyRooms({ originPolicy, authenticate, openGame, graceMs
       }
       this.#room = new DurableRoom({ scope: this.#scope, storage: this.ctx.storage,
         openGame: scope => openGame(scope, this.env, this.ctx), sockets: this.#sockets,
-        graceMs, idleMs, exchangeTimeoutMs, maxQueue });
+        graceMs, idleMs, exchangeTimeoutMs, maxQueue, onStorageFailure: () => this.ctx.abort('Room storage unavailable') });
       await this.#room.start(expired);
     }
 

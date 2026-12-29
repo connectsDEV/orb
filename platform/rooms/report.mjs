@@ -12,14 +12,19 @@ const deliveries = {
 export function compareBrowserReports(pin, node, workers) {
   const cases = ['main', ...pin.variants.map(variant => variant.case === 'timeout'
     ? `timeout (${variant.firstPush ?? 'no push'})` : variant.case)].sort();
+  const peers = [...new Set([pin.initial.L.split(':')[0], pin.initial.R.split(':')[0], ...pin.watchers])].sort();
   for (const [target, report] of [['Node', node], ['Workers', workers]]) {
     compareBeacon(pin, report);
     assert.deepEqual(report.deliveries, deliveries, `${target} did not deliver the pinned confirmations to the exact recipients`);
     assert.deepEqual(Object.keys(report.browserCases ?? {}).sort(), cases, `${target} browser coverage is incomplete`);
     for (const name of cases) {
-      const { snapshots, pushes } = report.browserCases[name];
-      assert(Number.isSafeInteger(snapshots) && snapshots > 0 && Number.isSafeInteger(pushes) && pushes >= 0,
-        `${target} is missing browser rendering evidence for ${name}`);
+      const observed = report.browserCases[name];
+      assert.deepEqual(Object.keys(observed ?? {}).sort(), peers, `${target} browser peer coverage is incomplete for ${name}`);
+      for (const peer of peers) {
+        const { snapshots, pushes } = observed[peer];
+        assert(Number.isSafeInteger(snapshots) && snapshots > 0 && Number.isSafeInteger(pushes) && pushes > 0,
+          `${target} is missing browser rendering evidence for ${name}/${peer}`);
+      }
     }
   }
 }

@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { roomJournal, roomSchema } from '../room/journal.mjs';
+import { RoomError } from '../room/protocol.mjs';
 
 export function sqliteStatements(sql) {
   return { prepare: statement => ({
@@ -9,7 +10,7 @@ export function sqliteStatements(sql) {
   }) };
 }
 
-export function openDurableJournal(storage) {
+export function openDurableJournal(storage, storageFailed) {
   const { sql } = storage;
   const db = sqliteStatements(sql);
   const [fingerprint, delivery] = storage.transactionSync(() => {
@@ -40,17 +41,39 @@ export function openDurableJournal(storage) {
   const clear = db.prepare('DELETE FROM room_delivery_outbox WHERE member_id = ?');
   const clearPrivate = db.prepare('DELETE FROM room_delivery_outbox WHERE member_id = ? AND offer = 0');
   const drop = db.prepare('DELETE FROM room_delivery_outbox WHERE ordinal = (SELECT min(ordinal) FROM room_delivery_outbox WHERE member_id = ?)');
-  // Retain only undelivered events. Commit removal with the recipient's new delivery cursor.
-  return {
-    ...journal,
-    save(room) {
-      if (!staged.length) return journal.save(room);
+  let poisoned = false;
+  function write(work) {
+    if (poisoned) throw new RoomError('unavailable');
+    try { return work(); }
+    catch {
+      // A rollback can leave the Room's heap ahead of SQLite. Do not let any later
+      // write use that Room's cursor, authority or staged outbox mutations.
+      poisoned = true;
+      staged.length = 0;
+      storageFailed();
+      throw new RoomError('unavailable');
+    }
+  }
+  function commit(room, settle) {
+    return write(() => {
+      if (!staged.length) return settle ? settle() : journal.save(room);
       storage.transactionSync(() => {
+        settle?.();
         for (const apply of staged) apply();
         journal.save(room);
       });
       staged.length = 0;
-    },
+    });
+  }
+
+  // Retain only undelivered events. Commit insertion with the terminal receipt,
+  // and removal with the recipient's new delivery cursor.
+  return {
+    ...journal,
+    save: commit,
+    step(room) { return write(() => journal.step(room)); },
+    reserve(scope, action) { return write(() => journal.reserve(scope, action)); },
+    settle(submissionId, status, room) { return commit(room, () => journal.settle(submissionId, status)); },
     outbox: {
       append(memberId, event) {
         staged.push(() => {

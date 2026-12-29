@@ -59,8 +59,7 @@ if (target === 'compare' && origin && reportPath) {
   compareBrowserReports(pin, node, workers);
   console.log('Same ordered Beacon outcomes, private deliveries, and browser snapshots');
 } else if (target === 'node' && origin && !reportPath) {
-  await serveBeaconBrowser(pin, { reportPath: origin, clientModule: bundle,
-    replay: (value, options) => replayBeacon(value, { ...options, browserPeers: peers }) });
+  await serveBeaconBrowser(pin, { reportPath: origin, clientModule: bundle, browserPeers: peers });
 } else if (['cf', 'wrangler', 'wall'].includes(target) && origin && (target === 'wall' || reportPath)) {
   if (platform() === 'win32' && Number(release().split('.').at(-1)) < 22000) throw new Error('Workers comparison requires a supported host, not Windows 10');
   const control = fixtureControl(localOrigin(origin), process.env.BAGLE_FIXTURE_TOKEN);
@@ -69,8 +68,8 @@ if (target === 'compare' && origin && reportPath) {
   } else {
     await exerciseHibernation(control);
     console.log('First physical WebSocket, hibernation, overload and drain recovery matched; start the browser transcript.');
-    await serveBeaconBrowser(pin, { reportPath, workersOrigin: origin, clientModule: bundle,
-      replay: (value, options) => replayBeacon(value, { ...options, openLocal: openWorkers(control), browserPeers: peers }) });
+    await serveBeaconBrowser(pin, { reportPath, workersOrigin: origin, clientModule: bundle, browserPeers: peers,
+      replay: (value, options) => replayBeacon(value, { ...options, openLocal: openWorkers(control) }) });
   }
 } else {
   throw new Error('Usage: conformance.mjs node report.json | cf|wrangler http://127.0.0.1:PORT report.json | wall http://127.0.0.1:PORT | compare node.json workers.json');

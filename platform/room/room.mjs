@@ -275,20 +275,23 @@ export class Room {
     const member = this.state.members.get(memberId);
     if (!member) return;
     const live = this.members.get(memberId);
-    // A projection will be regenerated if any later transition changes what this member can see.
-    if (name === 'projection') live.pending = live.pending.filter(event => event.name !== 'projection');
-    let removed;
-    if (live.pending.length === historyLimit) {
-      removed = live.pending.shift();
-      live.gap = true;
+    // Keep one coalesced projection in addition to the targeted-event budget. Refreshing
+    // an observed projection on wake must not consume a slot in the durable outbox.
+    let dropped = false;
+    if (name === 'projection' || live.pending.length >= historyLimit) {
+      const projection = live.pending.findIndex(event => event.name === 'projection');
+      if (name === 'projection') {
+        if (projection >= 0) live.pending.splice(projection, 1);
+      } else if (live.pending.length - Number(projection >= 0) >= historyLimit) {
+        live.pending.splice(projection === 0 ? 1 : 0, 1);
+        live.gap = dropped = true;
+      }
     }
     const event = { name, value, authority: member.authority, guard: live.permissions };
     live.pending.push(event);
     if (!this.store.outbox) return;
-    const dropped = removed && removed.name !== 'projection';
     if (dropped) this.store.outbox.drop(memberId);
     if (name !== 'projection') this.store.outbox.append(memberId, event);
-    if (dropped || name !== 'projection') this.save();
   }
 
   async gameEvent({ memberId, authority, name, value }) {
@@ -297,6 +300,7 @@ export class Room {
     if (!member || authority === null || !authorityEqual(member.authority, authority)) return;
     if (!member.observed) await this.project(memberId, member);
     this.queue(memberId, name, value);
+    if (this.store.outbox) this.save();
   }
 
   deliverable(memberId, event) {
@@ -376,7 +380,7 @@ export class Room {
     const missed = live.history.filter(entry => entry.sequence > after.sequence);
     if (missed.length !== member.sequence - after.sequence ||
       missed.some(entry => !entry.event || !this.deliverable(memberId, entry.event))) return [];
-    const pending = live.pending.filter(event => event.name !== 'projection');
+    const pending = this.store.outbox ? [] : live.pending.filter(event => event.name !== 'projection');
     if (pending.some(event => !this.deliverable(memberId, event))) return [];
     return [...missed.map(({ event }) => event), ...pending].filter(event => event.name !== 'projection');
   }
@@ -432,8 +436,13 @@ export class Room {
     if (after !== null) check(after.epoch <= member.epoch && after.sequence <= member.sequence, 'stale');
     const projection = await this.project(memberId, member);
     const events = this.catchUp(memberId, after);
-    this.attach(connection, memberId);
     const live = this.members.get(memberId);
+    // The durable outbox is unsent work, not old replay history. A gap in the old
+    // carrier still permits new deliveries, after checking the current projection.
+    if (this.store.outbox) for (const event of live.pending) {
+      if (event.name !== 'projection' && this.deliverable(memberId, event)) events.push(event);
+    }
+    this.attach(connection, memberId);
     live.pending.length = 0;
     this.store.outbox?.clear(memberId);
     live.history.length = 0;
@@ -486,7 +495,7 @@ export class Room {
     this.state.offers.set(offerId, offer);
     const value = offerFields(offer);
     this.queue(memberId, 'offer', value);
-    if (!this.store.outbox) this.save();
+    this.save();
     return value;
   }
 
@@ -625,13 +634,15 @@ export class Room {
       check(row.status === outcome, 'conflict');
       return actionResult(submissionId, outcome);
     }
-    this.store.settle(submissionId, outcome);
-    this.pending.delete(row.seat_id);
     const result = actionResult(submissionId, outcome);
     const member = this.state.members.get(row.member_id);
-    if (!this.state.closed && member && authorityEqual(member.authority, binding(row.seat_id, row.generation))) {
-      this.queue(row.member_id, 'outcome', result);
-    }
+    const notify = !this.state.closed && member && authorityEqual(member.authority, binding(row.seat_id, row.generation));
+    // Workers atomically commits the staged delivery and receipt. Without a
+    // durable outbox, publish in memory only after the receipt write succeeds.
+    if (notify && this.store.outbox) this.queue(row.member_id, 'outcome', result);
+    this.store.settle(submissionId, outcome, this);
+    this.pending.delete(row.seat_id);
+    if (notify && !this.store.outbox) this.queue(row.member_id, 'outcome', result);
     return result;
   }
 
