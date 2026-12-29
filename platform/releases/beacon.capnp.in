@@ -1,0 +1,31 @@
+using Workerd = import "/workerd/workerd.capnp";
+
+const beaconTrial :Workerd.Config = (
+  internetProxy = (),
+  sockets = [(name = "trial", address = "127.0.0.1:PORT", http = (), service = "trial")],
+  services = [
+    (name = "internet", worker = (
+      compatibilityDate = "2026-12-23",
+      modules = [(name = "deny.mjs", esModule = embed "beacon-denied.mjs")],
+    )),
+    (name = "trial", worker = (
+      compatibilityDate = "2026-12-23",
+      modules = [(name = "dispatch.mjs", esModule = embed "beacon-dispatch.mjs")],
+      globalOutbound = "internet",
+      durableObjectNamespaces = [(className = "BeaconStore", uniqueKey = "bagle-release-local-beacon")],
+      durableObjectStorage = (inMemory = void),
+      bindings = [
+        (name = "LOADER", workerLoader = (limits = (memoryMb = 32))),
+        (name = "STORE", durableObjectNamespace = "BeaconStore"),
+        (name = "DENIED", service = "internet"),
+        (name = "TRIAL_READY", text = "READY"),
+        (name = "TRIAL_NONCE", text = "NONCE"),
+        (name = "ENTRY", text = embed "beacon-entry.mjs"),
+        (name = "GAME", text = embed "beacon-game.mjs"),
+        (name = "PROTOCOL", text = embed "room-protocol.mjs"),
+        (name = "REVISION_ONE", text = embed "beacon-v1.mjs"),
+        (name = "REVISION_TWO", text = embed "beacon-v2.mjs"),
+      ],
+    )),
+  ],
+);

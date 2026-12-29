@@ -1,11 +1,13 @@
 import { randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { getBeaconBinding } from './beacon-binding.mjs';
 import {
   artifactId, candidateManifest, diff, executionRequirements, filePath, originPolicy, ReleaseError,
   positive, projectManifest, protocol, record, requireThat, scopeOf, sha256,
 } from './policy.mjs';
 
 export { ReleaseError, protocol } from './policy.mjs';
+export { startBeaconTrial } from './beacon-binding.mjs';
 
 const defaults = Object.freeze({
   projects: 16, versions: 1024, entries: 128, artifactBytes: 8 * 1024 * 1024,
@@ -16,13 +18,16 @@ const defaults = Object.freeze({
 });
 const roles = ['creator', 'reviewer', 'operator', 'player'];
 const previewStates = ['built', 'previewed', 'staged'];
+const beaconCheck = '@beacon-board'; // Not a legal public file path.
 
 /**
  * Trusted local composition root. Keep authority and the database private to the host;
  * pass only the appropriate release methods across an authenticated transport.
- * Local builds package inert reviewed bytes. Local tickets never authorize execution.
+ * Local builds package reviewed bytes. Only the explicit, pinned Beacon trial executes.
  */
-export function openReleaseController({ database, gameDomain, controlOrigins, limits = {}, clock = Date.now }) {
+export function openReleaseController({ database, gameDomain, controlOrigins, limits = {}, clock = Date.now, beaconTrial }) {
+  const beacon = getBeaconBinding(beaconTrial);
+  const mode = beacon ? 'local-beacon' : 'local-inert';
   const origin = originPolicy(gameDomain, controlOrigins);
   requireThat(Object.keys(limits).every(key => Object.hasOwn(defaults, key)));
   const quota = { ...defaults, ...limits };
@@ -94,7 +99,7 @@ export function openReleaseController({ database, gameDomain, controlOrigins, li
     }
   }
   const setting = JSON.stringify({ protocol, gameDomain, controlOrigins: Object.fromEntries(Object.entries(controlOrigins).sort()),
-    limits: Object.fromEntries(Object.entries(quota).sort()) });
+    limits: Object.fromEntries(Object.entries(quota).sort()), ...(beacon && { mode }) });
   try {
     tx(() => {
       run("INSERT OR IGNORE INTO release_settings VALUES ('policy', ?)", setting);
@@ -196,7 +201,7 @@ export function openReleaseController({ database, gameDomain, controlOrigins, li
     const definition = JSON.parse(p.manifest);
     const prepared = candidateManifest(value, definition, quota);
     const id = sha256(JSON.stringify([protocol, scope.key, definition, prepared.manifest]));
-    return { ...prepared, id, base: p.active, reviewId: sha256(JSON.stringify([id, p.active])) };
+    return { ...prepared, definition, id, base: p.active, reviewId: sha256(JSON.stringify([id, p.active])) };
   }
 
   function consumeLoad(scope, bucket, now) {
@@ -223,6 +228,33 @@ export function openReleaseController({ database, gameDomain, controlOrigins, li
     return get(`SELECT count(*) AS n FROM release_grants g JOIN release_grants p ON p.id = g.parent
       WHERE g.scope = ? AND g.artifact = ? AND g.role = 'live' AND NOT g.revoked AND g.expires > ?
       AND NOT p.revoked AND p.expires > ?`, scope.key, id, now, now).n;
+  }
+
+  function admittedArtifact(scope, ticket) {
+    const a = artifact(scope, ticket.artifact);
+    requireThat((ticket.role === 'preview' ? previewStates : ['active', 'draining']).includes(a.state), 'unavailable');
+    return a;
+  }
+
+  function checkPreview(scope, ticket, a, files, check) {
+    if (ticket.role !== 'preview' || (a.state !== 'built' && (a.state !== 'staged' || a.checked))) return;
+    const { changes } = run('INSERT OR IGNORE INTO release_checks VALUES (?, ?, ?)', scope.key, a.id, check);
+    if (!changes) return;
+    const checked = get('SELECT count(*) AS n FROM release_checks WHERE scope = ? AND id = ?', scope.key, a.id).n;
+    const required = files.reduce((count, file) => count + Number(file.visibility === 'public'), Number(Boolean(beacon)));
+    if (checked !== required) return;
+    if (a.state === 'built') state(scope, a.id, 'previewed');
+    else {
+      run('UPDATE release_artifacts SET checked = 1 WHERE scope = ? AND id = ?', scope.key, a.id);
+      run('DELETE FROM release_checks WHERE scope = ? AND id = ?', scope.key, a.id);
+    }
+  }
+
+  function checkedBlob(scope, id, entry) {
+    const bytes = get(`SELECT data FROM release_blobs WHERE scope = ? AND id = ? AND kind = 'files' AND name = ?`,
+      scope.key, id, entry.path)?.data;
+    requireThat(bytes?.length === entry.bytes && sha256(bytes) === entry.sha256, 'artifact_changed');
+    return bytes;
   }
 
   const authority = Object.freeze({
@@ -273,6 +305,7 @@ export function openReleaseController({ database, gameDomain, controlOrigins, li
         const candidate = prepareCandidate(scope, manifest);
         const approval = get('SELECT id FROM release_approvals WHERE scope = ?', scope.key);
         requireThat(approval?.id === candidate.reviewId, 'review_required');
+        beacon?.check(scope, candidate.definition, candidate.manifest, candidate.json);
         requireThat(!get('SELECT 1 FROM release_versions WHERE scope = ? AND version = ?', scope.key, candidate.manifest.version), 'conflict');
         requireThat(get(`SELECT count(*) AS n FROM release_versions v JOIN release_projects p ON p.scope = v.scope
           WHERE p.tenant = ?`, scope.tenantId).n < quota.versions, 'version_quota');
@@ -294,7 +327,7 @@ export function openReleaseController({ database, gameDomain, controlOrigins, li
         }
         run('INSERT INTO release_versions VALUES (?, ?, ?)', scope.key, candidate.manifest.version, candidate.id);
         run('DELETE FROM release_approvals WHERE scope = ?', scope.key);
-        return { artifact: candidate.id, status: 'built', mode: 'local-inert', bytes: candidate.size };
+        return { artifact: candidate.id, status: 'built', mode, bytes: candidate.size };
       }, 'builds');
     },
     preview(token, scope, id) { return openTicket(token, scope, id, 'preview'); },
@@ -305,38 +338,45 @@ export function openReleaseController({ database, gameDomain, controlOrigins, li
       });
     },
     invoke(token, requested, request) {
-      return scoped(token, requested, ['preview', 'live'], (scope, ticket) => {
+      let execute;
+      const result = scoped(token, requested, ['preview', 'live'], (scope, ticket) => {
         record(request, ['origin', 'op', 'path']);
         requireThat(request.origin === origin(scope, ticket.role), 'forbidden');
-        requireThat(request.op !== 'execute', 'isolation_unavailable');
+        if (request.op === 'execute') {
+          requireThat(beacon, 'isolation_unavailable');
+          const a = admittedArtifact(scope, ticket);
+          const manifest = JSON.parse(a.manifest);
+          const action = request.path;
+          requireThat(ticket.role === 'live' || action === 'board', 'capability_denied');
+          beacon.check(scope, JSON.parse(project(scope).manifest), manifest, a.manifest);
+          for (const file of manifest.files) if (file.visibility === 'server') checkedBlob(scope, a.id, file);
+          execute = { scope, version: manifest.version, action };
+          return;
+        }
         requireThat(request.op === 'read', 'capability_denied');
-        const a = artifact(scope, ticket.artifact);
-        requireThat((ticket.role === 'preview' ? previewStates : ['active', 'draining']).includes(a.state), 'unavailable');
+        const a = admittedArtifact(scope, ticket);
         const path = filePath(request.path);
         const files = JSON.parse(a.manifest).files;
         const entry = files.find(item => item.path === path && item.visibility === 'public');
         requireThat(entry, 'not_found');
         requireThat(entry.bytes <= quota.readBytes, 'response_quota');
-        // No creator computation. The only content work is one bounded read and one SHA-256.
         requireThat(entry.bytes <= quota.workBytes, 'work_quota');
-        const bytes = get(`SELECT data FROM release_blobs WHERE scope = ? AND id = ? AND kind = 'files' AND name = ?`, scope.key, a.id, path)?.data;
-        requireThat(bytes?.length === entry.bytes && sha256(bytes) === entry.sha256, 'artifact_changed');
-        if (ticket.role === 'preview' && (a.state === 'built' || (a.state === 'staged' && !a.checked))) {
-          const { changes } = run('INSERT OR IGNORE INTO release_checks VALUES (?, ?, ?)', scope.key, a.id, path);
-          if (changes) {
-            const checked = get('SELECT count(*) AS n FROM release_checks WHERE scope = ? AND id = ?', scope.key, a.id).n;
-            const publicFiles = files.reduce((count, file) => count + Number(file.visibility === 'public'), 0);
-            if (checked === publicFiles) {
-              if (a.state === 'built') state(scope, a.id, 'previewed');
-              else {
-                run('UPDATE release_artifacts SET checked = 1 WHERE scope = ? AND id = ?', scope.key, a.id);
-                run('DELETE FROM release_checks WHERE scope = ? AND id = ?', scope.key, a.id);
-              }
-            }
-          }
-        }
+        const bytes = checkedBlob(scope, a.id, entry);
+        checkPreview(scope, ticket, a, files, path);
         return bytes;
       }, 'requests');
+      if (!execute) return result;
+      // No controller transaction spans an asynchronous call. Before releasing a reply,
+      // fence grants revoked or releases failed while the admitted invocation was running.
+      const { scope, version, action } = execute;
+      return beacon.invoke(scope, version, action).then(reply =>
+        scoped(token, requested, ['preview', 'live'], (scope, ticket) => {
+          const a = admittedArtifact(scope, ticket);
+          if (action === 'board' && reply.status === 200) {
+            checkPreview(scope, ticket, a, JSON.parse(a.manifest).files, beaconCheck);
+          }
+          return reply;
+        }));
     },
     stage(token, requested, id) {
       return scoped(token, requested, ['operator'], scope => {
@@ -409,7 +449,7 @@ export function openReleaseController({ database, gameDomain, controlOrigins, li
         const artifacts = statement(`SELECT a.id, v.version, a.base, a.state, a.checked, a.size AS bytes FROM release_artifacts a
           JOIN release_versions v ON v.scope = a.scope AND v.id = a.id WHERE a.scope = ? ORDER BY v.version`).all(scope.key)
           .map(({ checked, ...item }) => ({ ...item, stageChecked: Boolean(checked) }));
-        return { mode: 'local-inert', active, staged, fallback, artifacts };
+        return { mode, active, staged, fallback, artifacts };
       });
     },
     executionPlan(token, requested, id) {

@@ -1,6 +1,6 @@
 # Local creator releases
 
-`index.mjs` exposes `openReleaseController` for Node 26. It packages explicitly reviewed bytes into a tenant/game-scoped, versioned artifact and exercises private preview, admission, promotion, drain and recovery locally. It is not a game host, package installer, HTTP server or JavaScript/Wasm sandbox.
+`index.mjs` exposes `openReleaseController` for Node 26. It packages explicitly reviewed bytes into a tenant/game-scoped, versioned artifact and exercises private preview, admission, promotion, drain and recovery locally. The default controller never executes artifact code. The separately authorized, first-party-only Beacon trial below is the only execution binding; neither mode accepts creator-supplied executable code.
 
 ## Start a local controller
 
@@ -65,10 +65,25 @@ Declare the complete public file set, including transitive static imports. For a
 
 The controller bounds retained bytes, artifact entries and versions, concurrent tickets and retained grants per tenant. Authorized `build`, `preview`/`admit`, and `invoke` attempts use separate fixed-window tenant counters; failed attempts spend their slot too. Limits and origin policy are pinned for an existing database. Byte-work bounds apply to local reads, not runtime CPU. An authenticated transport and deployment would require their own request and filesystem limits.
 
-## Execution is unavailable here
+## Approved local Beacon exercise (#78)
 
-`executionPlan` is an unsigned set of containment requirements, not proof or a deployment instruction. `invoke(..., { op: 'execute', ... })` fails with `isolation_unavailable`. Actual builds require an authorized ephemeral VM worker with a pinned toolchain, read-only reviewed inputs, a reviewed full lock closure, no lifecycle scripts, no credentials or egress, and enforced workspace/compute limits. For managed JS/Wasm, an authorized Cloudflare account with Dynamic Workers must enforce [CPU and subrequest limits](https://developers.cloudflare.com/dynamic-workers/usage/limits/), restricted bindings and no outbound fetch. Self-hosting requires a separate VM trust domain per tenant, a dedicated VM for native simulation, enforced CPU/memory/disk/network and ingress limits, and no operator keys or databases in guest reach. Verify separate browser origins and credential/cookie policy, denial and kill behavior, cleanup and failure recovery on the actual host under a separately authorized rehearsal before making any execution or availability claim.
+Run only on the authorized Windows x64 trial host using the retained standalone workerd 1.20261223.1. From the repository root in PowerShell:
 
-## Scoped check
+```powershell
+$env:BAGLE_BEACON_WORKERD = (Resolve-Path '.\platform\rooms\node_modules\@cloudflare\workerd-windows-64\bin\workerd.exe').Path
+try { node --test platform/releases/beacon-trial.test.mjs } finally { Remove-Item Env:BAGLE_BEACON_WORKERD }
+```
 
-From the repository root: `node --test platform/releases/releases.test.mjs`. This reads pinned Council HTML/CSS/modules and its public Bagle client module as bytes, without starting a browser, game, host or dependency install.
+This checks the binary SHA-256 (`b1dd7d6ca3360af0a00dd9a87c4ae027abdeb786e0ce90c01007d534d79dd12c`) and first-party source digests before launch. The runner starts standalone with `serve --experimental beacon.capnp beaconTrial`, directly, in a fresh temporary directory with only an IPv4 loopback listener, then stops it and cleans up. It does not install anything, invoke a shell, contact a provider, open a browser or run externally supplied modules. The outbound test uses only a denied internal service, not a network egress probe.
+
+Use `startBeaconTrial(absoluteWorkerdPath)` and pass the returned object as `beaconTrial` to `openReleaseController`. Register `trial.definition` for `alpha/beacon` and `beta/beacon`; `trial.candidate('1.0.0')` and `trial.candidate('1.0.1')` supply the two exact manifests and byte maps for the existing plan/approve/build flow. `await releases.invoke(ticket.token, scope, { origin: ticket.origin, op: 'execute', path: 'board' })` is the read-only runtime check; both private preview and staged preview require it plus the public page read. Stage and promotion revoke their old preview tickets. Live tickets can run a fixed Beacon turn and the trial checks; arbitrary paths, modules, dependencies, payloads and privileged bindings are not allowed. Close the controller and `await trial.close()` when done.
+
+The public-seam trial expects four independently keyed tenant/version workers and stores: fresh boards at cell 4, an Alpha 1.0.0 push to 3, an Alpha 1.0.1 push to 5, and Beta unaffected by Alpha. The second candidate's failed live canary (503) fences its tickets and restores Alpha's original board; a deliberate Beta rollback preserves its admitted draining ticket until it ends. Expect internal outbound denial (403), revoked tickets and secret/shell/storage operations refused, a fixture snapshot over 4 KiB rejected without overwriting the board, and attempt 33 denied in Alpha's request window while Beta still serves. The test prints loopback timings, reviewed artifact bytes, retained snapshot bytes and the result of one fixed 256 KiB workload. These are trial measurements, not cost or production capacity.
+
+The stores are per-key, in-memory Durable Object stores; closing workerd destroys them. The configured 32 MiB isolate memory limit is not stress-tested. The 4 KiB fixture snapshot bound and controller request quotas are not native disk or CPU ceilings. The trial establishes no standalone CPU or disk quota, per-tenant VM isolation, OS-level network isolation, independent build VM, supported-host verdict or managed availability.
+
+`executionPlan` remains an unsigned set of production containment requirements, not proof or a deployment instruction. Other execution remains `isolation_unavailable`. Managed JS/Wasm needs authorized [Dynamic Worker limits](https://developers.cloudflare.com/dynamic-workers/usage/limits/), restricted bindings and no outbound fetch. Self-hosted untrusted code needs a separate VM per tenant, dedicated native simulation, isolated reviewed builds and enforced CPU, memory, disk, network and ingress limits. Both require independent origin, credential, denial, cleanup and recovery evidence before claiming availability.
+
+## Offline checks
+
+From the repository root, with `BAGLE_BEACON_WORKERD` unset: `node --test platform/releases/releases.test.mjs platform/releases/beacon-trial.test.mjs`. The standalone trial is opt-in; the remaining checks do not start a browser, game or host.
