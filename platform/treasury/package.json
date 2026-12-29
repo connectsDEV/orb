@@ -1,0 +1,10 @@
+{
+  "name": "@bagle/treasury",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=26.13.1" },
+  "exports": { ".": { "node": "./index.mjs" } },
+  "files": ["index.mjs", "policy.mjs", "store.mjs", "settlement.mjs", "reconcile.mjs"],
+  "bin": { "bagle-treasury-reconcile": "./reconcile.mjs" }
+}
