@@ -46,7 +46,7 @@ export function openBeaconSimulation({ directory, scope, clock, epoch, label, st
   let closed = false;
   let unavailable = false;
   let tail = Promise.resolve();
-  function order(command, signal) {
+  function order(command, signal, assertAuthority) {
     const operation = tail.then(async () => {
       requireThat(!closed && !unavailable && !signal?.aborted, 'unavailable');
       const row = current.get();
@@ -70,6 +70,7 @@ export function openBeaconSimulation({ directory, scope, clock, epoch, label, st
           storage.exec('BEGIN IMMEDIATE');
           try {
             requireThat(current.get().epoch === epoch, 'stale');
+            assertAuthority?.();
             if (result.state !== null && result.state.effects.length > previousEffects) {
               const effect = result.state.submissions[result.state.effects.at(-1)];
               requireThat(result.state.effects.length === previousEffects + 1 && int(effect?.deadlineMs) && nowMs < effect.deadlineMs, 'unavailable');
@@ -99,12 +100,14 @@ export function openBeaconSimulation({ directory, scope, clock, epoch, label, st
   }
   return Object.freeze({
     exchange(request, { reportedOnly = false, signal } = {}) {
-      requireThat(requestValid(request, scope), 'forbidden');
+      requireThat(requestValid(request, scope));
+      if (request.op === 'submit') requireThat(['push', 'hold'].includes(request.data.choice) && int(request.data.deadlineMs));
+      if (request.op === 'advance') requireThat(request.data.frames.every(frame => frame.value === null));
       const name = request.op === 'membership' && request.data.change === 'claim' ? label(request.data.memberId) : null;
       return order({ op: 'exchange', request, label: name, reportedOnly }, signal);
     },
-    commit: submissionId => order({ op: 'commit', submissionId }),
-    report: submissionId => order({ op: 'report', submissionId }),
+    commit: (submissionId, signal, assertAuthority) => order({ op: 'commit', submissionId }, signal, assertAuthority),
+    report: (submissionId, signal, assertAuthority) => order({ op: 'report', submissionId }, signal, assertAuthority),
     effects: () => order({ op: 'effects' }),
     async stop() {
       if (closed) return;

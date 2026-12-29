@@ -89,7 +89,9 @@ test('loss fences stale epoch replies, preserves unknown submissions and resumes
   await broker.exchange(command('checkpoint', { tick: 4 }));
   broker.confirmCheckpoint(cut);
   await broker.exchange(command('checkpoint', { tick: 5 }));
-  const submit = command('submit', { submissionId: 'possible' });
+  const submit = command('submit', {
+    submissionId: 'possible', memberId: 'member', seatId: 'R', generation: 1, revision: 1, decisionId: '1', deadlineMs: 700, choice: 'push',
+  });
   const uncertain = assert.rejects(broker.exchange(submit), code('unavailable'));
   await applied;
   broker.freeze();
@@ -123,6 +125,36 @@ test('loss fences stale epoch replies, preserves unknown submissions and resumes
   assert.throws(() => reopened.exchange({ ...submit, messageId: 'another-message' }), code('pending_effect'));
   assert.deepEqual(seen, ['checkpoint', 'checkpoint', 'submit', 'restore', 'lookup']);
   second.close();
+});
+
+test('a replacement broker can explicitly fence a persisted unclean owner without admitting another takeover', async t => {
+  const open = await offlineTest(t);
+  const first = open();
+  const initial = first.issueGrant();
+  const oldSidecar = attach(first, initial, req => reply(req, cut));
+  await oldSidecar.ready;
+  await first.exchange(command('checkpoint', { tick: 4 }));
+  first.confirmCheckpoint(cut);
+
+  // Keep the original handle and socket around: it is a stronger stale-owner case than exit alone.
+  const replacement = open();
+  assert.throws(() => replacement.issueGrant(), code('unavailable'));
+  const next = replacement.recoverOwner(initial.epoch);
+  assert.equal(next.epoch, initial.epoch + 1);
+  const contender = open();
+  assert.throws(() => contender.recoverOwner(initial.epoch), code('conflict'));
+  assert.throws(() => contender.issueGrant(), code('unavailable'));
+  assert(!first.ready);
+  assert.throws(() => first.exchange(command('checkpoint', { tick: 4 })), code('unavailable'));
+
+  const nextSidecar = attach(replacement, next, req => reply(req, { restored: true }));
+  await nextSidecar.ready;
+  await replacement.exchange(command('restore', cut));
+  replacement.confirmRecovery();
+  first.close();
+  await oldSidecar.done;
+  assert(replacement.ready, 'old owner fenced the replacement while shutting down');
+  nextSidecar.close();
 });
 
 test('an old session cannot deliver a directed event or a frame acknowledgment', async t => {

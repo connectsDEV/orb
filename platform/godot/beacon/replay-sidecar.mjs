@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -9,10 +10,11 @@ import { replayBeacon } from '../../room/beacon/replay.mjs';
 import { openAuthorityBroker } from '../authority.mjs';
 import { createPlayerGateway } from '../player-gateway.mjs';
 import { connectSidecar } from '../sidecar.mjs';
+import { ROOM_VERSION, requireThat } from '../wire.mjs';
 import { localEngine, memoryWebSocket } from '../test-carriers.mjs';
 import { nativeBeaconFactory } from './native.mjs';
 
-function originalGame(options) {
+export function originalGame(options) {
   const store = openBeaconGameStore(join(options.directory, `original-${encodeURIComponent(options.scope.roomId)}.sqlite`));
   try { return createBeaconGame({ ...options, store }); }
   catch (error) { store.close(); throw error; }
@@ -65,20 +67,38 @@ export async function openSidecarBeacon(options, gameFactory = originalGame) {
   const local = await openLocalBeacon({ ...options, async gameFactory(context) {
     assigned = context.scope;
     const authority = openAuthorityBroker({ filename: join(context.directory, 'authority.sqlite'), scope: assigned,
-      profile: beacon, clock: context.clock, onInterruption: interruptPlayers });
+      profile: beacon, clock: context.clock, onInterruption: interruptPlayers,
+      reconcile: options.withholdOutcomeResponses ? undefined : (scope, submissionId) => local.acknowledge(scope, submissionId) });
     broker = authority;
     let game, remote;
     try {
       const assignment = authority.issueGrant();
       game = await gameFactory({ ...context, epoch: assignment.epoch });
-      const pipe = localEngine(request => game.exchange(request, { reportedOnly: options.withholdOutcomeResponses }));
-      remote = connectSidecar({ url: 'wss://authority.invalid/game', assignment, engine: pipe, WebSocket: memoryWebSocket(authority.accept) });
+      const engineLifetime = new AbortController();
+      const pipe = localEngine(request => game.exchange(request,
+        { reportedOnly: options.withholdOutcomeResponses, signal: engineLifetime.signal }));
+      const engine = { request: pipe.request, close() { engineLifetime.abort(); pipe.close(); } };
+      remote = connectSidecar({ url: 'wss://authority.invalid/game', assignment, engine, WebSocket: memoryWebSocket(authority.accept) });
       await remote.ready;
       return {
         exchange(request, { signal } = {}) { return authority.exchange(request, signal); },
         confirmCheckpoint(cut) { authority.confirmCheckpoint(cut); return game.confirmCheckpoint?.(cut); },
-        commit: game.commit,
-        report: game.report,
+        commit(submissionId) {
+          return authority.withReady((signal, asserted) => game.commit(submissionId, signal, asserted));
+        },
+        report(submissionId) {
+          if (options.withholdOutcomeResponses) {
+            return authority.withReady((signal, asserted) => game.report(submissionId, signal, asserted));
+          }
+          return authority.withReady(async (signal, asserted) => {
+            const reply = await game.exchange({ version: ROOM_VERSION, scope: context.scope, messageId: randomUUID(),
+              op: 'lookup', data: { submissionId } }, { signal });
+            asserted();
+            const status = reply.result?.status;
+            requireThat(status === 'applied' || status === 'rejected', 'pending_effect');
+            return status;
+          });
+        },
         effects: game.effects,
         async stop() {
           authority.close();

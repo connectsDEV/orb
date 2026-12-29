@@ -9,7 +9,8 @@ import { openBeaconSimulation } from './native.mjs';
 
 const scope = { projectId: 'fixture', buildId: 'beacon', roomId: 'match' };
 const command = (op, messageId, data) => ({ version: ROOM_VERSION, scope, op, messageId, data });
-const submit = (submissionId, deadlineMs) => command('submit', `send-${submissionId}`, { submissionId, deadlineMs });
+const submit = (submissionId, deadlineMs) => command('submit', `send-${submissionId}`,
+  { submissionId, deadlineMs, memberId: 'member', seatId: 'R', generation: 1, revision: 1, decisionId: '1', choice: 'push' });
 
 function inertSimulation(onSubmit = () => {}) {
   return () => localEngine(async ({ op, state, request, nowMs }) => {
@@ -53,6 +54,41 @@ test('crossing the deadline inside the local pipe cannot leave an applied result
   const second = open(2, inertSimulation(() => assert.fail('restoration re-executed a submission')));
   assert.equal((await second.exchange(command('lookup', 'reconcile', { submissionId: 'deadline' }))).result.status, 'rejected');
   assert.deepEqual(await second.effects(), ['on-time']);
+});
+
+test('wrong Beacon command fields, nested authority and gameplay choices never reach the native process', async t => {
+  const open = await fixture(t, () => 100);
+  const simulation = open(1, () => localEngine(() => assert.fail('malformed request reached the simulation')));
+  const valid = submit('example', 110);
+  const frame = { seatId: 'R', generation: 1, epoch: 1, frame: 0, sampleTick: 1, expiresAtMs: 110, value: null };
+  for (const request of [
+    { ...valid, data: { ...valid.data, status: 'applied' } },
+    { ...valid, data: { ...valid.data, choice: { value: 'push' } } },
+    { ...valid, data: { ...valid.data, generation: 0 } },
+    command('membership', 'claim', { memberId: 'member', change: 'claim', authority: { seatId: 'R', generation: 1, role: 'host' } }),
+    command('advance', 'frame', { tick: 2, serverTimeMs: 102, frames: [{ ...frame, expiresAtMs: 'never' }] }),
+    command('advance', 'frame', { tick: 2, serverTimeMs: 102, frames: [{ ...frame, value: { unknown: true } }] }),
+  ]) assert.throws(() => simulation.exchange(request), { code: 'malformed' });
+});
+
+test('interrupting the local authority before a reply prevents persistence even without a replacement yet', async t => {
+  const open = await fixture(t, () => 100);
+  const lifetime = new AbortController();
+  let entered, release;
+  const reached = new Promise(resolve => { entered = resolve; });
+  const hold = new Promise(resolve => { release = resolve; });
+  const first = open(1, inertSimulation(async () => { entered(); await hold; }));
+  const pending = assert.rejects(first.exchange(submit('interrupted', 105), { signal: lifetime.signal }), { code: 'unavailable' });
+  await reached;
+  lifetime.abort();
+  release();
+  await pending;
+  await first.stop();
+
+  // Reopen only after the old computation completed; no new epoch was needed to fence its write.
+  const second = open(2, inertSimulation());
+  assert.equal((await second.exchange(command('lookup', 'reconcile', { submissionId: 'interrupted' }))).result.status, 'unknown');
+  assert.deepEqual(await second.effects(), []);
 });
 
 test('an old native epoch cannot publish a result computed before the replacement mounted its journal', async t => {

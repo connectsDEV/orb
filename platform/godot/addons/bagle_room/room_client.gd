@@ -12,8 +12,10 @@ signal failed(operation: String, code: String)
 const VERSION = "bagle/room/v2"
 const TIMEOUT_MS = 5000
 const MAX_BYTES = 512 * 1024
+const StrictJson = preload("res://addons/bagle_room/strict_json.gd")
 
 var _peer: WebSocketPeer
+var _decoder := StrictJson.new()
 var _token := ""
 var _scope := {}
 var _selection := {}
@@ -22,7 +24,9 @@ var _cursor: Variant = null
 var _view := {}
 var _offers := []
 var _pending := {}
-var _last_confirmable := {}
+var _confirmable := {}
+var _server_time := -1
+var _server_time_sample := 0
 var _next_id := 0
 var _tick := -1
 var _frame := 0
@@ -86,7 +90,7 @@ func open_room(url: String, token: String, scope: Dictionary, selection: Diction
 	if scope != _scope or selection != _selection:
 		_member = ""
 		_cursor = null
-		_last_confirmable.clear()
+		_confirmable.clear()
 	_scope = scope.duplicate()
 	_selection = selection.duplicate()
 	_token = token
@@ -123,7 +127,7 @@ func forget_membership() -> bool:
 		return false
 	_member = ""
 	_cursor = null
-	_last_confirmable.clear()
+	_confirmable.clear()
 	return true
 
 func disconnect_room(fresh_snapshot := false, reason := "disconnected") -> void:
@@ -149,7 +153,7 @@ func claim(offer_id: String) -> bool:
 func revoke() -> bool:
 	if not _controlling() or not _send("revoke", _view.authority):
 		return false
-	_last_confirmable.clear()
+	_confirmable.clear()
 	_clear_view()
 	return true
 
@@ -166,11 +170,12 @@ func action(key: String, choice: Variant) -> bool:
 	data.merge({"revision": _view.revision, "key": key, "choice": choice})
 	return _send("action", data)
 
-## Read the last known submission via its exact key. Unknown delivery is not retried.
+## Read a known submission under this lease. Unknown delivery is not retried.
 func retry_action(key: String) -> bool:
-	if not _controlling() or _last_confirmable.get("key") != key or _last_confirmable.get("seatId") != _view.authority.seatId or _last_confirmable.get("generation") != _view.authority.generation:
+	var data: Variant = _confirmable.get(key)
+	if not _controlling() or data == null or data.seatId != _view.authority.seatId or data.generation != _view.authority.generation:
 		return false
-	return _send("action", _last_confirmable)
+	return _send("action", data)
 
 func input_frame(value: Variant) -> bool:
 	if not _controlling() or _cursor == null or _tick < 0:
@@ -189,6 +194,8 @@ func phase() -> String:
 	return _phase
 
 func _process(_delta: float) -> void:
+	if _prune_offers():
+		offers_changed.emit(_offers.duplicate(true))
 	if _peer == null:
 		return
 	_peer.poll()
@@ -219,7 +226,11 @@ func _process(_delta: float) -> void:
 			return
 	while _peer.get_ready_state() == WebSocketPeer.STATE_OPEN and _peer.get_available_packet_count() > 0:
 		var bytes := _peer.get_packet()
-		if not _peer.was_string_packet() or bytes.size() > MAX_BYTES or not _receive(JSON.parse_string(bytes.get_string_from_utf8())):
+		if not _peer.was_string_packet() or bytes.size() > MAX_BYTES:
+			disconnect_room(true)
+			return
+		var text := bytes.get_string_from_utf8()
+		if text.to_utf8_buffer() != bytes or not _receive(_decoder.parse_object(text)):
 			disconnect_room(true)
 			return
 	if _needs_snapshot and snapshot():
@@ -240,6 +251,8 @@ func _send(op: String, data: Dictionary) -> bool:
 	_pending = {"id": correlation, "op": op}
 	if op == "action":
 		_pending.action = data.duplicate(true)
+	elif op == "claim":
+		_pending.offer_id = data.offerId
 	_until = Time.get_ticks_msec() + TIMEOUT_MS
 	return true
 
@@ -252,14 +265,16 @@ func _receive(message: Variant) -> bool:
 		_set_phase("authenticated")
 		return true
 	if _exact(message, ["messages"]) and message.messages is Array and _phase == "joined":
-		return _events(message.messages)
+		return _valid_deliveries(message.messages) and _events(message.messages)
 	if not _exact(message, ["id", "messages"]) or not message.messages is Array or _pending.is_empty() or message.id != _pending.id:
 		return false
 	var op: String = _pending.op
 	var action_data: Dictionary = _pending.get("action", {})
-	_pending.clear()
-	_until = 0
+	var offer_id: String = _pending.get("offer_id", "")
 	if op == "poll":
+		if not _valid_deliveries(message.messages):
+			return false
+		_finish_request()
 		return _events(message.messages)
 	if message.messages.is_empty():
 		return false
@@ -275,7 +290,12 @@ func _receive(message: Variant) -> bool:
 	if envelope.has("error"):
 		if message.messages.size() != 1:
 			return false
+		_finish_request()
 		_consume(envelope, false)
+		if op == "claim" and envelope.error == "expired" and _prune_offers(offer_id):
+			offers_changed.emit(_offers.duplicate(true))
+		if envelope.error in ["revoked", "closed"]:
+			_confirmable.clear()
 		if envelope.error in ["revoked", "stale", "forbidden", "closed", "unavailable"]:
 			_clear_view()
 		failed.emit(op, envelope.error)
@@ -288,13 +308,17 @@ func _receive(message: Variant) -> bool:
 			return false
 		if op == "resume" and result.memberId != _member:
 			return false
-		if message.messages.size() > 1:
-			if op != "resume" or not _events(message.messages.slice(0, -1), envelope):
-				return false
+		var catch_up: Array = message.messages.slice(0, -1)
+		if not catch_up.is_empty() and (op != "resume" or not _valid_deliveries(catch_up, envelope)):
+			return false
+		_finish_request()
+		if not _events(catch_up, envelope):
+			return false
 		_member = result.memberId
 		_consume(envelope, true)
 		_set_projection(result.projection)
 		_offers = result.offers
+		_prune_offers()
 		_set_phase("joined")
 		offers_changed.emit(_offers.duplicate(true))
 	elif message.messages.size() != 1:
@@ -302,48 +326,44 @@ func _receive(message: Variant) -> bool:
 	elif op in ["observe", "snapshot"]:
 		if not _valid_projection(result):
 			return false
+		_finish_request()
 		_consume(envelope, true)
 		_set_projection(result)
 	else:
+		if not _valid_command_result(op, result):
+			return false
+		_finish_request()
 		_consume(envelope, false)
 		match op:
-			"claim":
-				if not _valid_authority(result):
-					return false
-				_clear_view()
-			"action":
-				if not _valid_receipt(result):
-					return false
-				_last_confirmable = action_data
-			"revoke":
-				if not _exact(result, ["status"]) or result.status not in ["draining", "vacant"]:
-					return false
-			"leave", "input":
-				if result != {}:
-					return false
-				if op == "leave":
-					_member = ""
-					_cursor = null
-					_last_confirmable.clear()
-					disconnect_room()
+			"claim": _clear_view()
+			"action": _confirmable[action_data.key] = action_data
+			"leave":
+				_member = ""
+				_cursor = null
+				_confirmable.clear()
+				disconnect_room()
 	replied.emit(op, envelope)
 	return true
 
-func _events(messages: Array, resume_reply: Variant = null) -> bool:
-	var i := 0
-	for envelope in messages:
+func _finish_request() -> void:
+	_pending.clear()
+	_until = 0
+
+func _valid_command_result(op: String, value: Variant) -> bool:
+	match op:
+		"claim": return _valid_authority(value)
+		"action": return _valid_receipt(value)
+		"revoke": return _exact(value, ["status"]) and value.status in ["draining", "vacant"]
+		"leave", "input": return value == {}
+	return false
+
+func _valid_deliveries(messages: Array, resume_reply: Variant = null) -> bool:
+	for i in range(messages.size()):
+		var envelope: Variant = messages[i]
 		if not _valid_envelope(envelope) or not envelope.has("epoch") or not envelope.has("result") or not _exact(envelope.result, ["name", "value"]) or not _id(envelope.result.name):
 			return false
 		if resume_reply != null and (envelope.epoch != resume_reply.epoch or envelope.sequence != resume_reply.sequence - messages.size() + i):
 			return false
-		var contiguous: bool = _cursor != null and envelope.epoch == _cursor.epoch and envelope.sequence == _cursor.sequence + 1
-		var first_resume: bool = i == 0 and resume_reply != null and (_cursor == null or envelope.epoch > _cursor.epoch)
-		i += 1
-		if not contiguous and not first_resume:
-			if _cursor == null or envelope.epoch > _cursor.epoch or (envelope.epoch == _cursor.epoch and envelope.sequence > _cursor.sequence):
-				_needs_snapshot = true
-				_clear_view()
-			continue
 		var event: Dictionary = envelope.result
 		match event.name:
 			"projection":
@@ -355,10 +375,26 @@ func _events(messages: Array, resume_reply: Variant = null) -> bool:
 			"outcome":
 				if not _valid_receipt(event.value) or event.value.status == "proposed":
 					return false
+	return true
+
+func _events(messages: Array, resume_reply: Variant = null) -> bool:
+	var i := 0
+	for envelope in messages:
+		var contiguous: bool = _cursor != null and envelope.epoch == _cursor.epoch and envelope.sequence == _cursor.sequence + 1
+		var first_resume: bool = i == 0 and resume_reply != null and (_cursor == null or envelope.epoch > _cursor.epoch)
+		i += 1
+		if not contiguous and not first_resume:
+			if _cursor == null or envelope.epoch > _cursor.epoch or (envelope.epoch == _cursor.epoch and envelope.sequence > _cursor.sequence):
+				_needs_snapshot = true
+				_clear_view()
+			continue
+		var event: Dictionary = envelope.result
 		_consume(envelope, first_resume)
 		if event.name == "projection":
 			_set_projection(event.value)
 		elif event.name == "offer":
+			if event.value.expiresAtMs <= _estimated_server_time():
+				continue
 			_offers.append(event.value)
 			offers_changed.emit(_offers.duplicate(true))
 		room_event.emit(event.name, event.value.duplicate(true) if event.value is Dictionary or event.value is Array else event.value)
@@ -374,11 +410,27 @@ func _consume(envelope: Dictionary, resnapshot: bool) -> void:
 			_frame = 0
 		_cursor = {"epoch": envelope.epoch, "sequence": envelope.sequence}
 		_tick = int(envelope.tick)
+		var server_time := int(envelope.serverTimeMs)
+		if server_time >= _server_time:
+			_server_time = server_time
+			_server_time_sample = Time.get_ticks_msec()
+
+func _estimated_server_time() -> int:
+	return _server_time + Time.get_ticks_msec() - _server_time_sample if _server_time >= 0 else 0
+
+func _prune_offers(removed := "") -> bool:
+	var previous := _offers.size()
+	var now := _estimated_server_time()
+	for i in range(previous - 1, -1, -1):
+		var offer: Dictionary = _offers[i]
+		if offer.offerId == removed or int(offer.expiresAtMs) <= now:
+			_offers.remove_at(i)
+	return previous != _offers.size()
 
 func _set_projection(view: Dictionary) -> void:
 	if _frame_authority != view.authority:
 		_frame = 0
-		_last_confirmable.clear()
+		_confirmable.clear()
 		_frame_authority = view.authority.duplicate() if view.authority != null else null
 	_needs_snapshot = false
 	_view = view.duplicate(true)
@@ -396,6 +448,7 @@ func _lose_view(reason: String) -> void:
 	_token = ""
 	_tick = -1
 	_frame = 0
+	_server_time = -1
 	_needs_snapshot = false
 	_set_phase(reason)
 	_clear_view()

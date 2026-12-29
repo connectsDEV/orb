@@ -58,10 +58,29 @@ export function encode(value) {
   return text;
 }
 
-const ops = new Set(['membership', 'project', 'submit', 'advance', 'lookup', 'checkpoint', 'restore']);
+const bindingValid = value => fields(value, 'seatId', 'generation') && id(value.seatId) && int(value.generation, 1);
+const optionalBinding = value => value === null || bindingValid(value);
+const frameValid = value => fields(value, 'seatId', 'generation', 'epoch', 'frame', 'sampleTick', 'expiresAtMs', 'value') &&
+  id(value.seatId) && int(value.generation, 1) && int(value.epoch, 1) && int(value.frame) && int(value.sampleTick) && int(value.expiresAtMs);
+const ops = new Map([
+  ['membership', data => fields(data, 'memberId', 'change', 'authority') && id(data.memberId) &&
+    ['join', 'leave', 'claim', 'revoke'].includes(data.change) && optionalBinding(data.authority) &&
+    ((data.change === 'join' && data.authority === null) ||
+      (data.change === 'leave') || (['claim', 'revoke'].includes(data.change) && data.authority !== null))],
+  ['project', data => fields(data, 'memberId', 'authority', 'tick', 'serverTimeMs') && id(data.memberId) &&
+    optionalBinding(data.authority) && int(data.tick) && int(data.serverTimeMs)],
+  ['submit', data => fields(data, 'submissionId', 'memberId', 'seatId', 'generation', 'revision', 'decisionId', 'deadlineMs', 'choice') &&
+    [data.submissionId, data.memberId, data.seatId, data.decisionId].every(id) && int(data.generation, 1) &&
+    int(data.revision, 1) && (data.deadlineMs === null || int(data.deadlineMs))],
+  ['advance', data => fields(data, 'tick', 'serverTimeMs', 'frames') && int(data.tick) && int(data.serverTimeMs) &&
+    Array.isArray(data.frames) && data.frames.every(frameValid)],
+  ['lookup', data => fields(data, 'submissionId') && id(data.submissionId)],
+  ['checkpoint', data => fields(data, 'tick') && int(data.tick)],
+  ['restore', cutValid],
+]);
 export const requestValid = (value, scope) => fields(value, 'version', 'scope', 'messageId', 'op', 'data') &&
   value.version === ROOM_VERSION && scopeValid(value.scope) && same(value.scope, scope) && id(value.messageId) &&
-  ops.has(value.op) && record(value.data);
+  ops.get(value.op)?.(value.data) === true;
 export const replyValid = (value, request) => (fields(value, 'version', 'scope', 'messageId', 'result') ||
   (fields(value, 'version', 'scope', 'messageId', 'error') && id(value.error))) && value.version === request.version &&
   scopeValid(value.scope) && same(value.scope, request.scope) && value.messageId === request.messageId;

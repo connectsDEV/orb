@@ -193,7 +193,9 @@ func _advance(state: Dictionary, data: Dictionary, start_ms: int) -> Dictionary:
 	state.time = maxi(int(state.time), int(data.serverTimeMs))
 	# Beacon has no continuous control samples; none can change this turn-based game.
 	while state.winner == null and state.time >= _deadline(state, start_ms):
-		state.position += _push(state, "R") - _push(state, "L")
+		# The private JSON checkpoint restores numbers as floats. Keep cells
+		# integral before testing endpoint membership, which compares types.
+		state.position = int(state.position) + _push(state, "R") - _push(state, "L")
 		state.intents = {"L": null, "R": null}
 		state.resolvedTurn = state.turn
 		if state.position in [0, 8]:

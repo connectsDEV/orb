@@ -19,6 +19,7 @@ var push_button: Button
 var hold_button: Button
 var revoke_button: Button
 var offer := ""
+var displayed_authority: Variant = null
 var poll_after := 0
 
 func _ready() -> void:
@@ -38,10 +39,10 @@ func _ready() -> void:
 	receipt = Label.new()
 	for label in [status, board, own, receipt]:
 		layout.add_child(label)
-	claim_button = _button(layout, "Claim offered seat", func() -> void: room.claim(offer))
+	claim_button = _button(layout, "Claim offered seat", func() -> void: _sent("Claim", room.claim(offer)))
 	push_button = _button(layout, "Push", func() -> void: _act("push"))
 	hold_button = _button(layout, "Hold", func() -> void: _act("hold"))
-	revoke_button = _button(layout, "Withdraw seat authority", func() -> void: room.revoke())
+	revoke_button = _button(layout, "Withdraw seat authority", func() -> void: _sent("Withdraw", room.revoke()))
 	add_child(room)
 	room.phase_changed.connect(_phase)
 	room.projection_changed.connect(_render)
@@ -89,6 +90,10 @@ func _phase(phase: String) -> void:
 			status.text = "Admission is required to join. Disconnect and enter a fresh admission."
 
 func _render(view: Dictionary) -> void:
+	var authority: Variant = view.get("authority")
+	if authority != displayed_authority:
+		receipt.text = ""
+		displayed_authority = authority
 	push_button.disabled = view.is_empty() or not view.choices.has("push")
 	hold_button.disabled = view.is_empty() or not view.choices.has("hold")
 	revoke_button.disabled = view.get("authority") == null
@@ -113,9 +118,16 @@ func _offers(offers: Array) -> void:
 
 func _act(choice: String) -> void:
 	var opaque_key := Crypto.new().generate_random_bytes(16).hex_encode()
-	if room.action(opaque_key, choice):
+	if _sent(choice.capitalize(), room.action(opaque_key, choice)):
 		push_button.disabled = true
 		hold_button.disabled = true
+
+func _sent(command: String, sent: bool) -> bool:
+	if not sent:
+		status.text = "%s not sent. Wait for the current update or check seat authority." % command
+	else:
+		status.text = "%s sent." % command
+	return sent
 
 func _reply(operation: String, envelope: Dictionary) -> void:
 	match operation:
