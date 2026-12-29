@@ -1,3 +1,5 @@
+import { ROOM_VERSION } from '@bagle/room';
+
 const seats = ['L', 'R'];
 const choices = ['push', 'hold'];
 const turnMs = 3000;
@@ -6,6 +8,32 @@ const endpoint = { L: 0, R: 8 };
 const center = 4;
 
 const sameBinding = (a, b) => a?.memberId === b.memberId && a?.generation === b.generation;
+const id = value => typeof value === 'string' && value.length > 0;
+const int = (value, min = 0) => Number.isSafeInteger(value) && value >= min;
+const fields = (value, keys) => value !== null && typeof value === 'object' && !Array.isArray(value) &&
+  Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+const scopeFields = ['projectId', 'buildId', 'roomId'];
+const requestFields = ['version', 'scope', 'messageId', 'op', 'data'];
+const authorityFields = ['seatId', 'generation'];
+const frameFields = ['seatId', 'generation', 'epoch', 'frame', 'sampleTick', 'expiresAtMs', 'value'];
+const authorityValid = value => value === null ||
+  (fields(value, authorityFields) && id(value.seatId) && int(value.generation, 1));
+const frameValid = value => fields(value, frameFields) && id(value.seatId) && int(value.generation, 1) &&
+  int(value.epoch, 1) && int(value.frame) && int(value.sampleTick) && int(value.expiresAtMs) && value.value === null;
+const dataValidators = {
+  membership: data => fields(data, ['memberId', 'change', 'authority']) && id(data.memberId) &&
+    ['join', 'leave', 'claim', 'revoke'].includes(data.change) && authorityValid(data.authority),
+  project: data => fields(data, ['memberId', 'authority', 'tick', 'serverTimeMs']) && id(data.memberId) &&
+    authorityValid(data.authority) && int(data.tick) && int(data.serverTimeMs),
+  submit: data => fields(data, ['submissionId', 'memberId', 'seatId', 'generation', 'revision', 'decisionId', 'deadlineMs', 'choice']) &&
+    id(data.submissionId) && id(data.memberId) && id(data.seatId) && int(data.generation, 1) &&
+    int(data.revision, 1) && id(data.decisionId) && int(data.deadlineMs) && typeof data.choice === 'string',
+  advance: data => fields(data, ['tick', 'serverTimeMs', 'frames']) && int(data.tick) && int(data.serverTimeMs) &&
+    Array.isArray(data.frames) && data.frames.every(frameValid),
+  lookup: data => fields(data, ['submissionId']) && id(data.submissionId),
+  checkpoint: data => fields(data, ['tick']) && int(data.tick),
+  restore: data => fields(data, ['checkpointId', 'tick']) && id(data.checkpointId) && int(data.tick),
+};
 
 function canonical(value) {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
@@ -14,7 +42,7 @@ function canonical(value) {
 }
 
 /** The game retains canonical state. Only project() and directed events leave the trusted side. */
-export function createBeaconGame({ startMs, clock, label, store }) {
+export function createBeaconGame({ scope: gameScope, startMs, clock, label, store }) {
   const state = store.load() ?? {
     startMs, time: startMs, tick: -1, turn: 1, resolvedTurn: 0, position: center, winner: null, finalLabels: null,
     holders: { L: null, R: null }, fences: { L: 0, R: 0 },
@@ -94,8 +122,11 @@ export function createBeaconGame({ startMs, clock, label, store }) {
 
   function submit(input) {
     if (journal.has(input.submissionId)) return { status: journal.get(input.submissionId).status };
-    if (!eligible(input)) return { status: 'rejected' };
-    const entry = { ...input, turn: state.turn, label: state.holders[input.seatId].label, status: 'proposed', reported: false };
+    const accepted = eligible(input);
+    const entry = {
+      ...input, turn: state.turn, label: accepted ? state.holders[input.seatId].label : null,
+      status: accepted ? 'proposed' : 'rejected', reported: !accepted,
+    };
     journal.set(entry.submissionId, entry);
     state.submissions.push(entry);
     persist();
@@ -175,14 +206,21 @@ export function createBeaconGame({ startMs, clock, label, store }) {
   return {
     exchange(request, options) {
       if (storageError) throw storageError;
-      const { version, scope, messageId, op, data } = request;
+      const { version, scope, messageId, op, data } = request ?? {};
       const header = { version, scope, messageId };
+      if (!fields(request, requestFields) || !fields(scope, scopeFields) || !scopeFields.every(key => id(scope[key])) || !id(messageId)) {
+        return { ...header, error: 'malformed' };
+      }
+      if (version !== ROOM_VERSION) return { ...header, error: 'unsupported_version' };
+      if (!scopeFields.every(key => scope[key] === gameScope[key])) return { ...header, error: 'forbidden' };
+      if (typeof op !== 'string' || !Object.hasOwn(dataValidators, op) || !dataValidators[op](data)) {
+        return { ...header, error: 'malformed' };
+      }
       const fingerprint = store.fingerprint(canonical(request));
       const previous = store.recall(messageId);
       if (previous) return previous.fingerprint === fingerprint
         ? { ...header, result: JSON.parse(previous.body) }
         : { ...header, error: 'conflict' };
-      if (!Object.hasOwn(operations, op)) return { ...header, error: 'malformed' };
       inExchange = true;
       try {
         const result = operations[op](data, options);

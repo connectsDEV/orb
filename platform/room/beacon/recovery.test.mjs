@@ -152,6 +152,21 @@ test('trusted membership and directed advance replies survive exchange reconnect
 
   f.setTime(12);
   await f.local.restart(f.scope);
+  const { request: claim } = original.get('membership');
+  for (const [changed, code] of [
+    [{ version: 'bagle/room/v999' }, 'unsupported_version'],
+    [{ scope: { ...claim.scope, roomId: 'other-room' } }, 'forbidden'],
+    [{ scope: { ...claim.scope, alias: 'other-room' } }, 'malformed'],
+    [{ extra: true }, 'malformed'],
+    [{ op: ['membership'] }, 'malformed'],
+    [{ data: { ...claim.data, extra: true } }, 'malformed'],
+    [{ data: { ...claim.data, authority: { ...claim.data.authority, extra: true } } }, 'malformed'],
+  ]) {
+    const invalid = { ...claim, ...changed };
+    assert.deepEqual(await liveExchange(invalid), {
+      version: invalid.version, scope: invalid.scope, messageId: invalid.messageId, error: code,
+    });
+  }
   for (const op of ['membership', 'advance']) {
     const { request, reply } = original.get(op);
     // Key ordering is not part of request identity.
@@ -201,4 +216,41 @@ test('winning attribution remains public after one holder is revoked and the oth
   const { result: projection } = await f.player.request('snapshot', {});
   assert.deepEqual(projection.public, board);
   assert.deepEqual([projection.authority, projection.private, projection.choices], [null, null, []]);
+});
+
+test('a cutoff refusal whose reply was lost settles on restore without dispatching again', async t => {
+  let atCutoff, lost, submissions = 0;
+  const f = await fixture(t, { wrapExchange: exchange => async request => {
+    if (request.op !== 'submit') return exchange(request);
+    submissions++;
+    if (submissions !== 1) return exchange(request);
+    atCutoff();
+    const reply = await exchange(request);
+    lost = { id: request.data.submissionId, status: reply.result.status };
+    throw new Error('refusal persisted but the trusted reply was lost');
+  } });
+  atCutoff = () => f.setTime(3000);
+  f.setTime(2999);
+  const { result: proposed } = await f.player.request('action', f.action);
+  assert.deepEqual(lost, { id: proposed.submissionId, status: 'rejected' });
+  assert.equal(proposed.status, 'proposed');
+  const after = f.player.cursor;
+
+  f.setTime(3001);
+  await f.local.restart(f.scope);
+  const resumed = f.connect();
+  const { result: { projection } } = await resumed.request('resume', { ...beacon, memberId: f.memberId, after }, f.scope);
+  const { result: retry } = await resumed.request('action', f.action);
+  assert.deepEqual({ ...retry }, { submissionId: proposed.submissionId, status: 'rejected' });
+  assert.equal(submissions, 1);
+  assert.equal(projection.public.position, 4);
+  assert.equal(projection.public.turn, 2);
+  assert.deepEqual(await f.local.effects(f.scope), []);
+
+  const { result: next } = await resumed.request('action', { ...f.action, key: 'next-turn', revision: projection.revision });
+  assert.equal(next.status, 'proposed');
+  assert.notEqual(next.submissionId, retry.submissionId);
+  assert.equal((await f.local.acknowledge(f.scope, next.submissionId)).status, 'applied');
+  assert.equal(submissions, 2);
+  assert.deepEqual(await f.local.effects(f.scope), [[next.submissionId, 'Left:1']]);
 });

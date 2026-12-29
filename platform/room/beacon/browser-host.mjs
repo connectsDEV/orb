@@ -85,7 +85,7 @@ export async function serveBeaconBrowser(pin, { replay = replayBeacon, reportPat
       const report = await replay(pin, {
         browserFactory,
         async onCase(name) {
-          const answer = await dispatch('case', [name]);
+          const answer = await dispatch('case', [rendered.size + 1]);
           if (answer.error) throw new Error(answer.error.message);
           currentCase = name;
           rendered.set(name, { pushes: 0, snapshots: 0 });
@@ -95,7 +95,7 @@ export async function serveBeaconBrowser(pin, { replay = replayBeacon, reportPat
       for (const [name, counts] of rendered) assert(counts.snapshots > 0, `No browser snapshot for ${name}`);
       const restored = await dispatch('show-main', []);
       if (restored.error) throw new Error(restored.error.message);
-      assert.deepEqual([restored.value, restored.surface], ['main', mainSurface]);
+      assert.deepEqual([restored.value, restored.surface], ['1', mainSurface]);
       if (reportPath) {
         await writeFile(reportPath, `${JSON.stringify({ ...report, browserCases: Object.fromEntries(rendered) })}\n`, { flag: 'wx', mode: 0o600 });
         console.log(`Wrote private comparison result to ${reportPath}`);

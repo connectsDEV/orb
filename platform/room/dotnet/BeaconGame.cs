@@ -72,18 +72,18 @@ internal sealed class BeaconGame(Rules rules, GameCut state) : IGameHarness
 
     public bool TrySubmit(GameActionSubmission submission)
     {
-        if (!CanCommit(submission) || state.Pending.Any(p => p.Submission.Seat == submission.Seat)) return false;
+        if (!CanCommit(submission, Now) || state.Pending.Any(p => p.Submission.Seat == submission.Seat)) return false;
         state.Pending.Add(new(submission, active[submission.Seat.SeatId].ControllerId));
         return true;
     }
 
-    private bool CanCommit(GameActionSubmission s) => Winner is null && s.Revision == Turn && Now < Deadline
+    private bool CanCommit(GameActionSubmission s, int elapsed) => Winner is null && s.Revision == Turn && elapsed < Deadline
         && s.Deadline == Start.AddMilliseconds(Deadline) && s.Phase == "turn" && s.LifeState == SeatLifeState.Living
         && s.ChoiceId is "push" or "hold" && Committed(s.Seat.SeatId) is null
         && active.TryGetValue(s.Seat.SeatId, out var binding)
         && binding.Lease.Seat == s.Seat && binding.Lease.Generation == s.Generation;
 
-    public GameOutcome ResolveSubmission(Guid id)
+    public GameOutcome ResolveSubmission(Guid id, int elapsed)
     {
         if (state.Outcomes.Find(o => o.SubmissionId == id) is { } existing) return existing;
         var index = state.Pending.FindIndex(p => p.Submission.SubmissionId == id);
@@ -91,7 +91,7 @@ internal sealed class BeaconGame(Rules rules, GameCut state) : IGameHarness
         var pending = state.Pending[index];
         var s = pending.Submission;
         var outcome = new GameOutcome(id, s.Seat.SeatId, checked((int)s.Revision), pending.ControllerId,
-            CanCommit(s) ? s.ChoiceId : null);
+            CanCommit(s, Math.Max(Now, elapsed)) ? s.ChoiceId : null);
         state.Pending.RemoveAt(index);
         state.Outcomes.Add(outcome);
         return outcome;

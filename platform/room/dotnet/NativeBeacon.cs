@@ -10,7 +10,8 @@ internal sealed record Holder(Guid ControllerId, string MemberId, string SeatId,
 {
     public string Label => $"{Name}:{Generation}";
 }
-internal sealed record Entry(string SubmissionId, Guid NativeId, Holder Holder, int Turn)
+internal sealed record NativeDispatch(Guid Id, Holder Holder, int Turn);
+internal sealed record Entry(string SubmissionId, NativeDispatch? Dispatch)
 {
     public bool Reported { get; set; }
 }
@@ -66,8 +67,8 @@ internal sealed class NativeBeacon : IDisposable
     {
         if (message.TryGetProperty("command", out var command)) return command.GetString() switch
         {
-            "commit" => Commit(Text(message, "submissionId")),
-            "report" => Report(Text(message, "submissionId")),
+            "commit" => Commit(cut.Journal[Text(message, "submissionId")], ClockElapsed(message)),
+            "report" => Report(cut.Journal[Text(message, "submissionId")], ClockElapsed(message)),
             "effects" => Effects(),
             _ => throw new InvalidDataException("Unexpected fixture command."),
         };
@@ -89,7 +90,7 @@ internal sealed class NativeBeacon : IDisposable
         {
             "membership" => Membership(data, message.TryGetProperty("label", out var label) ? label.GetString() : null),
             "project" => Project(data),
-            "submit" => Submit(data),
+            "submit" => Submit(data, ClockElapsed(message)),
             "advance" => Advance(data),
             "lookup" => Lookup(data, message.TryGetProperty("reportedOnly", out var reportedOnly) && reportedOnly.GetBoolean()),
             "checkpoint" => Checkpoint(data),
@@ -161,8 +162,8 @@ internal sealed class NativeBeacon : IDisposable
                 if (view.Observations.SingleOrDefault() is { } observation)
                 {
                     var visible = JsonSerializer.Deserialize<Intent>(observation) ?? throw new InvalidDataException("Invalid intent.");
-                    var entry = cut.Journal.Values.Single(e => e.NativeId == visible.SubmissionId);
-                    if (entry.Holder != holder) throw new InvalidOperationException("SDK projected an off-seat receipt.");
+                    var entry = cut.Journal.Values.Single(e => e.Dispatch?.Id == visible.SubmissionId);
+                    if (entry.Dispatch?.Holder != holder) throw new InvalidOperationException("SDK projected an off-seat receipt.");
                     if (game.Lookup(visible.SubmissionId)?.Applied == true) intent = new(entry.SubmissionId, visible.Choice, "applied");
                 }
                 return new
@@ -178,66 +179,82 @@ internal sealed class NativeBeacon : IDisposable
         return new { @public = board, @private = (object?)null, choices = Array.Empty<string>(), deadlineMs = (long?)null, decisionId = (string?)null };
     }
 
-    private object Submit(JsonElement data)
+    private object Submit(JsonElement data, int elapsed)
     {
         var id = Text(data, "submissionId");
-        if (cut.Journal.TryGetValue(id, out var old)) return new { status = Status(old, reportedOnly: true) };
+        if (cut.Journal.TryGetValue(id, out var old))
+            return new { status = old.Dispatch is not { } dispatch ? "rejected"
+                : old.Reported && game.Lookup(dispatch.Id) is { } outcome ? Status(outcome) : "proposed" };
         var seat = Text(data, "seatId");
+        var deadline = data.GetProperty("deadlineMs");
         if (!cut.Holders.TryGetValue(seat, out var holder) || holder.MemberId != Text(data, "memberId")
             || holder.Generation != data.GetProperty("generation").GetInt64() || Draining(seat)
             || Text(data, "decisionId") != game.Turn.ToString(CultureInfo.InvariantCulture)
-            || data.GetProperty("deadlineMs").GetInt64() != cut.StartMs + game.Deadline)
-            return new { status = "rejected" };
+            || deadline.ValueKind != JsonValueKind.Number || deadline.GetInt64() != cut.StartMs + game.Deadline
+            || Math.Max(game.Now, elapsed) >= game.Deadline)
+            return Refuse(id);
         var lease = leases[seat];
         var view = lease.ReadView() ?? throw new InvalidOperationException("Active native lease is missing.");
-        var dispatch = lease.Propose(new(view.Seat, view.Generation, view.Revision, Guid.NewGuid(), Text(data, "choice")));
-        if (dispatch.Status != ActionStatus.Submitted || dispatch.SubmissionId is not { } nativeId)
-            return new { status = "rejected" };
-        nativePending.Add(nativeId, dispatch);
-        cut.Journal.Add(id, new(id, nativeId, holder, game.Turn));
+        var result = lease.Propose(new(view.Seat, view.Generation, view.Revision, Guid.NewGuid(), Text(data, "choice")));
+        if (result.Status != ActionStatus.Submitted || result.SubmissionId is not { } nativeId)
+            return Refuse(id);
+        nativePending.Add(nativeId, result);
+        cut.Journal.Add(id, new(id, new(nativeId, holder, game.Turn)));
         return new { status = "proposed" };
     }
 
-    private string Commit(string id)
+    private object Refuse(string id)
     {
-        var entry = cut.Journal[id];
-        if (game.Lookup(entry.NativeId) is { } existing) return existing.Applied ? "applied" : "rejected";
-        var outcome = game.ResolveSubmission(entry.NativeId);
-        Save(); // Journal the effect and intent before the host can receive an acknowledgment.
-        return outcome.Applied ? "applied" : "rejected";
+        cut.Journal.Add(id, new(id, null));
+        return new { status = "rejected" }; // Invoke persists the refusal with its trusted reply.
     }
 
-    private string Report(string id)
+    private string Commit(Entry entry, int elapsed) => entry.Dispatch is { } dispatch ? Status(Resolve(dispatch, elapsed)) : "rejected";
+
+    private GameOutcome Resolve(NativeDispatch dispatch, int elapsed)
     {
-        var outcome = Commit(id);
-        var entry = cut.Journal[id];
-        if (entry.Reported) return outcome;
-        if (nativePending.Remove(entry.NativeId, out var original))
+        if (game.Lookup(dispatch.Id) is { } existing) return existing;
+        var outcome = game.ResolveSubmission(dispatch.Id, elapsed);
+        Save(); // Journal the effect and intent before the host can receive an acknowledgment.
+        return outcome;
+    }
+
+    private string Report(Entry entry, int elapsed)
+    {
+        if (entry.Dispatch is not { } dispatch) return "rejected";
+        var outcome = Resolve(dispatch, elapsed);
+        if (Publish(entry, dispatch, outcome)) Save();
+        return Status(outcome);
+    }
+
+    private bool Publish(Entry entry, NativeDispatch dispatch, GameOutcome outcome)
+    {
+        if (entry.Reported) return false;
+        if (nativePending.Remove(dispatch.Id, out var original))
         {
-            var applied = outcome == "applied";
-            var ack = authority.Acknowledge(new(entry.NativeId, applied ? EffectOutcome.Confirmed : EffectOutcome.Rejected));
-            if (ack is null || ack.SubmissionId != entry.NativeId || ack.Seat != original.Seat || ack.Generation != original.Generation
+            var applied = outcome.Applied;
+            var ack = authority.Acknowledge(new(dispatch.Id, applied ? EffectOutcome.Confirmed : EffectOutcome.Rejected));
+            if (ack is null || ack.SubmissionId != dispatch.Id || ack.Seat != original.Seat || ack.Generation != original.Generation
                 || ack.ProposalId != original.ProposalId || ack.Status != (applied ? ActionStatus.Confirmed : ActionStatus.Rejected))
                 throw new InvalidOperationException("Native acknowledgment lost its original attribution.");
         }
         // After a process restart the public SDK cannot reopen its in-memory pending table.
         // The durable game outcome is the source of truth; never issue another proposal.
         entry.Reported = true;
-        if (outcome == "applied")
+        if (outcome.Applied)
         {
-            var holder = entry.Holder;
+            var holder = dispatch.Holder;
             cut.Events.Add(new(holder.MemberId, new(holder.SeatId, holder.Generation), "intentRecorded",
-                new(id, holder.SeatId, entry.Turn)));
+                new(entry.SubmissionId, holder.SeatId, dispatch.Turn)));
         }
-        Save();
-        return outcome;
+        return true;
     }
 
     private object Advance(JsonElement data)
     {
         var tick = data.GetProperty("tick").GetInt64();
         if (tick <= cut.Tick) return new { events = Array.Empty<DirectedEvent>() };
-        game.Advance(checked((int)(data.GetProperty("serverTimeMs").GetInt64() - cut.StartMs)));
+        game.Advance(ClockElapsed(data));
         if (game.Winner is not null && cut.TerminalLabels.Count == 0)
         {
             cut.TerminalLabels.Add("L", Label("L"));
@@ -249,13 +266,20 @@ internal sealed class NativeBeacon : IDisposable
         return new { events };
     }
 
-    private object Lookup(JsonElement data, bool reportedOnly) => new
+    private object Lookup(JsonElement data, bool reportedOnly)
     {
-        status = cut.Journal.TryGetValue(Text(data, "submissionId"), out var entry) ? Status(entry, reportedOnly) : "unknown",
-    };
+        if (!cut.Journal.TryGetValue(Text(data, "submissionId"), out var entry)) return new { status = "unknown" };
+        if (entry.Dispatch is not { } dispatch) return new { status = "rejected" };
+        if ((reportedOnly && !entry.Reported) || game.Lookup(dispatch.Id) is not { } outcome)
+            return new { status = "proposed" };
+        // Terminal lookup is acknowledgment recovery, not a new commit. Persist its
+        // drain release and directed outcome with the trusted reply in Invoke.
+        Publish(entry, dispatch, outcome);
+        return new { status = Status(outcome) };
+    }
 
-    private string Status(Entry entry, bool reportedOnly) => reportedOnly && !entry.Reported
-        || game.Lookup(entry.NativeId) is not { } result ? "proposed" : result.Applied ? "applied" : "rejected";
+    private static string Status(GameOutcome outcome) => outcome.Applied ? "applied" : "rejected";
+    private int ClockElapsed(JsonElement data) => checked((int)(data.GetProperty("serverTimeMs").GetInt64() - cut.StartMs));
 
     private object Checkpoint(JsonElement data)
     {
@@ -273,11 +297,11 @@ internal sealed class NativeBeacon : IDisposable
 
     private object Effects()
     {
-        var byNative = cut.Journal.Values.ToDictionary(e => e.NativeId);
-        return game.AppliedIds.Select(id => new { submissionId = byNative[id].SubmissionId, nativeId = id, holder = byNative[id].Holder.Label }).ToArray();
+        var byNative = cut.Journal.Values.Where(e => e.Dispatch is not null).ToDictionary(e => e.Dispatch!.Id);
+        return game.AppliedIds.Select(id => new { submissionId = byNative[id].SubmissionId, nativeId = id, holder = byNative[id].Dispatch!.Holder.Label }).ToArray();
     }
 
-    private bool Draining(string seat) => cut.Journal.Values.Any(e => e.Holder.SeatId == seat && !e.Reported);
+    private bool Draining(string seat) => cut.Journal.Values.Any(e => !e.Reported && e.Dispatch?.Holder.SeatId == seat);
     private string Label(string seat) => cut.TerminalLabels.TryGetValue(seat, out var terminal) ? terminal
         : cut.Holders.TryGetValue(seat, out var holder) ? holder.Label : Draining(seat) ? "draining" : "vacant";
     private static string Text(JsonElement data, string name) => data.GetProperty(name).GetString() ?? throw new InvalidDataException($"Missing {name}.");

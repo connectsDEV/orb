@@ -60,7 +60,7 @@ async function run() {
     try {
       switch (op) {
         case 'case':
-          if (element('current-case').textContent === 'main' && lastProjection) {
+          if (element('current-case').textContent === '1' && lastProjection) {
             main = { projection: lastProjection, history: [...element('history').children] };
           }
           element('current-case').textContent = args[0];
@@ -68,7 +68,7 @@ async function run() {
           lastBoard = undefined;
           break;
         case 'show-main':
-          element('current-case').textContent = 'main';
+          element('current-case').textContent = '1';
           element('history').replaceChildren(...main.history);
           render(main.projection, false);
           value = element('current-case').textContent;
