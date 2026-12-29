@@ -30,9 +30,19 @@ test('refuses changed or missing observations even when the artifact hashes matc
   denies(report => { report.snapshots.unauthorized.issuers.b.resolved = report.executables.foil; }, /unauthorized: b: resolved executable/);
   denies(report => { report.lateAtEnrollment.presentation.version = 1; }, /late at enrollment: presentation/);
   denies(report => { report.snapshots.rolledBack.issuers.a.inventory.spring = false; }, /rolled back: a: inventory/);
+  denies(report => { report.snapshots.rolledBack.issuers.a.inventory.equipped = null; }, /rolled back: a: inventory/);
   denies(report => { report.snapshots.updated.issuers.pinned.resolved = report.executables.foil; }, /updated: pinned: resolved executable/);
+  denies(report => {
+    const additional = { ...report.snapshots.before.issuers.a, id: `00000001${'e'.repeat(64)}` };
+    for (const snapshot of Object.values(report.snapshots)) snapshot.issuers.c = additional;
+  }, /exact issuer set/);
   denies(report => { delete report.snapshots.before.controls.verifier.changedOutcomeAccepted; }, /changed outcome must be rejected/);
   denies(report => { report.snapshots.rolledBack.controls.activeRules.outcome = 3; }, /rolled back: active rules/);
   denies(report => { delete report.snapshots.updated.controls.payment; }, /updated: active rules, payment and verifier/);
+  denies(report => {
+    const asset = report.snapshots.before.controls.verifier.id;
+    for (const snapshot of Object.values(report.snapshots)) snapshot.controls.payment.asset = asset;
+    report.settledBalances.asset = asset;
+  }, /distinct .* verifier and payment asset/);
   denies(report => { report.settledBalances.artist.stroops = '0'; }, /settles once to the original recipients/);
 });

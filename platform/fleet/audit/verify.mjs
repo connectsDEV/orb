@@ -83,21 +83,22 @@ export function verifyFleetCapture(observation, files) {
 
   const controls = before.controls;
   match(controls.verifier.id, contract, 'verifier identity');
-  assert.equal(new Set([a.id, b.id, pinned.id, late.id, observation.factory, observation.player, controls.verifier.id]).size, 7,
-    'distinct instances, factory, inventory subject and verifier');
+  payment(controls.payment);
+  const ids = [a.id, b.id, pinned.id, late.id, observation.factory, observation.player, controls.verifier.id, controls.payment.asset];
+  assert.equal(new Set(ids).size, ids.length, 'distinct instances, factory, inventory subject, verifier and payment asset');
   match(controls.verifier.configuration, digest, 'pinned verifier configuration');
   assert.equal(controls.verifier.executable, verdict, 'control verifier has its own immutable Wasm');
   assert.equal(controls.verifier.accepted, true, 'existing sealed verdict is accepted');
   assert.equal(controls.verifier.changedOutcomeAccepted, false, 'changed outcome must be rejected');
   match(controls.activeRules.sealedMatch, digest, 'sealed game rules and match data');
   assert.equal(controls.activeRules.outcome, 2, 'known public outcome of the #121 sealed verdict fixture');
-  payment(controls.payment);
 
   const external = { owner: observation.factory, tag };
   const oldRelease = { hash: classic, version: 1, finish: 'classic', executable: external };
   const newRelease = { hash: foil, version: 2, finish: 'foil', executable: external };
   const pinnedState = { ...oldRelease, executable: { hash: classic }, inventory: inventory(true, false, false, 'spring') };
   const check = (snapshot, phase, epoch, release, written) => {
+    assert.deepEqual(Object.keys(snapshot.issuers).sort(), ['a', 'b', 'late', 'pinned'], `${phase}: exact issuer set`);
     assert.equal(snapshot.epoch, epoch, `${phase}: epoch`);
     assert.equal(snapshot.tagHash, release.hash, `${phase}: tag hash`);
     assert.deepEqual(snapshot.release, { hash: release.hash, version: release.version }, `${phase}: active release`);

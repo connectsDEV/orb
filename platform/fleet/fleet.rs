@@ -332,6 +332,10 @@ fn one_tag_switch_and_rollback_preserve_inventory_and_controls() {
     assert_eq!(tag(&env, &factory), v2);
     authorize(&env, &[issuer, operator], &factory, "rollback", (id, &v2));
     client.rollback(&id, &v2);
+    if let Some(audit) = &mut audit {
+        // Re-equipping below could otherwise hide a selection lost during rollback.
+        audit.snapshot("rolledBack", &a, &b, &pinned, Some(&late));
+    }
     assert_eq!(tag(&env, &factory), v1);
     assert_eq!(client.active().epoch, 2);
     authorize(&env, &[issuer, operator], &factory, "rollback", (id, &v2));
@@ -350,9 +354,6 @@ fn one_tag_switch_and_rollback_preserve_inventory_and_controls() {
     assert_eq!(BadgeClient::new(&env, &pinned).equipped(&player), Some(old_badge));
     assert!(!BadgeClient::new(&env, &pinned).owns(&player, &new_badge));
     control.assert_unchanged(&env);
-    if let Some(audit) = &mut audit {
-        audit.snapshot("rolledBack", &a, &b, &pinned, Some(&late));
-    }
     room_checkpoint("rolled-back");
     control.certify(&env);
     if let Some(audit) = audit {

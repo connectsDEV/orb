@@ -148,12 +148,18 @@ impl ActiveVerdict {
             verdict.set_auths(&source_auth(env, &self.host, seal)).try_seal(&self.context, &self.first_six),
             Err(Ok(VerdictError::AlreadySealed)),
         );
-        assert!(verdict.verify(&self.signals, &self.proof));
+        let (accepted, changed_outcome_accepted) = self.verify_outcomes(env);
+        assert!(accepted);
+        assert!(!changed_outcome_accepted);
+    }
+
+    fn verify_outcomes(&self, env: &Env) -> (bool, bool) {
+        let verdict = VerdictClient::new(env, &self.contract);
         let mut changed = self.signals.clone();
         let mut outcome = changed.get(9).unwrap().to_array();
         outcome[31] ^= 1;
         changed.set(9, BytesN::from_array(env, &outcome));
-        assert!(!verdict.verify(&changed, &self.proof));
+        (verdict.verify(&self.signals, &self.proof), verdict.verify(&changed, &self.proof))
     }
 
     pub fn certify(&self, env: &Env) {

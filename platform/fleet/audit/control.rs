@@ -28,20 +28,15 @@ impl ActiveVerdict {
         });
         let sealed_match = match_entries.next().expect("sealed match is present in the host ledger");
         assert!(match_entries.next().is_none(), "one sealed control match is expected");
-        let verdict = VerdictClient::new(env, &self.contract);
-        let mut changed = self.signals.clone();
-        let signal = changed.get(9).unwrap().to_array();
-        let mut different = signal;
-        different[31] ^= 1;
-        changed.set(9, BytesN::from_array(env, &different));
+        let (accepted, changed_outcome_accepted) = self.verify_outcomes(env);
         serde_json::json!({
             "verifier": {
                 "id": id(&self.contract), "executable": self.executable_digest(),
                 "configuration": digest(env, &super::instance(env, &self.contract)),
-                "accepted": verdict.verify(&self.signals, &self.proof),
-                "changedOutcomeAccepted": verdict.verify(&changed, &self.proof),
+                "accepted": accepted,
+                "changedOutcomeAccepted": changed_outcome_accepted,
             },
-            "activeRules": {"sealedMatch": digest(env, &sealed_match), "outcome": u32::from_be_bytes(signal[28..].try_into().unwrap())},
+            "activeRules": {"sealedMatch": digest(env, &sealed_match), "outcome": self.outcome},
             "payment": self.payment_observation(env),
         })
     }
