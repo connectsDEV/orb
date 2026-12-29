@@ -10,7 +10,7 @@ const startMs = 1_700_000_000_000;
 const participant = binding => binding.split(':')[0];
 const isOffer = event => event.result.name === 'offer';
 
-async function runCase(pin, browserFactory, play) {
+async function runCase(pin, { browserFactory, openLocal }, play) {
   const directory = await mkdtemp(join(tmpdir(), 'beacon-v2-'));
   let local;
   let elapsed = 0;
@@ -22,7 +22,7 @@ async function runCase(pin, browserFactory, play) {
   const counts = {};
 
   try {
-    local = await openLocalBeacon({
+    local = await openLocal({
       directory, startMs, clock: () => startMs + elapsed,
       idleMs: pin.turnMs * (pin.maxTurns + 2), withholdOutcomeResponses: true,
     });
@@ -151,8 +151,8 @@ async function runCase(pin, browserFactory, play) {
       return (await admin('revoke', { seatId, generation })).result.status;
     }
 
-    function effects() {
-      return local.effects(scope).map(([id, label]) => {
+    async function effects() {
+      return (await local.effects(scope)).map(([id, label]) => {
         const action = submissions.get(id);
         assert.equal(label, action?.holder);
         return [action.key, label];
@@ -193,7 +193,7 @@ async function runCase(pin, browserFactory, play) {
           case 'commit':
             // The confirmable effect must survive a reopen from the earlier room cut.
             await local.checkpoint(scope);
-            assert.equal(local.commit(scope, attempts.get(a).submissionId), 'applied');
+            assert.equal(await local.commit(scope, attempts.get(a).submissionId), 'applied');
             result = [a];
             break;
           case 'restart':
@@ -265,26 +265,29 @@ async function runCase(pin, browserFactory, play) {
   }
 }
 
-export async function replayBeacon(pin, { browserFactory } = {}) {
-  const main = await runCase(pin, browserFactory, async ({ rows, effects }) => ({ steps: await rows(pin.steps), effects: effects() }));
+export async function replayBeacon(pin, { browserFactory, onCase, openLocal = openLocalBeacon } = {}) {
+  const options = { browserFactory, openLocal };
+  await onCase?.('main');
+  const main = await runCase(pin, options, async ({ rows, effects }) => ({ steps: await rows(pin.steps), effects: await effects() }));
   const variants = [];
   const deliveries = { main: main.counts };
   const opening = pin.steps.slice(0, pin.steps.findIndex(step => step[1] === 'resolve') + 1);
   const roles = [pin.initial.L, pin.initial.R];
   const replacement = pin.watchers[0];
   for (const variant of pin.variants) {
-    const { observed, counts } = await runCase(pin, undefined, async run => {
+    await onCase?.(variant.case === 'timeout' ? `timeout (${variant.firstPush ?? 'no push'})` : variant.case);
+    const { observed, counts } = await runCase(pin, options, async run => {
       const { rows, effects, advance, board, offer, claim, action, acknowledge, poll } = run;
       const { case: name } = variant;
       switch (name) {
         case 'reverse-first-turn': {
           const steps = await rows(variant.steps);
-          return { case: name, steps, position: (await board()).position, effects: effects() };
+          return { case: name, steps, position: (await board()).position, effects: await effects() };
         }
         case 'committed-before-revoke':
         case 'drain-across-deadline': {
           assert.deepEqual(await rows(opening), opening);
-          const prior = effects().length;
+          const prior = (await effects()).length;
           const second = pin.steps.slice(opening.length);
           const proposeOld = second.find(step => step[1] === 'action');
           const revokeOld = second.find(step => step[1] === 'revoke');
@@ -298,7 +301,7 @@ export async function replayBeacon(pin, { browserFactory } = {}) {
           if (name === 'drain-across-deadline') {
             await advance(cutoff);
             const view = await board();
-            const trace = effects().slice(prior);
+            const trace = (await effects()).slice(prior);
             assert.equal(await offer('R', replacement), 'pending_effect');
             assert.equal(await acknowledge(key), 'rejected');
             assert.equal(await offer('R', replacement), 'offered');
@@ -311,12 +314,12 @@ export async function replayBeacon(pin, { browserFactory } = {}) {
           const holder = await claim(replacement, 'R');
           const replacementAction = await action(holder, 'replacement', 'push');
           await advance(cutoff);
-          return { case: name, position: (await board()).position, effects: effects().slice(prior), replacementAction };
+          return { case: name, position: (await board()).position, effects: (await effects()).slice(prior), replacementAction };
         }
         case 'at-deadline': {
           await advance(variant.atMs);
           const error = await action(roles[0], 'at-deadline', 'push', true);
-          return { case: name, atMs: variant.atMs, error, position: (await board()).position, effects: effects() };
+          return { case: name, atMs: variant.atMs, error, position: (await board()).position, effects: await effects() };
         }
         case 'timeout': {
           if (variant.firstPush !== null) {

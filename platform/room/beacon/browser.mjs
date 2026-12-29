@@ -7,8 +7,9 @@ for (let cell = 0; cell < 9; cell++) {
   element('lane').append(item);
 }
 
-let lastBoard;
-function render(projection) {
+let lastBoard, lastProjection;
+function render(projection, record = true) {
+  lastProjection = projection;
   const { position, turn, L, R, winner } = projection.public;
   for (const [id, value] of Object.entries({ position, turn, L, R, winner: winner ?? '—' })) element(id).textContent = value;
   for (const item of element('lane').children) item.setAttribute('aria-current', String(Number(item.textContent) === position));
@@ -18,7 +19,7 @@ function render(projection) {
   element('intent').textContent = intent ? `${intent.choice} (${intent.status})` : '—';
   element('choices').textContent = projection.choices.join(', ') || '—';
   const line = `Turn ${turn}, cell ${position} — L: ${L}, R: ${R}${winner ? `; winner: ${winner}` : ''}`;
-  if (line !== lastBoard) {
+  if (record && line !== lastBoard) {
     const entry = document.createElement('li');
     entry.textContent = line;
     element('history').append(entry);
@@ -45,13 +46,12 @@ async function call(path, data) {
 }
 
 async function run() {
-  let client, events, pushedSurfaces;
+  let client, events, pushedSurfaces, main;
   await call('/start', {});
   for (;;) {
     const { op, args } = await call('/next');
     if (op === 'finish') {
       element('status').textContent = args[0];
-      element('result').hidden = !args[1];
       return;
     }
     let value, error, surface;
@@ -59,6 +59,21 @@ async function run() {
     pushedSurfaces = [];
     try {
       switch (op) {
+        case 'case':
+          if (element('current-case').textContent === 'main' && lastProjection) {
+            main = { projection: lastProjection, history: [...element('history').children] };
+          }
+          element('current-case').textContent = args[0];
+          element('history').replaceChildren();
+          lastBoard = undefined;
+          break;
+        case 'show-main':
+          element('current-case').textContent = 'main';
+          element('history').replaceChildren(...main.history);
+          render(main.projection, false);
+          value = element('current-case').textContent;
+          surface = readSurface();
+          break;
         case 'connect':
           client = createRoomClient({ ...args[0], onEvent(event) {
             events.push(event);
@@ -89,5 +104,5 @@ async function run() {
 element('run').addEventListener('click', () => {
   element('run').disabled = true;
   element('status').textContent = 'Running…';
-  run().catch(error => { element('status').textContent = error.message; });
+  run().catch(() => { element('status').textContent = 'Exercise failed. See the browser host terminal.'; });
 });

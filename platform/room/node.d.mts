@@ -48,10 +48,15 @@ export type ExchangeMeta = Readonly<{ version: typeof import('./client.mjs').ROO
 export type GameRequest = { [Op in keyof GameCommands]: ExchangeMeta & Readonly<{ op: Op; data: Readonly<GameCommands[Op]> }> }[keyof GameCommands];
 export type GameReply = ExchangeMeta & (Readonly<{ result: GameResults[keyof GameResults]; error?: never }> |
   Readonly<{ error: string; result?: never }>);
+export type GameExchange = (request: GameRequest, signal: AbortSignal) => GameReply | Promise<GameReply>;
 export interface GameBinding extends GameDefinition {
-  /** Bind one authenticated game-side endpoint. The endpoint orders and deduplicates by messageId. */
-  exchange(context: Readonly<{ scope: Scope; definition: GameDefinition; clock: () => number }>):
-    ((request: GameRequest) => GameReply | Promise<GameReply>) | Promise<(request: GameRequest) => GameReply | Promise<GameReply>>;
+  /**
+   * Bind one authenticated endpoint. Deduplicate by messageId and enforce the durable
+   * generation, decision, cutoff and tick order even when delivery is delayed.
+   * Cancellation of setup or a call is advisory, never evidence of non-dispatch.
+   */
+  exchange(context: Readonly<{ scope: Scope; definition: GameDefinition; clock: () => number; signal: AbortSignal }>):
+    GameExchange | Promise<GameExchange>;
 }
 export type Evidence = Scope & Authority & Submission & Readonly<{ memberId: string; revision: number }>;
 export interface RoomHost {
@@ -76,6 +81,8 @@ export function createRoomHost(options: Readonly<{
   idleMs?: number;
   /** Defaults to 50 with the system clock, or 0 (explicit advance) with an injected clock. */
   tickMs?: number;
+  /** Wall-clock wait per trusted setup or call. Defaults to 1,000 ms, independent of the game clock. */
+  exchangeTimeoutMs?: number;
   games: readonly GameBinding[];
 }>): RoomHost;
 export interface ConnectionContext {

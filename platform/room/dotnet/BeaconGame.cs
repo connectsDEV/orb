@@ -99,8 +99,6 @@ internal sealed class BeaconGame(Rules rules, GameCut state) : IGameHarness
 
     public GameOutcome? Lookup(Guid id) => state.Outcomes.Find(o => o.SubmissionId == id);
 
-    public bool HasActed(string side) => Committed(side) is not null;
-
     private GameOutcome? Committed(string side) => state.Outcomes.Find(o => o.Applied && o.Turn == Turn && o.Seat == side);
 
     public void Advance(int to)

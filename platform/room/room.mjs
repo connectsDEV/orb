@@ -26,13 +26,14 @@ export function newState(scope, definition) {
 }
 
 export class Room {
-  constructor(snapshot, definition, { store, clock, graceMs, idleMs }) {
+  constructor(snapshot, definition, { store, clock, graceMs, idleMs, exchangeTimeoutMs }) {
     Object.assign(this, snapshot);
     this.definition = definition;
     this.store = store;
     this.clock = clock;
     this.graceMs = graceMs;
     this.idleMs = idleMs;
+    this.exchangeTimeoutMs = exchangeTimeoutMs;
     this.scope = this.state.scope;
     this.members = new Map();
     this.admissions = new Map();
@@ -51,8 +52,33 @@ export class Room {
 
   save() { this.store.save(this); }
 
+  async waitForExchange(work) {
+    const cancel = new AbortController();
+    let timer;
+    try {
+      const result = work(cancel.signal);
+      if (typeof result?.then !== 'function') return result;
+      const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new RoomError('unavailable'));
+          // Cancellation is advisory. The durable game fence/journal still owns possible dispatch.
+          cancel.abort();
+        }, this.exchangeTimeoutMs);
+      });
+      return await Promise.race([result, deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async connectGame() {
-    this.exchange = await this.definition.exchange({ scope: { ...this.scope }, definition: structuredClone(this.definition.public), clock: this.clock });
+    try {
+      this.exchange = await this.waitForExchange(signal => this.definition.exchange({
+        scope: { ...this.scope }, definition: structuredClone(this.definition.public), clock: this.clock, signal,
+      }));
+    } catch {
+      throw new RoomError('unavailable');
+    }
     check(typeof this.exchange === 'function', 'unavailable');
   }
 
@@ -60,7 +86,7 @@ export class Room {
     const req = { version: ROOM_VERSION, scope: this.scope, messageId, op, data };
     let response;
     try {
-      response = decode(canonical(await this.exchange(structuredClone(req))));
+      response = decode(canonical(await this.waitForExchange(signal => this.exchange(structuredClone(req), signal))));
     } catch {
       throw new RoomError('unavailable');
     }
@@ -107,7 +133,11 @@ export class Room {
     this.save();
     await this.cleanDepartures();
     await this.cleanFences();
-    for (const row of this.store.pending(this.scope)) await this.reconcile(row.submission_id, false);
+    for (const row of this.store.pending(this.scope)) {
+      // A recoverable cut is not evidence of a particular effect. An unavailable lookup
+      // leaves that seat reserved, without making an otherwise restored room unavailable.
+      await tolerateUnavailable(() => this.reconcile(row.submission_id, false));
+    }
     await this.settleClock(true);
     this.ready = true;
   }
@@ -575,7 +605,9 @@ export class Room {
   }
 
   async reconcile(submissionId, notify = true) {
-    check(this.store.byId(this.scope, submissionId), 'forbidden');
+    const row = this.store.byId(this.scope, submissionId);
+    check(row, 'forbidden');
+    if (row.status !== 'proposed') return actionResult(submissionId, row.status);
     const result = await this.call('lookup', { submissionId });
     check(fields(result, ['status']) && (result.status === 'unknown' || statusValid(result.status)), 'unavailable');
     if (outcomeValid(result.status)) {
@@ -585,8 +617,17 @@ export class Room {
     return actionResult(submissionId, 'proposed');
   }
 
+  needsCleanup() {
+    if (this.state.departures.size !== 0) return true;
+    for (const seat of this.state.seats.values()) if (seat.fence) return true;
+    return false;
+  }
+
   async close() {
-    if (this.state.closed) return {};
+    if (this.state.closed) {
+      await this.settleClock();
+      return {};
+    }
     this.state.closed = true;
     this.state.offers.clear();
     for (const [memberId, member] of this.state.members) {

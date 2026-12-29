@@ -1,8 +1,8 @@
-import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRoomClient } from '@bagle/room';
 import { createRoomHost, listenLoopback } from '@bagle/room/node';
 import { createBeaconGame } from './game.mjs';
+import { openBeaconGameStore } from './game-store.mjs';
 
 export const beacon = Object.freeze({ gameId: 'beacon', definitionVersion: '2.1' });
 const projectId = 'beacon-example';
@@ -26,8 +26,17 @@ const schemas = {
   choice, input: { type: 'null' }, events: { intentRecorded: object(intentRecorded) },
 };
 
+function openGame(options) {
+  const store = openBeaconGameStore(join(options.directory, `game-${encodeURIComponent(options.scope.roomId)}.sqlite`));
+  try { return createBeaconGame({ ...options, store }); }
+  catch (error) { store.close(); throw error; }
+}
+
 /** Run the original game locally with an injected authoritative clock. No provider is needed. */
-export async function openLocalBeacon({ directory, startMs, clock, graceMs, idleMs, withholdOutcomeResponses = false }) {
+export async function openLocalBeacon({
+  directory, startMs, clock, graceMs, idleMs, withholdOutcomeResponses = false,
+  gameFactory = openGame, wrapExchange = exchange => exchange,
+}) {
   const labels = new Map();
   const filename = join(directory, 'rooms.sqlite');
   let host, loopback, operator, games;
@@ -38,27 +47,24 @@ export async function openLocalBeacon({ directory, startMs, clock, graceMs, idle
   }
 
   async function open(scope) {
-    games = new Map();
+    const activeGames = games = new Map();
     host = await createRoomHost({ filename, clock, graceMs, idleMs, games: [{
       ...beacon, projectId, buildId, maxInputAgeMs: 100, schemas,
-      exchange: ({ scope }) => {
-        const path = join(directory, `game-${encodeURIComponent(scope.roomId)}.json`);
-        const game = createBeaconGame({
-          startMs,
+      exchange: async ({ scope, clock: gameClock, signal }) => {
+        const game = await gameFactory({
+          directory, scope, startMs, clock: gameClock, signal,
           label: memberId => labels.get(memberId) ?? memberId,
-          load() {
-            try { return JSON.parse(readFileSync(path, 'utf8')); }
-            catch (error) { if (error.code !== 'ENOENT') throw error; }
-          },
-          save(state) {
-            writeFileSync(`${path}.next`, JSON.stringify(state), { flush: true });
-            renameSync(`${path}.next`, path);
-          },
         });
-        games.set(scope.roomId, game);
-        return async ({ version, scope, messageId, op, data }) => ({
-          version, scope, messageId,
-          result: op === 'lookup' ? game.lookup(data, { reportedOnly: withholdOutcomeResponses }) : game[op](data),
+        if (signal?.aborted) {
+          await game.stop?.();
+          signal.throwIfAborted();
+        }
+        activeGames.set(scope.roomId, game);
+        return wrapExchange(async (request, signal) => {
+          const options = { reportedOnly: withholdOutcomeResponses, signal };
+          if (game.exchange) return game.exchange(request, options);
+          const { version, scope, messageId, op, data } = request;
+          return { version, scope, messageId, result: await game[op](data, options) };
         });
       },
     }] });
@@ -74,9 +80,15 @@ export async function openLocalBeacon({ directory, startMs, clock, graceMs, idle
   async function stop() {
     const carrier = loopback;
     const runtime = host;
-    loopback = host = operator = undefined;
+    const activeGames = games;
+    loopback = host = operator = games = undefined;
     try { await carrier?.close(); }
-    finally { await runtime?.shutdown(); }
+    finally {
+      try { await runtime?.shutdown(); }
+      finally {
+        if (activeGames) await Promise.all([...activeGames.values()].map(game => game.stop?.()));
+      }
+    }
   }
 
   await open();
@@ -87,11 +99,15 @@ export async function openLocalBeacon({ directory, startMs, clock, graceMs, idle
     label(memberId, name) { labels.set(memberId, name); },
     connect: (principal, onEvent, factory) => client('participant', principal, { onEvent, factory }),
     advance: scope => host.advance(scope),
-    checkpoint: scope => host.checkpoint(scope),
+    async checkpoint(scope) {
+      const cut = await host.checkpoint(scope);
+      await games.get(scope.roomId).confirmCheckpoint?.(cut);
+      return cut;
+    },
     commit: (scope, submissionId) => games.get(scope.roomId).commit(submissionId),
     effects: scope => games.get(scope.roomId).effects(),
     async acknowledge(scope, submissionId) {
-      const outcome = games.get(scope.roomId).report(submissionId);
+      const outcome = await games.get(scope.roomId).report(submissionId);
       return host.acknowledge(scope, submissionId, outcome);
     },
     async restart(scope) {

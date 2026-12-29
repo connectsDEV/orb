@@ -7,28 +7,45 @@ const center = 4;
 
 const sameBinding = (a, b) => a?.memberId === b.memberId && a?.generation === b.generation;
 
+function canonical(value) {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`;
+}
+
 /** The game retains canonical state. Only project() and directed events leave the trusted side. */
-export function createBeaconGame({ startMs, label, load, save }) {
-  const state = load() ?? {
-    startMs, time: startMs, tick: -1, turn: 1, resolvedTurn: 0, position: center, winner: null,
+export function createBeaconGame({ startMs, clock, label, store }) {
+  const state = store.load() ?? {
+    startMs, time: startMs, tick: -1, turn: 1, resolvedTurn: 0, position: center, winner: null, finalLabels: null,
     holders: { L: null, R: null }, fences: { L: 0, R: 0 },
-    intents: { L: null, R: null }, submissions: [], effects: [], events: [], checkpointTick: null,
+    intents: { L: null, R: null }, submissions: [], effects: [], events: [], checkpointTicks: [],
   };
   const journal = new Map(state.submissions.map(entry => [entry.submissionId, entry]));
-  const persist = () => save(state);
+  let inExchange = false, dirty = false, storageError;
+  function save(body, receipt) {
+    if (storageError) throw storageError;
+    try { store.save(body, receipt); }
+    catch (error) {
+      // Do not expose memory changes if their durable transaction did not finish.
+      storageError = error;
+      throw error;
+    }
+  }
+  const persist = () => { if (inExchange) dirty = true; else save(state); };
   const deadline = () => state.startMs + state.turn * turnMs;
   const decision = () => String(state.turn);
 
+  function authority(seat) {
+    const holder = state.holders[seat];
+    if (holder) return holder.label;
+    return state.submissions.some(entry => entry.seatId === seat && !entry.reported)
+      ? 'draining' : 'vacant';
+  }
+
   function publicState() {
-    const authority = seat => {
-      const holder = state.holders[seat];
-      if (holder) return holder.label;
-      return state.submissions.some(entry => entry.seatId === seat && !entry.reported)
-        ? 'draining' : 'vacant';
-    };
     return {
       turn: state.turn, resolvedTurn: state.resolvedTurn, position: state.position,
-      L: authority('L'), R: authority('R'), winner: state.winner,
+      ...(state.finalLabels ?? { L: authority('L'), R: authority('R') }), winner: state.winner,
     };
   }
 
@@ -69,9 +86,10 @@ export function createBeaconGame({ startMs, label, load, save }) {
   }
 
   function eligible(input) {
+    const now = Math.max(state.time, clock());
     return seats.includes(input.seatId) && sameBinding(state.holders[input.seatId], input) &&
       state.winner === null && input.decisionId === decision() && input.deadlineMs === deadline() &&
-      state.time < input.deadlineMs && !state.intents[input.seatId] && choices.includes(input.choice);
+      now < input.deadlineMs && !state.intents[input.seatId] && choices.includes(input.choice);
   }
 
   function submit(input) {
@@ -85,6 +103,7 @@ export function createBeaconGame({ startMs, label, load, save }) {
   }
 
   function commit(submissionId) {
+    if (storageError) throw storageError;
     const entry = journal.get(submissionId);
     if (!entry) throw new Error(`Unknown Beacon submission: ${submissionId}`);
     if (entry.status !== 'proposed') return entry.status;
@@ -125,6 +144,7 @@ export function createBeaconGame({ startMs, label, load, save }) {
       else if (state.position === endpoint.R) state.winner = 'R';
       else if (state.turn === lastTurn) state.winner = state.position === center ? 'tie' : state.position < center ? 'L' : 'R';
       else state.turn++;
+      if (state.winner !== null) state.finalLabels = { L: authority('L'), R: authority('R') };
     }
     const events = state.events;
     state.events = [];
@@ -132,19 +152,58 @@ export function createBeaconGame({ startMs, label, load, save }) {
     return { events };
   }
 
-  return {
-    membership, project, submit, advance, commit, report,
+  const operations = {
+    membership, project, submit, advance,
     lookup({ submissionId }, { reportedOnly = false } = {}) {
       const entry = journal.get(submissionId);
-      return { status: !entry ? 'unknown' : reportedOnly && !entry.reported ? 'proposed' : entry.status };
+      if (!entry) return { status: 'unknown' };
+      if (reportedOnly && !entry.reported) return { status: 'proposed' };
+      if (entry.status !== 'proposed' && !entry.reported) report(submissionId);
+      return { status: entry.status };
     },
     checkpoint({ tick }) {
       if (tick !== state.tick) throw new Error('Beacon checkpoint must match the simulated tick');
-      state.checkpointTick = tick;
-      persist();
+      if (!state.checkpointTicks.includes(tick)) {
+        state.checkpointTicks.push(tick);
+        persist();
+      }
       return { checkpointId: `beacon:${tick}`, tick };
     },
-    restore: ({ checkpointId, tick }) => ({ restored: tick === state.checkpointTick && checkpointId === `beacon:${tick}` }),
-    effects: () => state.effects.map(id => [id, journal.get(id).label]),
+    restore: ({ checkpointId, tick }) => ({ restored: state.checkpointTicks.includes(tick) && checkpointId === `beacon:${tick}` }),
+  };
+
+  return {
+    exchange(request, options) {
+      if (storageError) throw storageError;
+      const { version, scope, messageId, op, data } = request;
+      const header = { version, scope, messageId };
+      const fingerprint = store.fingerprint(canonical(request));
+      const previous = store.recall(messageId);
+      if (previous) return previous.fingerprint === fingerprint
+        ? { ...header, result: JSON.parse(previous.body) }
+        : { ...header, error: 'conflict' };
+      if (!Object.hasOwn(operations, op)) return { ...header, error: 'malformed' };
+      inExchange = true;
+      try {
+        const result = operations[op](data, options);
+        save(dirty ? state : null, { id: messageId, fingerprint, result });
+        return { ...header, result };
+      } finally {
+        inExchange = dirty = false;
+      }
+    },
+    commit, report,
+    confirmCheckpoint({ tick }) {
+      // The room now durably points at this cut. Do not prune upon merely sending our reply.
+      if (state.checkpointTicks[0] < tick) {
+        state.checkpointTicks = state.checkpointTicks.filter(saved => saved >= tick);
+        persist();
+      }
+    },
+    effects() {
+      if (storageError) throw storageError;
+      return state.effects.map(id => [id, journal.get(id).label]);
+    },
+    stop: () => store.close(),
   };
 }

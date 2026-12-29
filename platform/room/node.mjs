@@ -38,8 +38,9 @@ function gameDefinition(game) {
 }
 
 export function createRoomHost({ filename = ':memory:', clock = Date.now, graceMs = 15_000, idleMs = 60_000,
-  tickMs = clock === Date.now ? 50 : 0, games } = {}) {
-  check(id(filename) && typeof clock === 'function' && int(graceMs, 1) && int(idleMs, 1) && int(tickMs) && Array.isArray(games) && games.length > 0);
+  tickMs = clock === Date.now ? 50 : 0, exchangeTimeoutMs = 1000, games } = {}) {
+  check(id(filename) && typeof clock === 'function' && int(graceMs, 1) && int(idleMs, 1) && int(tickMs) &&
+    int(exchangeTimeoutMs, 1) && exchangeTimeoutMs <= 2 ** 31 - 1 && Array.isArray(games) && games.length > 0);
   const definitions = new Map();
   for (const game of games) {
     const definition = gameDefinition(game);
@@ -48,7 +49,7 @@ export function createRoomHost({ filename = ':memory:', clock = Date.now, graceM
     definitions.set(key, definition);
   }
   const store = openStore(filename);
-  const options = { store, clock, graceMs, idleMs };
+  const options = { store, clock, graceMs, idleMs, exchangeTimeoutMs };
   const rooms = new Map();
   const opening = new Map();
   const updating = new Set();
@@ -56,7 +57,7 @@ export function createRoomHost({ filename = ':memory:', clock = Date.now, graceM
   const now = () => { const time = clock(); check(int(time), 'unavailable'); return time; };
   const timer = tickMs === 0 ? null : setInterval(() => {
     for (const room of rooms.values()) {
-      if (!room.ready || room.state.closed || updating.has(room)) continue;
+      if (!room.ready || updating.has(room) || (room.state.closed && !room.needsCleanup())) continue;
       updating.add(room);
       void room.order(() => room.settleClock()).finally(() => updating.delete(room)).catch(() => {});
     }

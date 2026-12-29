@@ -77,15 +77,21 @@ export function createRoomClient({ url, token, onEvent, fetch: send = globalThis
     }
   }
 
-  function event(reply, expectedScope) {
+  function event(reply, expectedScope, beginsEpoch = false) {
     const value = reply.result;
     check(expectedScope && scopeEqual(reply.scope, expectedScope) && Object.hasOwn(reply, 'epoch') &&
       fields(value, ['name', 'value']) && id(value.name));
     if (value.name === 'projection') check(projection(value.value));
     else if (value.name === 'offer') check(offer(value.value));
     else if (value.name === 'outcome') check(action(value.value) && value.value.status !== 'proposed');
+    const { epoch, sequence } = reply;
+    const contiguous = cursor !== null && epoch === cursor.epoch && sequence === cursor.sequence + 1;
+    const newEpoch = beginsEpoch && (cursor === null || epoch > cursor.epoch);
+    // A later push must not run twice: once past a carrier gap, and again on safe catch-up.
+    if (!contiguous && !newEpoch) return false;
     onEvent?.(reply);
-    consume(reply);
+    cursor = Object.freeze({ epoch, sequence });
+    return true;
   }
 
   return Object.freeze({
@@ -101,13 +107,19 @@ export function createRoomClient({ url, token, onEvent, fetch: send = globalThis
         const reply = messages.pop();
         check(reply && (messages.length === 0 || (op === 'resume' && !reply.error)) &&
           (!expectedScope || !reply.scope || scopeEqual(reply.scope, expectedScope)));
-        for (const message of messages) event(message, expectedScope);
         if (reply.error) {
           consume(reply);
           throw new RoomError(reply.error, reply);
         }
         checkResult(op, reply.result, data);
         check(reply.scope && (!memberCommands.has(op) || Object.hasOwn(reply, 'epoch')));
+        if (messages.length) {
+          const first = reply.sequence - messages.length;
+          for (let i = 0; i < messages.length; i++) {
+            check(messages[i].epoch === reply.epoch && messages[i].sequence === first + i);
+          }
+          for (let i = 0; i < messages.length; i++) event(messages[i], expectedScope, i === 0);
+        }
         if (op === 'create' || op === 'join' || op === 'resume') {
           scope = Object.freeze({ ...reply.scope });
           if (op !== 'create') memberId = reply.result.memberId;
@@ -121,7 +133,9 @@ export function createRoomClient({ url, token, onEvent, fetch: send = globalThis
       return order(async () => {
         check(!disconnected, 'closed');
         const messages = await read('/events', 'GET');
-        for (const message of messages) event(message, scope);
+        let accepted = 0;
+        for (const message of messages) if (event(message, scope)) messages[accepted++] = message;
+        messages.length = accepted;
         return messages;
       });
     },

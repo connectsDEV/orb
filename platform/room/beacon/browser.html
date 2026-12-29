@@ -15,6 +15,7 @@
 <p>This tab is Dee, a spectator. It uses the public room SDK and receives no private intent.</p>
 <button id="run">Run pinned transcript</button>
 <p id="status" role="status">Ready</p>
+<p>Showing: <strong id="current-case">—</strong></p>
 <ol id="lane" aria-label="Nine-cell Beacon lane"></ol>
 <dl aria-live="polite">
   <dt>Beacon cell</dt><dd id="position">—</dd>
@@ -26,7 +27,6 @@
   <dt>Your intent</dt><dd id="intent">—</dd>
   <dt>Available choices</dt><dd id="choices">—</dd>
 </dl>
-<a href="/result" id="result" hidden>Download observed browser transcript</a>
 <h2>Public board changes</h2>
 <ol id="history"></ol>
 <script type="module" src="/browser.mjs"></script>

@@ -17,7 +17,7 @@ const schemas = {
   private: obj({ clearance: string, submitted: { type: 'boolean' } }),
   choice: obj({ signal: { enum: ['observatory', 'station'] }, extra: obj({ count: integer, enabled: { type: 'boolean' } }) }),
   input: obj({ throttle: { type: 'integer', minimum: -10, maximum: 10 } }),
-  events: { radar: obj({ contact: string }) },
+  events: { radar: obj({ contact: string }), intentRecorded: obj({ submissionId: string }) },
 };
 const signal = { signal: 'observatory', extra: { count: 2, enabled: true } };
 const alternate = { signal: 'station', extra: { count: 2, enabled: true } };
@@ -31,8 +31,12 @@ async function author(t, options = {}) {
   let dropFence = false;
   let dropSubmit = false;
   let missDispatch = false;
+  let rejectSubmit = false;
+  let committedFence;
   let clockSkew = 0;
+  const heldExchanges = new Map();
   const alerts = [];
+  const restoreCuts = [];
   const filename = join(directory, 'room.sqlite');
   t.after(async () => { await transport?.close(); await host?.shutdown(); rmSync(directory, { recursive: true, force: true }); });
   const gameFile = scope => join(directory, `${scope.roomId}.json`);
@@ -59,13 +63,20 @@ async function author(t, options = {}) {
   function exchange({ scope }) {
     const fresh = () => ({ tick: -1, deadline: null, turn: 1, score: 0, throttle: 0,
       holders: {}, fences: {}, acted: {}, actions: {}, effects: [], checkpoints: {}, messages: {} });
-    return async request => {
+    return async (request, cancellation) => {
       assert.deepEqual(request.scope, scope);
       assert.equal(request.version, ROOM_VERSION);
       let game;
       try { game = read(scope); } catch (error) { if (error.code !== 'ENOENT') throw error; game = fresh(); }
       const { op, data, messageId, version } = request;
-      const reply = result => ({ version, scope, messageId, result });
+      const reply = result => {
+        const response = { version, scope, messageId, result };
+        const hold = heldExchanges.get(op);
+        if (!hold) return response;
+        heldExchanges.delete(op);
+        hold.dispatched({ request, result, cancellation });
+        return hold.response.then(override => override === undefined ? response : { ...response, result: override });
+      };
       const previous = game.messages[messageId];
       if (previous) {
         assert.deepEqual(previous.request, request);
@@ -118,6 +129,7 @@ async function author(t, options = {}) {
         case 'submit': {
           assert.ok(!game.actions[data.submissionId], 'reliable submissions may not be redispatched');
           if (missDispatch) throw new Error('test carrier lost before reservation arrived');
+          if (rejectSubmit) return reply({ status: 'rejected' });
           assert.equal(game.holders[data.seatId]?.memberId, data.memberId);
           game.actions[data.submissionId] = { ...data, status: 'proposed' };
           result = { status: 'proposed' };
@@ -130,11 +142,17 @@ async function author(t, options = {}) {
           result = { checkpointId, tick: data.tick };
           break;
         }
-        case 'restore': return reply({ restored: game.checkpoints[data.checkpointId] === data.tick });
+        case 'restore':
+          restoreCuts.push(data);
+          return reply({ restored: game.checkpoints[data.checkpointId] === data.tick });
         default: assert.fail(op);
       }
       game.messages[messageId] = { request, result };
       save(scope, game);
+      if (op === 'membership' && data.change === 'revoke' && committedFence) {
+        committedFence(data.authority);
+        committedFence = undefined;
+      }
       if (op === 'submit' && dropSubmit) throw new Error('test carrier lost after reservation arrived');
       return reply(result);
     };
@@ -172,10 +190,22 @@ async function author(t, options = {}) {
     };
   }
   return {
-    room, client, credential, read, outcome, alerts,
+    room, client, credential, read, outcome, alerts, restoreCuts,
     get host() { return host; }, get url() { return transport.url; },
     time(ms) { time = ms; }, dropSubmit(value) { dropSubmit = value; }, dropFence(value) { dropFence = value; },
     missDispatch(value) { missDispatch = value; },
+    rejectSubmit(value) { rejectSubmit = value; },
+    holdExchange(op) {
+      const dispatched = Promise.withResolvers();
+      const response = Promise.withResolvers();
+      heldExchanges.set(op, { dispatched: dispatched.resolve, response: response.promise });
+      return { dispatched: dispatched.promise, reply: response.resolve };
+    },
+    whenFenceCommits() {
+      const waiting = Promise.withResolvers();
+      committedFence = waiting.resolve;
+      return waiting.promise;
+    },
     skew(ms) { clockSkew = ms; },
     async restart(scope) { await transport.close(); await host.shutdown(); await start(); await host.restore(scope); },
   };
@@ -322,6 +352,48 @@ test('directed RPC catches up before the snapshot, but never replays revoked obs
   await assert.rejects(room.resume('driver', peer.memberId, next.peer.cursor), code('forbidden'));
 });
 
+test('a gap after an outcome receipt does not invoke later directed RPCs before catch-up', async t => {
+  const f = await author(t);
+  const room = await f.room();
+  const received = [];
+  const onEvent = event => received.push(event.result);
+  let dropNextPoll = false;
+  const driver = await room.join('driver', { onEvent, async fetch(url, opts) {
+    const response = await fetch(url, opts);
+    if (dropNextPoll && url.pathname === '/events') {
+      dropNextPoll = false;
+      await response.text();
+      throw new Error('lost outcome delivery');
+    }
+    return response;
+  } });
+  const lease = await room.claim('controller', driver);
+  const { result: { revision } } = await driver.request('observe', {});
+  const { result: proposal } = await driver.request('action', { ...lease, revision, key: 'frozen clock', choice: signal });
+  const lastConsumed = driver.cursor;
+  f.outcome(room.scope, proposal.submissionId, 'applied');
+  await f.host.acknowledge(room.scope, proposal.submissionId, 'applied');
+  dropNextPoll = true;
+  await assert.rejects(driver.poll(), /lost outcome delivery/);
+
+  f.time(1001);
+  const value = { submissionId: proposal.submissionId };
+  f.alerts.push({ roomId: room.scope.roomId, event: {
+    memberId: driver.memberId, authority: lease, name: 'intentRecorded', value,
+  } });
+  await f.host.advance(room.scope);
+  assert.deepEqual(await driver.poll(), []);
+  assert.deepEqual(driver.cursor, lastConsumed);
+  assert.deepEqual(received, []);
+
+  const { peer: resumed } = await room.resume('driver', driver.memberId, lastConsumed, { onEvent });
+  assert.deepEqual(await resumed.poll(), []);
+  assert.deepEqual(received, [
+    { name: 'outcome', value: { ...proposal, status: 'applied' } },
+    { name: 'intentRecorded', value },
+  ]);
+});
+
 test('input uses server-issued ticks and clock windows, not frame numbers as authority', async t => {
   const f = await author(t);
   const room = await f.room();
@@ -414,4 +486,147 @@ test('lookup miss stays unresolved even after a durable restore and confirmed ge
   await f.host.advance(room.scope);
   assert.equal(f.read(room.scope).turn, 2);
   assert.deepEqual(f.read(room.scope).actions, {});
+});
+
+test('an unanswered submit cannot hold the clock, revocation, or shutdown; a stale reply cannot settle it', { timeout: 5000 }, async t => {
+  const f = await author(t, { exchangeTimeoutMs: 150 });
+  const room = await f.room();
+  const old = await room.join('original');
+  const successor = await room.join('replacement');
+  const watcher = await room.join('watcher');
+  const lease = await room.claim('transfer', old);
+  const before = await old.request('observe', {});
+  const held = f.holdExchange('submit');
+  const action = { ...lease, revision: before.result.revision, choice: signal, key: 'stalled receipt' };
+  const receipt = old.request('action', action);
+  const { request, cancellation } = await held.dispatched;
+  assert.equal(cancellation.aborted, false);
+  const submissionId = request.data.submissionId;
+
+  f.time(1100);
+  const advance = f.host.advance(room.scope);
+  const revoke = room.creator.request('revoke', lease);
+  assert.deepEqual((await receipt).result, { submissionId, status: 'proposed' });
+  assert.equal(cancellation.aborted, true);
+  await advance;
+  assert.deepEqual((await revoke).result, { status: 'draining' });
+  assert.equal((await watcher.request('snapshot', {})).result.public.turns, 1);
+  await assert.rejects(old.request('action', action), code('revoked'));
+  await assert.rejects(room.creator.request('offer', { seatId: lease.seatId, memberId: successor.memberId, expiresAtMs: 1130 }), code('pending_effect'));
+
+  // Reopen while the old adapter is still completing the unanswered delivery.
+  const scope = room.scope;
+  await f.restart(scope);
+  const { peer: resumed, reply: fresh } = await room.resume('original', old.memberId, old.cursor);
+  assert.equal(fresh.result.projection.private, null);
+  assert.deepEqual(await resumed.poll(), []);
+  assert.equal(f.host.evidence(scope, submissionId).status, 'proposed');
+
+  // An orphaned response is not an authoritative game journal lookup.
+  held.reply({ status: 'rejected' });
+  assert.deepEqual(await f.host.reconcile(scope, submissionId), { submissionId, status: 'proposed' });
+  f.outcome(scope, submissionId, 'rejected');
+  assert.deepEqual(await f.host.reconcile(scope, submissionId), { submissionId, status: 'rejected' });
+
+  const admin = f.client('host', 'creator', project, scope);
+  const { peer: replacement } = await room.resume('replacement', successor.memberId, successor.cursor);
+  const { result: offer } = await admin.request('offer', { seatId: lease.seatId, memberId: successor.memberId, expiresAtMs: 1130 }, scope);
+  assert.equal((await replacement.request('claim', { offerId: offer.offerId })).result.generation, lease.generation + 1);
+  assert.deepEqual(await f.host.acknowledge(scope, submissionId, 'rejected'), { submissionId, status: 'rejected' });
+  assert.equal((await replacement.poll()).some(event => event.result.name === 'outcome'), false);
+  assert.equal(Object.keys(f.read(scope).actions).length, 1);
+  assert.deepEqual(f.read(scope).effects, []);
+});
+
+test('a nonreturning restore lookup reserves only that seat until a later conclusive lookup', { timeout: 5000 }, async t => {
+  const f = await author(t, { exchangeTimeoutMs: 150 });
+  const room = await f.room();
+  const old = await room.join('old');
+  const other = await room.join('other');
+  const lease = await room.claim('reserved', old);
+  const otherLease = await room.claim('available', other);
+  const { revision } = (await old.request('snapshot', {})).result;
+  const choice = { ...lease, revision, choice: signal, key: 'restart lookup' };
+  const { result: prior } = await old.request('action', choice);
+  const lookup = f.holdExchange('lookup');
+  const restart = f.restart(room.scope);
+  const { request, cancellation } = await lookup.dispatched;
+  assert.equal(request.data.submissionId, prior.submissionId);
+  await restart;
+  assert.equal(cancellation.aborted, true);
+
+  const { peer: restored } = await room.resume('old', old.memberId, old.cursor);
+  const { peer: unaffected } = await room.resume('other', other.memberId, other.cursor);
+  assert.deepEqual((await restored.request('action', choice)).result, prior);
+  await assert.rejects(restored.request('action', { ...choice, key: 'would dispatch again' }), code('pending_effect'));
+  f.outcome(room.scope, prior.submissionId, 'applied');
+  f.time(1100);
+  await f.host.advance(room.scope);
+  const { result: snapshot } = await unaffected.request('snapshot', {});
+  assert.equal(snapshot.public.turns, 1);
+  assert.equal(snapshot.private.clearance, 'private available');
+  const { result: independent } = await unaffected.request('action', { ...otherLease, revision: snapshot.revision, choice: signal, key: 'independent' });
+  assert.equal(independent.status, 'proposed');
+  assert.equal((await f.host.reconcile(room.scope, prior.submissionId)).status, 'applied');
+  assert.deepEqual(f.read(room.scope).effects, [prior.submissionId]);
+});
+
+test('reconciliation preserves a definitive rejection even without a game submission record', async t => {
+  const f = await author(t);
+  const room = await f.room();
+  const peer = await room.join('controller');
+  const lease = await room.claim('available', peer);
+  const { result: { revision } } = await peer.request('snapshot', {});
+  f.rejectSubmit(true);
+  const action = { ...lease, revision, key: 'definitive pre-dispatch refusal', choice: signal };
+  const { result } = await peer.request('action', action);
+  assert.equal(result.status, 'rejected');
+  assert.deepEqual(f.read(room.scope).actions, {});
+  await f.restart(room.scope);
+  assert.deepEqual(await f.host.reconcile(room.scope, result.submissionId), result);
+  const { peer: resumed } = await room.resume('controller', peer.memberId, peer.cursor);
+  assert.deepEqual((await resumed.request('action', action)).result, result);
+  assert.deepEqual(f.read(room.scope).effects, []);
+});
+
+test('a game checkpoint with an unanswered receipt does not displace the last published cut', { timeout: 5000 }, async t => {
+  const f = await author(t, { exchangeTimeoutMs: 150 });
+  const room = await f.room();
+  const prior = await f.host.checkpoint(room.scope);
+  f.time(1001);
+  const hold = f.holdExchange('checkpoint');
+  const cut = assert.rejects(f.host.checkpoint(room.scope), code('unavailable'));
+  const { result: unpublished, cancellation } = await hold.dispatched;
+  assert.notEqual(unpublished.checkpointId, prior.checkpointId);
+  await cut;
+  assert.equal(cancellation.aborted, true);
+  await f.restart(room.scope);
+  assert.deepEqual(f.restoreCuts, [prior]);
+  hold.reply();
+  const next = await f.host.checkpoint(room.scope);
+  assert.ok(next.tick > unpublished.tick);
+});
+
+test('closed rooms retry a failed fence on a second close and from the timer without simulating', { timeout: 5000 }, async t => {
+  for (const auto of [false, true]) {
+    await t.test(auto ? 'periodic cleanup' : 'repeated close', async sub => {
+      const f = await author(sub, { tickMs: auto ? 15 : 0 });
+      const room = await f.room();
+      const peer = await room.join('controller');
+      const lease = await room.claim('must fence', peer);
+      f.dropFence(true);
+      await room.creator.request('close', {});
+      assert.deepEqual(f.read(room.scope).fences, {});
+      await assert.rejects(peer.request('snapshot', {}), code('closed'));
+
+      const tickAtClose = f.read(room.scope).tick;
+      const reached = f.whenFenceCommits();
+      f.dropFence(false);
+      f.time(2000);
+      if (!auto) await room.creator.request('close', {});
+      assert.deepEqual(await reached, lease);
+      assert.equal(f.read(room.scope).tick, tickAtClose);
+      assert.equal(f.read(room.scope).turn, 1);
+    });
+  }
 });

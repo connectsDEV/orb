@@ -87,7 +87,7 @@ export interface RoomClient<Public, Private, Choice, Input, Events extends objec
   readonly cursor: Cursor | null;
   request<Op extends keyof Commands<Choice, Input>>(op: Op, data: Readonly<Commands<Choice, Input>[Op]>, scope?: Scope):
     Promise<WireReply<Results<Public, Private, Choice>[Op]> & (Op extends MemberCommand ? Cursor : unknown)>;
-  /** Receive pending pushes, in order. The callback also receives authorized resume catch-up. */
+  /** Receive contiguous pushes. After a carrier gap, resume from cursor or request a fresh snapshot. */
   poll(): Promise<readonly Delivery<Public, Private, Choice, Events>[]>;
   /** Drops only the carrier. Use leave to end membership. */
   disconnect(): Promise<void>;
