@@ -1,0 +1,14 @@
+header { margin-bottom: 1.5rem; }
+h1 { font-size: 1.4rem; }
+select { color: inherit; background: #172230; border: 1px solid #63768b; border-radius: .6rem; min-height: 2.75rem; padding: .5rem; font: inherit; }
+button, select { touch-action: manipulation; }
+.track { min-width: 0; }
+.track iframe, .track svg, .scene canvas { display: block; border: 0; width: 100% !important; height: auto !important; aspect-ratio: 720 / 128; }
+.scene { margin: 0; overflow: hidden; }
+.orbit .beacon-cell { border-radius: 50%; }
+.orbit .beacon-cell[aria-current="true"] { background: #8bd8ff; border-color: #8bd8ff; }
+[data-event]:empty { display: none; }
+[data-event] { color: #b9f990; font-size: .86rem; }
+[data-controls] button { flex: 1; min-height: 3rem; }
+#status { margin-block: 1rem; }
+#history { padding-left: 1.2rem; }

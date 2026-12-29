@@ -60,7 +60,7 @@ function json(response, status, value) {
 /** A local, in-memory lobby for one public room game binding. See README for the game and HTTP contracts. */
 export async function listenLobby({
   room: { createRoomHost, listenLoopback, createRoomClient }, definition, seats, assets = new Map(),
-  chooseBot, isFinished, onRoomClose, clock = Date.now, tickMs = 100, inviteTtlMs = 120_000,
+  chooseBot, isFinished, onRoomClose, privateEvent, clock = Date.now, tickMs = 100, inviteTtlMs = 120_000,
   graceMs = 15_000, idleMs = 60_000, spectatorDelayMs = 2000, spectatorCapacity = 8,
 }) {
   const rooms = new Map();
@@ -72,6 +72,9 @@ export async function listenLobby({
   const { gameId, definitionVersion, projectId, buildId } = definition;
   const selection = { gameId, definitionVersion };
   const build = { projectId, buildId };
+  if (privateEvent !== undefined && !Object.hasOwn(definition.schemas.events, privateEvent)) {
+    throw new TypeError('Expected a declared game event');
+  }
   const sdkHost = createRoomHost({
     clock, tickMs: 0, graceMs, idleMs: Number.MAX_SAFE_INTEGER,
     games: [{ ...definition, exchange: context => definition.exchange({
@@ -87,8 +90,12 @@ export async function listenLobby({
     return operation;
   };
 
-  const roomClient = (role, principal, scope) => createRoomClient({
+  const roomClient = (role, principal, scope, member) => createRoomClient({
     url: carrier.url, token: carrier.credential({ ...build, role, principal, ...(scope && { scope }) }),
+    // Keep the latest named poll or resume delivery on the member, not the seat.
+    onEvent: member && privateEvent ? ({ result }) => {
+      if (result.name === privateEvent && member.authority) member.delivery = { ...member.authority, event: result };
+    } : undefined,
   });
   const standbySeat = room => room.seats.find(seat => seat.memberId === null);
   const connected = member => member.graceUntil === null;
@@ -122,13 +129,15 @@ export async function listenLobby({
   async function join(room, role, name, expiresAt, seat) {
     const principal = randomUUID();
     const admission = sdkHost.admit(room.scope, principal, expiresAt);
-    const client = roomClient('participant', principal, room.scope);
+    const token = role === 'bot' ? null : credential();
+    const member = { role, name, principal, token, seatId: null, authority: null, ready: role === 'bot',
+      lastSeen: clock(), graceUntil: null, cursor: null, promotion: null };
+    const client = roomClient('participant', principal, room.scope, member);
     let id;
     try { ({ memberId: id } = (await client.request('join', { ...selection, admission }, room.scope)).result); }
     catch (error) { await client.disconnect(); throw error; }
-    const token = role === 'bot' ? null : credential();
-    const member = { id, role, name, principal, client, token, seatId: null, authority: null, ready: role === 'bot',
-      lastSeen: clock(), graceUntil: null, cursor: null, promotion: null };
+    member.id = id;
+    member.client = client;
     room.members.set(id, member);
     if (token) sessions.set(token, { room, member });
     if (seat) assign(seat, member);
@@ -192,7 +201,7 @@ export async function listenLobby({
   }
 
   async function resume(room, member) {
-    const client = roomClient('participant', member.principal, room.scope);
+    const client = roomClient('participant', member.principal, room.scope, member);
     try {
       const { result } = await client.request('resume', { ...selection, memberId: member.id, after: member.cursor }, room.scope);
       member.authority = result.projection.authority;
@@ -330,6 +339,12 @@ export async function listenLobby({
       ({ authority } = result);
       game = { public: result.public };
       if (authority) game.private = { ...result.private, choices: result.choices };
+      if (authority && privateEvent) {
+        await member.client.poll();
+        const delivery = member.delivery;
+        game.private.event = delivery?.seatId === authority.seatId && delivery.generation === authority.generation
+          ? delivery.event : null;
+      }
       phase = isFinished(result.public) ? 'finished' : 'playing';
       canAct = phase === 'playing' && !!authority && result.choices.length > 0 &&
         (result.deadlineMs === null || serverTimeMs < result.deadlineMs);
@@ -548,6 +563,8 @@ export async function listenLobby({
       if (request.method === 'GET') {
         const asset = assets.get(request.url);
         if (asset) {
+          if (asset.embedded) response.setHeader('Content-Security-Policy',
+            "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'");
           response.writeHead(200, { 'Content-Type': asset.type }).end(asset.body);
           return;
         }

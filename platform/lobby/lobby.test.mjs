@@ -179,6 +179,33 @@ test('ready humans start Beacon; handoff fences kicked authority and only the no
   assert.deepEqual(await call('resume', {}, host.session, 401), { error: 'revoked' });
 });
 
+test('a directed game event survives return but never follows the seat to a replacement', async t => {
+  const { call, create, invite, enter, ready, state, tick } = await open(t, { privateEvent: 'intentRecorded' });
+  const host = await create('Ada');
+  const guest = await enter('Bo', await invite(host.session, 'player'));
+  const spectator = await enter('Cy', await invite(host.session, 'spectator'));
+  await ready(host.session);
+  await ready(guest.session);
+  await call('start', {}, host.session);
+  const { action } = await call('action', { choice: 'push', turn: 1 }, guest.session);
+  assert.equal((await call('disconnect', {}, guest.session)).state.room.game, null);
+  tick(2000);
+  assert.equal((await state(host.session)).room.game.private.event, null);
+  assert.deepEqual(Object.keys((await state(spectator.session)).room.game), ['public']);
+  const event = { name: 'intentRecorded', value: { submissionId: action.submissionId, turn: 1, seatId: 'R' } };
+  const resumed = (await call('resume', {}, guest.session)).state;
+  assert.deepEqual(resumed.room.game.private.event, event);
+  assert.deepEqual((await state(guest.session)).room.game.private.event, event);
+  await call('disconnect', {}, guest.session);
+  tick(4000);
+  assert.deepEqual(await call('resume', {}, guest.session, 401), { error: 'expired' });
+  const request = { memberId: spectator.state.you.id };
+  await call('promote', request, host.session);
+  const replacement = (await call('promote', request, spectator.session)).state;
+  assert.equal(replacement.you.generation, 2);
+  assert.equal(replacement.room.game.private.event, null);
+});
+
 test('a normalized unused invite is invalidated when its host expires during admission', async t => {
   const { call, create, invite, enter, state, tick } = await open(t, { idleMs: 3000 });
   const host = await create('Ada');

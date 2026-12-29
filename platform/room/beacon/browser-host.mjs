@@ -17,8 +17,8 @@ function expectedSurface({ public: { position, turn, L, R, winner }, authority, 
     intent: intent ? `${intent.choice} (${intent.status})` : '—', choices: choices.join(', ') || '—' };
 }
 
-export async function serveBeaconBrowser(pin, { replay = replayBeacon, reportPath, clientModule, workersOrigin, browserPeers } = {}) {
-  const files = new Map(await Promise.all([
+export async function serveBeaconBrowser(pin, { replay = replayBeacon, reportPath, clientModule, workersOrigin, browserPeers, assets } = {}) {
+  const files = assets ?? new Map(await Promise.all([
     ['/', './browser.html', 'text/html'], ['/browser.mjs', './browser.mjs', 'text/javascript'],
     ['/client.mjs', '../client.mjs', 'text/javascript'], ['/protocol.mjs', '../protocol.mjs', 'text/javascript'],
   ].map(async ([route, file, type]) => [route, { type, body: await readFile(new URL(file, import.meta.url)) }])));
@@ -144,7 +144,9 @@ export async function serveBeaconBrowser(pin, { replay = replayBeacon, reportPat
       if (file) {
         response.writeHead(200, {
           'Content-Type': `${file.type}; charset=utf-8`,
-          'Content-Security-Policy': `default-src 'self'; style-src 'unsafe-inline'; ${connectPolicy}; frame-ancestors 'none'`,
+          'Content-Security-Policy': file.embedded
+            ? "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'"
+            : `default-src 'self'; style-src 'unsafe-inline'; ${connectPolicy}; frame-ancestors 'none'`,
           'Cache-Control': 'no-store',
         }).end(file.body);
       } else if (request.method === 'POST' && request.url === '/start' && !started) {

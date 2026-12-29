@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Beacon · Browser receipt check</title>
+<link rel="stylesheet" href="/style.css">
+<body class="beacon-page" data-replacement="RENDERER">
+<div class="beacon-shell bagle-lobby">
+  <header>
+    <p class="bagle-eyebrow">Private local test · synthetic peers only</p>
+    <h1>Beacon · Browser receipt check</h1>
+    <p>Each panel uses its own participant client. This test runner can see all four panels. Never use real player data.</p>
+  </header>
+  <button id="run" class="bagle-primary" type="button">Run pinned transcript</button>
+  <p id="status" role="status">Ready</p>
+  <main class="bagle-grid"></main>
+  <h2>Public lane · main run</h2>
+  <ol id="history"></ol>
+</div>
+<script type="module" src="/transcript.mjs"></script>
+</body>
+</html>

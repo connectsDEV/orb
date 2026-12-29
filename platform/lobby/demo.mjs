@@ -9,8 +9,8 @@ const paths = new Map([
 ]);
 
 export async function openBeaconLobby({ createRoomClient, createRoomHost, listenLoopback,
-  beaconDefinition, createBeaconGame, openBeaconGameStore }, { wrapExchange, ...options } = {}) {
-  const assets = new Map(await Promise.all([...paths].map(async ([path, [file, type]]) => [path, {
+  beaconDefinition, createBeaconGame, openBeaconGameStore }, { wrapExchange, assets: supplied, ...options } = {}) {
+  const assets = supplied ?? new Map(await Promise.all([...paths].map(async ([path, [file, type]]) => [path, {
     type: `${type}; charset=utf-8`, body: await readFile(file),
   }])));
   const games = new Map();

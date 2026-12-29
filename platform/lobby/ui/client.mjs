@@ -172,7 +172,7 @@ function reconcile(items, list, rows, render) {
   }
 }
 
-/** Mount the lobby at an element. mountGame(container, submit) may return a renderer for each recipient view. */
+/** mountGame(container, submit, signal) may return a renderer. The signal aborts on unmount. */
 export function mountLobby(container, { mountGame, teamLabel = team => `Team ${team}`, sessionKey = 'bagle:lobby' } = {}) {
   const document = container.ownerDocument;
   const window = document.defaultView;
@@ -199,7 +199,7 @@ export function mountLobby(container, { mountGame, teamLabel = team => `Team ${t
   let pollTimer;
   let pollRequest;
   el.code.value = inviteFromLink;
-  const renderGame = mountGame?.(el.game, (choice, turn) => run('action', { choice, turn }));
+  const renderGame = mountGame?.(el.game, (choice, turn) => run('action', { choice, turn }), lifetime.signal);
   el.game.hidden = !renderGame;
   container.replaceChildren(root);
 
