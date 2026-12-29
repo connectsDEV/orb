@@ -15,12 +15,14 @@ export function validGrant(grant, now) {
     typeof grant.principal === 'string' && int(grant.expiresAtMs) && grant.expiresAtMs > now;
 }
 
-export function carrier(saved, scope) {
+export function carrier(saved, scope, now = Date.now()) {
   if (!fields(saved, ['grant', 'memberId', 'epoch', 'authority', 'lastFrame']) ||
-    !validGrant(saved.grant, Date.now()) || saved.grant.role !== 'participant' ||
+    !validGrant(saved.grant, -1) || saved.grant.role !== 'participant' ||
     !(saved.memberId === null ? saved.epoch === 0 : id(saved.memberId) && int(saved.epoch, 1)) ||
     !(saved.authority === null || authorityValid(saved.authority)) || !int(saved.lastFrame, -1)) return null;
-  return { ...saved, context: saved.grant, scope: saved.memberId ? scope : null, fenced: false };
+  const expired = saved.grant.expiresAtMs <= now;
+  return { ...saved, context: saved.grant, scope: saved.memberId ? scope : null, fenced: expired,
+    ...(expired && { disconnectedAt: saved.grant.expiresAtMs }) };
 }
 
 export class DurableRoom {
@@ -41,7 +43,7 @@ export class DurableRoom {
     return job;
   }
 
-  async open(creating = false) {
+  async open(creating = false, recovered = []) {
     if (!this.#prepared) {
       if (!creating && !this.storage.sql.exec("SELECT 1 FROM sqlite_schema WHERE name = 'rooms'").next().value) return null;
       const { definition: game, nextWake, clock = Date.now, control, onAlarm } = await this.openGame(this.scope);
@@ -57,14 +59,14 @@ export class DurableRoom {
     if (!snapshot) return null;
     check(snapshot.state.definitionStamp === definition.stamp, 'unsupported_game');
     const room = new Room(snapshot, definition, this.#prepared);
-    const links = [];
+    const links = snapshot.state.draining ? [] : recovered;
     if (!snapshot.state.draining) for (const { link } of this.sockets.values()) if (link?.memberId) links.push(link);
     await room.restore(links);
     this.#room = room;
     return room;
   }
 
-  async start() { await this.open(); await this.schedule(); }
+  async start(recovered) { await this.open(false, recovered); await this.schedule(); }
 
   async create(data) {
     check(!(await this.open(true)), 'conflict');
@@ -126,9 +128,14 @@ export class DurableRoom {
       authority: member.authority, lastFrame: live.lastFrame };
   }
 
-  async disconnect(link) {
-    const room = await this.open();
-    if (room?.members.get(link?.memberId)?.connection === link && link) room.detach(link.memberId);
+  detach(room, link, expiresAtMs = Infinity) {
+    if (!link || room?.members.get(link.memberId)?.connection !== link) return;
+    const member = room.state.members.get(link.memberId);
+    room.detach(link.memberId, Math.min(room.nextTime(), expiresAtMs, member.lastSeen + room.idleMs));
+  }
+
+  async disconnect(link, expiresAtMs) {
+    this.detach(await this.open(), link, expiresAtMs <= Date.now() ? expiresAtMs : Infinity);
     await this.schedule();
   }
 
@@ -164,8 +171,9 @@ export class DurableRoom {
     const room = await this.open();
     if (!room) return;
     const now = Date.now();
-    for (const socket of this.sockets.values()) if (socket.expiresAtMs <= now) {
-      if (socket.link && room.members.get(socket.link.memberId)?.connection === socket.link) room.detach(socket.link.memberId);
+    for (const [id, socket] of this.sockets) if (socket.expiresAtMs <= now) {
+      this.detach(room, socket.link, socket.expiresAtMs);
+      this.sockets.delete(id);
       socket.close(1008, 'Authorization expired');
     }
     await room.settleClock(true);

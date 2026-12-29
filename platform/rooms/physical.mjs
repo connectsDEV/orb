@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import { beacon } from '../room/beacon/definition.mjs';
 import { ROOM_VERSION, replyValid } from '../room/protocol.mjs';
+import { compareAlarmSample } from './report.mjs';
 
 function physical(url) {
   const socket = new WebSocket(url.replace(/^http:/, 'ws:'));
@@ -45,6 +46,17 @@ function physical(url) {
       if (reply.epoch) cursor = { epoch: reply.epoch, sequence: reply.sequence };
       return reply;
     },
+    async poll() {
+      const id = String(++serial);
+      const answer = await this.frame({ id, poll: true });
+      assert.equal(answer.id, id);
+      return answer.messages.map(value => {
+        const reply = replyValid(value);
+        assert.ifError(reply.error);
+        cursor = { epoch: reply.epoch, sequence: reply.sequence };
+        return reply.result;
+      });
+    },
     close() { socket.close(); },
   };
 }
@@ -75,6 +87,13 @@ export async function exerciseHibernation(control) {
     assert.equal(proposed.result.status, 'proposed');
     const { submissionId } = proposed.result;
     await control.fixture(scope, 'acknowledge', { submissionId });
+    await control.fixture(scope, 'advance', { time: 1_700_000_000_001 });
+    const other = connect();
+    const otherToken = await control.fixture(scope, 'grant', { principal: 'Other' });
+    const otherAdmission = await control.admit(scope, 'Other', 1_700_000_045_000);
+    assert.deepEqual(await other.frame({ op: 'authenticate', token: otherToken }), { op: 'authenticated' });
+    const { result: { memberId: otherId } } = await other.command(scope, 'join', { ...beacon, admission: otherAdmission });
+    const { result: otherOffer } = await control.command(scope, 'offer', { seatId: 'R', memberId: otherId, expiresAtMs: 1_700_000_003_000 });
     const before = await old.frame({ op: 'probe', nonce });
     // No PartySocket reconnect, polls, room HTTP or warm-up during the idle interval.
     await wait(12_000);
@@ -83,10 +102,17 @@ export async function exerciseHibernation(control) {
     assert.deepEqual([after.nonce, after.scope, after.sentinel, after.connectionId, after.memberId, after.epoch],
       [nextNonce, scope, sentinel, before.connectionId, memberId, before.epoch]);
     assert.notEqual(after.startup, before.startup, 'Idle alone is not evidence of hibernation');
+    const targeted = events => events.filter(event => event.name !== 'projection');
+    assert.deepEqual(targeted(await other.poll()), [{ name: 'offer', value: otherOffer }]);
+    assert.deepEqual(targeted(await old.poll()), [
+      { name: 'outcome', value: { submissionId, status: 'applied' } },
+      { name: 'intentRecorded', value: { submissionId, seatId: 'L', turn: 1 } },
+    ]);
+    assert.deepEqual(targeted(await old.poll()), []);
     assert.deepEqual((await old.command(scope, 'snapshot', {})).result.authority, lease);
     assert.deepEqual((await old.command(scope, 'action', choice)).result, { submissionId, status: 'applied' });
 
-    await Promise.all(Array.from({ length: 31 }, async () => {
+    await Promise.all(Array.from({ length: 30 }, async () => {
       assert.deepEqual(await connect().frame({ op: 'authenticate', token }), { op: 'authenticated' });
     }));
     const refused = await connect().frame({ op: 'authenticate', token });
@@ -123,11 +149,6 @@ export async function exerciseAlarms(control) {
   try {
     // No traffic to the room. The fixture records only invocations of onAlarm.
     await wait(3400);
-    const samples = await control.fixture(created.scope, 'alarms');
-    assert.equal(samples.length, 1, 'Expected one alarm-driven turn without client traffic');
-    const lagMs = samples[0].time - created.serverTimeMs - 3000;
-    // The game starts just before the room does; allow this offset rather than compare clocks.
-    assert(lagMs >= -100, 'Alarm ran before its game deadline');
-    return { alarms: samples.length, lagMs };
+    return compareAlarmSample(await control.fixture(created.scope, 'alarms'), created);
   } finally { await control.command(created.scope, 'close', {}); }
 }

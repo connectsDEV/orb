@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { roomJournal, roomSchema } from '../room/journal.mjs';
 
 export function sqliteStatements(sql) {
@@ -12,16 +12,68 @@ export function sqliteStatements(sql) {
 export function openDurableJournal(storage) {
   const { sql } = storage;
   const db = sqliteStatements(sql);
-  const key = storage.transactionSync(() => {
+  const [fingerprint, delivery] = storage.transactionSync(() => {
     sql.exec(roomSchema);
-    sql.exec('CREATE TABLE IF NOT EXISTS room_fingerprint (id INTEGER PRIMARY KEY CHECK (id = 1), key TEXT NOT NULL) STRICT');
-    const saved = db.prepare('SELECT key FROM room_fingerprint WHERE id = 1').get();
-    if (saved) return Buffer.from(saved.key, 'hex');
-    if (db.prepare('SELECT 1 FROM rooms LIMIT 1').get()) throw new Error('Missing room fingerprint key');
-    const fresh = randomBytes(32);
-    sql.exec('INSERT INTO room_fingerprint VALUES (1, ?)', fresh.toString('hex'));
-    return fresh;
+    sql.exec(`CREATE TABLE IF NOT EXISTS room_fingerprint (id INTEGER PRIMARY KEY CHECK (id = 1), key TEXT NOT NULL) STRICT;
+      CREATE TABLE IF NOT EXISTS room_delivery_key (id INTEGER PRIMARY KEY CHECK (id = 1), key TEXT NOT NULL) STRICT;
+      CREATE TABLE IF NOT EXISTS room_delivery_outbox (
+        ordinal INTEGER PRIMARY KEY, member_id TEXT NOT NULL, offer INTEGER NOT NULL, payload TEXT NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS room_delivery_recipient ON room_delivery_outbox(member_id, ordinal);`);
+    const keys = [];
+    for (const table of ['room_fingerprint', 'room_delivery_key']) {
+      const saved = db.prepare(`SELECT key FROM ${table} WHERE id = 1`).get();
+      if (!saved && table === 'room_fingerprint' && db.prepare('SELECT 1 FROM rooms LIMIT 1').get()) {
+        throw new Error('Missing room fingerprint key');
+      }
+      const key = saved ? Buffer.from(saved.key, 'hex') : randomBytes(32);
+      if (key.length !== 32) throw new Error('Invalid room storage key');
+      if (!saved) sql.exec(`INSERT INTO ${table} VALUES (1, ?)`, key.toString('hex'));
+      keys.push(key);
+    }
+    return keys;
   });
-  if (key.length !== 32) throw new Error('Invalid room fingerprint key');
-  return roomJournal(db, key);
+  const journal = roomJournal(db, fingerprint);
+  const staged = [];
+  const put = db.prepare('INSERT INTO room_delivery_outbox(member_id, offer, payload) VALUES (?, ?, ?)');
+  const list = db.prepare('SELECT payload FROM room_delivery_outbox WHERE member_id = ? ORDER BY ordinal');
+  const clear = db.prepare('DELETE FROM room_delivery_outbox WHERE member_id = ?');
+  const clearPrivate = db.prepare('DELETE FROM room_delivery_outbox WHERE member_id = ? AND offer = 0');
+  const drop = db.prepare('DELETE FROM room_delivery_outbox WHERE ordinal = (SELECT min(ordinal) FROM room_delivery_outbox WHERE member_id = ?)');
+  // Retain only undelivered events. Commit removal with the recipient's new delivery cursor.
+  return {
+    ...journal,
+    save(room) {
+      if (!staged.length) return journal.save(room);
+      storage.transactionSync(() => {
+        for (const apply of staged) apply();
+        journal.save(room);
+      });
+      staged.length = 0;
+    },
+    outbox: {
+      append(memberId, event) {
+        staged.push(() => {
+          const iv = randomBytes(12);
+          const cipher = createCipheriv('aes-256-gcm', delivery, iv);
+          cipher.setAAD(Buffer.from(memberId));
+          const body = cipher.update(JSON.stringify(event));
+          const tail = cipher.final();
+          put.run(memberId, Number(event.name === 'offer'), Buffer.concat([iv, cipher.getAuthTag(), body, tail]).toString('base64url'));
+        });
+      },
+      clear(memberId) { staged.push(() => clear.run(memberId)); },
+      clearPrivate(memberId) { staged.push(() => clearPrivate.run(memberId)); },
+      drop(memberId) { staged.push(() => drop.run(memberId)); },
+      pending(memberId) {
+        return list.all(memberId).map(({ payload }) => {
+          const bytes = Buffer.from(payload, 'base64url');
+          const cipher = createDecipheriv('aes-256-gcm', delivery, bytes.subarray(0, 12));
+          cipher.setAAD(Buffer.from(memberId));
+          cipher.setAuthTag(bytes.subarray(12, 28));
+          return JSON.parse(Buffer.concat([cipher.update(bytes.subarray(28)), cipher.final()]).toString());
+        });
+      },
+    },
+  };
 }

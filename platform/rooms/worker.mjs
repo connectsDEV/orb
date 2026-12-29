@@ -93,15 +93,20 @@ export function createPartyRooms({ originPolicy, authenticate, openGame, graceMs
     async onStart() {
       this.#scope = roomScope(this.name);
       check(this.#scope, 'forbidden');
+      const expired = [];
       for (const connection of this.getConnections()) {
         const link = carrier(connection.state, this.#scope);
-        if (!link) { safeClose(connection, 1008, 'Authorization expired'); continue; }
+        if (!link || link.disconnectedAt !== undefined) {
+          if (link?.memberId) expired.push(link);
+          safeClose(connection, 1008, 'Authorization expired');
+          continue;
+        }
         this.#sockets.set(connection.id, this.#socket(connection, link, link.context.expiresAtMs));
       }
       this.#room = new DurableRoom({ scope: this.#scope, storage: this.ctx.storage,
         openGame: scope => openGame(scope, this.env, this.ctx), sockets: this.#sockets,
         graceMs, idleMs, exchangeTimeoutMs, maxQueue });
-      await this.#room.start();
+      await this.#room.start(expired);
     }
 
     async onConnect(connection) {
@@ -160,9 +165,13 @@ export function createPartyRooms({ originPolicy, authenticate, openGame, graceMs
         });
       } catch (error) {
         if (!this.#sockets.get(connection.id)?.link) {
-          try { connection.send('{"op":"authenticate","error":"forbidden"}'); } catch { /* Carrier is gone. */ }
-          safeClose(connection, 1008, 'Authorization refused');
-        } else if (!correlation) safeClose(connection, error.code === 'unavailable' ? 1013 : 1008, 'Carrier unavailable');
+          if (error?.code === 'unavailable') {
+            safeClose(connection, 1013, 'Room unavailable');
+          } else {
+            try { connection.send('{"op":"authenticate","error":"forbidden"}'); } catch { /* Carrier is gone. */ }
+            safeClose(connection, 1008, 'Authorization refused');
+          }
+        } else if (!correlation) safeClose(connection, error?.code === 'unavailable' ? 1013 : 1008, 'Carrier unavailable');
         else {
           try { connection.send(JSON.stringify({ id: correlation, messages: [failure(error)] })); } catch { /* Reconcile on resume. */ }
         }
@@ -174,7 +183,7 @@ export function createPartyRooms({ originPolicy, authenticate, openGame, graceMs
       await this.#room.order(async () => {
         const socket = this.#sockets.get(connection.id);
         this.#sockets.delete(connection.id);
-        await this.#room.disconnect(socket?.link);
+        await this.#room.disconnect(socket?.link, socket?.expiresAtMs);
       }, false);
     }
 

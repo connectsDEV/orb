@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import { beacon, beaconBuild, beaconDefinition } from '../room/beacon/definition.mjs';
 import { createBeaconGame } from '../room/beacon/game.mjs';
 import { beaconJournal, gameSchema } from '../room/beacon/game-journal.mjs';
 import { permitsRequest, roomName, roomScope, socketAddress } from './address.mjs';
 import { carrier, DurableRoom } from './durable-room.mjs';
+import { compareAlarmSample, compareBrowserReports } from './report.mjs';
 
 const scope = { ...beaconBuild, roomId: 'test-room' };
 const startMs = 1_700_000_000_000;
@@ -55,7 +57,8 @@ function harness(t) {
       const store = beaconJournal(db, work => storage.transactionSync(work), () => {});
       const game = createBeaconGame({ scope, clock, startMs, store, label: () => 'Ada' });
       return { definition: beaconDefinition(() => request => game.exchange(request)), clock, nextWake: () => null,
-        control: ({ submissionId }, room) => room.acknowledge(submissionId, game.report(submissionId)) };
+        control: ({ submissionId }, room) => submissionId
+          ? room.acknowledge(submissionId, game.report(submissionId)) : room.settleClock(true) };
     },
   }) };
 }
@@ -148,4 +151,86 @@ test('an overloaded carrier does not dispatch its queued request', async t => {
   await room.fixture({ submissionId });
   assert.deepEqual((await command(room, ada, 'action', choice)).result, { submissionId, status: 'applied' });
   assert.equal((await room.command(ada, wire('action', { ...choice, key: 'excess' }))).at(-1).error, 'already_acted');
+});
+
+test('hibernation retains an unclaimed offer and only the current holder receives undelivered game events', async t => {
+  const { adapter, at } = harness(t);
+  const room = adapter();
+  await room.create(beacon);
+  const ada = link(), cy = link({ ...grant, principal: 'Cy' });
+  const { lease } = await claim(room, ada, await room.admit({ principal: 'Ada', expiresAtMs: startMs + 2500 }));
+  const admission = await room.admit({ principal: 'Cy', expiresAtMs: startMs + 2500 });
+  const { result: { memberId } } = await command(room, cy, 'join', { ...beacon, admission });
+  const { result: offer } = await command(room, host, 'offer', { memberId, seatId: 'R', expiresAtMs: startMs + 2500 });
+  const { result: { revision } } = await command(room, ada, 'observe');
+  const { result: { submissionId } } = await command(room, ada, 'action', { ...lease, revision, choice: 'hold', key: 'once' });
+  await room.fixture({ submissionId });
+  await room.fixture({});
+  const sockets = new Map([ada, cy].map(peer => [peer.memberId, { link: carrier(room.attachment(peer), scope), expiresAtMs: grant.expiresAtMs }]));
+  at(1);
+  const awake = adapter(sockets);
+  await awake.start();
+  const [left, right] = [sockets.get(ada.memberId).link, sockets.get(cy.memberId).link];
+  const targeted = replies => replies.map(reply => reply.result).filter(event => event.name !== 'projection');
+  assert.deepEqual(targeted(await awake.poll(right)), [{ name: 'offer', value: offer }]);
+  assert.deepEqual(targeted(await awake.poll(left)), [
+    { name: 'outcome', value: { submissionId, status: 'applied' } },
+    { name: 'intentRecorded', value: { submissionId, seatId: 'L', turn: 1 } },
+  ]);
+  at(2);
+  const recovered = new Map([left, right].map(peer =>
+    [peer.memberId, { link: carrier(awake.attachment(peer), scope), expiresAtMs: grant.expiresAtMs }]));
+  const wokeAgain = adapter(recovered);
+  await wokeAgain.start();
+  assert.deepEqual(targeted(await wokeAgain.poll(recovered.get(left.memberId).link)), []);
+  assert.deepEqual(targeted(await wokeAgain.poll(recovered.get(right.memberId).link)), []);
+  assert.equal((await command(wokeAgain, recovered.get(right.memberId).link, 'claim', { offerId: offer.offerId })).result.seatId, 'R');
+});
+
+test('expiry during hibernation starts reconnect grace at the expired grant, without extending it', async t => {
+  const { adapter, at } = harness(t);
+  const room = adapter();
+  await room.create(beacon);
+  const peer = link();
+  const { memberId, lease } = await claim(room, peer, await room.admit({ principal: 'Ada', expiresAtMs: startMs + 2500 }));
+  const saved = room.attachment(peer);
+  const expired = carrier({ ...saved, grant: { ...grant, expiresAtMs: startMs + 20_000 } }, scope, startMs + 25_000);
+  at(25_000);
+  const awake = adapter();
+  await awake.start([expired]);
+  await assert.rejects(() => awake.command(expired, wire('snapshot')), { code: 'forbidden' });
+  const replacement = link();
+  const resumed = await command(awake, replacement, 'resume', { ...beacon, memberId, after: null });
+  assert.deepEqual(resumed.result.projection.authority, lease);
+
+  const nextExpiry = startMs + 26_000;
+  const next = carrier({ ...awake.attachment(replacement), grant: { ...grant, expiresAtMs: nextExpiry } }, scope, nextExpiry + 15_000);
+  at(41_000);
+  const tooLate = adapter();
+  await tooLate.start([next]);
+  assert.equal((await tooLate.command(link(), wire('resume', { ...beacon, memberId, after: null }))).at(-1).error, 'forbidden');
+});
+
+test('parity rejects false positives from zeroed private deliveries and omitted browser cases', () => {
+  const pin = JSON.parse(readFileSync(new URL('../../docs/beacon-v2.json', import.meta.url), 'utf8'));
+  const count = n => ({ rpc: n, outcomes: n });
+  const valid = { ...pin, deliveries: {
+    main: { Ada: count(1), Bo: count(1), Cy: count(4), Dee: count(0) },
+    reverse: { Ada: count(1), Bo: count(1), Cy: count(0), Dee: count(0) },
+  }, browserCases: Object.fromEntries(['main', 'reverse-first-turn', 'committed-before-revoke', 'drain-across-deadline',
+    'at-deadline', 'timeout (no push)', 'timeout (L)', 'timeout (R)'].map(name => [name, { snapshots: 2, pushes: 1 }])) };
+  compareBrowserReports(pin, valid, valid);
+  const missing = structuredClone(valid);
+  delete missing.browserCases['drain-across-deadline'];
+  assert.throws(() => compareBrowserReports(pin, valid, missing), /browser coverage is incomplete/);
+  const zeroed = structuredClone(valid);
+  zeroed.deliveries.main.Cy = count(0);
+  assert.throws(() => compareBrowserReports(pin, valid, zeroed), /exact recipients/);
+  const leaked = structuredClone(valid);
+  leaked.deliveries.reverse.Dee = count(1);
+  assert.throws(() => compareBrowserReports(pin, leaked, valid), /exact recipients/);
+  assert.throws(() => compareAlarmSample([{ time: 3000, board: { turn: 1, resolvedTurn: 0, position: 4, winner: null } }],
+    { serverTimeMs: 0 }), /did not resolve/);
+  assert.deepEqual(compareAlarmSample([{ time: 3010, board: { turn: 2, resolvedTurn: 1, position: 4, winner: null } }],
+    { serverTimeMs: 0 }), { alarms: 1, lagMs: 10 });
 });

@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { platform, release } from 'node:os';
 import { serveBeaconBrowser } from '../room/beacon/browser-host.mjs';
 import { replayBeacon } from '../room/beacon/replay.mjs';
-import { compareBeacon } from '../room/beacon/compare.mjs';
+import { compareBrowserReports } from './report.mjs';
 import { fixtureControl, localOrigin } from './local-control.mjs';
 import { exerciseAlarms, exerciseHibernation } from './physical.mjs';
 
@@ -56,11 +56,7 @@ function openWorkers(control) {
 
 if (target === 'compare' && origin && reportPath) {
   const [node, workers] = await Promise.all([readReport(origin), readReport(reportPath)]);
-  for (const report of [node, workers]) {
-    compareBeacon(pin, report);
-    for (const counts of Object.values(report.browserCases)) assert(counts.snapshots > 0);
-  }
-  for (const key of ['steps', 'effects', 'variants']) assert.deepEqual(workers[key], node[key]);
+  compareBrowserReports(pin, node, workers);
   console.log('Same ordered Beacon outcomes, private deliveries, and browser snapshots');
 } else if (target === 'node' && origin && !reportPath) {
   await serveBeaconBrowser(pin, { reportPath: origin, clientModule: bundle,

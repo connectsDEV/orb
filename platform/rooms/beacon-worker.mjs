@@ -34,7 +34,7 @@ const host = createPartyRooms({
       CREATE TABLE IF NOT EXISTS fixture_labels (member TEXT PRIMARY KEY, label TEXT NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS fixture_grants (token_hash TEXT PRIMARY KEY, principal TEXT NOT NULL, expiry INTEGER NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS fixture_probe (id INTEGER PRIMARY KEY, sentinel TEXT NOT NULL) STRICT;
-      CREATE TABLE IF NOT EXISTS fixture_alarms (tick INTEGER PRIMARY KEY, time INTEGER NOT NULL) STRICT;`);
+      CREATE TABLE IF NOT EXISTS fixture_alarm_boards (tick INTEGER PRIMARY KEY, time INTEGER NOT NULL, board TEXT NOT NULL) STRICT;`);
     const seeded = env.BAGLE_FIXTURE_CLOCK === 'seeded';
     let time = sql.exec('SELECT time FROM fixture_clock WHERE id = 1').next().value?.time ?? seed;
     const startMs = seeded ? seed : Date.now();
@@ -47,7 +47,9 @@ const host = createPartyRooms({
       definition: beaconDefinition(() => request => game.exchange(request, { reportedOnly: seeded })),
       clock,
       nextWake: () => seeded ? null : game.nextWake(),
-      onAlarm: ({ tick, serverTimeMs }) => sql.exec('INSERT OR IGNORE INTO fixture_alarms VALUES (?, ?)', tick, serverTimeMs),
+      onAlarm: ({ tick, serverTimeMs }) => {
+        sql.exec('INSERT OR IGNORE INTO fixture_alarm_boards VALUES (?, ?, ?)', tick, serverTimeMs, JSON.stringify(game.board()));
+      },
       async control(data, room) {
         switch (data?.op) {
           case 'grant': {
@@ -67,7 +69,8 @@ const host = createPartyRooms({
           }
           case 'alarms': {
             check(fields(data, ['op']));
-            return sql.exec('SELECT tick,time FROM fixture_alarms ORDER BY tick').toArray();
+            return sql.exec('SELECT tick,time,board FROM fixture_alarm_boards ORDER BY tick').toArray()
+              .map(row => ({ ...row, board: JSON.parse(row.board) }));
           }
           default: break;
         }

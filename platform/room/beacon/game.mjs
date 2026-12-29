@@ -232,6 +232,7 @@ export function createBeaconGame({ scope: gameScope, startMs, clock, label, stor
     },
     commit, report,
     nextWake: () => state.winner === null ? deadline() : null,
+    board: publicState,
     confirmCheckpoint({ tick }) {
       // The room now durably points at this cut. Do not prune upon merely sending our reply.
       if (state.checkpointTicks[0] < tick) {

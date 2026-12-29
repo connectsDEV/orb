@@ -127,6 +127,7 @@ export class Room {
     const response = await this.call('restore', this.state.checkpoint);
     check(fields(response, ['restored']) && response.restored === true, 'unavailable');
     const active = new Map();
+    const now = this.nextTime();
     for (const connection of carriers) {
       const { memberId, epoch, context } = connection;
       const member = this.state.members.get(memberId);
@@ -140,11 +141,14 @@ export class Room {
     }
     for (const [memberId, member] of this.state.members) {
       const live = runtimeState();
-      live.connection = active.get(memberId) ?? null;
+      const carrier = active.get(memberId);
+      live.connection = carrier?.disconnectedAt === undefined ? carrier ?? null : null;
       if (live.connection) {
         live.gap = true;
         if (authorityEqual(member.authority, live.connection.authority)) live.lastFrame = live.connection.lastFrame ?? -1;
-      } else if (member.disconnectedAt === null) member.disconnectedAt = this.time;
+      } else if (member.disconnectedAt === null) member.disconnectedAt = carrier
+        ? Math.min(now, carrier.disconnectedAt, member.lastSeen + this.idleMs) : this.time;
+      if (this.store.outbox) live.pending = this.store.outbox.pending(memberId);
       this.members.set(memberId, live);
     }
     this.save();
@@ -273,11 +277,18 @@ export class Room {
     const live = this.members.get(memberId);
     // A projection will be regenerated if any later transition changes what this member can see.
     if (name === 'projection') live.pending = live.pending.filter(event => event.name !== 'projection');
+    let removed;
     if (live.pending.length === historyLimit) {
-      live.pending.shift();
+      removed = live.pending.shift();
       live.gap = true;
     }
-    live.pending.push({ name, value, authority: member.authority, guard: live.permissions });
+    const event = { name, value, authority: member.authority, guard: live.permissions };
+    live.pending.push(event);
+    if (!this.store.outbox) return;
+    const dropped = removed && removed.name !== 'projection';
+    if (dropped) this.store.outbox.drop(memberId);
+    if (name !== 'projection') this.store.outbox.append(memberId, event);
+    if (dropped || name !== 'projection') this.save();
   }
 
   async gameEvent({ memberId, authority, name, value }) {
@@ -290,7 +301,7 @@ export class Room {
 
   deliverable(memberId, event) {
     const member = this.state.members.get(memberId);
-    if (event.name === 'offer') return this.state.offers.has(event.value.offerId) && this.time < event.value.expiresAtMs;
+    if (event.name === 'offer') return this.state.offers.get(event.value.offerId)?.memberId === memberId && this.time < event.value.expiresAtMs;
     if (!authorityEqual(member.authority, event.authority)) return false;
     if (event.name === 'outcome') return true;
     return !!event.guard && event.guard === this.members.get(memberId).permissions;
@@ -299,6 +310,7 @@ export class Room {
   discardPrivate(memberId) {
     const live = this.members.get(memberId);
     live.pending = live.pending.filter(event => event.name === 'offer');
+    this.store.outbox?.clearPrivate(memberId);
     live.history.length = 0;
     live.replayFloor = this.state.members.get(memberId).sequence;
     live.projection = null;
@@ -423,6 +435,7 @@ export class Room {
     this.attach(connection, memberId);
     const live = this.members.get(memberId);
     live.pending.length = 0;
+    this.store.outbox?.clear(memberId);
     live.history.length = 0;
     live.gap = false;
     live.projection = canonical(projection);
@@ -471,9 +484,9 @@ export class Room {
     const offerId = randomUUID();
     const offer = { offerId, seatId, expiresAtMs, memberId };
     this.state.offers.set(offerId, offer);
-    this.save();
     const value = offerFields(offer);
     this.queue(memberId, 'offer', value);
+    if (!this.store.outbox) this.save();
     return value;
   }
 
@@ -535,6 +548,7 @@ export class Room {
     this.removeOffers(undefined, memberId);
     this.state.departures.set(memberId, randomUUID());
     this.clearCarrier(memberId);
+    this.store.outbox?.clear(memberId);
     this.state.members.delete(memberId);
     this.members.delete(memberId);
     this.save();
@@ -656,6 +670,7 @@ export class Room {
     for (const [memberId, member] of this.state.members) {
       if (member.authority) this.startRevoke(memberId, member.authority, false);
       this.clearCarrier(memberId);
+      this.store.outbox?.clear(memberId);
     }
     this.state.members.clear();
     this.members.clear();
@@ -676,6 +691,7 @@ export class Room {
     const events = [];
     for (const event of live.pending) if (this.deliverable(memberId, event)) events.push(this.eventDelivery(memberId, event));
     live.pending.length = 0;
+    this.store.outbox?.clear(memberId);
     this.save();
     return events;
   }
