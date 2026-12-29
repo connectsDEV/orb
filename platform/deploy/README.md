@@ -1,0 +1,73 @@
+# Private self-host and creator Cloudflare releases
+
+Use an owner-reviewed, immutable local `bagle.json` staging directory and the [kit project format](../../kit/README.md). Run from the private checkout with Node 26.13.1 and the **existing** locked parser dependencies staged in `platform/releases`. No provider CLI, credentials or account. The preview is for trusted public assets only. It is not a sandbox: inspect scripts, navigation, CSS, data and licenses yourself. No third-party game or untrusted build is authorized.
+
+## Review, package, preview
+
+```sh
+node platform/deploy/cli.mjs plan self ./first
+node platform/deploy/cli.mjs plan cloudflare ./first
+```
+
+Retain each **digest** separately after reviewing its unsigned plan. The digest covers the normalized target, scope, file hashes and visibility, baseline, migration, limits and route changes. It is neither a signature nor the narrower controller `reviewId`. Substituting a directory, changed byte, target or prior release invalidates approval. With each matching digest, one command starts that preview:
+
+```sh
+node platform/deploy/cli.mjs preview self ./first SELF_DIGEST
+node platform/deploy/cli.mjs preview cloudflare ./first CLOUD_DIGEST
+```
+
+Open the printed loopback URL. Stop with Ctrl+C; the disposable controller expires after 30 minutes. The preview uses the kit listener, per-ticket public reads and restrictive CSP. Supply separate same-origin scripts and styles, not inline code. The listener never serves the server payload or accepts operator commands. Keep other local processes trusted. An HTTP loopback preview does **not** satisfy a release's TLS requirement.
+
+```sh
+node platform/deploy/cli.mjs pack self ./first SELF_DIGEST > first.private.json
+node platform/deploy/cli.mjs plan self ./second ./first
+node platform/deploy/cli.mjs pack self ./second SECOND_DIGEST ./first > second.private.json
+node platform/deploy/cli.mjs preview self ./second SECOND_DIGEST ./first SELF_DIGEST
+```
+
+Use byte-preserving redirection, outside the source tree. Repeat with `cloudflare` and its own digests. For the same immutable inputs on both hosts set descriptor `base` to `null` and pass the previous directory explicitly. An embedded kit baseline must match the target and prior artifact. Rehearsing the pair starts from an initial build with no baseline. Never publish the archive: it contains **both** private server and public files. JSON maps paths to base64 bytes; no links, extraction commands, timestamps, generated keys or machine paths. `plan` only inspects and hashes, `pack` writes only stdout, and neither opens a listener or creates release state.
+
+The self package describes private reverse-proxy ingress, one loopback Node listener, versioned assets and single-writer SQLite. The Cloudflare package describes private Worker ingress, static asset and RoomServer SQLite bindings, compatibility pins and the initial class migration. These are **unsigned inputs for review**, not runnable provider configuration. Do not apply them. Before any separate deployment, require isolated execution, approved private domains instead of `.test`, exact channel Origin/Host and verified HTTPS/WSS, no open routes or direct asset bypass, authenticated access, scoped storage and capacity enforcement. `requirements` is the kit isolation contract; `localCapacity` is the trusted static controller budget, not measured capacity or a service guarantee. Preserve the room schema and old build namespace through drain. Changes requiring destructive migration need a different plan.
+
+## Local rollback through the public interface
+
+In a trusted Node operator process, import `captureBundle`, `readBundle` and `openDeployment` from `./index.mjs`. `captureBundle(directory, target, previousBundle?)` returns `{ plan, digest, archive(approvedDigest) }`. Or load the detached package against the digest retained at review, **not** a value learned from the file:
+
+```js
+const first = readBundle(firstText, firstApproval);
+const second = readBundle(secondText, secondApproval, first);
+const host = openDeployment(first);
+try {
+  for (const [bundle, approval] of [[first, firstApproval], [second, secondApproval]]) {
+    host.build(bundle, approval);
+    host.activate(bundle, approval);
+  }
+  const room = host.admit();
+  const change = host.reviewRollback(); // display expectedActive, restore and both package digests
+  host.rollback(operatorReviewedDigest); // separate approval of change.digest
+  const fresh = host.admit();
+  room.read(second.plan.snapshot.definition.preview); // second, even after rollback
+  fresh.read(first.plan.snapshot.definition.preview); // first
+  room.end();
+  host.drain(room.artifact); // refuses until all second-build admissions finish or expire
+  fresh.end();
+} finally { await host.close(); }
+```
+
+`host.status()` exposes the controller state. `activate` verifies all public bytes before and after staging. Close any `await host.preview(bundle)` listener before activation. The local operator holds all four roles; this does not authenticate an independent reviewer. No live admission, migration or spending is performed.
+
+## Controlled Beacon loss exercise
+
+Only with an explicit local trial grant, use the pinned Windows Node and Git OpenSSL hashes and the kit's locked `ws` 8.23.4 installed in that kit. Choose one invocation, not both:
+
+```sh
+BAGLE_DEPLOY_TLS_TEST=1 node --test platform/deploy/authority.test.mjs
+# Operator report instead of the test:
+BAGLE_DEPLOY_TLS_TEST=1 node platform/deploy/rehearse.mjs
+```
+
+The exercise uses the reviewed original Beacon and protocol pins, a self package, a real assigned Room v2 scope and a separate fixed Node sidecar process. Only the broker and sidecar see the 15-second single-use assignment. The engine receives protocol requests over private IPC, never a grant or key. The child opens outbound WSS to the ephemeral IPv4 loopback game listener, verifies the one-day RSA-2048 certificate with private client trust, and sends credentials only in its first frame. No Worker calls localhost. The key files are unlinked after generation; teardown closes the listener, children and journals, wipes the key buffer and removes the disposable directory. No machine trust change.
+
+The report distinguishes a frozen match from terminal interruption. After one committed push and a confirmed cut it kills the sidecar, attempts the old assignment, injects a stale epoch on an event-bearing input response, restores fresh game state from the confirmed cut, resumes the participant and checks the original receipt. Losing the cut must clear the board and interrupt, not award a result. No reward, payment, billing or signing system is connected. This is process separation for trusted local code, **not** VM isolation, a native engine, remote failover, or a managed availability claim.
+
+Ordinary focused checks: `node --test platform/deploy/deploy.test.mjs`. The controlled fixture does not count as the required developer-supplied non-showcase project, two-build review and rollback rehearsal.
