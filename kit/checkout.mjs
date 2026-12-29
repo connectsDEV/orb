@@ -208,19 +208,6 @@ function openCheckout({ storePath, pins: suppliedPins, rpcUrl = endpoint, maxFee
 
   function openOffer(operation, context, payload) {
     const fingerprint = JSON.stringify(payload);
-    if (embedded) return atomic(() => {
-      const previous = byContext.get(context, operation);
-      const capability = token();
-      if (previous) {
-        // An embedded order and its caller's publication always commit together.
-        // Only an offer with no order at all has a capability that was never published.
-        requireThat(!previous.abandoned && previous.payload === fingerprint && !latestOrder.get(context, operation),
-          409, 'An offer already exists for this meeting.');
-        db.prepare(`UPDATE ${offers} SET token_hash = ? WHERE context = ? AND operation = ?`)
-          .run(sha256(capability), context, operation);
-      } else insertOffer.run(context, operation, sha256(capability), fingerprint);
-      return capability;
-    });
     const key = `${operation}:${context}`;
     const previous = byContext.get(context, operation);
     if (previous) {
@@ -292,7 +279,8 @@ function openCheckout({ storePath, pins: suppliedPins, rpcUrl = endpoint, maxFee
   }
 
   async function prepare(offer, address, publish) {
-    requireThat(signable(offer), 409, 'The operator signing authority is no longer active.');
+    const canPrepare = publish ? () => !closing && clock() < expiresAt : () => signable(offer);
+    requireThat(canPrepare(), 409, 'The operator signing authority is no longer active.');
     requireThat(typeof address === 'string' && StrKey.isValidEd25519PublicKey(address), 400, 'Enter a valid Stellar G address.');
     requireThat(offer.operation === 'seal' ? address === host : !payees.includes(address), 403,
       offer.operation === 'seal' ? 'Only the configured host can seal.' : 'A certificate recipient cannot pay for it.');
@@ -304,7 +292,7 @@ function openCheckout({ storePath, pins: suppliedPins, rpcUrl = endpoint, maxFee
     const installed = await deployment();
     const source = await readAccount(request, address);
     const maxTime = Math.min(clock() + deadline, expiresAt);
-    requireThat(signable(offer), 409, 'The operator signing authority is no longer active.');
+    requireThat(canPrepare(), 409, 'The operator signing authority is no longer active.');
     const expected = expectedInvocation(offer, address);
     const raw = new TransactionBuilder(source.account, { fee: BASE_FEE, networkPassphrase })
       .setTimebounds(0, maxTime)
@@ -335,14 +323,14 @@ function openCheckout({ storePath, pins: suppliedPins, rpcUrl = endpoint, maxFee
     requireThat(ledger(exposure?.sequence) && exposure.sequence >= simulation.latestLedger &&
       exposure.sequence >= installed.ledger && hex.test(exposure.id) && seconds(Number(exposure.closeTime)),
       503, 'Could not establish the order’s first-exposure ledger.');
-    requireThat(signable(offer) && clock() < maxTime && Number(exposure.closeTime) < maxTime,
+    requireThat(canPrepare() && clock() < maxTime && Number(exposure.closeTime) < maxTime,
       409, 'The operator signing authority is no longer active.');
     return atomic(() => {
-      requireThat(signable(offer) && clock() < maxTime, 409, 'The operator signing authority is no longer active.');
+      requireThat(canPrepare() && clock() < maxTime, 409, 'The operator signing authority is no longer active.');
       const live = latestOrder.get(offer.context, offer.operation);
       if (publish) {
-        requireThat(!live && byContext.get(offer.context, offer.operation).token_hash === offer.token_hash,
-          409, 'The unpublished offer was superseded.');
+        requireThat(!live, 409, 'This operation and context already have an order.');
+        insertOffer.run(offer.context, offer.operation, offer.token_hash, offer.payload);
       } else if (live && live.status !== 'failed') {
         requireThat(live.address === address, 409, 'This operation already has an order for another signer.');
         return showOrder(live, offer);
@@ -535,15 +523,15 @@ function openCheckout({ storePath, pins: suppliedPins, rpcUrl = endpoint, maxFee
     });
   }
 
-  function openSeal(meeting) {
+  function sealPayload(meeting) {
     const identity = scopedIdentity(meeting);
     requireThat(clock() < expiresAt && Array.isArray(meeting.commitments) && meeting.commitments.length === 6,
       409, 'The seal cannot be offered.');
     for (const value of meeting.commitments) commitment(value);
-    return openOffer('seal', meeting.context, { ...identity, commitments: meeting.commitments });
+    return { ...identity, commitments: meeting.commitments };
   }
 
-  async function openCertificate(meeting) {
+  async function certificatePayload(meeting) {
     const identity = scopedIdentity(meeting);
     const seal = latestOrder.get(meeting.context, 'seal');
     requireThat(clock() < expiresAt && seal?.status === 'confirmed', 409, 'A confirmed seal is required.');
@@ -555,8 +543,7 @@ function openCheckout({ storePath, pins: suppliedPins, rpcUrl = endpoint, maxFee
     requireThat(sealSignals.every((signal, index) => statement.publicSignals[signal] === commitments[index]),
       409, 'The proof does not use the confirmed commitments.');
     requireThat(!closing && clock() < expiresAt, 409, 'The operator signing authority is no longer active.');
-    return openOffer('certify', meeting.context, { ...identity, commitments, proof: statement.proof,
-      publicSignals: statement.publicSignals });
+    return { ...identity, commitments, proof: statement.proof, publicSignals: statement.publicSignals };
   }
 
   function handle(req, res) {
@@ -581,9 +568,10 @@ function openCheckout({ storePath, pins: suppliedPins, rpcUrl = endpoint, maxFee
       return run(async () => {
         requireThat(typeof publish === 'function' && (operation === 'seal' || operation === 'certify'),
           400, 'Embedded orders require an operation and publication callback.');
-        const capability = operation === 'seal' ? openSeal(meeting) : await openCertificate(meeting);
-        const offer = byCapability.get(sha256(capability));
-        requireThat(offer, 409, 'The unpublished offer was superseded.');
+        const context = meeting.context;
+        const payload = operation === 'seal' ? sealPayload(meeting) : await certificatePayload(meeting);
+        const capability = token();
+        const offer = { context, operation, payload: JSON.stringify(payload), token_hash: sha256(capability) };
         return prepare(offer, address, order => publish(order, capability));
       });
     },
@@ -591,8 +579,15 @@ function openCheckout({ storePath, pins: suppliedPins, rpcUrl = endpoint, maxFee
 
   return {
     contractId, networkPassphrase, handle, close, sealHash,
-    offerSeal(meeting) { return run(() => ({ signerUrl: openSeal(meeting) })); },
+    offerSeal(meeting) {
+      return run(() => ({ signerUrl: openOffer('seal', meeting.context, sealPayload(meeting)) }));
+    },
     abandonSeal({ context }) { return run(() => { abandon.run(context); }); },
-    offerCertificate(meeting) { return run(async () => ({ supporterUrl: await openCertificate(meeting) })); },
+    offerCertificate(meeting) {
+      return run(async () => {
+        const context = meeting.context;
+        return { supporterUrl: openOffer('certify', context, await certificatePayload(meeting)) };
+      });
+    },
   };
 }

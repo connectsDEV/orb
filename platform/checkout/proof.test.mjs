@@ -10,7 +10,7 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const toHex = value => BigInt(value).toString(16).padStart(64, '0');
 
 test('a reviewed profile binds through creator configuration to a different event and product, and checkout yields only its fixture entitlement', async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, {aggregateFeeStroops:2200});
   const {actors, others, checkout, parties:{host, payer, pins}} = f;
   const original = selector('verdict', 1);
   const newProduct = selector('tournament-certificate', 2);
@@ -70,31 +70,40 @@ test('a reviewed profile binds through creator configuration to a different even
   f.state.dropSecondAuth = true;
   await assert.rejects(restarted.prepare(actors.buyer, newProduct, identity, 'certify', proof), /authorized invocation/);
   f.state.dropSecondAuth = false;
-  const purchase = await restarted.prepare(actors.buyer, newProduct, identity, 'certify', proof);
+  const ordinary = selector('extra');
+  f.configure(ordinary, 'ordinary', undefined, restarted);
+  const {quote:blocker} = await restarted.prepare(actors.buyer, ordinary, room(), 'purchase',
+    {sequence:'10', feeStroops:200});
+  await assert.rejects(restarted.prepare(actors.buyer, newProduct, identity, 'certify', proof), /aggregate fee bound/);
+  restarted.cancel(actors.buyer, ordinary, blocker.orderId);
+  await f.close(restarted);
+  const recovered = f.open();
+  const reordered = {...proof, proof:Object.fromEntries(Object.entries(proof.proof).reverse())};
+  const purchase = await recovered.prepare(actors.buyer, newProduct, identity, 'certify', reordered);
   const {quote} = purchase;
   assert.equal(quote.payer, payer.publicKey());
   assert.deepEqual(quote.recipients, f.verdictSplit);
-  await assert.rejects(restarted.execute(others.operator, otherProject, quote.orderId,
+  await assert.rejects(recovered.execute(others.operator, otherProject, quote.orderId,
     {resume:purchase.resume, signedXdr:signed(quote, payer)}), /Wrong checkout order/);
-  restarted.approve(actors.buyer, newProduct, quote.orderId, quote.digest);
+  recovered.approve(actors.buyer, newProduct, quote.orderId, quote.digest);
   const signedPurchase = signed(quote, payer);
-  await assert.rejects(restarted.execute(actors.operator, newProduct, quote.orderId,
+  await assert.rejects(recovered.execute(actors.operator, newProduct, quote.orderId,
     {resume:sealOrder.resume, signedXdr:signedPurchase}), /Wrong checkout recovery handle/);
-  const unconfirmed = await restarted.execute(actors.operator, newProduct, quote.orderId,
+  const unconfirmed = await recovered.execute(actors.operator, newProduct, quote.orderId,
     {resume:purchase.resume, signedXdr:signedPurchase});
   assert.equal(unconfirmed.status, 'unconfirmed');
   assert.equal(unconfirmed.entitlement, undefined);
   f.archiveContract(quote, signedPurchase, {context:scoped.context, finalCommitment:toHex(proof.publicSignals[5]),
     outcome:2, proof:proof.proof});
-  const confirmed = await restarted.reconcile(actors.operator, newProduct, quote.orderId, purchase.resume);
+  const confirmed = await recovered.reconcile(actors.operator, newProduct, quote.orderId, purchase.resume);
   assert.equal(confirmed.status, 'confirmed');
   assert.equal(confirmed.entitlement.productPin, newer.pin);
   assert.equal(confirmed.entitlement.payout, 'not established');
   assert.equal(confirmed.entitlement.ledgerInclusion, 'not checked');
-  assert.throws(() => restarted.approve(actors.buyer, newProduct, quote.orderId, confirmed.entitlement), /exact quote/);
-  await assert.rejects(restarted.prepare(actors.buyer, newProduct, identity, 'certify', proof), /already have an order/);
+  assert.throws(() => recovered.approve(actors.buyer, newProduct, quote.orderId, confirmed.entitlement), /exact quote/);
+  await assert.rejects(recovered.prepare(actors.buyer, newProduct, identity, 'certify', proof), /already have an order/);
 
-  const receipt = await restarted.receipt(actors.buyer, newProduct, quote.orderId, purchase.resume);
+  const receipt = await recovered.receipt(actors.buyer, newProduct, quote.orderId, purchase.resume);
   assert.deepEqual(await verifyReceipt(receipt.bytes, {...receipt, pins}), {status:'valid', context:scoped.context});
   const archived = JSON.parse(receipt.bytes);
   assert.deepEqual(archived.transfers.map(item => item.amountStroops), ['80000', '20000']);

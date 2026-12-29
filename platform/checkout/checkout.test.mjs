@@ -232,6 +232,36 @@ test('payee withdrawal is scoped to the split and fences unclaimed orders withou
   assert.equal(reconciled.entitlement.productPin, pin);
 });
 
+test('a failing concurrent seal request cannot invalidate the successful original quote', async t => {
+  const f = await fixture(t);
+  const {checkout, actors, state, parties:{host}} = f;
+  const product = selector('verdict');
+  f.configure(product, 'proven');
+  const identity = room('1', otherEvent);
+  const commitments = ['1', '2', '3', '4', '5', '6'];
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  state.beforeDeployment = () => {
+    entered.resolve();
+    return release.promise;
+  };
+  const original = checkout.prepare(actors.signer, product, identity, 'seal', {commitments});
+  await entered.promise;
+  state.beforeDeployment = () => { throw new Error('Second quote lookup unavailable'); };
+  try {
+    await assert.rejects(checkout.prepare(actors.signer, product, identity, 'seal', {commitments}),
+      /Second quote lookup unavailable/);
+  } finally {
+    state.beforeDeployment = null;
+    release.resolve();
+  }
+  const {quote, resume} = await original;
+  checkout.approve(actors.signer, product, quote.orderId, quote.digest);
+  assert.equal((await checkout.execute(actors.operator, product, quote.orderId,
+    {resume, signedXdr:signed(quote, host)})).status, 'unconfirmed');
+  await assert.rejects(checkout.prepare(actors.signer, product, identity, 'seal', {commitments}), /already have an order/);
+});
+
 test('a denied seal does not strand a legacy order; after restart only the original exposure keeps its sequence', async t => {
   const f = await fixture(t);
   const product = selector('verdict');
