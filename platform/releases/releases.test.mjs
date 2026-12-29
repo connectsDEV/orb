@@ -46,6 +46,24 @@ function fixture(version, marker = '') {
   };
 }
 
+function closureFixture({ html = '<!doctype html><title>Closure</title>', server = 'export {};',
+  publicFiles = {}, serverFiles = {}, dependencies = {} } = {}) {
+  const files = Object.fromEntries(Object.entries({
+    'index.html': html, [definition.entry]: server, ...publicFiles, ...serverFiles,
+  }).map(([path, bytes]) => [path, Buffer.from(bytes)]));
+  const pinned = Object.fromEntries(Object.entries(dependencies).map(([name, bytes]) => [name, Buffer.from(bytes)]));
+  return {
+    manifest: {
+      version: 'closure',
+      files: Object.entries(files).map(([path, bytes]) => entry(bytes, {
+        path, visibility: path === definition.entry || Object.hasOwn(serverFiles, path) ? 'server' : 'public',
+      })),
+      dependencies: Object.entries(pinned).map(([name, bytes]) => entry(bytes, { name, version: '1.0.0' })),
+    },
+    inputs: { files, dependencies: pinned },
+  };
+}
+
 function local(t, { limits, database = ':memory:' } = {}) {
   let clock = 1000;
   const open = () => openReleaseController({ database, gameDomain: 'release.test', controlOrigins: controls, limits, clock: () => clock });
@@ -263,6 +281,138 @@ test('only exact reviewed inputs are packaged; no lifecycle scripts, secret read
   deny('unsafe_origin', () => openReleaseController({ database: ':memory:', gameDomain: 'games.bagle.example', controlOrigins: controls }));
 });
 
+test('an omitted Council import spends a build slot without changing either tenant or retaining the version', t => {
+  const host = local(t, { limits: { builds: 3, windowMs: 50 } });
+  const { authority, releases } = host;
+  const a = credentials(authority, alpha);
+  const b = credentials(authority, beta);
+  const first = fixture('first');
+  const one = active(releases, alpha, a, first);
+  const other = active(releases, beta, b, first);
+  const betaLive = releases.admit(b.player, beta);
+  const prior = releases.status(a.creator, alpha);
+
+  const missing = fixture('second', 'candidate');
+  delete missing.inputs.files[publicImport];
+  missing.manifest.files = missing.manifest.files.filter(item => item.path !== publicImport);
+  const review = releases.plan(a.creator, alpha, missing.manifest);
+  host.tick(50);
+  deny('review_required', () => releases.build(a.creator, alpha, missing.manifest, missing.inputs));
+  releases.approve(a.reviewer, alpha, missing.manifest, review.reviewId);
+  const changed = Buffer.from(missing.inputs.files[definition.entry]);
+  changed[0] ^= 1;
+  deny('input_changed', () => releases.build(a.creator, alpha, missing.manifest, {
+    ...missing.inputs, files: { ...missing.inputs.files, [definition.entry]: changed },
+  }));
+  deny('unreviewed_dependency', () => releases.build(a.creator, alpha, missing.manifest, missing.inputs));
+  deny('build_quota', () => releases.build(a.creator, alpha, missing.manifest, missing.inputs));
+  assert.deepEqual(releases.status(a.creator, alpha), prior);
+  deny('not_found', () => releases.preview(a.creator, alpha, review.id));
+  assert.equal(releases.admit(a.player, alpha).artifact, one);
+  assert.equal(releases.admit(b.player, beta).artifact, other);
+  assert.deepEqual(localRead(releases, beta, betaLive, publicImport), first.inputs.files[publicImport]);
+
+  host.tick(50);
+  deny('unreviewed_dependency', () => releases.build(a.creator, alpha, missing.manifest, missing.inputs));
+  const repaired = fixture('second', 'candidate');
+  deny('review_required', () => releases.build(a.creator, alpha, repaired.manifest, repaired.inputs));
+  assert.equal(releases.admit(a.player, alpha).artifact, one);
+  const two = active(releases, alpha, a, repaired);
+  assert.equal(releases.admit(a.player, alpha).artifact, two);
+  assert.deepEqual(localRead(releases, beta, betaLive, publicImport), first.inputs.files[publicImport]);
+});
+
+test('reviewed builds accept exact cyclic modules and a pinned server package without treating comments and strings as loads', t => {
+  const { authority, releases } = local(t);
+  const actor = credentials(authority, alpha);
+  const data = closureFixture({
+    html: `<!doctype html><link rel="StyleSheet" href="theme.css">
+      <link rel="modulepreload" href="/ui/start.mjs">
+      <script type="module">import './ui/start.mjs';</script>
+      <script src="./classic.js"></script>`,
+    server: `import '@fixture/runtime'; export const boot = () => import('./second.mjs');`,
+    serverFiles: { 'server/second.mjs': 'export { boot } from "./game.mjs";' },
+    publicFiles: {
+      'ui/start.mjs': `export { other } from './other.mjs';
+        export const start = 1;
+        // import "./missing-comment.mjs";
+        const note = "require('missing-text')";`,
+      'ui/other.mjs': `export const other = () => import('../ui/start.mjs');`,
+      'classic.js': `void import('./ui/start.mjs');`,
+      'theme.css': 'body { color: black; }',
+    },
+    dependencies: { '@fixture/runtime': 'opaque reviewed package bytes' },
+  });
+  const id = active(releases, alpha, actor, data);
+  const live = releases.admit(actor.player, alpha);
+  assert.equal(live.artifact, id);
+  assert.deepEqual(localRead(releases, alpha, live, 'ui/start.mjs'), data.inputs.files['ui/start.mjs']);
+  deny('not_found', () => localRead(releases, alpha, live, 'server/second.mjs'));
+});
+
+for (const [description, settings, code = 'unreviewed_dependency'] of [
+  ['a transitive re-export', {
+    html: '<script type="module" src="ui/start.mjs"></script>',
+    publicFiles: { 'ui/start.mjs': 'export * from "./next.mjs";', 'ui/next.mjs': 'export { value } from "../omitted.mjs";' },
+  }],
+  ['a stylesheet in a nested template', {
+    html: '<template><template><link rel="alternate STYLEsheet" href="omit&#116;ed.css"></template></template>',
+  }],
+  ['a public module importing a private module', {
+    html: '<script type="module">import "./server/game.mjs";</script>',
+  }],
+  ['a server module importing a public module', {
+    server: 'import "../ui.mjs";', publicFiles: { 'ui.mjs': 'export {};' },
+  }],
+  ['an undeclared server package', { server: 'import "@fixture/runtime";' }],
+  ['a subpath of a pinned server package', {
+    server: 'import "@fixture/runtime/subpath";', dependencies: { '@fixture/runtime': 'opaque bytes' },
+  }],
+  ['a public bare import even when it is a pinned server package', {
+    html: '<script type="module">import "@fixture/runtime";</script>', dependencies: { '@fixture/runtime': 'opaque bytes' },
+  }],
+  ['a pinned name that would select an ambient Node builtin', {
+    server: 'export * from "fs";', dependencies: { fs: 'opaque bytes' },
+  }],
+  ['an encoded escape to a listed module', {
+    html: '<script src="ui/&#37;2e&#37;2e/listed.js"></script>',
+    publicFiles: { 'listed.js': 'void 0;' },
+  }],
+  ['an escape above artifact root', {
+    html: '<script src="../listed.js"></script>', publicFiles: { 'listed.js': 'void 0;' },
+  }],
+  ['a URL with a query even when the file is listed', {
+    html: '<link rel="modulepreload" href="listed.js?v=1">', publicFiles: { 'listed.js': 'export {};' },
+  }],
+  ['a module URL that resolves to a directory instead of the listed file', {
+    html: '<script src="listed.js/other/.."></script>', publicFiles: { 'listed.js': 'void 0;' },
+  }],
+  ['a protocol-relative script URL', { html: '<script src="//example.test/remote.mjs"></script>' }],
+  ['a computed import', { server: 'export const boot = name => import(`./${name}.mjs`);' }],
+  ['a CommonJS load of a pinned name', {
+    server: 'module["require"]("@fixture/runtime");', dependencies: { '@fixture/runtime': 'opaque bytes' },
+  }],
+  ['an import map', { html: '<script type="importmap">{"imports":{}}</script>' }],
+  ['a base URL', { html: '<base href="/"><title>Closure</title>' }],
+  ['a script loader with an unreviewed module type', {
+    html: '<script type="speculationrules">{"prefetch":[]}</script>',
+  }],
+  ['a script disguised as a non-JavaScript asset', {
+    html: '<script type="module" src="./image.png"></script>', publicFiles: { 'image.png': 'import "./omitted.mjs";' },
+  }],
+  ['invalid UTF-8', { server: Buffer.from([0xc3, 0x28]) }, 'invalid_input'],
+  ['invalid inline module syntax', { html: '<script type="module">export const = 1;</script>' }, 'invalid_input'],
+  ['invalid HTML syntax', { html: '<script src="a.js" src="b.js"></script>' }, 'invalid_input'],
+]) {
+  test(`a reviewed build refuses ${description}`, t => {
+    const { authority, releases } = local(t);
+    const actor = credentials(authority, alpha);
+    const data = closureFixture(settings);
+    deny(code, () => build(releases, alpha, actor, data));
+    deny('unavailable', () => releases.admit(actor.player, alpha));
+  });
+}
+
 test('storage, local work, output, rate, concurrent tickets and expiry are bounded per tenant', t => {
   const host = local(t, { limits: { artifactBytes: 55_000, storageBytes: 55_000, workBytes: 5_000,
     readBytes: 6_000, requests: 3, windowMs: 50, concurrent: 1, ticketMs: 60 } });
@@ -379,8 +529,10 @@ test('Wasm and self-hosted runtimes require containment the offline controller c
     const actor = credentials(authority, scope, { runtime, entry: path, preview: 'index.html' });
     const upload = Buffer.from('intentionally not executable');
     const data = fixture('1');
-    data.inputs.files = { [path]: upload, 'index.html': data.inputs.files['index.html'] };
-    data.manifest.files = [entry(upload, { path, visibility: 'server' }), data.manifest.files.find(item => item.path === 'index.html')];
+    delete data.inputs.files[definition.entry];
+    data.inputs.files[path] = upload;
+    data.manifest.files = data.manifest.files.filter(item => item.visibility === 'public');
+    data.manifest.files.push(entry(upload, { path, visibility: 'server' }));
     const id = build(releases, scope, actor, data);
     const plan = releases.executionPlan(actor.creator, scope, id);
     assert.equal(plan.invocation.isolation, expectedIsolation);

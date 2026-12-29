@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { claimBeaconBinding } from './beacon-binding.mjs';
+import { checkReleaseImports } from './closure.mjs';
 import {
   artifactId, diff, executionRequirements, filePath, originPolicy, prepareRelease, ReleaseError,
   positive, projectManifest, protocol, record, releaseDefaults, requireThat, scopeOf, sha256,
@@ -319,6 +320,8 @@ export function openReleaseController({ database, gameDomain, controlOrigins, li
             run('INSERT INTO release_blobs VALUES (?, ?, ?, ?, ?)', scope.key, candidate.id, kind, item[key], bytes);
           }
         }
+        // The pinned Beacon binding checks its exact WorkerLoader mapping separately.
+        if (!beacon) checkReleaseImports(candidate.manifest, inputs);
         run('INSERT INTO release_versions VALUES (?, ?, ?)', scope.key, candidate.manifest.version, candidate.id);
         run('DELETE FROM release_approvals WHERE scope = ?', scope.key);
         return { artifact: candidate.id, status: 'built', mode, bytes: candidate.size };
