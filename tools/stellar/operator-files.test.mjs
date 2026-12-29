@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, parse, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -149,8 +149,15 @@ test('interrupted mode publication never grants a fixture access to a legacy liv
   files.close();
   rmSync(join(root,'operator.mode'));
   const pending = join(root,'operator.mode.pending');
-  writeFileSync(pending,'synthetic-offline',{mode:0o600});
+  writeFileSync(pending,'unknown',{mode:0o600});
+  assert.throws(() => open());
+  assert.equal(readFileSync(pending,'utf8'),'unknown');
+  writeFileSync(pending,'synthetic-offline');
   assert.throws(() => open(anotherRelease,digest,root,{mode:'synthetic-offline'}));
+  assert.equal(readFileSync(pending,'utf8'),'synthetic-offline');
+  writeFileSync(pending,'liv');
+  open().close();
+  rmSync(join(root,'operator.mode'));
   writeFileSync(pending,'',{mode:0o600});
   open().close();
   assert.equal(statSync(pending,{throwIfNoEntry:false}),undefined);

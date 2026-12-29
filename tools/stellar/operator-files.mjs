@@ -221,8 +221,14 @@ function pinMode(root, files, name, mode) {
   // lock discard only our private staging file and classify the root anew.
   const staging = `${name}.pending`;
   const pending = join(root,staging);
-  if (checkFiles(root,[staging],() => false).has(staging)) unlinkSync(pending);
-  const names = readdirSync(root);
+  const interrupted = checkFiles(root,[staging],() => false).get(staging);
+  if (interrupted) {
+    if (interrupted.size > 'synthetic-offline'.length) throw failure();
+    const prefix = readFileSync(pending);
+    if (!['live','synthetic-offline'].some(value => Buffer.from(value).subarray(0,prefix.length).equals(prefix)))
+      throw failure();
+  }
+  const names = readdirSync(root).filter(entry => entry !== staging);
   if (mode === 'synthetic-offline') {
     // Unmarked roots might predate the mode marker. Never adopt them for fixtures.
     if (names.some(name => name !== 'owner.sqlite' && !sidecars('owner.sqlite').includes(name))) throw failure();
@@ -258,6 +264,7 @@ function pinMode(root, files, name, mode) {
       if (rows.length !== 1 || rows[0].id !== 1 || Object.hasOwn(JSON.parse(rows[0].pins),'syntheticFixture')) throw failure();
     }
   }
+  if (interrupted) unlinkSync(pending);
   exclusive(pending,required);
   renameSync(pending,marker);
   syncDirectory(root);
