@@ -235,11 +235,14 @@ export async function listenLobby({
 
   async function play(room, member, projection, choice) {
     const proposal = await submit(member, projection, choice);
-    if (proposal.status !== 'proposed') return proposal;
+    if (proposal.status !== 'proposed') {
+      member.receipt = { ...proposal, turn: projection.public.turn };
+      return proposal;
+    }
     const { seatId, generation } = projection.authority;
     const current = room.pending.get(seatId);
     if (current) return proposal;
-    member.receipt = null;
+    member.receipt = { ...proposal, turn: projection.public.turn };
     const pending = { submissionId: proposal.submissionId, memberId: member.id, generation,
       turn: projection.public.turn, lookup: null };
     room.pending.set(seatId, pending);

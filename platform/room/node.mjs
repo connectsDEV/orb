@@ -187,7 +187,10 @@ export function createRoomHost({ filename = ':memory:', clock = Date.now, graceM
         check(!shutdown, 'closed');
         return room.order(() => {
           const row = store.byId(scope, submissionId);
-          if (row.status !== 'proposed') return { submissionId, status: row.status };
+          if (row.status !== 'proposed') {
+            check(result.status === 'proposed' || result.status === row.status, 'conflict');
+            return { submissionId, status: row.status };
+          }
           if (result.status === 'proposed') return result;
           return room.acknowledge(submissionId, result.status);
         });

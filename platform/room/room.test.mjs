@@ -460,6 +460,27 @@ test('one admission and one seat win concurrent claims; a consumed decision is n
   assert.deepEqual(f.read(room.scope).effects, [result.submissionId]);
 });
 
+test('an acknowledgment during a held lookup wins once and a contradictory lookup is rejected', async t => {
+  const f = await author(t);
+  for (const status of ['unknown', 'applied', 'rejected']) {
+    const room = await f.room();
+    const peer = await room.join('holder');
+    const lease = await room.claim('left', peer);
+    const { revision } = (await peer.request('snapshot', {})).result;
+    const { result: { submissionId } } = await peer.request('action', { ...lease, revision, choice: signal, key: status });
+    const held = f.holdExchange('lookup');
+    const pending = f.host.reconcile(room.scope, submissionId);
+    await held.dispatched;
+    f.outcome(room.scope, submissionId, 'applied');
+    await f.host.acknowledge(room.scope, submissionId, 'applied');
+    held.reply({ status });
+    if (status === 'rejected') await assert.rejects(pending, code('conflict'));
+    else assert.deepEqual(await pending, { submissionId, status: 'applied' });
+    assert.equal(f.host.evidence(room.scope, submissionId).status, 'applied');
+    assert.equal((await peer.poll()).filter(event => event.result.name === 'outcome').length, 1);
+  }
+});
+
 test('lookup miss stays unresolved even after a durable restore and confirmed generation fence', async t => {
   const f = await author(t);
   const room = await f.room();
