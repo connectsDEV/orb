@@ -268,26 +268,31 @@ test('the first issuance time fences reserve and credit, even after retry and ar
   assert.deepEqual(target.credit(f.operator.sessionToken, issued), { status: 'credited' });
 });
 
-test('only the pinned credit operator can Stop pending work without administrator authority', async t => {
-  const f = await fixture(t);
-  await f.score(eventId, f.player);
-  f.finish();
-  const first = f.issue();
-  const second = f.issue();
-  const outsider = f.delegate('achievement-operator');
-  const source = f.open(SOURCE_NETWORK);
-  const archive = join(f.directory, 'before-stop.sqlite');
-  await f.identity.host.backup(archive);
-  f.open(TARGET_NETWORK).reserve(f.verifier.sessionToken, first);
-  for (const actor of [f.issuer, f.verifier, f.jobs, outsider]) {
-    assert.throws(() => source.stop(f.projectId, actor.sessionToken), code('forbidden'));
-  }
-  source.stop(f.projectId, f.operator.sessionToken);
-  await f.restart(archive);
-  const target = f.open(TARGET_NETWORK);
-  assert.throws(() => target.credit(f.operator.sessionToken, first), code('stopped'));
-  assert.throws(() => target.reserve(f.verifier.sessionToken, second), code('stopped'));
-});
+for (const [duty, stopToken] of [
+  ['project administrator', f => f.admin],
+  ['pinned credit operator', f => f.operator.sessionToken],
+]) {
+  test(`${duty} can Stop pending credit across restoration`, async t => {
+    const f = await fixture(t);
+    await f.score(eventId, f.player);
+    f.finish();
+    const first = f.issue();
+    const second = f.issue();
+    const outsider = f.delegate('achievement-operator');
+    const source = f.open(SOURCE_NETWORK);
+    const archive = join(f.directory, 'before-stop.sqlite');
+    await f.identity.host.backup(archive);
+    f.open(TARGET_NETWORK).reserve(f.verifier.sessionToken, first);
+    for (const actor of [f.issuer, f.verifier, f.jobs, outsider]) {
+      assert.throws(() => source.stop(f.projectId, actor.sessionToken), code('forbidden'));
+    }
+    source.stop(f.projectId, stopToken(f));
+    await f.restart(archive);
+    const target = f.open(TARGET_NETWORK);
+    assert.throws(() => target.credit(f.operator.sessionToken, first), code('stopped'));
+    assert.throws(() => target.reserve(f.verifier.sessionToken, second), code('stopped'));
+  });
+}
 
 test('withdrawal, expiry and deleted subjects refuse pending credit', async t => {
   const f = await fixture(t);
