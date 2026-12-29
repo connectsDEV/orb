@@ -30,6 +30,7 @@ export async function serveBeaconBrowser(pin, { replay = replayBeacon, reportPat
     assert.equal(url.hostname, '127.0.0.1');
   }
   const connectPolicy = `connect-src 'self' http://127.0.0.1:*${workersOrigin ? ` ${workersOrigin.replace(/^http:/, 'ws:')}` : ''}`;
+  const stylePolicy = assets ? "style-src 'self'" : "style-src 'unsafe-inline'";
   let pending, waiting, finished, currentCase, mainSurface, started = false;
   let commands = Promise.resolve(), instruction = 0;
   const rendered = new Map();
@@ -146,7 +147,7 @@ export async function serveBeaconBrowser(pin, { replay = replayBeacon, reportPat
           'Content-Type': `${file.type}; charset=utf-8`,
           'Content-Security-Policy': file.embedded
             ? "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'"
-            : `default-src 'self'; style-src 'unsafe-inline'; ${connectPolicy}; frame-ancestors 'none'`,
+            : `default-src 'self'; ${stylePolicy}; ${connectPolicy}; frame-ancestors 'none'`,
           'Cache-Control': 'no-store',
         }).end(file.body);
       } else if (request.method === 'POST' && request.url === '/start' && !started) {

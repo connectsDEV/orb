@@ -172,8 +172,8 @@ function reconcile(items, list, rows, render) {
   }
 }
 
-/** mountGame(container, submit, signal) may return a renderer. The signal aborts on unmount. */
-export function mountLobby(container, { mountGame, teamLabel = team => `Team ${team}`, sessionKey = 'bagle:lobby' } = {}) {
+/** The game signal aborts on unmount. Pass the returned entry draft only to a replacement in the same tab. */
+export function mountLobby(container, { mountGame, teamLabel = team => `Team ${team}`, sessionKey = 'bagle:lobby', draft } = {}) {
   const document = container.ownerDocument;
   const window = document.defaultView;
   const root = document.createElement('div');
@@ -198,7 +198,9 @@ export function mountLobby(container, { mountGame, teamLabel = team => `Team ${t
   let visibleRegion;
   let pollTimer;
   let pollRequest;
-  el.code.value = inviteFromLink;
+  el.code.value = inviteFromLink || draft?.code || '';
+  el.name.value = draft?.name ?? '';
+  el.publicOpt.checked = !inviteFromLink && !!draft?.publicOpt;
   const renderGame = mountGame?.(el.game, (choice, turn) => run('action', { choice, turn }), lifetime.signal);
   el.game.hidden = !renderGame;
   container.replaceChildren(root);
@@ -512,5 +514,6 @@ export function mountLobby(container, { mountGame, teamLabel = team => `Team ${t
     pollRequest = null;
     previousPoll?.abort();
     root.remove();
+    if (!session && !pending) return { code: el.code.value, name: el.name.value, publicOpt: el.publicOpt.checked };
   };
 }

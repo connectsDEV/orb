@@ -37,6 +37,13 @@ export function board(parent, name) {
       previous = position;
     },
     async read() {
+      const marker = parent.querySelector('.beacon-cell[aria-current="true"]');
+      if (marker) {
+        const other = marker.nextElementSibling ?? marker.previousElementSibling;
+        if (!marker.checkVisibility() || getComputedStyle(marker).backgroundColor === getComputedStyle(other).backgroundColor) {
+          throw new Error('Beacon marker is not visible');
+        }
+      }
       const text = key => fields[key].textContent;
       return {
         cell: await lane.read(), position: Number(text('position')), turn: Number(text('turn')),
