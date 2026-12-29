@@ -251,6 +251,8 @@ pub(crate) enum Key {
     ProjectWork(BytesN<32>),
     ProjectRights(BytesN<32>),
     ProjectClaim(BytesN<32>),
+    ProjectEvent(BytesN<32>),
+    ProjectConfirmation(BytesN<32>),
     Clock,
     Entry(Address),
     Origin(BytesN<32>),
@@ -269,7 +271,5 @@ pub(crate) enum Key {
     BidIds,
     Order(u64),
     Cleared,
-    Sample(BytesN<32>),
     Report(u64),
-    Confirmation(BytesN<32>),
 }

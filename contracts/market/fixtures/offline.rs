@@ -67,6 +67,10 @@ impl Fixture {
     pub fn journal(&self) -> CapacityMarketClient<'_> {
         CapacityMarketClient::new(&self.env, &project_journal(&self.env))
     }
+    pub fn stop_project(&self) {
+        exact(&self.env, &project_journal(&self.env), &self.policy.owner, "stop", (&self.policy.owner,).into_val(&self.env));
+        self.journal().stop(&self.policy.owner);
+    }
     pub fn client(&self) -> CapacityMarketClient<'_> { CapacityMarketClient::new(&self.env, &self.address) }
     pub fn at(&self, now: u64) { self.env.ledger().set_timestamp(now); }
     pub fn bytes(&self, n: u8) -> BytesN<32> { BytesN::from_array(&self.env, &[n; 32]) }
@@ -144,9 +148,12 @@ impl Fixture {
         let client = self.client();
         let orders = [44u64, 33, 22].map(|id| {
             let o = client.order(&id);
-            let claim = match self.journal().dispatch_claim(&client.registered_work(&id).intent) {
+            let intent = client.registered_work(&id).intent;
+            let claim = match self.journal().dispatch_claim(&intent) {
                 ClaimStatus::Unclaimed => None,
-                ClaimStatus::Dispatched(claim) => Some(json!({ "market": claim.market.to_string().to_string(), "order": claim.order })),
+                ClaimStatus::Dispatched(claim) => Some(json!({
+                    "intent": hex(&intent), "market": claim.market.to_string().to_string(), "order": claim.order,
+                })),
             };
             json!({ "id": id, "status": format!("{:?}", o.status), "quote": quote(&o.quote),
                 "allocation": o.allocation().map(quote), "dispatched": o.dispatched, "claim": claim,

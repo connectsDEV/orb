@@ -356,3 +356,87 @@ fn partial_supplier_report_waits_for_cutoff_then_reconciles_all_independent_rows
     assert_eq!((receipt.measured, receipt.released, receipt.charged, receipt.returned), (2, 2, 78, 78));
     assert_eq!(f.journal().project_exposure(), Account { held: 0, paid: 78, earned: 78 });
 }
+
+#[test]
+fn journal_stop_cuts_off_inflight_service_but_allows_pre_stop_recovery() {
+    let f = Fixture::new();
+    let c = f.client();
+    f.setup_supply();
+    f.work(44, 0, false);
+    f.work(22, 1, false);
+    f.at(102);
+    f.feeds(102);
+    f.bid(44, 0, 46, 133);
+    f.bid(22, 1, 45, 133);
+    f.at(110);
+    f.clear();
+    f.at(120);
+    f.dispatch(44);
+
+    f.at(122);
+    f.stop_project();
+    f.auth(&f.policy.operator, "dispatch", (22u64,).into_val(&f.env));
+    assert_eq!(c.try_dispatch(&22), Err(Ok(Denial::Stop)));
+    assert_eq!(c.expire(&22).receipt().unwrap().returned, 246);
+
+    f.at(124);
+    let late = Vec::from_array(&f.env, [f.sample(81, 123, 4)]);
+    f.auth(&f.sellers[0], "report", (44u64, &late).into_val(&f.env));
+    assert_eq!(c.try_report(&44, &late), Err(Ok(Denial::Evidence)));
+    f.auth(&f.policy.meter, "reconcile", (44u64, f.bytes(91), Outcome::Delivered, &late).into_val(&f.env));
+    assert_eq!(c.try_reconcile(&44, &f.bytes(91), &Outcome::Delivered, &late), Err(Ok(Denial::Evidence)));
+    assert_eq!(f.journal().project_exposure(), Account { held: 156, paid: 0, earned: 0 });
+
+    let supplier = Vec::from_array(&f.env, [f.sample(81, 121, 2)]);
+    assert_eq!(f.report(44, 0, &supplier), 2);
+    let expired = c.expire(&44);
+    assert_eq!(expired.status, Status::Unknown);
+    assert_eq!(expired.interrupted, Some(122));
+    let meter = Vec::from_array(&f.env, [f.sample(81, 121, 2)]);
+    let receipt = f.settle(44, 91, Outcome::Interrupted, &meter);
+    assert_eq!((receipt.measured, receipt.charged, receipt.released, receipt.returned), (2, 78, 2, 78));
+    assert_eq!(f.journal().project_exposure(), Account { held: 0, paid: 78, earned: 78 });
+}
+
+#[test]
+fn each_service_event_and_confirmation_can_be_used_only_once_across_project_markets() {
+    let first = Fixture::new();
+    let second = first.peer();
+    first.setup_supply();
+    second.setup_supply_from(73);
+    first.work(44, 0, false);
+    second.work(45, 0, false);
+    first.at(102);
+    first.feeds(102);
+    second.feeds(102);
+    first.bid(44, 0, 46, 133);
+    second.bid(45, 0, 46, 133);
+    first.at(110);
+    first.clear();
+    second.clear();
+    first.at(120);
+    first.dispatch(44);
+    second.dispatch(45);
+
+    first.at(124);
+    let log = Vec::from_array(&first.env, [first.sample(81, 121, 4)]);
+    assert_eq!(first.report(44, 0, &log), 4);
+    assert_eq!(first.settle(44, 91, Outcome::Delivered, &log).charged, 156);
+
+    let c = second.client();
+    let reused = Vec::from_array(&second.env, [second.sample(82, 120, 1), second.sample(81, 121, 3)]);
+    second.auth(&second.sellers[0], "report", (45u64, &reused).into_val(&second.env));
+    assert_eq!(c.try_report(&45, &reused), Err(Ok(Denial::Duplicate)));
+    assert!(c.service_log(&45).is_none());
+    assert_eq!(second.journal().project_exposure(), Account { held: 156, paid: 156, earned: 156 });
+
+    // The earlier unique event in the rejected report must still be available for a legitimate report.
+    let distinct = Vec::from_array(&second.env, [second.sample(82, 120, 1), second.sample(83, 121, 3)]);
+    assert_eq!(second.report(45, 0, &distinct), 4);
+    second.auth(&second.policy.meter, "reconcile", (45u64, second.bytes(91), Outcome::Delivered, &distinct).into_val(&second.env));
+    assert_eq!(c.try_reconcile(&45, &second.bytes(91), &Outcome::Delivered, &distinct), Err(Ok(Denial::Duplicate)));
+    assert_eq!(c.order(&45).status, Status::Dispatched);
+    assert_eq!(second.journal().project_exposure(), Account { held: 156, paid: 156, earned: 156 });
+    assert_eq!(second.settle(45, 92, Outcome::Delivered, &distinct).charged, 156);
+    assert_eq!(second.journal().project_exposure(), Account { held: 0, paid: 312, earned: 312 });
+}

@@ -175,7 +175,7 @@ function delivery(input, book, [partial, unavailable]) {
   for (const order of [partial, unavailable]) {
     assert(times.dispatch < order.allocation.expires, 'Dispatch used an expired allocation');
     order.dispatched = times.dispatch;
-    order.claim = { market: input.contract, order: order.id };
+    order.claim = { intent: requests.find(request => request.id === order.id).intent, market: input.contract, order: order.id };
     order.status = 'Dispatched';
   }
   partial.status = 'Unknown';

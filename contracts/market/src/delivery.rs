@@ -3,7 +3,7 @@ use types::MAX_LOG;
 
 pub(super) fn cutoff(env: &Env, p: &Policy, w: &Work, o: &Order) -> Result<u64, Denial> {
     let seller = inventory(env, o.allocation().ok_or(Denial::Phase)?.inventory)?.seller;
-    Ok([o.interrupted, global_stop(env), stopped(env, &w.buyer), stopped(env, &seller)]
+    Ok([o.interrupted, global_stop(env), stopped(env, &w.buyer), stopped(env, &seller), project::client(env).project_stop_time()]
         .into_iter().flatten().fold(p.service.until, u64::min))
 }
 
@@ -21,18 +21,15 @@ pub(super) fn report(env: &Env, id: u64, log: &Vec<Sample>) -> Result<u32, Denia
     let now = time(env)?;
     let key = Key::Report(id);
     vacant(env, &key)?;
-    let measured = measure(env, &p, &w, &o, now, log)?;
+    let cutoff = cutoff(env, &p, &w, &o)?;
+    let measured = measure(&p, &o, now, cutoff, log)?;
     if measured == 0 {
         return Err(Denial::Evidence);
     }
-    if measured < o.allocation().ok_or(Denial::Phase)?.units && now < cutoff(env, &p, &w, &o)? {
+    if measured < o.allocation().ok_or(Denial::Phase)?.units && now < cutoff {
         return Err(Denial::Timing);
     }
-    for sample in log.iter() {
-        let sample = Key::Sample(sample.event);
-        vacant(env, &sample)?;
-        put(env, &sample, &true);
-    }
+    project::result(project::client(env).try_project_report(&env.current_contract_address(), &w.intent, &id, log))?;
     put(env, &key, log);
     Ok(measured)
 }
@@ -43,9 +40,9 @@ pub(super) fn reconcile(env: &Env, id: u64, confirmation: BytesN<32>, outcome: O
     let now = time(env)?;
     let w = work(env, id)?;
     let mut o = order(env, id)?;
-    let measured = measure(env, &p, &w, &o, now, log)?;
-    let q = o.allocation().ok_or(Denial::Phase)?;
     let cutoff = cutoff(env, &p, &w, &o)?;
+    let measured = measure(&p, &o, now, cutoff, log)?;
+    let q = o.allocation().ok_or(Denial::Phase)?;
     match outcome {
         Outcome::Delivered if measured == q.units => (),
         Outcome::Interrupted if now >= cutoff && measured > 0 && measured < q.units => (),
@@ -56,12 +53,10 @@ pub(super) fn reconcile(env: &Env, id: u64, confirmation: BytesN<32>, outcome: O
     if !supplier.as_ref().map_or(log.is_empty(), |reported| reported == log) {
         return Err(Denial::Evidence);
     }
-    let key = Key::Confirmation(confirmation.clone());
-    vacant(env, &key)?;
+    project::result(project::client(env).try_project_confirm(&env.current_contract_address(), &w.intent, &id, &confirmation))?;
     let receipt = balances(env, &w, q, measured, now, Completion::Metered(outcome, confirmation))?;
     o.status = Status::Settled;
     o.receipt = OrderReceipt::Recorded(receipt.clone());
-    put(env, &key, &true);
     put(env, &Key::Order(id), &o);
     Ok(receipt)
 }
@@ -73,13 +68,12 @@ pub(super) fn release(env: &Env, w: &Work, o: &mut Order, now: u64, next: Status
     Ok(())
 }
 
-fn measure(env: &Env, p: &Policy, w: &Work, o: &Order, now: u64, log: &Vec<Sample>) -> Result<u32, Denial> {
+fn measure(p: &Policy, o: &Order, now: u64, cutoff: u64, log: &Vec<Sample>) -> Result<u32, Denial> {
     if !matches!(o.status, Status::Dispatched | Status::Unknown) {
         return Err(Denial::Phase);
     }
     let q = o.allocation().ok_or(Denial::Phase)?;
     let start = o.dispatched.ok_or(Denial::Phase)?;
-    let cutoff = cutoff(env, p, w, o)?;
     if log.len() > MAX_LOG {
         return Err(Denial::Limit);
     }

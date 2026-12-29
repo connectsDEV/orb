@@ -76,6 +76,19 @@ impl CapacityMarket {
         project::claim(&env, &market, intent, id)
     }
 
+    pub fn project_report(env: Env, market: Address, intent: BytesN<32>, id: u64, log: Vec<Sample>) -> Result<(), Denial> {
+        project::report(&env, &market, intent, id, &log)
+    }
+
+    pub fn project_confirm(env: Env, market: Address, intent: BytesN<32>, id: u64, confirmation: BytesN<32>) -> Result<(), Denial> {
+        project::confirm(&env, &market, intent, id, confirmation)
+    }
+
+    pub fn project_stop_time(env: Env) -> Result<Option<u64>, Denial> {
+        project::root(&env)?;
+        Ok(global_stop(&env))
+    }
+
     pub fn project_close(env: Env, market: Address, liability: u64, charge: u64) -> Result<(), Denial> {
         project::close(&env, &market, liability, charge)
     }
@@ -337,13 +350,14 @@ impl CapacityMarket {
         let mut o = order(&env, id)?;
         let ledger_expired = env.ledger().sequence() >= p.ends_ledger;
         match o.status {
-            Status::Pending if now >= o.expires || now >= p.service.from || ledger_expired || live(&env, &w.buyer).is_err() => {
+            Status::Pending if now >= o.expires || now >= p.service.from || ledger_expired ||
+                live(&env, &w.buyer).is_err() || project::client(&env).project_stop_time().is_some() => {
                 o.status = Status::Expired;
             }
             Status::Reserved => {
                 let q = o.allocation().ok_or(Denial::Phase)?;
                 let stopped = live(&env, &w.buyer).is_err() || live(&env, &inventory(&env, q.inventory)?.seller).is_err() ||
-                    comparison(&env, q.direct, &w, now).is_err();
+                    comparison(&env, q.direct, &w, now).is_err() || project::client(&env).project_stop_time().is_some();
                 if now < q.expires && !ledger_expired && !stopped {
                     return Err(Denial::Timing);
                 }
@@ -608,4 +622,3 @@ fn reserve(env: &Env, w: &Work, q: &Quote) -> Result<(), Denial> {
     }
     Ok(())
 }
-

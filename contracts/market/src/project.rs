@@ -109,6 +109,33 @@ pub(super) fn claim(env: &Env, market: &Address, intent: BytesN<32>, id: u64) ->
     Ok(())
 }
 
+fn dispatched(env: &Env, market: &Address, intent: BytesN<32>, id: u64) -> Result<(), Denial> {
+    require_market(env, market, false)?;
+    let claim: DispatchClaim = required(env, &Key::ProjectClaim(intent))?;
+    if claim.market != *market || claim.order != id {
+        return Err(Denial::Evidence);
+    }
+    Ok(())
+}
+
+pub(super) fn report(env: &Env, market: &Address, intent: BytesN<32>, id: u64, log: &Vec<Sample>) -> Result<(), Denial> {
+    dispatched(env, market, intent, id)?;
+    for sample in log.iter() {
+        let key = Key::ProjectEvent(sample.event);
+        vacant(env, &key)?;
+        put(env, &key, &true);
+    }
+    Ok(())
+}
+
+pub(super) fn confirm(env: &Env, market: &Address, intent: BytesN<32>, id: u64, confirmation: BytesN<32>) -> Result<(), Denial> {
+    dispatched(env, market, intent, id)?;
+    let key = Key::ProjectConfirmation(confirmation);
+    vacant(env, &key)?;
+    put(env, &key, &true);
+    Ok(())
+}
+
 pub(super) fn close(env: &Env, market: &Address, liability: u64, charge: u64) -> Result<(), Denial> {
     require_market(env, market, false)?;
     let key = Key::Account(market.clone());

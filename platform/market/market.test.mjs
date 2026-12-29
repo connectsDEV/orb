@@ -40,6 +40,7 @@ test('refuses scope or journal substitution and impossible ledger or service fie
       [x => { x.offers[0].units = 2 ** 32; }, /Inventory capacity outside u32/],
       [x => { x.meterReports[0].log[0].units = x.supplierLog[0].units = 2 ** 32; }, /Sample quantity outside u32/],
       [x => { x.states.interrupted.orders[0].claim.market = x.journal; }, /interrupted state/],
+      [x => { x.requests[0].intent = 'a1'.repeat(32); }, /interrupted state/],
       [x => { x.states.recovered.projectExposure.held -= 246; }, /recovered state/]
     ]) {
       const evidence = structuredClone(capture);
