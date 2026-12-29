@@ -1,4 +1,4 @@
-import type { Authority, Offer, Outcome, Scope, Selection, Submission, SubmissionStatus } from './client.mjs';
+import type { Authority, Delivery, Offer, Outcome, RoomClient, Scope, Selection, Submission, SubmissionStatus } from './client.mjs';
 export { ROOM_VERSION } from './client.mjs';
 
 type ScalarSchema = { type: 'null' | 'boolean' } |
@@ -102,6 +102,10 @@ export interface ConnectionContext {
 export type CredentialContext = ConnectionContext & (
   Readonly<{ role: 'host' | 'participant'; scope?: Scope }> | Readonly<{ role: 'game'; scope: Scope }>
 );
+/** Server-only: the host has already authenticated this principal. No network listener. */
+export function connectLocal<Public = unknown, Private = unknown, Choice = unknown, Input = unknown, Events extends object = {}>(
+  host: RoomHost, context: CredentialContext, onEvent?: (message: Delivery<Public, Private, Choice, Events>) => void,
+): RoomClient<Public, Private, Choice, Input, Events>;
 export function listenLoopback(host: RoomHost): Promise<Readonly<{
   url: string;
   credential(context: CredentialContext): string;

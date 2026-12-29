@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createRoomClient, ROOM_VERSION, RoomError } from '@bagle/room';
-import { createRoomHost, listenLoopback } from '@bagle/room/node';
+import { connectLocal, createRoomHost, listenLoopback } from '@bagle/room/node';
 
 const selection = { gameId: 'signals', definitionVersion: 'typed/1' };
 const project = { projectId: 'P', buildId: 'B' };
@@ -210,6 +210,32 @@ async function author(t, options = {}) {
     async restart(scope) { await transport.close(); await host.shutdown(); await start(); await host.restore(scope); },
   };
 }
+
+test('a networkless participant cannot change scope or regain a disconnected seat without resume', async t => {
+  const f = await author(t);
+  const a = await f.room();
+  const b = await f.room();
+  const principal = 'operator-fixture';
+  const context = { ...project, scope: a.scope, role: 'participant', principal };
+  const events = [];
+  const client = connectLocal(f.host, context, event => events.push(event.result));
+  const admission = f.host.admit(a.scope, principal, 1040);
+  await assert.rejects(client.request('join', { ...selection, admission }, b.scope), code('forbidden'));
+  await client.request('join', { ...selection, admission }, a.scope);
+  const { result } = await a.creator.request('offer', { memberId: client.memberId, seatId: 'pilot', expiresAtMs: 1040 });
+  await client.poll();
+  assert.deepEqual(events.find(event => event.name === 'offer')?.value, result);
+  const lease = (await client.request('claim', { offerId: result.offerId })).result;
+  const view = (await client.request('snapshot', {})).result;
+  const move = { ...lease, revision: view.revision, key: 'one', choice: signal };
+  const original = (await client.request('action', move)).result;
+  await client.disconnect();
+  await assert.rejects(client.request('action', move), code('closed'));
+  const resumed = connectLocal(f.host, context);
+  await resumed.request('resume', { ...selection, memberId: client.memberId, after: client.cursor }, a.scope);
+  assert.deepEqual((await resumed.request('action', move)).result, original);
+  assert.equal(f.host.evidence(a.scope, original.submissionId).memberId, resumed.memberId);
+});
 
 test('selection, authenticated scope, strict nested JSON and independent opaque seats', async t => {
   const f = await author(t);

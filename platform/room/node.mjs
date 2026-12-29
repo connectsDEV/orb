@@ -5,6 +5,7 @@ import {
   MAX_MESSAGE_BYTES, ROOM_VERSION, RoomError, canonical, check, decode, errorCodes, fields, id, int,
   outcomeValid, requestValid, scopeEqual, scopeValid,
 } from './protocol.mjs';
+import { createRoomClient } from './client.mjs';
 import { Room, envelope, newState } from './room.mjs';
 import { bindingId, gameDefinition } from './definition.mjs';
 import { openStore } from './store.mjs';
@@ -287,6 +288,36 @@ export function createRoomHost({ filename = ':memory:', clock = Date.now, graceM
     },
   });
   return host;
+}
+
+/** Bind one authenticated principal without opening a socket. Only the trusted host supplies context. */
+export function connectLocal(host, context, onEvent) {
+  const control = controls.get(host);
+  check(control);
+  const connection = control.context(context);
+  // Use the same wire codec, cursor and reply checks as a remote peer. Neither
+  // the URL nor the transport token leaves this private client.
+  return createRoomClient({ url: 'http://127.0.0.1', token: token(), onEvent,
+    async fetch({ pathname }, { body }) {
+      if (pathname === '/disconnect') {
+        await control.disconnect(connection);
+        return new Response(null, { status: 204 });
+      }
+      let response;
+      const deliver = (messages, status = 200) => {
+        const text = messages.map(message => `${JSON.stringify(message)}\n`).join('');
+        response = new Response(text, { status, headers: { 'Content-Type': 'application/x-ndjson' } });
+      };
+      try {
+        if (pathname === '/events') await control.poll(connection, deliver);
+        else {
+          check(Buffer.byteLength(body) <= MAX_MESSAGE_BYTES);
+          await control.command(connection, body, deliver);
+        }
+      } catch (error) { deliver([control.error(error)], 400); }
+      return response;
+    },
+  });
 }
 
 // Transport-private authentication. An HTTP request carries one JSON command; the
