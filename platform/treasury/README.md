@@ -2,7 +2,7 @@
 
 `@bagle/treasury` is a Node-only interface for the **offline `reserve-test` sponsor treasury**. It has three separate synthetic lanes: CCTP V2 (Arc → Stellar test USDC), LayerZero OFT V2 (Stellar → Sepolia dedicated test pair), and Axelar ITS (Stellar → Sepolia dedicated same-ID test token). No fallback rail, asset conversion, network access, signing, keys, or real spend. Synthetic dispatch is a durable journal entry, not a transaction. It does not qualify any live route or any other treasury job.
 
-For a controlled burn or OFT quote, publish through `observeCctpReserve` from `@bagle/treasury/cctp` or `observeOftPreflight` from `@bagle/treasury/oft`. A failed review fences reservations for that lane until a strictly newer valid observation. A delayed, older review cannot supersede newer evidence. Deployment identities, channel settings and delivery still require independent verification.
+For a controlled burn or OFT quote, publish through `observeCctpReserve` from `@bagle/treasury/cctp` or `observeOftPreflight` from `@bagle/treasury/oft`. A published refusal fences reservations for that lane until a strictly newer valid observation. A delayed, older review cannot supersede newer evidence. An OFT call rejected for an unrecognized lane or direction publishes nothing. Deployment identities, channel settings and delivery still require independent verification.
 
 ## Set up a controlled run
 
