@@ -25,14 +25,16 @@ export function openPurchasedInventory({ checkoutOptions, identityHost, buyerPar
   }
 
   const checkout = openCheckout(checkoutOptions);
-  const { inspect, prepare, status, context } = checkout;
+  const { prepare, ...orderControls } = checkout;
+  const { inspect, status, context } = orderControls;
 
-  /** Bind one reviewed ordinary catalog version to its noncompetitive identity item ID. */
+  /** Bind one reviewed ordinary product version to its declared noncompetitive item ID. */
   function bindCosmetic(creator, selector) {
     if (!creators.has(creator) || creators.get(creator) !== selector?.projectId)
       throw new Error('Only the project creator can bind a cosmetic.');
     const { projectId, buildId, productId, version, kind } = inspect(creator, selector);
     if (kind !== 'ordinary') throw new Error('A cosmetic requires an ordinary checkout product.');
+    if (!identityHost.hasItem(projectId, productId)) throw new Error('The cosmetic must be a declared project item.');
     const key = { projectId, buildId, productId, version };
     const buyers = projectBuyers.get(projectId);
     const purchase = (participantId, purchaseNumber) => ({
@@ -71,5 +73,5 @@ export function openPurchasedInventory({ checkoutOptions, identityHost, buyerPar
     });
   }
 
-  return Object.freeze({ checkout, bindCosmetic });
+  return Object.freeze({ checkout: Object.freeze(orderControls), bindCosmetic });
 }

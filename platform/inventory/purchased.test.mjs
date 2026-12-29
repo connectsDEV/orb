@@ -3,9 +3,10 @@ import { copyFile, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { Worker } from 'node:worker_threads';
 import { deployment, participants, rpcTransaction } from '../../kit/ledger-fixture.mjs';
 import { verdictEventSchema, verdictProfile } from '../../kit/products.mjs';
-import { Networks, StrKey, ordinaryRecord, room, signed } from '../checkout/fixture.mjs';
+import { Networks, StrKey, ordinaryRecord, signed } from '../checkout/fixture.mjs';
 import { openIdentity } from '../identity/index.mjs';
 import { openPurchasedInventory } from './index.mjs';
 
@@ -23,6 +24,7 @@ async function fixture(t) {
   const backupPath = join(directory, 'identity-backup.sqlite');
   const opened = new Set();
   let now = 1_000;
+  let fixtureReads = 0;
 
   function identity() { return openIdentity({ storePath, clock: () => now * 1_000 }); }
   function open(identityStore = identity(), bindings = buyerParticipants) {
@@ -31,6 +33,7 @@ async function fixture(t) {
       identityHost: host, buyerParticipants: bindings, checkoutOptions: {
         directory, principals, clock: () => now,
         fixtureRead({ projectId, buildId, method, params }) {
+          fixtureReads++;
           switch (method) {
             case 'getNetwork': return { passphrase: Networks.TESTNET };
             case 'getHealth': return { status: 'healthy' };
@@ -83,12 +86,12 @@ async function fixture(t) {
   const free = players.createGuest(primary.projectId);
   const store = open(identityStore);
   const recipients = [{ address: pins.author, stroops: '30000' }, { address: pins.artist, stroops: '25000' }];
-  function configure({ projectId, actors }, version = 1, proven = false) {
+  function configure({ projectId, actors }, version = 1, proven = false, itemId = 'lantern') {
     const buildId = proven ? 'certification' : 'reviewed';
     store.checkout.pinRelease(actors.owner, { projectId, buildId, buildDigest: 'a4'.repeat(32),
       release: pins, maxPriceStroops: '150000', maxFeeStroops: 200, aggregateFeeStroops: 1_000,
       expiresAt: 1_400, events: proven ? events : [] });
-    const key = { projectId, buildId, productId: proven ? 'certificate' : 'lantern', version };
+    const key = { projectId, buildId, productId: proven ? 'certificate' : itemId, version };
     const terms = store.checkout.pinProduct(actors.creator, key, proven ? {
       kind: 'proven', profile: verdictProfile, event: { id: 'ballot', version: 1 },
       recipients: [{ address: pins.author, stroops: '80000' }, { address: pins.artist, stroops: '20000' }],
@@ -102,6 +105,40 @@ async function fixture(t) {
   return { ...primary, store, other, free, open, key, terms, cosmetic, recipients, configure, observations, reads,
     backupPath, restoreIdentity: () => copyFile(backupPath, storePath),
     advance(seconds) { now += seconds; },
+    fixtureReads: () => fixtureReads,
+    async raceFulfillment(orderId, purchaseNumber, ...sessions) {
+      const barrier = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT);
+      const gate = new Int32Array(barrier);
+      const workers = sessions.map(sessionToken => {
+        const worker = new Worker(new URL('./fulfill-worker.mjs', import.meta.url), { workerData: {
+          barrier, storePath, directory, now, principals, buyerParticipants, creator: primary.actors.creator,
+          key, sessionToken, orderId, purchaseNumber,
+        } });
+        const ready = Promise.withResolvers();
+        let result;
+        worker.on('message', message => {
+          if (message.ready) ready.resolve();
+          else result = message.result;
+        });
+        const completed = new Promise((resolve, reject) => {
+          worker.once('error', reject);
+          worker.once('exit', code => {
+            if (code === 0 && result) resolve(result);
+            else reject(new Error(`Fulfillment worker exited before returning a result (${code}).`));
+          });
+        });
+        return { worker, ready: Promise.race([ready.promise, completed]), completed };
+      });
+      const outcomes = Promise.all(workers.map(({ completed }) => completed));
+      try {
+        await Promise.race([Promise.all(workers.map(({ ready }) => ready)), outcomes]);
+        Atomics.store(gate, 0, 1);
+        Atomics.notify(gate, 0);
+        return await outcomes;
+      } finally {
+        await Promise.all(workers.map(({ worker }) => worker.terminate()));
+      }
+    },
     async prepare(purchaseNumber, sequence, sessionToken = primary.guest.sessionToken) {
       const { quote } = await cosmetic.prepare(sessionToken, primary.actors.buyer, purchaseNumber,
         { sequence, feeStroops: 200 });
@@ -177,14 +214,11 @@ test('two separately approved ordinary orders survive exit and reconcile once ea
   assert.equal(recovered.entitlement.fixtureReceipt, a.hash);
   assert.equal(recovered.entitlement.ledgerInclusion, 'not checked');
   assert.equal(firstStore.host.inventoryGrant(projectId, linked.sessionToken, 'purchase', a.orderId), null);
-  const race = await Promise.all([
-    Promise.resolve().then(() => one.fulfill(linked.sessionToken, a.orderId, '1')),
-    Promise.resolve().then(() => two.fulfill(otherSession.sessionToken, a.orderId, '1')),
-  ]);
+  const race = await f.raceFulfillment(a.orderId, '1', linked.sessionToken, otherSession.sessionToken);
   assert.deepEqual(race.map(result => result.status).sort(), ['duplicate', 'granted']);
 
   // Successful reconciliation and fulfillment retries need no new payment observation or execute.
-  const observedBeforeRetries = reads.length;
+  const observedBeforeRetries = f.fixtureReads();
   for (const [purchaseNumber, { quote, signedXdr }, revision] of [['1', first, 2], ['2', second, 1]]) {
     const result = await reconcile(secondStore, quote.orderId);
     assert.equal(result.entitlement.fixtureReceipt, quote.hash);
@@ -195,8 +229,8 @@ test('two separately approved ordinary orders survive exit and reconcile once ea
       evidence: { receiptId: quote.hash, payer: quote.payer, productPin: f.terms.pin, context: quote.context },
     });
   }
-  assert.equal(reads.length, observedBeforeRetries);
-  assert.deepEqual(new Set(reads.map(read => read.hash)), new Set([a.hash, b.hash]));
+  assert.equal(f.fixtureReads(), observedBeforeRetries);
+  assert.deepEqual(reads.map(read => read.hash), [a.hash, b.hash, a.hash, a.hash]);
   const save = firstStore.players.readPlayer(projectId, linked.sessionToken);
   assert.deepEqual(save.inventory, { lantern: 2 });
   firstStore.host.saveProgress(projectId, linked.sessionToken, save.revision, { visits: 2 });
@@ -208,13 +242,17 @@ test('only an ordinary order for the bound payer, participant, product version a
   const f = await fixture(t);
   const { store, actors, guest, key, cosmetic, projectId, observations } = f;
   const v2 = f.configure(f, 2);
+  const undeclared = f.configure(f, 1, false, 'unlisted-cosmetic');
   const verdict = f.configure(f, 1, true);
   const foreign = f.configure(f.other);
   assert.throws(() => store.bindCosmetic(actors.sponsor, key), /creator/);
   assert.throws(() => store.bindCosmetic(actors.creator, verdict.key), /ordinary/);
   assert.throws(() => store.bindCosmetic(f.other.actors.creator, key), /creator/);
-  await assert.rejects(store.checkout.prepare(actors.sponsor, key, room(), 'purchase',
-    { sequence: '10', feeStroops: 200 }), /Forbidden/);
+  const readsBeforeBind = f.fixtureReads();
+  assert.throws(() => store.bindCosmetic(actors.creator, undeclared.key), /declared project item/);
+  assert.equal(f.fixtureReads(), readsBeforeBind);
+  await assert.rejects(cosmetic.prepare(guest.sessionToken, actors.sponsor, '1',
+    { sequence: '10', feeStroops: 200 }), /Wrong checkout buyer/);
 
   await assert.rejects(cosmetic.prepare(guest.sessionToken, actors.otherBuyer, '1',
     { sequence: '10', feeStroops: 200 }), /Wrong checkout buyer/);
@@ -287,15 +325,25 @@ test('an identity backup replays only its missing grant; deleted accounts cannot
   for (const { purchaseNumber, quote } of orders) {
     const result = await restored.checkout.reconcile(actors.operator, key, quote.orderId, null);
     assert.equal(result.entitlement.fixtureReceipt, quote.hash);
-    assert.equal(restoredCosmetic.fulfill(returning.sessionToken, quote.orderId, purchaseNumber).status,
-      purchaseNumber === '1' ? 'duplicate' : 'granted');
-    assert.equal(restoredCosmetic.fulfill(returning.sessionToken, quote.orderId, purchaseNumber).status, 'duplicate');
+    const grant = restoredCosmetic.fulfill(returning.sessionToken, quote.orderId, purchaseNumber);
+    if (purchaseNumber === '1') {
+      assert.equal(grant.status, 'duplicate');
+      assert.equal(grant.revision, 1);
+    } else {
+      assert.equal(grant.status, 'granted');
+      assert.ok(grant.revision > beforeRollback.revision);
+    }
+    assert.deepEqual(restoredCosmetic.fulfill(returning.sessionToken, quote.orderId, purchaseNumber), {
+      ...grant, status: 'duplicate',
+    });
     assert.deepEqual(restored.host.inventoryGrant(projectId, returning.sessionToken, 'purchase', quote.orderId), {
-      source: 'purchase', grantId: quote.orderId, itemId: 'lantern', quantity: 1, revision: Number(purchaseNumber),
+      source: 'purchase', grantId: quote.orderId, itemId: 'lantern', quantity: 1, revision: grant.revision,
       evidence: { receiptId: quote.hash, payer: quote.payer, productPin: f.terms.pin, context: quote.context },
     });
   }
-  assert.deepEqual(restored.players.readPlayer(projectId, returning.sessionToken), beforeRollback);
+  assert.throws(() => restored.host.saveProgress(projectId, returning.sessionToken, beforeRollback.revision,
+    { visits: 1 }), { code: 'stale' });
+  assert.deepEqual(restored.players.readPlayer(projectId, returning.sessionToken).inventory, beforeRollback.inventory);
   assert.equal(reads.length, observedBeforeReplay);
 
   restored.players.deleteAccount(recovery, 'delete-account');

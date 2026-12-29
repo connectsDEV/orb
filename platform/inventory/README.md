@@ -4,7 +4,7 @@ Use this Node interface in a trusted private host with [local identity](../ident
 
 1. Open identity and `openPurchasedInventory`. Give `checkoutOptions` the private checkout directory, principal `Map` and controlled `fixtureRead`. Give `buyerParticipants` a `Map` from checkout buyer capability objects to participant IDs verified by the host through identity. Keep these capabilities and the archive reader out of the game client. Signing in as a player does not approve an order.
 2. On the returned `checkout`, pin the release and an `ordinary` product version, and collect each payee's acceptance. Use the same ID for the product and the project's declared noncompetitive inventory item. Keep certification, provider charges and campaign credit outside this flow.
-3. Bind that version and prepare an unsigned quote for a fresh purchase number (a positive decimal string). Retain the purchase number and order ID together. Buyer approval is separate and must match this exact quote; the operator observes only the independently supplied offline evidence.
+3. Bind that product version and prepare an unsigned quote for a fresh purchase number (a positive decimal string). Only a product bound to a declared project item can quote through this interface. Retain the purchase number and order ID together. Buyer approval is separate and must match this exact quote; the operator observes only independently supplied offline evidence.
 
 ```js
 import { openPurchasedInventory } from './platform/inventory/index.mjs';
