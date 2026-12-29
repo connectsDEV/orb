@@ -161,7 +161,17 @@ test('a second approved release can reconcile with earlier movements in the same
   const secondId = '25'.repeat(16);
   await scenario.anotherAllocation(buildSynthetic({ releaseId: secondId, salt: '21'.repeat(32), ledgerOffset: 100,
     receiverOpeningBalance: 1900n }));
-  scenario.activate();
+  scenario.credit();
+  scenario.adapter.prepare(scenario.operator, 'release');
+  const reserved = scenario.read();
+  assert.equal(reconcile(reserved, scenario.effects()).charges.phase, 'reserved');
+  const missingReservation = structuredClone(reserved);
+  missingReservation.campaigns[0].reservedStroops = '0';
+  missingReservation.campaigns[0].releasableStroops = '1900'; // Lifetime credit still sums with the earlier 100 returned.
+  assert.throws(() => reconcile(missingReservation, scenario.effects()), /missing this allocation/);
+  scenario.observe('release');
+  scenario.adapter.prepare(scenario.operator, 'open');
+  scenario.observe('open');
   const report = scenario.read();
   assert.notEqual(firstId, secondId);
   assert.equal(report.allocationId, secondId);
@@ -170,6 +180,10 @@ test('a second approved release can reconcile with earlier movements in the same
   assert.deepEqual(report.funding.map(({ creditedStroops, releasedStroops }) => [creditedStroops, releasedStroops]),
     [['1000', '100'], ['1000', '0']]);
   assert.equal(reconcile(report, scenario.effects()).charges.unrecoveredStroops, '100');
+  const missingRelease = structuredClone(report);
+  missingRelease.campaigns[0].releasedStroops = '0';
+  missingRelease.campaigns[0].releasableStroops = '1900';
+  assert.throws(() => reconcile(missingRelease, scenario.effects()), /missing this allocation/);
   const inflated = structuredClone(report);
   inflated.funding[0].releasedStroops = '200';
   inflated.funding[0].releasableStroops = '800';
@@ -310,6 +324,13 @@ test('separate payout/refund, provider/cost lines and confirmed effects reconcil
   assert.equal(outcome.charges.totalFeesStroops, '6000600');
   assert.equal(outcome.charges.missingProviderReports, 2);
   assert.equal(outcome.charges.providerInvoicesVerified, false);
+  for (const field of ['spentStroops', 'treasuryHeldStroops']) {
+    const missingMovement = structuredClone(redacted);
+    const campaign = missingMovement.campaigns[0];
+    campaign.releasableStroops = String(BigInt(campaign.releasableStroops) + BigInt(campaign[field]));
+    campaign[field] = '0';
+    assert.throws(() => reconcile(missingMovement, effects), /missing this allocation/);
+  }
   const sponsorView = scenario.read(scenario.sponsor);
   assert.equal(sponsorView.settlement.fees.some(fee => fee.kind === 'deposit-b'), false);
   assert.equal(sponsorView.settlement.totalFeesStroops, '5000500');
@@ -388,7 +409,12 @@ test('lost authorization is retained across restart; a matching reconciliation d
   scenario.activate();
   assert.equal((await scenario.run(await scenario.reserve())).status, 'unreconciled');
   assert.equal(scenario.read().settlement.pendingHoldStroops, '12');
-  assert.equal(reconcile(scenario.read(), scenario.effects()).charges.unresolvedAuthorizationStroops, '12');
+  const pending = scenario.read();
+  assert.equal(reconcile(pending, scenario.effects()).charges.unresolvedAuthorizationStroops, '12');
+  assert.equal(pending.attempts[0].receiptId, null);
+  assert.equal(pending.attempts[0].authorizationId, offered.authorizationId);
+  pending.increments[0].authorizationId = '9f'.repeat(16);
+  assert.throws(() => reconcile(pending, scenario.effects()), /original intent/);
   const closedWithOffer = scenario.read();
   closedWithOffer.settlement.phase = 'closing';
   assert.throws(() => reconcile(closedWithOffer, scenario.effects()), /pending paid work/);
@@ -421,6 +447,11 @@ test('an unsigned disposition retains the exact final intent on a stopped alloca
   const report = scenario.read(), effects = scenario.effects();
   assert.deepEqual(report.increments.map(({ status }) => status), ['acknowledged', 'unsigned']);
   assert.equal(report.increments[1].authorizationId, pending.authorizationId);
+  assert.equal(report.attempts[1].receiptId, null);
+  assert.equal(report.attempts[1].authorizationId, pending.authorizationId);
+  const replacedIntent = structuredClone(report);
+  replacedIntent.increments[1].authorizationId = '9f'.repeat(16);
+  assert.throws(() => reconcile(replacedIntent, effects), /original intent/);
   assert.equal(reconcile(report, effects).charges.authorizedStroops, '12');
   assert.throws(() => reconcile({ ...report, increments: report.increments.slice(0, 1) }, effects), /original authorization/);
   assert.throws(() => reconcile({ ...report, stopReason: null }, effects), /requires a stopped meter/);

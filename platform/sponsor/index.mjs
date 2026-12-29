@@ -332,6 +332,7 @@ export function openSponsorship({ directory, approval, approvedDigest }, {
     const diagnostics = new Map(meter?.diagnostics().map(row => [row.attemptId, row]));
     const receipts = new Map(evidence?.receipts.map(row => [row.attemptId, row]));
     const attempts = new Map(evidence?.attempts.map(row => [row.attemptId, row]));
+    const intentIds = new Map(admitted?.authorizations.map(row => [row.attemptId, row.authorizationId]));
     const rows = (admitted?.rooms ?? []).map(binding => {
       const { attemptId, dispatchClaimed, deliveryNote, lateResult } = binding;
       const { seatId, generation, revision } = binding.binding;
@@ -348,7 +349,7 @@ export function openSponsorship({ directory, approval, approvedDigest }, {
         requestGenerationId: diagnostic.generationId && alias(pins.releaseId, 'generation', diagnostic.generationId),
         usage: diagnostic.usage, providerReportedUsd, gatewayEstimateUsd: providerReportedUsd === usd(diagnostic.gatewayCost)
           ? null : usd(diagnostic.gatewayCost), tariffStroops: receipt?.chargeStroops ?? null,
-        receiptId: receipt?.receiptId ?? null, authorizationId: receipt?.authorizationId ?? null,
+        receiptId: receipt?.receiptId ?? null, authorizationId: receipt ? receipt.authorizationId : intentIds.get(attemptId) ?? null,
         dispatchClaimed, deliveryNote, lateResult, submissionId, effectStatus };
       return { ...raw, costs: itemize(raw, catalog, services) };
     });

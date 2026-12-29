@@ -106,6 +106,85 @@ test('live and offline modes cannot share campaign or identity files, even acros
   assert.equal(statSync(join(fixtureRoot,'7'.repeat(32)),{throwIfNoEntry:false}),undefined);
 });
 
+test('a legacy live root recovers a hot channel rollback journal before pinning its mode', t => {
+  const {root,open} = setup(t);
+  const files = open();
+  const path = files.path('channel.sqlite');
+  const pins = {capStroops:'100',resetAnchor:{ledger:'1'}};
+  new ChannelJournal(path,pins).close();
+  initializeRun(files);
+  files.close();
+  rmSync(join(root,'operator.mode'));
+  const crash = spawnSync(process.execPath,['--input-type=module','-e',`
+    import { DatabaseSync } from 'node:sqlite';
+    import { writeSync } from 'node:fs';
+    const channel = new DatabaseSync(process.argv[1]);
+    channel.exec(\`
+      PRAGMA cache_size = 1;
+      BEGIN IMMEDIATE;
+      UPDATE channel SET pins = '{"syntheticFixture":true}';
+      INSERT INTO example VALUES (zeroblob(400000));
+    \`);
+    writeSync(1,'dirty transaction');
+    process.kill(process.pid,'SIGKILL');
+  `,path],{encoding:'utf8',timeout:30_000});
+  assert.equal(crash.stdout,'dirty transaction',crash.stderr);
+  // A spill made the journal hot, not just an empty or inactive sidecar.
+  const reader = new DatabaseSync(path,{readOnly:true});
+  try { assert.throws(() => reader.prepare('SELECT pins FROM channel').get(), /readonly|read-only/i); }
+  finally { reader.close(); }
+  assert.throws(() => open(anotherRelease,digest,root,{mode:'synthetic-offline'}));
+  open(anotherRelease).close();
+  assert.equal(statSync(`${path}-journal`,{throwIfNoEntry:false}),undefined);
+  const channel = new ChannelJournal(path,pins);
+  try { assert.equal(channel.read().phase,'initial'); }
+  finally { channel.close(); }
+});
+
+test('an unbound empty legacy sibling cannot strand a healthy channel or reopen as a new one', t => {
+  const {root,open} = setup(t);
+  const first = open();
+  const pins = {capStroops:'100',resetAnchor:{ledger:'1'}};
+  new ChannelJournal(first.path('channel.sqlite'),pins).close();
+  initializeRun(first);
+  first.bindPair(deposit,secondDeposit);
+  first.close();
+
+  const other = open(anotherRelease);
+  writeFileSync(other.path('channel.sqlite'),'',{mode:0o600});
+  other.close();
+  rmSync(join(root,'operator.mode'));
+
+  const resumed = open();
+  const original = new ChannelJournal(resumed.path('channel.sqlite'),pins);
+  try { assert.equal(original.read().phase,'initial'); }
+  finally { original.close(); resumed.close(); }
+  assert.throws(() => open(anotherRelease));
+});
+
+test('an untouched legacy channel can resume after table creation but an orphaned binding cannot', t => {
+  const {root,open} = setup(t);
+  const files = open();
+  const path = files.path('channel.sqlite');
+  initializeRun(files);
+  {
+    using channel = new DatabaseSync(path);
+    channel.exec(`CREATE TABLE channel (
+      id INTEGER PRIMARY KEY CHECK (id=1), pins TEXT NOT NULL, state TEXT NOT NULL);
+      CREATE TABLE accepted (authorization TEXT PRIMARY KEY NOT NULL);`);
+  }
+  files.bindPair(deposit,secondDeposit);
+  files.close();
+  rmSync(join(root,'operator.mode'));
+  assert.throws(() => open());
+  assert.equal(statSync(join(root,'operator.mode'),{throwIfNoEntry:false}),undefined);
+  for (const hash of [deposit,secondDeposit]) rmSync(join(root,'deposits',hash));
+  const recovered = open();
+  const channel = new ChannelJournal(recovered.path('channel.sqlite'),{capStroops:'100',resetAnchor:{ledger:'1'}});
+  try { assert.equal(channel.read().phase,'initial'); }
+  finally { channel.close(); }
+});
+
 test('run files are at fixed paths, immutable, and reopen only under the same approved digest', t => {
   const {root,open} = setup(t);
   const files = open();

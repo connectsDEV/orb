@@ -45,7 +45,13 @@ function funding(report) {
     once(seenRoutes, row.routeId);
     const selected = row.campaignId === campaignId;
     insist(!selected || row.routeId === routeId);
-    // Lifetime balances may include other releases; this only checks their own conservation.
+    // Other releases may increase these totals, but this allocation's contribution cannot be absent.
+    if (selected) insist(
+      (state !== 'reserved' || BigInt(row.reservedStroops) >= BigInt(capStroops)) &&
+      (state !== 'released' || BigInt(row.releasedStroops) >= BigInt(capStroops)) &&
+      (state !== 'reconciled' || (BigInt(row.spentStroops) >= BigInt(settlement.payoutStroops) &&
+        BigInt(row.treasuryHeldStroops) >= BigInt(settlement.refundStroops))),
+    'Lifetime campaign balance is missing this allocation’s movement.');
     insist(fields.filter(key => key !== 'creditedStroops').reduce((sum, key) => sum + BigInt(row[key]), 0n) ===
       BigInt(row.creditedStroops), 'Lifetime campaign balance does not conserve credit.');
     if (confirmed) {
@@ -151,6 +157,7 @@ export function reconcile(report, room) {
     if (row.receiptId) once(receipts, row.receiptId);
     validateUsage(row.usage);
     const releasedUnsigned = row.reason === 'signer-confirmed-unsigned';
+    const hasIntentWithoutReceipt = row.status === 'offered' || releasedUnsigned;
     const priced = row.usage === null ? null : tariff(row.usage);
     if (releasedUnsigned || ['ready', 'offered', 'measured'].includes(row.status)) insist(
       priced !== null && row.requestGroupId && row.requestGenerationId &&
@@ -158,7 +165,8 @@ export function reconcile(report, room) {
       BigInt(row.usage.outputTokens) <= BigInt(row.maximumTokens.outputTokens), 'Measurement is missing or outside its envelope.');
     insist(row.status === 'measured'
       ? row.receiptId !== null && row.tariffStroops === String(priced) && (row.authorizationId === null) === (priced === 0n)
-      : row.receiptId === null && row.authorizationId === null && row.tariffStroops === null, 'Receipt does not match measured tariff.');
+      : row.receiptId === null && (row.authorizationId !== null) === hasIntentWithoutReceipt && row.tariffStroops === null,
+    'Receipt or intent does not match the attempt.');
     const reserved = BigInt(row.reservationStroops);
     insist(minimumPriorExposure + reserved <= cap, 'Admission history exceeds the funded cap.');
     // Failed or unsigned work only releases exposure after the session is fenced,
@@ -193,12 +201,15 @@ export function reconcile(report, room) {
       insist(row.status === 'measured' && row.tariffStroops === entry.incrementStroops && row.authorizationId === entry.authorizationId,
         'Acknowledged authorization does not match the original receipt.');
       authorized = cumulative;
-    } else if (entry.status === 'offered') {
-      insist(row.status === 'offered'); offered = cumulative; held += increment;
     } else {
-      insist(entry.status === 'unsigned' && row.status === 'failed' && row.reason === 'signer-confirmed-unsigned' &&
-        report.stopReason !== null, 'An unsigned disposition requires a stopped meter.');
-      unsigned = true;
+      insist(row.authorizationId === entry.authorizationId, 'Authorization does not match the original intent.');
+      if (entry.status === 'offered') {
+        insist(row.status === 'offered'); offered = cumulative; held += increment;
+      } else {
+        insist(entry.status === 'unsigned' && row.status === 'failed' && row.reason === 'signer-confirmed-unsigned' &&
+          report.stopReason !== null, 'An unsigned disposition requires a stopped meter.');
+        unsigned = true;
+      }
     }
   }
   for (const [key, row] of attempts) {

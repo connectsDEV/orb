@@ -197,6 +197,19 @@ function boundTo(dir, names, pattern, releaseBytes) {
   return false;
 }
 
+function uninitializedChannel(root, dir, releaseId, database) {
+  const names = new Set([database,...sidecars(database),'config.sha256']);
+  const marker = checkFiles(dir,['config.sha256'],() => false);
+  if (!marker.has('config.sha256') || !digest.test(readFileSync(join(dir,'config.sha256'),'ascii')) ||
+      readdirSync(dir).some(name => !names.has(name))) return false;
+  const releaseBytes = Buffer.from(releaseId,'ascii');
+  for (const [index,pattern] of [['deposits',digest],['channels',contractId]]) {
+    const path = join(root,index);
+    if (!stat(path)?.isDirectory() || boundTo(path,readdirSync(path),pattern,releaseBytes)) return false;
+  }
+  return true;
+}
+
 function pinMode(root, files, name, mode) {
   const marker = join(root,name);
   const required = Buffer.from(mode,'ascii');
@@ -220,10 +233,22 @@ function pinMode(root, files, name, mode) {
         if (channels.size) throw failure();
         continue;
       }
-      if (!channels.get(db).size) throw failure();
-      using channel = new DatabaseSync(join(dir,db),{readOnly:true,timeout:0});
-      const row = channel.prepare('SELECT pins FROM channel WHERE id = 1').get();
-      if (!row || Object.hasOwn(JSON.parse(row.pins),'syntheticFixture')) throw failure();
+      if (!channels.get(db).size) {
+        // A crash can leave an unbound sibling between file creation and
+        // schema setup. It has no mode to adopt. Its own open still fails
+        // the history check below; don't strand a healthy operator run.
+        if (channels.size === 1 && uninitializedChannel(root,dir,run,db)) continue;
+        throw failure();
+      }
+      // The private owner lock is held and this file was verified above. SQLite
+      // may need write access to roll back an interrupted legacy transaction.
+      using channel = new DatabaseSync(join(dir,db),{timeout:0});
+      const rows = channel.prepare('SELECT id,pins FROM channel LIMIT 2').all();
+      if (!rows.length && uninitializedChannel(root,dir,run,db)) {
+        const accepted = channel.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'accepted'").get();
+        if (!accepted || !channel.prepare('SELECT 1 FROM accepted LIMIT 1').get()) continue;
+      }
+      if (rows.length !== 1 || rows[0].id !== 1 || Object.hasOwn(JSON.parse(rows[0].pins),'syntheticFixture')) throw failure();
     }
   }
   exclusive(marker,required);

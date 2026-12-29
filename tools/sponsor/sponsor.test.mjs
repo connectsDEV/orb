@@ -202,7 +202,7 @@ test('offline room metadata survives interruption without opening a provider or 
   const meter = openSponsor(config, { completeSynthetic() { start.resolve(); return completion.promise; } });
   opened.push(meter);
   assert.throws(() => openSponsor({ ...config, platformPin: undefined,
-    otari: { ...config.otari, apiKey: 'synthetic-fixture-only' } }), /different funded configuration/);
+    otari: { ...config.otari, apiKey: id(45) } }), /different funded configuration/);
   const room = { projectId: 'p', buildId: 'b', roomId: 'r', memberId: 'm', seatId: 'L', generation: 1, revision: 3 };
   const running = meter.run(turn(1, { room }));
   await start.promise;
