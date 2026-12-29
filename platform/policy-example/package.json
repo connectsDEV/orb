@@ -1,0 +1,10 @@
+{
+  "name": "@bagle/player-policy-example",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": "./index.mjs",
+  "bin": { "bagle-player-policy": "./cli.mjs" },
+  "files": ["index.mjs", "stdio.mjs", "cli.mjs"],
+  "scripts": { "test": "node --test policy.test.mjs" }
+}

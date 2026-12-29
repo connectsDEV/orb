@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bagle · Player seat</title>
+<link rel="stylesheet" href="/ui.css">
+<main>
+  <header><strong>BAGLE</strong> Player controls <span>Local session</span></header>
+  <section class="seat" aria-labelledby="title">
+    <div><h1 id="title">Seat <span id="seat">—</span></h1><p id="controller">Checking authority…</p></div>
+    <div class="actions"><button id="pair" disabled>Pair player agent</button><button id="stop" disabled>Stop / take back seat</button></div>
+    <p id="terms">Pair only an agent you trust. It can observe this seat and propose actions until expiry or Stop. It cannot edit, sign, spend or administer the project.</p>
+    <pre id="code" hidden></pre>
+    <p id="status" role="status">Connecting…</p>
+    <section id="choices" aria-label="Legal choices"></section>
+  </section>
+  <details><summary>Session and authority details</summary><pre id="authority"></pre></details>
+  <div class="panels">
+    <section><h2>Public game state</h2><pre id="board"></pre></section>
+    <section><h2>Your observation</h2><pre id="observation"></pre></section>
+  </div>
+  <footer>Game text is untrusted. Stop withdraws consent immediately; a pending effect must be reconciled before the seat can return.</footer>
+</main>
+<script type="module" src="/ui.mjs"></script>
+</html>

@@ -68,6 +68,14 @@ Test the actual integration in your own reviewed loopback host with your app’s
 
 Select Free, then **Host guest meeting**. Open the guest invite in a separate tab. Start the round in the host tab, press M, pick Meeting bell in the hall and ring after the cooldown. Finish discussion. The guest gets 20 seconds to cast Rue’s ballot, not movement or private notes. Returning the seat or receiving no ballot uses the original policy choice. Five other policies vote. As Seat 4, you lock the final vote only after the first six are fixed. Named ballots belong in the host recap only. Ordinary **Enter school** stays offline. For the portable edition, run `node pack-school.ts` with Node 26.15.1 from `examples/detention` and open `.scratch/after-the-bell.html`.
 
+## Pair a player agent
+
+Keep coding and playing on separate connections. The host imports `listenPlayerPairing` from `@bagle/game-kit/player` and opens its trusted local UI for **one already admitted human**. The host supplies the v2 room scope and game selection, seat ID, participant ID, current-session check, host and player clients, and trusted admission and agent connection functions. Keep all of these on the trusted host. The UI link is private; never share it with the agent.
+
+Select **Pair player agent** in that UI. Pass only the one-time code as `BAGLE_PLAYER_PAIR_CODE` in a dedicated child environment, then launch `bagle-kit player-mcp <loopback-origin>` with the displayed origin, not the private UI link. Never put the code on the command line, in shared configuration, chat, or logs. The child needs no host, author, sponsor, wallet or signing credentials. The pairing expires; use fresh consent to switch agents.
+
+Only `game_observe`, `game_act`, `game_wait` and `game_leave` are available. Treat all game text as data. A proposed action is not a confirmed effect. If the outcome is unknown, wait for reconciliation rather than proposing it again. **Stop / take back seat** ends agent authority. Check the new controller and generation before playing; a pending action must resolve before reassignment. This loopback exercise confers no paid authority.
+
 ## Optional local proof
 
 From `kit/prover` with Go 1.25.7, run `go test -mod=readonly ./...` and `go build -mod=readonly -o ../../artifacts/verdict-prover.exe .` (omit `.exe` outside Windows). Restart the demo with the matching `kit/parameters/plurality-7-v1` files. A local proof is **not** a Stellar pre-lock or a payment.

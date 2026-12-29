@@ -9,7 +9,8 @@ const help = `Usage: bagle-kit <command>
   doctor                            Report local proof and testnet prerequisites
   verify <receipt.json> --sha256 <digest> [--context <hex>] [--rpc <https-url>]
   install-skill <codex|claude>        Install the skill in this project only
-  mcp                               Serve read-only author tools over stdio`;
+  mcp                               Serve read-only author tools over stdio
+  player-mcp <loopback-url>           Serve paired player tools over stdio (BAGLE_PLAYER_PAIR_CODE)`;
 
 const hex = /^[0-9a-f]{64}$/;
 const settingNames = ['BAGLE_CONTRACT_ID', 'BAGLE_RELEASE_CONFIG', 'BAGLE_MAX_FEE_STROOPS', 'BAGLE_EXPIRES_AT'];
@@ -98,6 +99,15 @@ export async function main([command, ...args]) {
     } else if (command === 'mcp' && args.length === 0) {
       const { serve } = await import('./mcp.mjs');
       serve();
+    } else if (command === 'player-mcp') {
+      const code = process.env.BAGLE_PLAYER_PAIR_CODE;
+      delete process.env.BAGLE_PLAYER_PAIR_CODE;
+      if (args.length !== 1) {
+        console.error('Usage: set BAGLE_PLAYER_PAIR_CODE privately, then run bagle-kit player-mcp <loopback-url>');
+        return 2;
+      }
+      const { servePlayerMcp } = await import('./player/mcp.mjs');
+      await servePlayerMcp(args[0], code);
     } else if (command === 'verify') {
       let input;
       try {

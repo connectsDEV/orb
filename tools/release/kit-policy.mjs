@@ -33,6 +33,7 @@ kit/author.mjs kit/cli.mjs kit/cli-check.mjs kit/cli.test.mjs kit/mcp.mjs kit/mc
 kit/client.d.ts kit/client.mjs kit/server.d.ts kit/server.mjs kit/room.test.mjs
 kit/checkout.d.ts kit/checkout.mjs kit/checkout.test.mjs kit/ledger.mjs kit/ledger.test.mjs kit/ledger-fixture.mjs
 kit/operator.d.ts kit/operator.mjs kit/orders.mjs kit/products.mjs
+kit/player/index.mjs kit/player/mcp.mjs kit/player/wire.mjs kit/player/ui.html kit/player/ui.mjs kit/player/ui.css
 kit/receipt.mjs kit/receipt.test.mjs
 kit/sign.html kit/sign.css kit/sign.mjs kit/wallet.mjs
 kit/index.html kit/index.css kit/browser-fixture.mjs kit/demo.mjs kit/demo.test.mjs kit/council.test.mjs kit/meeting.test.mjs
@@ -69,6 +70,7 @@ export const kitPublicUrls = new Set([
 export const kitLoopbackTemplates = new Map([
   ['kit/demo.mjs', 'http://${host'], ['kit/server.mjs', 'http://${host'],
   ['kit/cli-check.mjs', 'http://127.0.0.1:${server.address('],
+  ['kit/player/index.mjs', 'http://${authorityHost'],
   ['kit/demo.test.mjs', 'http://127.0.0.1:${server.address('],
   ['kit/meeting.test.mjs', 'http://127.0.0.1:${server.address('],
   ['kit/room.test.mjs', 'http://127.0.0.1:${server.address('],

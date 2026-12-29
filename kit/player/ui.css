@@ -1,0 +1,29 @@
+:root { color-scheme: light; font: 16px/1.45 system-ui,sans-serif; color: #152b29; background: #f4f6f1 }
+* { box-sizing: border-box }
+main { max-width: 56rem; margin: auto; padding: 1.25rem }
+header, .actions, #choices { display: flex; align-items: center; gap: .65rem; flex-wrap: wrap }
+header { margin: .4rem 0 1.4rem; font-size: .9rem }
+header strong { letter-spacing: .09em }
+header span { margin-left: auto; color: #126851 }
+.seat, .panels section, details { border: 1px solid #ced9d3; background: white; border-radius: .8rem; padding: 1.3rem }
+.seat { display: grid; grid-template-columns: 1fr auto; gap: .85rem; border-top: 4px solid #14765e }
+.seat > :not(div) { grid-column: 1 / -1 }
+h1, h2, p, pre { margin: 0 }
+h1 { font-size: 1.9rem; letter-spacing: -.04em }
+h2, summary { font-size: 1rem; font-weight: 650 }
+summary, button { cursor: pointer }
+#controller { color: #126851; font-weight: 600 }
+#terms, footer { color: #455d58; font-size: .93rem }
+#status { border-top: 1px solid #dde4df; padding-top: .85rem }
+button { border-radius: .5rem; border: 1px solid #106752; background: #106752; color: white; font: inherit; font-weight: 600; padding: .65rem 1rem; overflow-wrap: anywhere }
+button:hover:enabled { filter: brightness(.9) }
+#stop:enabled { background: #a63624; border-color: #a63624 }
+#choices button { background: #e0f4e9; color: #125742 }
+button:disabled { cursor: default; border-color: #dadfdd; color: #61716b; background: #edf0ef }
+button:focus-visible, summary:focus-visible { outline: 3px solid #b55d00; outline-offset: 3px }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; font: .87rem/1.55 ui-monospace,Consolas,monospace; margin-top: .8rem; max-height: 18rem; overflow: auto }
+#code { margin: 0; padding: 1rem; background: #fff2d3; border-radius: .5rem }
+details { margin: 1rem 0; padding-block: .9rem }
+.panels { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 1rem }
+footer { margin-top: 1rem }
+@media (max-width: 42rem) { .seat, .panels { grid-template-columns: minmax(0,1fr) } main { padding: .75rem } }
