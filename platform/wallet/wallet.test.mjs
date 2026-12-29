@@ -127,7 +127,15 @@ test('native file-backed Web Storage survives restart, is scope-specific, and fa
   try {
     run('await store.save(captureBytes);');
     run('assert.equal((await store.restore()).text, captureBytes.toString());');
-    run('await assert.rejects(store.restore(), /No approved capture saved/);', auditor);
+    run('await assert.rejects(store.restore(), /No approved capture saved/); await store.save(captureBytes);', auditor);
+    for (const profile of [holder, auditor]) {
+      run(`
+        assert.equal((await store.restore()).text, captureBytes.toString());
+        Date.now = () => Number.MAX_SAFE_INTEGER;
+        await assert.rejects(store.restore(), /authority expired/);
+        await assert.rejects(store.save(captureBytes), /authority expired/);
+      `, profile);
+    }
     run(`
       const approvedText = storage.getItem(store.scope.cacheKey);
       await assert.rejects(store.save(Buffer.from(approvedText + ' ')), /SHA-256 mismatch/);

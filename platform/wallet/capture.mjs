@@ -19,6 +19,9 @@ const captureFields = ['format', 'fixture', 'token', 'registry', 'auditorId', 'a
 const pointFields = ['spendingKey', 'viewingPublicKey', 'spendableBalance', 'receivingBalance'];
 const accountFields = ['address', 'auditorId', ...pointFields];
 const eventFields = ['id', 'type', 'contractId', 'ledger', 'txHash', 'topic', 'value'];
+const scopeFields = ['format', 'fixture', 'review', 'sdkCommit', 'protocolCommit', 'captureSha256',
+  'role', 'holders', 'token', 'auditor', 'fromLedger', 'throughLedger', 'expiresAt'];
+const holderScopeFields = [...scopeFields, 'holder'];
 
 export function requireUnexpired(scope) {
   if (Date.now() >= scope.expiresAt) throw new Error('Wallet inspection authority expired.');
@@ -30,16 +33,19 @@ export async function readInspectionScope(bytes, approvedScopeDigest) {
   const checked = await requireDigest(bytes, approvedScopeDigest, 'Inspection scope');
   const scope = JSON.parse(decoder.decode(checked));
   const { holder, holders, role, expiresAt, auditor, token, fromLedger, throughLedger } = scope ?? {};
-  if (scope?.format !== 'bagle-wallet-scope/1' || scope.sdkCommit !== SDK_COMMIT || scope.protocolCommit !== OZ_COMMIT ||
+  if (!fields(scope, role === 'holder' ? holderScopeFields : scopeFields) ||
+      scope.format !== 'bagle-wallet-scope/1' || scope.sdkCommit !== SDK_COMMIT || scope.protocolCommit !== OZ_COMMIT ||
       !reference(scope.fixture) || !reference(scope.review) || !matches(scope.captureSha256, hashPattern) ||
       !Array.isArray(holders) || holders.length !== 2 ||
-      holders.some((entry) => !matches(entry?.address, accountPattern) || !reference(entry.consent)) ||
+      holders.some((entry) => !fields(entry, ['address', 'consent']) ||
+        !matches(entry.address, accountPattern) || !reference(entry.consent)) ||
       holders[0].address === holders[1].address || holders[0].consent === holders[1].consent ||
-      !matches(token, contractPattern) || !matches(auditor?.registry, contractPattern) || auditor.registry === token ||
+      !matches(token, contractPattern) || !fields(auditor, ['registry', 'id', 'publicKey']) ||
+      !matches(auditor.registry, contractPattern) || auditor.registry === token ||
       !u32(auditor.id) || !matches(auditor.publicKey, pointPattern) || /^0+$/.test(auditor.publicKey) ||
       !ledger(fromLedger) || !ledger(throughLedger) || fromLedger > throughLedger ||
       !Number.isSafeInteger(expiresAt) || !['holder', 'auditor'].includes(role) ||
-      (role === 'holder' ? !holders.some(({ address }) => address === holder) : holder !== undefined)) {
+      (role === 'holder' && !holders.some(({ address }) => address === holder))) {
     throw new Error('Invalid wallet inspection scope: one dedicated token, two separately consenting holders and a separate auditor are required.');
   }
   requireUnexpired(scope);
@@ -116,7 +122,9 @@ export async function openCaptureStore({ scopeBytes, approvedScopeDigest, storag
       requireUnexpired(scope);
       const text = storage.getItem(scope.cacheKey);
       if (text === null) throw new Error('No approved capture saved; do not substitute an empty balance.');
-      return parseCapture(scope, encoder.encode(text));
+      const capture = await parseCapture(scope, encoder.encode(text));
+      requireUnexpired(scope);
+      return capture;
     },
     forget() {
       storage.removeItem(scope.cacheKey);
