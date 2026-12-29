@@ -34,9 +34,10 @@ function fixture(t, feeCaps = { arc: '18000', stellar: '240', sepolia: '0' }) {
   const quote = (account = stellar, id = obligation, max = fees) => ({ ...scope, obligation: id, lane: 'cctp',
     destination: account, source: account === arc ? 'fixture-stellar-payer' : 'fixture-arc-payer', fees: max, ...time() });
   const preview = (book, account = stellar, id = obligation) => book.preview(a.participant, id, account);
-  const approve = (book, p, grant = `grant-${p.obligation}`) => {
+  const approve = (book, p, grant = `grant-${p.obligation}`, { signer = true } = {}) => {
     book.approve(a.owner, { ...scope, id: grant, preview: p.id, issuedAt: now, expiresAt: now + 10_000 });
     for (const role of ['participant', 'payee', 'fee-payer']) book.consent(a[role], p.id);
+    if (signer) book.consent(a.signer, p.id);
     return grant;
   };
   function prepare(book, id = obligation) {
@@ -163,6 +164,39 @@ test('interrupted and pending local observations survive restart without resend,
     work: 'fixture-work-cover-art' }), /work/);
 });
 
+test('an otherwise valid over-cap quote supersedes the approved quote durably', t => {
+  const f = fixture(t), { a } = f, book = f.open();
+  const p = f.prepare(book), second = f.prepare(book, 'other-work');
+  const { attempt } = book.reserve(a.operator, p.id, f.approve(book, p));
+  f.advance();
+  assert.throws(() => book.recordQuote(a['quote-observer'], f.quote(stellar, obligation,
+    { ...fees, 'stellar-execution': '1000001' })), /action cap/);
+  const recovered = f.open();
+  assert.throws(() => recovered.begin(a.operator, attempt), /superseded/);
+  const unrelated = recovered.reserve(a.operator, second.id, f.approve(recovered, second));
+  assert.equal(recovered.begin(a.operator, unrelated.attempt).state, 'interrupted');
+  recovered.cancel(a.operator, attempt);
+  assert.throws(() => f.preview(recovered), /action cap/);
+  f.advance();
+  recovered.recordQuote(a['quote-observer'], f.quote());
+  const current = f.preview(recovered);
+  const retry = recovered.reserve(a.operator, current.id, f.approve(recovered, current, 'replacement-quote-grant'));
+  assert.equal(recovered.begin(a.operator, retry.attempt).state, 'interrupted');
+});
+
+test('neither the owner grant nor fee-payer consent substitutes for the exact simulated signer consent', t => {
+  const f = fixture(t), { a } = f, book = f.open();
+  const p = f.prepare(book), grant = f.approve(book, p, 'signer-required', { signer: false });
+  const other = f.prepare(book, 'other-work');
+  book.consent(a.signer, other.id);
+  assert.throws(() => book.reserve(a.operator, p.id, grant), /signer consent/);
+  book.consent(a.signer, p.id);
+  const { attempt } = book.reserve(a.operator, p.id, grant);
+  assert.throws(() => book.begin(a.signer, attempt), /role/);
+  book.withdraw(a.signer, p.id);
+  assert.throws(() => f.open().begin(a.operator, attempt), /withdrawn signer consent/);
+});
+
 test('a receipt cannot be rebound to another approved obligation or replayed with a new attempt', t => {
   const f = fixture(t), { a } = f, book = f.open();
   const first = f.prepare(book), second = f.prepare(book, 'second-work');
@@ -178,23 +212,44 @@ test('a receipt cannot be rebound to another approved obligation or replayed wit
   assert.equal(book.inspect(a.auditor, second.obligation).state, 'interrupted');
 });
 
-test('Stop fences a reserved attempt, while an independently observed no-effect outcome remains recoverable', t => {
+test('Creator Stop fences a current reservation across restart but does not grant operational authority', t => {
   const f = fixture(t), { a } = f, book = f.open();
   const p = f.prepare(book), second = f.prepare(book, 'second-work');
   const firstTry = book.reserve(a.operator, p.id, f.approve(book, p)).attempt;
   const reserved = book.reserve(a.operator, second.id, f.approve(book, second)).attempt;
   book.begin(a.operator, firstTry);
-  book.stop(a.owner);
-  f.advance(70_000);
+  assert.throws(() => book.approve(a.creator, {}), /role/);
+  assert.throws(() => book.reserve(a.creator, p.id, 'grant-cover-art'), /role/);
+  book.stop(a.creator);
   const recovered = f.open();
   assert.throws(() => recovered.begin(a.operator, reserved), /stopped or expired/);
+  f.advance(70_000);
   const noEffect = f.observation(firstTry, 'not-applied', { preview: p.id, source: payer, destination: stellar, receipt: 'fixture-no-effect',
     final: true, spendable: false, sourceBefore: '3000000', sourceAfter: '3000000',
     before: '9', after: '9', fees: { 'arc-approval': '0', 'arc-execution': '5', 'stellar-execution': '0' } });
   const evidence = recovered.recordOutcome(a['settlement-observer'], noEffect);
   assert.equal(recovered.inspect(a.auditor, obligation).latestObservation.evidence.fees['arc-execution'], '5');
+  assert.throws(() => recovered.reconcile(a.creator, firstTry, evidence), /role/);
   assert.equal(recovered.reconcile(a.operator, firstTry, evidence).state, 'fixture-not-applied');
   assert.equal(recovered.cancel(a.operator, reserved).state, 'cancelled');
+});
+
+test('re-observing the same final receipt corroborates it without permitting different fees', t => {
+  const f = fixture(t), { a } = f, book = f.open();
+  const first = f.prepare(book), second = f.prepare(book, 'other-work');
+  const one = book.reserve(a.operator, first.id, f.approve(book, first)).attempt;
+  const two = book.reserve(a.operator, second.id, f.approve(book, second)).attempt;
+  book.begin(a.operator, one);
+  book.begin(a.operator, two);
+  const receipt = book.recordOutcome(a['settlement-observer'], f.received(one, first));
+  const competing = book.recordOutcome(a['settlement-observer'], f.received(two, second, {}, 'fixture-credit-2'));
+  f.advance();
+  assert.equal(book.recordOutcome(a['settlement-observer'], f.received(one, first)), receipt);
+  book.recordOutcome(a['settlement-observer'], f.received(two, second, { fees }, 'fixture-credit-2'));
+  const recovered = f.open();
+  assert.equal(recovered.inspect(a.auditor, obligation).latestObservation.checkedAt, f.options.clock());
+  assert.equal(recovered.reconcile(a.operator, one, receipt).state, 'fixture-received');
+  assert.throws(() => recovered.reconcile(a.operator, two, competing), /Conflicting outcome/);
 });
 
 test('contradictory current observations cannot silently restore dispatch eligibility or clear exposure', t => {

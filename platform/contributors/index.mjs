@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { routes } from '../treasury/index.mjs';
 
 export const EXERCISE = 'contributor-share-preflight';
-export const contributorRoles = Object.freeze(['owner', 'participant', 'payee', 'fee-payer', 'operator',
+export const contributorRoles = Object.freeze(['owner', 'creator', 'participant', 'payee', 'fee-payer', 'signer', 'operator',
   'entitlement-observer', 'payee-observer', 'quote-observer', 'settlement-observer', 'auditor']);
 
 const mode = 'offline-fixture';
@@ -57,14 +57,16 @@ function checkDestination(destination) {
   'A named synthetic destination, asset and network epoch are required.');
 }
 
-function checkFees(lane, source, target, fees) {
+function readFees(lane, source, target, quoted) {
   const actions = routes[lane].fees.filter(fee => fee.network === source.network || fee.kind === `${target.network}-execution`);
-  requireThat(exact(fees, actions.map(fee => fee.kind)), 'The quote must include each exact fee action, including zero fees.');
-  return actions.map(({ kind, network, cap }) => {
-    const max = fees[kind];
-    requireThat(units(max) <= units(cap), 'Quoted fee exceeds the fixture action cap.');
+  requireThat(exact(quoted, actions.map(fee => fee.kind)), 'The quote must include each exact fee action, including zero fees.');
+  let overCap = false;
+  const fees = actions.map(({ kind, network, cap }) => {
+    const max = quoted[kind];
+    if (units(max) > units(cap)) overCap = true;
     return { kind, network, denomination: denominations[network], max };
   });
+  return { fees, overCap };
 }
 
 export function openContributors({ path, policy, principals, clock }) {
@@ -123,8 +125,8 @@ export function openContributors({ path, policy, principals, clock }) {
       CREATE TABLE IF NOT EXISTS contributor_attempt (
         id TEXT PRIMARY KEY, obligation TEXT NOT NULL REFERENCES contributor_job(obligation),
         preview TEXT NOT NULL UNIQUE REFERENCES contributor_preview(id), grant_id TEXT NOT NULL UNIQUE REFERENCES contributor_grant(id),
-        state TEXT NOT NULL, reserved_at INTEGER NOT NULL, started_at INTEGER, latest TEXT, applied TEXT,
-        outcome_conflict INTEGER NOT NULL DEFAULT 0
+        state TEXT NOT NULL, reserved_at INTEGER NOT NULL, started_at INTEGER, latest TEXT, latest_at INTEGER,
+        applied TEXT, outcome_conflict INTEGER NOT NULL DEFAULT 0
       ) STRICT;
       CREATE UNIQUE INDEX IF NOT EXISTS contributor_one_attempt ON contributor_attempt(obligation) WHERE state <> 'cancelled';
       CREATE TABLE IF NOT EXISTS contributor_observed_outcome (
@@ -154,7 +156,7 @@ export function openContributors({ path, policy, principals, clock }) {
   const outcomeFor = sql('SELECT data FROM contributor_observed_outcome WHERE id = ?');
   const latestInput = sql(`SELECT id, at, ambiguous, data FROM contributor_input
     WHERE obligation = ? AND kind = ? AND network = ? ORDER BY at DESC, rowid DESC LIMIT 1`);
-  const consentingRoles = ['participant', 'payee', 'fee-payer'];
+  const consentingRoles = ['participant', 'payee', 'fee-payer', 'signer'];
   let closed = false;
 
   function role(actor, ...allowed) {
@@ -237,15 +239,18 @@ export function openContributors({ path, policy, principals, clock }) {
 
   function recordQuote(actor, value) {
     role(actor, 'quote-observer');
-    return run(now => {
+    const { input, overCap } = run(now => {
       observation(value, ['lane', 'destination', 'source', 'fees'], now, minute);
       requireThat(job.get(value.obligation)?.lane === value.lane && fixtureId(value.source), 'Quote must match the earned fixture asset and name a synthetic payer.');
       checkDestination(value.destination);
       const [source, target] = endpoints(value.lane, value.destination.network);
       requireThat(target.asset === value.destination.asset && value.source !== value.destination.account, 'Quote cannot substitute the asset or payer.');
-      checkFees(value.lane, source, target, value.fees);
-      return appendInput('quote', value.destination.network, value);
+      const { overCap } = readFees(value.lane, source, target, value.fees);
+      return { input: appendInput('quote', value.destination.network, value), overCap };
     });
+    // Commit adverse evidence before refusing it; older terms must not become current again.
+    requireThat(!overCap, 'Quoted fee exceeds the fixture action cap.');
+    return input;
   }
 
   function fresh(obligation, kind, network, now) {
@@ -271,10 +276,11 @@ export function openContributors({ path, policy, principals, clock }) {
       requireThat(same(quote.value.destination, destination), 'Quote does not match the chosen destination.');
       const { lane, work, sharedAmount } = earned.value;
       const [source, target] = endpoints(lane, destination.network);
+      const { fees, overCap } = readFees(lane, source, target, quote.value.fees);
+      requireThat(!overCap, 'Quoted fee exceeds the fixture action cap.');
       const terms = { ...scope, mode, obligation, participant, payee, work, lane, sharedAmount,
         source: { network: source.network, epoch: source.epoch, asset: source.asset, account: quote.value.source },
-        destination: canonical(destination), sourceAmount: source.unit, amount: target.unit,
-        fees: checkFees(lane, source, target, quote.value.fees),
+        destination: canonical(destination), sourceAmount: source.unit, amount: target.unit, fees,
         inputs: { entitlement: earned.id, payee: beneficiary.id, quote: quote.id },
         expiresAt: Math.min(earned.value.expiresAt, beneficiary.value.expiresAt, quote.value.expiresAt) };
       const selection = job.get(obligation).preview;
@@ -436,9 +442,14 @@ export function openContributors({ path, policy, principals, clock }) {
       requireThat(time(value.at) && value.at >= attempt.started_at && value.at <= now, 'Observation must follow the original fixture attempt.');
       const data = encode(value);
       const observationId = digest([journal, data]);
-      const previous = attempt.latest && JSON.parse(outcomeFor.get(attempt.latest).data);
       if (attempt.latest === observationId) return observationId;
-      requireThat(!previous || value.at >= previous.at, 'Outcome is older than the latest observation.');
+      const previousData = attempt.latest && outcomeFor.get(attempt.latest).data;
+      const previous = previousData && JSON.parse(previousData);
+      requireThat(!previous || value.at >= attempt.latest_at, 'Outcome is older than the latest observation.');
+      if (final && previous?.outcome === value.outcome && encode({ ...value, at: previous.at }) === previousData) {
+        sql('UPDATE contributor_attempt SET latest_at = ? WHERE id = ?').run(value.at, value.attempt);
+        return attempt.latest;
+      }
       if (final) {
         const p = knownPreview(attempt.preview);
         requireThat(value.preview === p.id && same(value.source, p.source), 'Observed attempt or source does not match the approved preview.');
@@ -454,10 +465,10 @@ export function openContributors({ path, policy, principals, clock }) {
         requireThat(!used || used.attempt === value.attempt, 'Fixture receipt was already used.');
         if (!used) sql('INSERT INTO contributor_receipt VALUES (?, ?)').run(value.receipt, value.attempt);
       }
-      const conflict = previous && (previous.outcome !== 'pending' || value.at === previous.at);
+      const conflict = previous && (previous.outcome !== 'pending' || value.at === attempt.latest_at);
       sql('INSERT OR IGNORE INTO contributor_observed_outcome VALUES (?, ?, ?)').run(observationId, value.attempt, data);
-      sql(`UPDATE contributor_attempt SET latest = ?, outcome_conflict = MAX(outcome_conflict, ?) WHERE id = ?`)
-        .run(observationId, Number(!!conflict), value.attempt);
+      sql(`UPDATE contributor_attempt SET latest = ?, latest_at = ?, outcome_conflict = MAX(outcome_conflict, ?) WHERE id = ?`)
+        .run(observationId, value.at, Number(!!conflict), value.attempt);
       return observationId;
     });
   }
@@ -477,7 +488,7 @@ export function openContributors({ path, policy, principals, clock }) {
   }
 
   function inspect(actor, obligation) {
-    role(actor, 'auditor', 'operator', 'owner', 'participant', 'payee', 'fee-payer');
+    role(actor, 'auditor', 'operator', 'owner', ...consentingRoles);
     requireThat(id(obligation), 'A recorded obligation is required.');
     const row = sql(`SELECT p.data, a.* FROM contributor_job j LEFT JOIN contributor_preview p ON p.id = j.preview
       LEFT JOIN contributor_attempt a ON a.preview = p.id WHERE j.obligation = ?`).get(obligation);
@@ -487,12 +498,12 @@ export function openContributors({ path, policy, principals, clock }) {
     const grant = row.grant_id && grantFor.get(row.grant_id);
     return { ...attempts, terms: snapshot, approval: grant ? { id: row.grant_id, issuedAt: grant.issued_at, expiresAt: grant.expires_at } : null,
       latestObservation: row.latest ? { id: row.latest, evidence: JSON.parse(outcomeFor.get(row.latest).data),
-        conflicting: !!row.outcome_conflict } : null,
+        checkedAt: row.latest_at, conflicting: !!row.outcome_conflict } : null,
       outcome: row.applied ? JSON.parse(outcomeFor.get(row.applied).data) : null };
   }
 
   function stop(actor) {
-    role(actor, 'owner', 'operator');
+    role(actor, 'owner', 'creator', 'operator');
     run(() => sql('UPDATE contributor_book SET stopped = 1 WHERE singleton = 1').run());
   }
 
