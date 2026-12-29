@@ -30,6 +30,7 @@ export const kitPaths = new Set([
   ...`
 kit/LICENSE kit/README.md kit/package.json kit/package-lock.json
 kit/author.mjs kit/cli.mjs kit/cli-check.mjs kit/cli.test.mjs kit/mcp.mjs kit/mcp.test.mjs
+kit/project.mjs kit/release-policy.mjs
 kit/client.d.ts kit/client.mjs kit/server.d.ts kit/server.mjs kit/room.test.mjs
 kit/checkout.d.ts kit/checkout.mjs kit/checkout.test.mjs kit/ledger.mjs kit/ledger.test.mjs kit/ledger-fixture.mjs
 kit/operator.d.ts kit/operator.mjs kit/orders.mjs kit/products.mjs

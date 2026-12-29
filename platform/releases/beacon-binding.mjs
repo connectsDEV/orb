@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { beaconPins } from './beacon-pins.mjs';
-import { requireThat, sha256 } from './policy.mjs';
+import { requireThat, sha256 } from '../../kit/release-policy.mjs';
 
 const executableSha256 = 'b1dd7d6ca3360af0a00dd9a87c4ae027abdeb786e0ce90c01007d534d79dd12c';
 const trusted = new WeakMap();

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { link, mkdir, mkdtemp, readFile, readdir, rm, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -121,4 +122,179 @@ test('verify refuses unpinned evidence and credential-bearing RPC endpoints befo
   assert.equal(unsafe.code, 2);
   assert.match(unsafe.stderr, /credential-free HTTPS endpoint/);
   assert.doesNotMatch(unsafe.stderr, /secret-marker/);
+});
+
+const preview = '<!doctype html><title>Lane</title>';
+const server = 'throw new Error("do-not-load-marker");';
+const secret = 'private-project-marker';
+const scope = { tenantId: 'studio', gameId: 'lane' };
+const files = [{ path: 'index.html', visibility: 'public' }, { path: 'server.mjs', visibility: 'server' }];
+const descriptor = { protocol: 'bagle/room/v2', scope, entry: 'server.mjs', preview: 'index.html', files, base: null };
+
+async function project(t) {
+  const cwd = await workspace(t);
+  const dir = join(cwd, 'my game');
+  await mkdir(dir);
+  await writeFile(join(dir, 'index.html'), preview);
+  await writeFile(join(dir, 'server.mjs'), server);
+  await writeFile(join(dir, '.env'), secret);
+  const run = args => command(args, { cwd });
+  return {
+    cwd, dir,
+    run,
+    inspect: () => run(['import', 'my game']),
+    plan: (target = 'self') => run(['release-plan', 'my game', '--target', target]),
+    save: value => writeFile(join(dir, 'bagle.json'), JSON.stringify(value)),
+  };
+}
+
+function projectJson(result) {
+  assert.equal(result.stderr, '');
+  const stdout = success(result);
+  assert.doesNotMatch(stdout, /private-project-marker|do-not-load-marker/);
+  return JSON.parse(stdout);
+}
+
+function projectRefusal(result, pattern, root) {
+  assert.equal(result.code, 1, result.stderr);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, pattern);
+  assert.doesNotMatch(result.stderr, /private-project-marker|do-not-load-marker|ENOENT|EACCES/);
+  assert.ok(!result.stderr.includes(root), 'Do not expose the project root on refusal');
+}
+
+test('import proposes a descriptor without reading unrelated secrets, executing code or writing files', async t => {
+  const p = await project(t);
+  const imported = projectJson(await p.inspect());
+  assert.deepEqual(imported, {
+    status: 'proposed',
+    descriptor: { ...descriptor, scope: null },
+    files: files.map((entry, i) => {
+      const bytes = Buffer.from([preview, server][i]);
+      return { ...entry, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+    }),
+  });
+  assert.deepEqual((await readdir(p.dir)).sort(), ['.env', 'index.html', 'server.mjs']);
+  projectRefusal(await p.plan(), /Review and save bagle\.json before planning\./, p.dir);
+
+  await p.save({ ...imported.descriptor, scope });
+  assert.deepEqual(projectJson(await p.inspect()), { ...imported, status: 'inspected', descriptor });
+
+  const usage = success(await p.run(['--help']));
+  assert.match(usage, /scope IDs.*save the reviewed descriptor as bagle\.json/);
+});
+
+test('unsigned plans retain each exact target and compare only the bytes changed since the reviewed snapshot', async t => {
+  const p = await project(t);
+  await p.save(descriptor);
+  const first = projectJson(await p.plan());
+  assert.equal(first.status, 'unsigned');
+  assert.deepEqual(first.snapshot.scope, scope);
+  assert.deepEqual(first.snapshot.definition, { runtime: 'tenant-vm', entry: 'server.mjs', preview: 'index.html' });
+  assert.equal(first.base, null);
+  assert.equal(first.rollback, null);
+  assert.equal(first.requirements.status, 'isolation_unavailable');
+  assert.equal(first.requirements.invocation.isolation, 'per-tenant-vm');
+  assert.deepEqual(first.changes, {
+    files: first.snapshot.manifest.files.map(after => ({ before: null, after })),
+    dependencies: [],
+  });
+  assert.deepEqual(first.snapshot.manifest.dependencies, []);
+
+  for (const target of ['cloudflare', 'managed']) {
+    const plan = projectJson(await p.plan(target));
+    assert.equal(plan.snapshot.target, target);
+    assert.equal(plan.snapshot.definition.runtime, 'managed-js');
+    assert.equal(plan.requirements.invocation.isolation, 'dynamic-worker');
+    assert.equal(plan.rollback, null);
+    assert.notEqual(plan.snapshot.id, first.snapshot.id);
+  }
+
+  const reviewed = { ...descriptor, base: first.snapshot };
+  await p.save(reviewed);
+  await writeFile(join(p.dir, 'index.html'), preview.replace('Lane', 'Lanes'));
+  const next = projectJson(await p.plan());
+  assert.notEqual(next.snapshot.id, first.snapshot.id);
+  assert.equal(next.base, first.snapshot.id);
+  assert.equal(next.rollback, first.snapshot.id);
+  const [prior] = first.snapshot.manifest.files;
+  const [current] = next.snapshot.manifest.files;
+  assert.deepEqual(next.changes, { files: [{ before: prior, after: current }], dependencies: [] });
+  assert.equal(current.path, 'index.html');
+  assert.equal(current.visibility, 'public');
+  assert.equal(current.bytes, prior.bytes + 1);
+  assert.notEqual(current.sha256, prior.sha256);
+  assert.deepEqual(JSON.parse(await readFile(join(p.dir, 'bagle.json'), 'utf8')), reviewed);
+
+  projectRefusal(await p.plan('managed'), /Invalid release baseline\./, p.dir);
+  for (const altered of [
+    { ...reviewed, scope: { ...scope, gameId: 'another-game' } },
+    { ...reviewed, base: { ...first.snapshot, id: '0'.repeat(64) } },
+    { ...reviewed, base: { ...first.snapshot, manifest: { ...first.snapshot.manifest, version: '0'.repeat(64) } } },
+  ]) {
+    await p.save(altered);
+    projectRefusal(await p.plan(), /Invalid release baseline\./, p.dir);
+  }
+});
+
+test('project commands distinguish malformed usage and refuse invalid descriptors without echoing their input', async t => {
+  const p = await project(t);
+  for (const args of [
+    ['import'], ['import', 'my game', secret],
+    ['release-plan', 'my game'], ['release-plan', 'my game', '--target', 'preview'],
+    ['release-plan', 'my game', '--target', 'self', secret],
+    ['mcp', '--project'], ['mcp', '--project', 'my game', secret],
+  ]) {
+    const result = await p.run(args);
+    assert.equal(result.code, 2);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /^Usage: bagle-kit/m);
+    assert.doesNotMatch(result.stderr, /private-project-marker/);
+  }
+
+  await rm(join(p.dir, 'server.mjs'));
+  projectRefusal(await p.inspect(), /server\.mjs.*bagle\.json/i, p.dir);
+  const file = join(p.dir, 'bagle.json');
+  for (const malformed of [
+    `{"protocol":"${secret}",`, '{"scope":null,"scope":null}',
+    Buffer.from([0xff]), ' '.repeat(64 * 1024 + 1),
+  ]) {
+    await writeFile(file, malformed);
+    projectRefusal(await p.plan(), /bagle\.json/i, p.dir);
+  }
+  await p.save({ ...descriptor, password: secret });
+  projectRefusal(await p.plan(), /bagle\.json/i, p.dir);
+  await p.save({ ...descriptor, protocol: secret });
+  projectRefusal(await p.plan(), /Unsupported room protocol; expected bagle\/room\/v2\./, p.dir);
+});
+
+test('project planning refuses unsafe files and aggregate quota overflow', async t => {
+  const p = await project(t);
+  const asset = path => ({ path, visibility: 'public' });
+  const withAsset = path => p.save({ ...descriptor, files: [...files, asset(path)] });
+  await writeFile(join(p.cwd, 'outside.js'), secret);
+  await writeFile(join(p.dir, 'credentials.json'), secret);
+  for (const path of ['../outside.js', 'credentials.json', '.env', 'index.html:stream', 'c:outside.js', 'index.html']) {
+    await withAsset(path);
+    projectRefusal(await p.plan(), /Invalid project file list\./, p.dir);
+  }
+
+  const outside = join(p.cwd, 'other');
+  await mkdir(outside);
+  await writeFile(join(outside, 'private.js'), secret);
+  await symlink(outside, join(p.dir, 'linked'), 'junction');
+  await withAsset('linked/private.js');
+  projectRefusal(await p.plan(), /Invalid project file list\./, p.dir);
+  projectRefusal(await p.run(['import', join(p.dir, 'linked')]), /project directory/i, p.dir);
+
+  await link(join(p.cwd, 'outside.js'), join(p.dir, 'hard.js'));
+  await withAsset('hard.js');
+  projectRefusal(await p.plan(), /Invalid project file list\./, p.dir);
+
+  const big = join(p.dir, 'large.js');
+  await writeFile(big, '');
+  await withAsset('large.js');
+  projectRefusal(await p.plan(), /Invalid project file list\./, p.dir);
+  await truncate(big, 8 * 1024 * 1024 - Buffer.byteLength(preview) - Buffer.byteLength(server));
+  projectRefusal(await p.plan(), /Invalid project file list\./, p.dir);
 });

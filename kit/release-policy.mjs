@@ -1,6 +1,13 @@
 import { createHash } from 'node:crypto';
 
 export const protocol = 'bagle/releases/v1';
+export const releaseDefaults = Object.freeze({
+  projects: 16, versions: 1024, entries: 128, artifactBytes: 8 * 1024 * 1024,
+  storageBytes: 64 * 1024 * 1024, readBytes: 64 * 1024, workBytes: 64 * 1024,
+  requests: 120, admissions: 120, builds: 12, windowMs: 60_000,
+  concurrent: 64, grants: 256, ticketMs: 60_000,
+  cpuMs: 10, memoryBytes: 128 * 1024 * 1024,
+});
 export const modes = Object.freeze(['managed-js', 'managed-wasm', 'tenant-vm', 'native-vm']);
 const label = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 const digest = /^[0-9a-f]{64}$/;
@@ -123,6 +130,13 @@ export function candidateManifest(value, project, limits) {
   const size = Buffer.byteLength(json) + files.reduce((n, item) => n + item.bytes, 0) + dependencies.reduce((n, item) => n + item.bytes, 0);
   requireThat(size <= limits.artifactBytes, 'artifact_quota');
   return { manifest, json, size };
+}
+
+// Both callers supply a normalized scope and registered project definition.
+export function prepareRelease(scope, definition, manifest, base, limits = releaseDefaults) {
+  const prepared = candidateManifest(manifest, definition, limits);
+  const id = sha256(JSON.stringify([protocol, scope.key, definition, prepared.manifest]));
+  return { ...prepared, definition, id, base, reviewId: sha256(JSON.stringify([id, base])) };
 }
 
 export function diff(before, after, key) {

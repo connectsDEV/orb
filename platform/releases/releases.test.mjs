@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { inspectProject, planRelease } from '../../kit/project.mjs';
 import { openReleaseController } from './index.mjs';
 
 const alpha = { tenantId: 'alpha', gameId: 'council' };
@@ -100,6 +101,34 @@ function active(releases, scope, actor, data) {
   checkAndPromote(releases, scope, actor, id, data);
   return id;
 }
+
+test('unsigned author plans match the controller before and after a reviewed build', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'bagle-author-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const scope = { tenantId: 'studio', gameId: 'lane' };
+  const files = { 'index.html': Buffer.from('<p>A</p>'), 'server.mjs': Buffer.from('throw new Error("not executable")') };
+  for (const [name, bytes] of Object.entries(files)) writeFileSync(join(directory, name), bytes);
+  const { descriptor } = await inspectProject(directory);
+  const save = base => writeFileSync(join(directory, 'bagle.json'), JSON.stringify({ ...descriptor, scope, base }));
+  save(null);
+  const { authority, releases } = local(t);
+  const actor = credentials(authority, scope, { runtime: 'tenant-vm', entry: 'server.mjs', preview: 'index.html' });
+  async function compare() {
+    const plan = await planRelease(directory, 'self');
+    const review = releases.plan(actor.creator, scope, plan.snapshot.manifest);
+    assert.equal(plan.snapshot.id, review.id);
+    assert.equal(plan.reviewId, review.reviewId);
+    assert.equal(plan.rollback, review.base);
+    assert.deepEqual(plan.changes, review.changes);
+    return plan.snapshot;
+  }
+  const first = await compare();
+  const id = active(releases, scope, actor, { manifest: first.manifest, inputs: { files, dependencies: {} } });
+  assert.equal(id, first.id);
+  save(first);
+  writeFileSync(join(directory, 'index.html'), '<p>B</p>');
+  assert.notEqual((await compare()).id, id);
+});
 
 test('reviewed Council revisions recover a failed promotion across restart without affecting another tenant', t => {
   const directory = mkdtempSync(join(tmpdir(), 'bagle-releases-'));

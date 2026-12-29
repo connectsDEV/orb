@@ -35,6 +35,12 @@ The starter needs no private checkout. The package does not include the school, 
 
 For a coding assistant, run `npx --no-install bagle-kit install-skill codex` (or `claude`) in your project. This project-local install does not overwrite an existing skill. Ask: “Let my friend take a bot’s seat, lock everyone else’s votes before I choose, and let anyone check the result without seeing our votes.” For read-only MCP, use `node <absolute-path-to-kit>/cli.mjs mcp` over stdio. The tools inspect public inputs, not wallets, game files or arbitrary receipts. Only the fixed seven-seat profile supports proofs.
 
+## Inspect an existing build
+
+Run `bagle-kit import <game-directory>` on a trusted local directory. This proposes a `bagle.json` for `index.html` and `server.mjs` or inspects the descriptor you supplied. [Review the proposal](skills/bagle-game-kit/SKILL.md), set the project IDs, list the prebuilt files and save it yourself. Keep secrets out of the build. The kit hashes the listed bytes without running the game or discovering its imports.
+
+`bagle-kit release-plan <game-directory> --target self` compares the build to `base` (a previous reviewed `snapshot`, or `null`). Use `cloudflare` or `managed` for a separate target. The result is unsigned, not a preview, deployment or rollback. `bagle-kit mcp --project <game-directory>` adds `kit_project` and `kit_release_plan` to the four default tools. Restart after changing the descriptor or replacing the directory.
+
 ## Attach one decision
 
 Mount `createKit()` from `@bagle/game-kit/server` on a loopback Node HTTP server. Give `await kit.handle(req, res)` first refusal, serve only reviewed static files when it returns false, and call `kit.close()` on shutdown. The kit serves `/bagle/client.mjs`; bundled apps can import `@bagle/game-kit/client` instead. See `examples/council/game.mjs` for the game side.

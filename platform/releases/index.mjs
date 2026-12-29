@@ -2,20 +2,13 @@ import { randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { claimBeaconBinding } from './beacon-binding.mjs';
 import {
-  artifactId, candidateManifest, diff, executionRequirements, filePath, originPolicy, ReleaseError,
-  positive, projectManifest, protocol, record, requireThat, scopeOf, sha256,
-} from './policy.mjs';
+  artifactId, diff, executionRequirements, filePath, originPolicy, prepareRelease, ReleaseError,
+  positive, projectManifest, protocol, record, releaseDefaults, requireThat, scopeOf, sha256,
+} from '../../kit/release-policy.mjs';
 
-export { ReleaseError, protocol } from './policy.mjs';
+export { ReleaseError, protocol } from '../../kit/release-policy.mjs';
 export { startBeaconTrial } from './beacon-binding.mjs';
 
-const defaults = Object.freeze({
-  projects: 16, versions: 1024, entries: 128, artifactBytes: 8 * 1024 * 1024,
-  storageBytes: 64 * 1024 * 1024, readBytes: 64 * 1024, workBytes: 64 * 1024,
-  requests: 120, admissions: 120, builds: 12, windowMs: 60_000,
-  concurrent: 64, grants: 256, ticketMs: 60_000,
-  cpuMs: 10, memoryBytes: 128 * 1024 * 1024,
-});
 const roles = ['creator', 'reviewer', 'operator', 'player'];
 const previewStates = ['built', 'previewed', 'staged'];
 const beaconCheck = '@beacon-board'; // Not a legal public file path.
@@ -29,8 +22,8 @@ export function openReleaseController({ database, gameDomain, controlOrigins, li
   const beacon = claimBeaconBinding(beaconTrial);
   const mode = beacon ? 'local-beacon' : 'local-inert';
   const origin = originPolicy(gameDomain, controlOrigins);
-  requireThat(Object.keys(limits).every(key => Object.hasOwn(defaults, key)));
-  const quota = { ...defaults, ...limits };
+  requireThat(Object.keys(limits).every(key => Object.hasOwn(releaseDefaults, key)));
+  const quota = { ...releaseDefaults, ...limits };
   for (const value of Object.values(quota)) positive(value, 2 ** 31 - 1);
   requireThat(quota.entries <= 1024 && quota.artifactBytes <= quota.storageBytes);
   const db = new DatabaseSync(database);
@@ -202,10 +195,7 @@ export function openReleaseController({ database, gameDomain, controlOrigins, li
 
   function prepareCandidate(scope, value) {
     const p = project(scope);
-    const definition = JSON.parse(p.manifest);
-    const prepared = candidateManifest(value, definition, quota);
-    const id = sha256(JSON.stringify([protocol, scope.key, definition, prepared.manifest]));
-    return { ...prepared, definition, id, base: p.active, reviewId: sha256(JSON.stringify([id, p.active])) };
+    return prepareRelease(scope, JSON.parse(p.manifest), value, p.active, quota);
   }
 
   function consumeLoad(scope, bucket, now) {

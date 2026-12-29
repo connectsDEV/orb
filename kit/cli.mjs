@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { readFile } from 'node:fs/promises';
 import { doctor, init, installSkill } from './author.mjs';
+import { inspectProject, planRelease, ProjectError } from './project.mjs';
 
 const help = `Usage: bagle-kit <command>
   init <new-directory>              Copy the Council starter without overwriting files
@@ -9,10 +10,18 @@ const help = `Usage: bagle-kit <command>
   doctor                            Report local proof and testnet prerequisites
   verify <receipt.json> --sha256 <digest> [--context <hex>] [--rpc <https-url>]
   install-skill <codex|claude>        Install the skill in this project only
-  mcp                               Serve read-only author tools over stdio
-  player-mcp <loopback-url>           Serve paired player tools over stdio (BAGLE_PLAYER_PAIR_CODE)`;
+  import <game-directory>            Inspect a trusted project or propose bagle.json without writing it
+  release-plan <game-directory> --target <self|cloudflare|managed>
+                                     Compare an unsigned release with a reviewed baseline
+  mcp [--project <game-directory>]    Serve read-only author tools over stdio, optionally bound to one trusted project
+  player-mcp <loopback-url>           Serve paired player tools over stdio (BAGLE_PLAYER_PAIR_CODE)
+
+For an import proposal, set the scope IDs (tenantId and gameId), list any other required built assets, and explicitly save the reviewed descriptor as bagle.json.
+Release planning cannot build, run, preview, sign or deploy; rollback identifies a prior reviewed snapshot, not a deployed build.`;
 
 const hex = /^[0-9a-f]{64}$/;
+const releaseTargets = ['self', 'cloudflare', 'managed'];
+const projectPath = value => Boolean(value && !value.startsWith('-'));
 const settingNames = ['BAGLE_CONTRACT_ID', 'BAGLE_RELEASE_CONFIG', 'BAGLE_MAX_FEE_STROOPS', 'BAGLE_EXPIRES_AT'];
 
 async function printDoctor() {
@@ -96,9 +105,15 @@ export async function main([command, ...args]) {
     } else if (command === 'doctor' && args.length === 0) return printDoctor();
     else if (command === 'install-skill' && args.length === 1 && ['codex', 'claude'].includes(args[0])) {
       console.log(`Installed project skill: ${await installSkill(args[0])}`);
-    } else if (command === 'mcp' && args.length === 0) {
+    } else if (command === 'import' && args.length === 1 && projectPath(args[0])) {
+      console.log(JSON.stringify(await inspectProject(args[0])));
+    } else if (command === 'release-plan' && args.length === 3 && projectPath(args[0]) &&
+      args[1] === '--target' && releaseTargets.includes(args[2])) {
+      console.log(JSON.stringify(await planRelease(args[0], args[2])));
+    } else if (command === 'mcp' && (args.length === 0 ||
+      (args.length === 2 && args[0] === '--project' && projectPath(args[1])))) {
       const { serve } = await import('./mcp.mjs');
-      serve();
+      await serve(args[1]);
     } else if (command === 'player-mcp') {
       const code = process.env.BAGLE_PLAYER_PAIR_CODE;
       delete process.env.BAGLE_PLAYER_PAIR_CODE;
@@ -123,7 +138,10 @@ export async function main([command, ...args]) {
     }
     return 0;
   } catch (error) {
-    console.error(`bagle-kit ${command}: ${error.message}`);
+    const projectCommand = command === 'import' || command === 'release-plan' ||
+      (command === 'mcp' && args[0] === '--project');
+    const message = projectCommand && !(error instanceof ProjectError) ? 'Project operation failed.' : error.message;
+    console.error(`bagle-kit ${command}: ${message}`);
     return 1;
   }
 }
