@@ -25,7 +25,7 @@ function decimal(value) {
   return fraction ? `${whole}.${fraction}` : String(whole);
 }
 
-function total(lines) {
+export function total(lines) {
   if (lines.some(line => line.amount === null && line.quantity !== '0')) return null;
   return decimal(lines.reduce((sum, line) => sum + (line.amount === null ? 0n : units(line.amount)), 0n));
 }

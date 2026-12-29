@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { amount, exact, insist, measurement, opaque, tariff, validCatalog } from './pricing.mjs';
 import { openStore } from './registry.mjs';
+import { bindService, SERVICE_VERSION, validateService } from '../service-evidence/index.mjs';
+import { reportId } from '../service-evidence/projection.mjs';
 
 export { TARIFF } from './pricing.mjs';
 export const METERING_VERSION = 'bagle/service-metering/v1';
@@ -21,9 +23,11 @@ export function meteringApprovalDigest(registryId, approval) {
   return digest([METERING_VERSION, registryId, approval]);
 }
 
-function reviewed(approval) {
-  insist(exact(approval, ['version', 'source', 'network', 'asset', ...SCOPE, 'capStroops', 'expiresAt', 'catalogRatesUsd', 'decisions', 'grants']) &&
-    approval.version === METERING_VERSION && approval.source === SOURCE && approval.network === 'bagle-metering-offline' &&
+export function reviewed(approval) {
+  const service = approval.version === SERVICE_VERSION;
+  insist(exact(approval, ['version', 'source', 'network', 'asset', ...SCOPE, 'capStroops', 'expiresAt', 'catalogRatesUsd', 'decisions', 'grants',
+    ...(service ? ['service'] : [])]) &&
+    (service || approval.version === METERING_VERSION) && approval.source === SOURCE && approval.network === 'bagle-metering-offline' &&
     approval.asset === 'test-stroop' && SCOPE.every(field => opaque(approval[field])) &&
     new Set([approval.sponsorId, approval.playerId, approval.providerId, approval.recipientId, approval.returnRecipientId]).size === 5 &&
     amount(approval.capStroops) && approval.capStroops !== '0' && time(approval.expiresAt) && validCatalog(approval.catalogRatesUsd) &&
@@ -52,6 +56,7 @@ function reviewed(approval) {
       decisions.has(grant.decisionId) && time(grant.expiresAt) && grant.expiresAt <= approval.expiresAt, 'Invalid or duplicate reviewed grant.');
     grants.set(grant.grantId, grant);
   }
+  if (service) validateService(approval);
   return { cap, decisions, grants };
 }
 
@@ -59,11 +64,13 @@ export function openMeteringRegistry(path) {
   const store = openStore(path);
   return Object.freeze({ id: store.id, close: store.close,
     openAllocation: (review, principals, clock) => openAllocation(store, review, principals, clock),
+    openService: (review, principals, clock, ports) => openAllocation(store, review, principals, clock, ports),
   });
 }
 
-function openAllocation({ id, sql, exec, transact }, { approval: terms, approvedDigest }, principals, clock) {
+function openAllocation({ id, sql, exec, transact }, { approval: terms, approvedDigest }, principals, clock, ports) {
   const approval = JSON.parse(JSON.stringify(terms));
+  insist((approval.version === SERVICE_VERSION) === !!ports, 'Use the matching metering or service interface.');
   insist(meteringApprovalDigest(id, approval) === approvedDigest, 'Exact registry-bound metering approval required.');
   const { cap, decisions, grants } = reviewed(approval);
   insist(exact(principals, ROLES) && ROLES.every(role => object(principals[role])) &&
@@ -201,6 +208,7 @@ function openAllocation({ id, sql, exec, transact }, { approval: terms, approved
       // Omit grant, generation, allocation and destination from the obligation identity to prevent aliases from reusing it.
       const claim = JSON.stringify([approval.projectId, approval.buildId, approval.roomId, approval.epoch, decisionId, sequence]);
       insist(!sql('SELECT 1 FROM meter_step_v1 WHERE claim = ?').get(claim), 'Chunk obligation already claimed.');
+      if (ports) insist(!unresolved(), 'An unresolved step or authorization fences service dispatch.');
       const reservation = tariff(chunk.maximumPromptTokens, chunk.maximumOutputTokens);
       insist(BigInt(status.authorized) + held() + reservation <= cap, 'Chunk reservation exceeds the allocation cap.');
       const step = { approvalDigest: approvedDigest, allocationId, stepId: randomUUID().replaceAll('-', ''), grantId, decisionId,
@@ -226,7 +234,7 @@ function openAllocation({ id, sql, exec, transact }, { approval: terms, approved
     });
   }
 
-  function observe(actor, step, report) {
+  function observe(actor, step, report, result, actionKey) {
     allowed(actor, 'provider');
     return current((status, now) => {
       const row = boundStep(step);
@@ -235,6 +243,14 @@ function openAllocation({ id, sql, exec, transact }, { approval: terms, approved
       insist(!recorded('discard', row.step_id), 'The independent discard observation already fenced this issued step.');
       const observed = measurement(JSON.parse(row.step), providerId, catalogRatesUsd, report);
       evidence(observed.evidenceId);
+      if (ports) {
+        insist(result && observed.evidenceId === reportId(step.stepId, observed.providerId, observed.usage, report.reportedChargesUsd, result),
+          'Missing service result binding.');
+        observed.result = result;
+        if (result.choiceDigest) {
+          sql('INSERT INTO meter_delivery_v2 (step_id, action_key) VALUES(?,?)').run(row.step_id, actionKey);
+        }
+      }
       sql("UPDATE meter_step_v1 SET phase = 'measured', amount = ?, measurement = ? WHERE step_id = ?")
         .run(observed.tariffStroops, JSON.stringify(observed), row.step_id);
       return observed;
@@ -388,7 +404,7 @@ function openAllocation({ id, sql, exec, transact }, { approval: terms, approved
     });
   }
 
-  function snapshot(actor) {
+  function snapshot(actor, includeService) {
     allowed(actor, 'operator', 'owner', 'creator', 'sponsor', 'auditor');
     return transact(() => {
       const status = state();
@@ -401,11 +417,12 @@ function openAllocation({ id, sql, exec, transact }, { approval: terms, approved
         steps.push({ ...JSON.parse(row.step), phase: row.phase, measurement: observed, authorization: JSON.parse(row.intent),
           authorizationEvidenceId: row.authorization_evidence, discardEvidenceId: row.discard_evidence });
       }
-      return { source: SOURCE, evidenceMode: 'synthetic-not-mpp', approvalDigest: approvedDigest, allocationId, fundingId,
+      const book = { source: SOURCE, evidenceMode: 'synthetic-not-mpp', approvalDigest: approvedDigest, allocationId, fundingId,
         capStroops: approval.capStroops, fundedStroops: status.funded ? approval.capStroops : '0', stopped: !!status.stopped,
         heldStroops: String(held()), measuredStroops: String(measured), authorizedStroops: status.authorized,
         lastAuthorizationId: status.last_authorization, signedStroops: null, paidStroops: status.paid, returnedStroops: status.returned,
         closeEvidenceId: status.close_evidence, returnEvidenceId: status.return_evidence, steps };
+      return includeService ? includeService(book) : book;
     });
   }
 
@@ -416,6 +433,8 @@ function openAllocation({ id, sql, exec, transact }, { approval: terms, approved
     allowed(auditor, 'auditor');
   }
 
-  return Object.freeze({ checkChannelRoles, fund, consent, reserve, dispatchStep, observe, beginAuthorization, checkAuthorization, recordDiscard, discardStep,
-    recordAuthorization, reconcileAuthorization, recordClose, reconcileClose, recordReturn, reconcileReturn, stop, snapshot });
+  const meter = Object.freeze({ checkChannelRoles, fund, consent, reserve, dispatchStep, observe, beginAuthorization, checkAuthorization, recordDiscard, discardStep,
+    recordAuthorization, reconcileAuthorization, recordClose, reconcileClose, recordReturn, reconcileReturn, stop,
+    snapshot: actor => snapshot(actor) });
+  return ports ? bindService({ meter, approval, actors, allowed, sql, current, transact, snapshot, boundStep, decisions, grants, ports }) : meter;
 }

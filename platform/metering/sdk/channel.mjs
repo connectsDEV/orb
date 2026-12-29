@@ -42,7 +42,7 @@ function storage(db, role) {
 export function openChannel({ path, host, key, meter, principals, registryId, approval }) {
   const { pins } = host;
   const { channel, recipient, currency, funder } = pins;
-  const { signer, operator, auditor, observer } = principals;
+  const { signer, operator, auditor, observer, sponsor } = principals;
   meter.checkChannelRoles({ signer, operator, auditor, observer });
   const book = meter.snapshot(auditor);
   requireMatch(book.approvalDigest === meteringApprovalDigest(registryId, approval) &&
@@ -52,10 +52,35 @@ export function openChannel({ path, host, key, meter, principals, registryId, ap
     approval.capStroops === pins.balance);
   const db = new DatabaseSync(path);
   db.exec(`CREATE TABLE IF NOT EXISTS sdk(role TEXT, key TEXT, value TEXT, PRIMARY KEY(role,key));
-    CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY, binding TEXT, receipt TEXT);`);
+    CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY, binding TEXT, receipt TEXT);
+    CREATE TABLE IF NOT EXISTS local_channel_evidence(
+      approval TEXT, kind TEXT, observation TEXT NOT NULL, PRIMARY KEY(approval,kind)
+    );`);
   const server = serverChannel({ channel, recipient, currency, network, rpcUrl, decimals: 0, checkOnChainState: false,
     commitmentKey: key.publicKey(), store: storage(db, 'server') });
   const clientStore = storage(db, 'client');
+
+  const { approvalDigest, allocationId, capStroops } = book;
+  // v2 can recompute this commitment without exporting the challenge itself.
+  // Preserve the binding of already-issued v1 offers.
+  const bindingFor = approval.service ? (intent, header) => hash([intent, hash(header)]) : (intent, header) => hash([intent, header]);
+  function retain(kind, observation) {
+    db.prepare('INSERT OR IGNORE INTO local_channel_evidence VALUES(?,?,?)')
+      .run(approvalDigest, kind, JSON.stringify(observation));
+    requireMatch(isDeepStrictEqual(observed(kind), observation));
+  }
+  function observed(kind) {
+    return JSON.parse(db.prepare('SELECT observation FROM local_channel_evidence WHERE approval=? AND kind=?')
+      .get(approvalDigest, kind)?.observation ?? 'null');
+  }
+  async function fund(actor) {
+    requireMatch(actor === sponsor);
+    await host.checkState(capStroops);
+    const deposit = await host.call({ op: 'state' });
+    requireMatch(isDeepStrictEqual(deposit, { balance: capStroops, paid: '0', returned: '0', closed: false }));
+    retain('deposit', { ...deposit, evidenceId: hash(['deposit', approvalDigest, allocationId, currency, deposit]) });
+    meter.fund(actor);
+  }
 
   function pending(intent) {
     const book = meter.snapshot(auditor);
@@ -70,7 +95,12 @@ export function openChannel({ path, host, key, meter, principals, registryId, ap
     const request = await server.request({ request: { channel, amount: intent.incrementStroops, externalId: intent.authorizationId } });
     const issued = Challenge.from({ id: intent.authorizationId, method: 'stellar', intent: 'channel', realm: 'bagle.local', request });
     const header = Challenge.serialize(issued);
-    db.prepare('INSERT INTO handoffs VALUES(?,?,NULL)').run(intent.authorizationId, hash([intent, header]));
+    const binding = bindingFor(intent, header);
+    db.prepare('INSERT INTO handoffs VALUES(?,?,NULL)').run(intent.authorizationId, binding);
+    const { request: verified } = validate({ intent, header });
+    retain(intent.authorizationId, { challengeDigest: hash(header), binding,
+      intentDigest: hash(intent), channel: verified.channel, externalId: verified.externalId,
+      amount: verified.amount, previous: verified.methodDetails.cumulativeAmount });
     return { intent, header };
   }
 
@@ -78,7 +108,7 @@ export function openChannel({ path, host, key, meter, principals, registryId, ap
     const issued = Challenge.deserialize(header);
     const { request } = issued;
     const row = db.prepare('SELECT binding FROM handoffs WHERE id=?').get(intent.authorizationId);
-    requireMatch(row?.binding === hash([intent, header]) && request.channel === channel &&
+    requireMatch(row?.binding === bindingFor(intent, header) && request.channel === channel &&
       request.methodDetails.network === network && request.methodDetails.cumulativeAmount === intent.previousCumulativeStroops &&
       request.amount === intent.incrementStroops && request.externalId === intent.authorizationId);
     return issued;
@@ -114,6 +144,7 @@ export function openChannel({ path, host, key, meter, principals, registryId, ap
     const receipt = await server.verify({ credential });
     requireMatch(receipt.status === 'success' && receipt.method === 'stellar' && receipt.externalId === intent.authorizationId &&
       receipt.reference === issued.request.methodDetails.reference);
+    retain(`verified:${intent.authorizationId}`, hash(header));
     requireMatch(db.prepare("UPDATE handoffs SET receipt=? WHERE id=? AND receipt='pending'").run(hash(receipt), intent.authorizationId).changes === 1);
   }
 
@@ -133,5 +164,65 @@ export function openChannel({ path, host, key, meter, principals, registryId, ap
     requireMatch(actor === operator);
     meter.reconcileAuthorization(actor, offer.intent, outcomeFor(offer));
   }
-  return { challenge, authorize, verify, record, reconcile, dispose: () => db.close() };
+  // Re-read the verified server receipts, not the client's cumulative store.
+  function evidence(actor, status) {
+    requireMatch(actor === auditor && status.approvalDigest === approvalDigest);
+    const handoffs = status.steps.filter(step => step.authorization).map(({ authorization, phase, authorizationEvidenceId }) => {
+      const id = authorization.authorizationId;
+      const proof = observed(id);
+      const row = db.prepare('SELECT binding,receipt FROM handoffs WHERE id=?').get(id);
+      if (!proof && !row) {
+        requireMatch(phase !== 'authorized'); // Lost before the challenge was issued.
+        return null;
+      }
+      requireMatch(proof && proof.intentDigest === hash(authorization) && proof.binding === row?.binding &&
+        (phase !== 'authorized' || (row.receipt === authorizationEvidenceId && observed(`verified:${id}`))));
+      return { ...proof, receipt: row.receipt === 'pending' ? null : row.receipt };
+    });
+    return { deposit: observed('deposit'), handoffs, close: observed('close') };
+  }
+
+  async function close(actor, credential) {
+    requireMatch(actor === observer);
+    const status = meter.snapshot(auditor);
+    requireMatch(status.stopped && status.heldStroops === '0' && status.lastAuthorizationId && !status.paidStroops);
+    const { payload, challenge } = Credential.deserialize(credential);
+    const { amount, signature } = payload;
+    const last = status.steps.find(step => step.stepId === status.lastAuthorizationId);
+    requireMatch(payload.action === 'voucher' && challenge.id === last.stepId && amount === status.authorizedStroops &&
+      observed(`verified:${last.stepId}`) === hash(credential));
+    const state = await host.call({ op: 'state' });
+    if (!state.closed) {
+      await host.checkState(amount);
+      const result = await host.call({ op: 'close', amount, signature });
+      requireMatch(result.closed);
+    }
+    const final = await host.call({ op: 'state' });
+    requireMatch(isDeepStrictEqual(final, { balance: '0', paid: amount,
+      returned: String(BigInt(capStroops) - BigInt(amount)), closed: true }));
+    retain('close', final);
+    return final;
+  }
+
+  // Recovery uses the retained public observation, never the credential.
+  function settlement(actor) {
+    requireMatch(actor === observer || actor === operator);
+    const status = meter.snapshot(auditor);
+    const final = observed('close');
+    requireMatch(final && status.stopped && status.authorizedStroops === final.paid);
+    const scope = { approvalDigest, allocationId };
+    const payment = { ...scope, recipientId: recipient, finalAuthorizationId: status.lastAuthorizationId,
+      paidStroops: final.paid, evidenceId: hash(['recipient', approvalDigest, status.lastAuthorizationId, final]) };
+    const refund = { ...scope, recipientId: funder, closeEvidenceId: payment.evidenceId,
+      returnedStroops: final.returned, evidenceId: hash(['funder', approvalDigest, payment.evidenceId, final]) };
+    if (status.paidStroops === null) {
+      if (actor === observer) meter.recordClose(actor, payment);
+      else meter.reconcileClose(actor, payment);
+    } else if (status.returnedStroops === null) {
+      if (actor === observer) meter.recordReturn(actor, refund);
+      else meter.reconcileReturn(actor, refund);
+    } else throw new Error('Local settlement already reconciled.');
+  }
+
+  return { fund, challenge, authorize, verify, record, reconcile, evidence, close, settlement, dispose: () => db.close() };
 }
