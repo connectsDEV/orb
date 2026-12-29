@@ -15,6 +15,7 @@ const exact = (value, keys) => capability(value) && Object.keys(value).length ==
   keys.every(key => Object.hasOwn(value, key));
 const amount = value => uint(value, 127) && value !== '0';
 const validReleaseId = value => typeof value === 'string' && /^[0-9a-f]{32}$/.test(value);
+const releaseKeys = ['routeId', 'releaseId', 'amountStroops'];
 const scopeKeys = ['projectId', 'gameId', 'campaignId', 'roomId'];
 const scopeOf = ({ projectId, gameId, campaignId, roomId }) => ({ projectId, gameId, campaignId, roomId });
 
@@ -25,8 +26,9 @@ function insist(condition, message) {
 /**
  * Server-only, unaudited offline sponsor/operator SDK. Keep one durable book per fixture, and
  * provision distinct capability objects from authenticated server context, never participant JSON.
- * The creator's reviewed approval sets route and treasury policy; only each sponsor can issue its
- * own W reference. Keep the original approved fixture and absolute book path through restart.
+ * The reviewed approval fixes the W route and exact amount for each release ID before any
+ * reservation. Only each sponsor can issue its own W reference. Keep the original approved
+ * fixture and absolute book path through restart.
  * None of these methods creates a transaction, requests a signature or moves XLM.
  */
 export function openSponsorRoutes({ path, approval, approvedDigest }, { creator, operator, sponsors }) {
@@ -34,17 +36,17 @@ export function openSponsorRoutes({ path, approval, approvedDigest }, { creator,
   insist(isAbsolute(path) && isHash(approvedDigest) && typeof encoded === 'string' && digest(encoded) === approvedDigest,
     'Expected an exact offline route approval');
   const pinned = JSON.parse(encoded);
-  insist(exact(pinned, ['version', 'source', 'projectId', 'expiresAt', 'pins', 'routes', 'captures', 'opening']) &&
+  insist(exact(pinned, ['version', 'source', 'projectId', 'expiresAt', 'pins', 'routes', 'releases', 'captures', 'opening']) &&
     pinned.version === ROUTE_VERSION && pinned.source === source && opaque(pinned.projectId) &&
     Number.isSafeInteger(pinned.expiresAt) && pinned.expiresAt > 0, 'Invalid offline route approval');
-  const { projectId, expiresAt, pins, routes, captures, opening } = pinned;
+  const { projectId, expiresAt, pins, routes, releases, captures, opening } = pinned;
   insist(exact(pins, ['receivingContract', 'authority', 'receiverCodeHash', 'resetAnchor']) &&
     isContract(pins.receivingContract) && pins.receivingContract !== XLM_SAC && isAccount(pins.authority) &&
     isHash(pins.receiverCodeHash) && exact(pins.resetAnchor, ['ledger', 'ledgerHash']) &&
     ledgerNumber(pins.resetAnchor.ledger) && isHash(pins.resetAnchor.ledgerHash) &&
     Array.isArray(captures) && captures.every(isHash) && isHash(opening) &&
     capability(creator) && capability(operator) && creator !== operator && sponsors instanceof Map &&
-    Array.isArray(routes) && routes.length > 0, 'Invalid offline route configuration');
+    Array.isArray(routes) && routes.length > 0 && Array.isArray(releases), 'Invalid offline route configuration');
   const actors = new Map(sponsors);
   const principals = new Set([creator, operator, ...actors.values()]);
   insist(principals.size === actors.size + 2 && [...principals].every(capability), 'Separate route principals required');
@@ -66,6 +68,16 @@ export function openSponsorRoutes({ path, approval, approvedDigest }, { creator,
     releaseRoutes.set(route.treasuryRouteId, route.treasury);
     treasuries.set(route.treasury, route.treasuryRouteId);
     byTag.set(route.routeId, { ...route, projectId });
+  }
+  for (const treasury of treasuries.keys()) {
+    insist(!fundingSources.has(treasury), 'Treasury cannot also be a sponsor source');
+  }
+
+  const approvedReleases = new Map();
+  for (const release of releases) {
+    insist(exact(release, releaseKeys) && validReleaseId(release.releaseId) && byTag.has(release.routeId) &&
+      amount(release.amountStroops) && !approvedReleases.has(release.releaseId), 'Invalid or reused approved release');
+    approvedReleases.set(release.releaseId, release);
   }
 
   const approvedCaptures = new Set(captures);
@@ -215,15 +227,16 @@ export function openSponsorRoutes({ path, approval, approvedDigest }, { creator,
     },
     reserveRelease(actor, request) {
       operating(actor);
-      insist(exact(request, ['routeId', 'releaseId', 'amountStroops']), 'Invalid release reservation');
+      insist(exact(request, releaseKeys), 'Invalid release reservation');
       const { routeId, releaseId, amountStroops } = request;
       insist(validReleaseId(releaseId) && amount(amountStroops), 'Invalid release reservation');
+      const approved = approvedReleases.get(releaseId);
+      insist(approved && approved.routeId === routeId && approved.amountStroops === amountStroops,
+        'Conflicting release reservation: ID, route and amount must match an approved release');
+      const route = byTag.get(routeId);
       return atomic(() => {
         const prior = releaseRow(releaseId);
-        if (prior) {
-          insist(prior.tag === routeId && prior.amount === amountStroops, 'Conflicting release reservation');
-          return releaseView(byTag.get(routeId), prior, false);
-        }
+        if (prior) return releaseView(route, prior, false);
         running();
         const row = requireIssued(routeId);
         const units = BigInt(amountStroops);
@@ -233,7 +246,7 @@ export function openSponsorRoutes({ path, approval, approvedDigest }, { creator,
           .run(epoch, releaseId, routeId, amountStroops, tip);
         sql('UPDATE w_route_v2 SET reserved = ? WHERE epoch = ? AND tag = ?')
           .run(String(BigInt(row.reserved) + units), epoch, routeId);
-        return releaseView(byTag.get(routeId), { id: releaseId, amount: amountStroops }, true);
+        return releaseView(route, { id: releaseId, amount: amountStroops }, true);
       });
     },
     confirmRelease(actor, releaseId, capture) {

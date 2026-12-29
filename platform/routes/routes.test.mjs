@@ -27,7 +27,7 @@ function setup(t, f, captures, options = {}) {
   const opening = f.balances(Number(f.pins.resetAnchor.ledger), 25, 3000, 4500);
   const approval = { version: ROUTE_VERSION, source: 'synthetic-offline', projectId,
     expiresAt: Number.MAX_SAFE_INTEGER, pins: f.pins, routes: settings(f), opening: routeDigest(opening),
-    captures: captures.map(routeDigest), ...options };
+    captures: captures.map(routeDigest), releases: [], ...options };
   const open = (config = approval) => openSponsorRoutes({ path, approval: config, approvedDigest: routeDigest(config) }, principals);
   return { open, approval, opening };
 }
@@ -50,7 +50,9 @@ test('two sponsors fund separate rooms in one campaign; one sponsor funds a seco
   const movedOtherTreasury = f.balances(100, 2175, 3100, 4501);
   const request = { routeId: tagA, releaseId: f.releaseId, amountStroops: '100' };
   const held = { routeId: tagB, releaseId: '77'.repeat(16), amountStroops: '100' };
-  const { open, opening } = setup(t, f, [first, second, third, release, beforeRelease, afterRelease, badPool, badTreasury, movedOtherTreasury]);
+  const unfunded = { ...request, releaseId: '44'.repeat(16), amountStroops: '1001' };
+  const { open, opening } = setup(t, f, [first, second, third, release, beforeRelease, afterRelease, badPool, badTreasury,
+    movedOtherTreasury], { releases: [request, held, unfunded] });
   {
     using sdk = open();
     assert.throws(() => sdk.issue(creator, tagA), /Sponsor consent/);
@@ -70,7 +72,7 @@ test('two sponsors fund separate rooms in one campaign; one sponsor funds a seco
     assert.equal(sdk.credit(operator, roomA, f.deposit(90, f.sourceA, a.address, 1000)).amountStroops, '1000');
     assert.equal(sdk.credit(operator, roomB, f.deposit(91, f.sourceB, b.address, 1000)).amountStroops, '1000');
     assert.equal(sdk.credit(operator, roomC, f.deposit(92, f.sourceA, c.address, 250)).amountStroops, '250');
-    assert.throws(() => sdk.reserveRelease(operator, { ...request, amountStroops: '1001' }), /Insufficient/);
+    assert.throws(() => sdk.reserveRelease(operator, unfunded), /Insufficient/);
     assert.equal(sdk.reserveRelease(operator, request).state, 'reserved');
     assert.equal(sdk.reserveRelease(operator, held).state, 'reserved');
     const before = sdk.reconcile(operator, opening, beforeRelease);
@@ -87,7 +89,7 @@ test('two sponsors fund separate rooms in one campaign; one sponsor funds a seco
     assert.equal(sdk.reserveRelease(operator, request).applied, false);
     // Stop fences new work; existing reservations are still recoverable without authorizing a resend.
     sdk.stop(creator);
-    assert.throws(() => sdk.reserveRelease(operator, { ...request, releaseId: '44'.repeat(16) }), /stopped/);
+    assert.throws(() => sdk.reserveRelease(operator, unfunded), /stopped/);
     assert.throws(() => sdk.confirmRelease(operator, held.releaseId, release), /snapshot entries/);
     const observed = sdk.confirmRelease(operator, f.releaseId, release);
     assert.equal(observed.state, 'released');
@@ -230,6 +232,84 @@ test('a ledger application position belongs to one envelope across restart, inde
   }
 });
 
+test('reviewed release IDs cannot debit a different W allocation or amount on the first request', t => {
+  const f = routeFixture();
+  const requestA = { routeId: tagA, releaseId: f.releaseId, amountStroops: '100' };
+  const requestB = { routeId: tagB, releaseId: '77'.repeat(16), amountStroops: '100' };
+  const depositA = f.deposit(90, f.sourceA, f.w(tagA), 500);
+  const depositB = f.deposit(91, f.sourceB, f.w(tagB), 500);
+  const releaseA = f.release(98);
+  const releaseB = f.release(99, { id: requestB.releaseId });
+  const snapshot = f.balances(99, 825, 3200, 4500);
+  const { open, approval, opening } = setup(t, f, [depositA, depositB, releaseA, releaseB, snapshot],
+    { releases: [requestA, requestB] });
+  const swappedA = { ...requestA, routeId: tagB }, swappedB = { ...requestB, routeId: tagA };
+  {
+    using sdk = open();
+    sdk.issue(sponsorA, tagA);
+    sdk.issue(sponsorB, tagB);
+    sdk.credit(operator, roomA, depositA);
+    sdk.credit(operator, roomB, depositB);
+    assert.throws(() => sdk.reserveRelease(operator, swappedA), /approved/);
+    assert.throws(() => sdk.reserveRelease(operator, swappedB), /approved/);
+    assert.throws(() => sdk.reserveRelease(operator, { ...requestA, amountStroops: '101' }), /approved/);
+    assert.throws(() => sdk.reserveRelease(operator, { ...requestA, amountStroops: '99' }), /approved/);
+    assert.throws(() => sdk.reserveRelease(operator, { ...requestA, releaseId: 'ab'.repeat(16) }), /approved/);
+    assert.deepEqual(monetary(sdk.read(sponsorA, tagA)), ['500', '500', '0', '0']);
+    assert.deepEqual(monetary(sdk.read(sponsorB, tagB)), ['500', '500', '0', '0']);
+  }
+  assert.throws(() => open({ ...approval, releases: [swappedA, swappedB] }), /pinned epoch/);
+  {
+    using sdk = open();
+    assert.throws(() => sdk.confirmRelease(operator, requestA.releaseId, releaseA), /not reserved/);
+    assert.throws(() => sdk.confirmRelease(operator, requestB.releaseId, releaseB), /not reserved/);
+    assert.equal(sdk.reserveRelease(operator, requestA).roomId, roomA.roomId);
+    assert.equal(sdk.reserveRelease(operator, requestB).roomId, roomB.roomId);
+  }
+  {
+    using sdk = open();
+    assert.equal(sdk.reserveRelease(operator, requestA).applied, false);
+    assert.equal(sdk.reserveRelease(operator, requestB).applied, false);
+    assert.equal(sdk.confirmRelease(operator, requestA.releaseId, releaseA).roomId, roomA.roomId);
+    assert.equal(sdk.confirmRelease(operator, requestB.releaseId, releaseB).roomId, roomB.roomId);
+    assert.deepEqual(monetary(sdk.read(sponsorA, tagA)), ['500', '400', '0', '100']);
+    assert.deepEqual(monetary(sdk.read(sponsorB, tagB)), ['500', '400', '0', '100']);
+    const cut = sdk.reconcile(operator, opening, snapshot);
+    assert.deepEqual(cut.pool, { openingStroops: '25', observedStroops: '825', availableStroops: '800',
+      reservedStroops: '0', unattributedStroops: '0', matches: true });
+    assert.deepEqual(cut.recipients, [
+      { treasury: f.treasury, openingStroops: '3000', observedStroops: '3200', releasedStroops: '200', matches: true },
+      { treasury: f.otherTreasury, openingStroops: '4500', observedStroops: '4500', releasedStroops: '0', matches: true },
+    ]);
+  }
+});
+
+test('a sponsor source cannot also be any configured treasury', t => {
+  const f = routeFixture();
+  const { open, approval } = setup(t, f, []);
+  const routes = approval.routes.map(route => route.routeId === tagB ? { ...route, source: f.otherTreasury } : route);
+  assert.throws(() => open({ ...approval, routes }), /treasury.*sponsor source/i);
+  assert.throws(() => open({ ...approval, routes: [...routes].reverse() }), /treasury.*sponsor source/i);
+  assert.throws(() => open({ ...approval, routes: approval.routes.map(route => route.routeId === tagB
+    ? { ...route, source: f.treasury } : route) }), /treasury.*sponsor source/i);
+  using sdk = open();
+  assert.equal(sdk.issue(sponsorB, tagB).source, f.sourceB);
+});
+
+test('approval must define unique release IDs against known W allocations', t => {
+  const f = routeFixture();
+  const { open, approval } = setup(t, f, []);
+  const release = { routeId: tagA, releaseId: f.releaseId, amountStroops: '100' };
+  const { releases, ...legacyApproval } = approval;
+  assert.throws(() => open(legacyApproval), /Invalid offline route approval/);
+  for (const invalid of [[release, { ...release, routeId: tagB }], [{ ...release, routeId: '999' }],
+    [{ ...release, amountStroops: '0' }], [{ ...release, releaseId: 'invalid' }]]) {
+    assert.throws(() => open({ ...approval, releases: invalid }), /Invalid or reused approved release/);
+  }
+  using sdk = open({ ...approval, releases: [release] });
+  assert.equal(sdk.issue(sponsorA, tagA).applied, true);
+});
+
 test('only the exact operator-authorized release clears a held reservation', t => {
   const f = routeFixture();
   const deposit = f.deposit(91, f.sourceA, f.w(tagA), 1000);
@@ -240,7 +320,9 @@ test('only the exact operator-authorized release clears a held reservation', t =
     f.release(95, { id: '23'.repeat(16) }), f.release(96, { tag: f.otherTreasuryRouteId }), f.release(97, { units: 99 })];
   const unknown = f.balances(100, 925, 3100, 4500);
   const request = { routeId: tagA, releaseId: f.releaseId, amountStroops: '100' };
-  const { open, opening } = setup(t, f, [deposit, excess, early, permitted, sameReservationAgain, newerConfig, unknown, ...denied]);
+  const pending = { ...request, releaseId: '55'.repeat(16) };
+  const { open, opening } = setup(t, f, [deposit, excess, early, permitted, sameReservationAgain, newerConfig, unknown, ...denied],
+    { releases: [request, pending] });
   {
     using sdk = open();
     sdk.issue(sponsorA, tagA);
@@ -258,7 +340,7 @@ test('only the exact operator-authorized release clears a held reservation', t =
   }
   {
     using sdk = open();
-    assert.throws(() => sdk.reserveRelease(operator, { ...request, releaseId: '55'.repeat(16) }), /stopped/);
+    assert.throws(() => sdk.reserveRelease(operator, pending), /stopped/);
     assert.deepEqual(monetary(sdk.read(sponsorA, tagA)), ['1000', '900', '100', '0']);
     sdk.confirmRelease(operator, f.releaseId, permitted);
     assert.throws(() => sdk.confirmRelease(operator, f.releaseId, sameReservationAgain), /already confirmed/);
