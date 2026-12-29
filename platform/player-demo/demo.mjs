@@ -193,9 +193,13 @@ export async function openPlayerFixture({ clock = Date.now, codeTtlMs, leaseTtlM
 }
 
 export async function launchPlayerFixture() {
+  if (!process.stdin.isTTY || !process.stderr.isTTY) {
+    process.exitCode = 1;
+    return;
+  }
   const { pairing, stop } = await openPlayerFixture();
-  console.log(`Offline player fixture. Open the private URL: ${pairing.uiUrl}`);
-  console.log('Pair in that tab. Start the local bridge, then Stop / take back seat and click push. Ctrl+C to end.');
+  process.stderr.write(`Offline player fixture. Open the private URL: ${pairing.uiUrl}\n` +
+    'Pair in that tab. Start the local bridge, then Stop / take back seat and click push. Ctrl+C to end.\n');
   const finish = () => {
     process.off('SIGINT', finish);
     process.off('SIGTERM', finish);

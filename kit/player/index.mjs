@@ -3,12 +3,14 @@ import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { z } from 'zod';
 import { action, empty, errorCode, pairSecret, refuse, tools } from './wire.mjs';
 
 const secret = () => randomBytes(32).toString('base64url');
 const digest = value => createHash('sha256').update(value).digest('hex');
 const equal = (a, b) => a?.seatId === b?.seatId && a?.generation === b?.generation;
 const bearer = /^Bearer ([A-Za-z0-9_-]{43})$/;
+const humanAction = action.extend({ seatId: z.string().min(1), generation: z.int().positive() });
 const json = (response, status, body) => {
   if (!response.destroyed) response.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
 };
@@ -265,10 +267,11 @@ export async function listenPlayerPairing({ scope, selection, seatId, participan
         return { pairCode, ...scopeOf(pending), seatId };
       }
       if (path === '/ui/action') {
-        const projection = (await humanSnapshot()).result;
-        if (!equal(projection.authority, humanBinding) || !projection.authority) refuse('revoked');
+        if (!equal(input, humanBinding)) refuse('revoked');
+        const { result: { authority } } = await humanSnapshot();
+        if (!equal(input, authority)) refuse('revoked');
         if (!await ownsSession()) refuse('forbidden');
-        return (await player.request('action', { ...input, ...humanBinding })).result;
+        return (await player.request('action', input)).result;
       }
       const { result: projection } = await humanSnapshot();
       if (session && !session.ended) {
@@ -309,7 +312,7 @@ export async function listenPlayerPairing({ scope, selection, seatId, participan
       }
       if (['/ui/pair', '/ui/revoke', '/ui/state', '/ui/action'].includes(path)) {
         if (token !== uiKey) refuse('forbidden');
-        const parsed = (path === '/ui/action' ? action : empty).safeParse(await readBody(request));
+        const parsed = (path === '/ui/action' ? humanAction : empty).safeParse(await readBody(request));
         if (!parsed.success) refuse('malformed');
         json(response, 200, await ui(path, parsed.data));
         return;

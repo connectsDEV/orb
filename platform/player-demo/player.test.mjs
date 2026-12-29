@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createRequire } from 'node:module';
 import { explainRejection } from '../policy-example/index.mjs';
@@ -66,6 +67,15 @@ async function tryPair(origin, pairCode, pattern) {
   });
 }
 
+test('noninteractive demo launch keeps both output streams private', async () => {
+  await assert.rejects(exec(process.execPath, [fileURLToPath(new URL('./demo.mjs', import.meta.url))], { timeout: 4000 }), error => {
+    assert.equal(error.code, 1);
+    assert.equal(error.stdout.length, 0);
+    assert.equal(error.stderr.length, 0);
+    return true;
+  });
+});
+
 test('trusted consent scopes real stdio tools and live Stop hands back the seat', { timeout: 12_000 }, async t => {
   const { origin, ui, opponent } = await setup(t);
   assert.deepEqual(await post(origin, '/ui/pair', 'f'.repeat(43)), { error: 'forbidden' });
@@ -114,7 +124,7 @@ test('trusted consent scopes real stdio tools and live Stop hands back the seat'
   await reject(call('game_observe'), /^revoked$/);
   const human = (await ui('state')).projection;
   assert.ok(human.authority.generation > authority.generation);
-  const reply = await ui('action', { revision: human.revision, key: 'replacement', choice: 'push' });
+  const reply = await ui('action', { revision: human.revision, key: 'replacement', choice: 'push', ...human.authority });
   assert.equal(reply.status, 'proposed');
   const { projection: replaced } = await ui('state');
   assert.deepEqual({ position: replaced.public.position, turns: replaced.public.turns, generation: replaced.public.lastGeneration },
@@ -163,6 +173,8 @@ test('leave fences an unknown outcome immediately and waits for reconciliation b
 test('independent policy explains native rejection and cannot act after handback', { timeout: 10_000 }, async t => {
   let allow = false;
   const { origin, ui } = await setup(t, { allowCommit: () => allow });
+  const { projection: initial } = await ui('state');
+  const delayed = { key: 'pre-handoff-click', revision: initial.revision, choice: 'push', ...initial.authority };
   const grant = await ui('pair');
   const { policy, close } = await launchPolicy(origin, grant.pairCode);
   t.after(close);
@@ -182,8 +194,14 @@ test('independent policy explains native rejection and cannot act after handback
   assert.equal(stale.status, 'stopped');
   assert.equal(stale.code, 'revoked');
   const human = (await ui('state')).projection;
-  assert.ok(human.authority.generation > observation.generation);
-  assert.equal((await ui('action', { key: 'human-replacement', revision: human.revision, choice: 'push' })).status, 'proposed');
+  assert.equal(delayed.generation, 1);
+  assert.equal(human.authority.generation, 3);
+  assert.equal(human.revision, delayed.revision);
+  assert.deepEqual(await ui('action', delayed), { error: 'revoked' });
+  const replacement = { key: 'human-replacement', revision: human.revision, choice: 'push' };
+  assert.deepEqual(await ui('action', replacement), { error: 'malformed' });
+  assert.deepEqual(await ui('action', { ...replacement, ...human.authority, seatId: 'R' }), { error: 'revoked' });
+  assert.equal((await ui('action', { ...replacement, ...human.authority })).status, 'proposed');
   const after = (await ui('state')).projection.public;
   assert.equal(after.turns, 1);
   assert.equal(after.position, 5);
@@ -202,7 +220,8 @@ test('independent host revocation cannot be reclaimed by a pending code', { time
       await tryPair(origin, consent.pairCode, /(?:revoked|forbidden)/);
       assert.deepEqual((await ui('state')).projection.authority, null);
       assert.deepEqual(await ui('pair'), { error: 'revoked' });
-      assert.deepEqual(await ui('action', { key: 'not-restored', revision: projection.revision, choice: 'push' }), { error: 'revoked' });
+      assert.deepEqual(await ui('action', { key: 'not-restored', revision: projection.revision, choice: 'push',
+        ...projection.authority }), { error: 'revoked' });
     });
   }
 });
@@ -211,7 +230,7 @@ test('a draining human surrender is restored only after the game reconciles', { 
   let defer = true;
   const { origin, ui } = await setup(t, { deferOutcome: () => defer });
   const { projection } = await ui('state');
-  const humanAction = { key: 'before-pairing', revision: projection.revision, choice: 'push' };
+  const humanAction = { key: 'before-pairing', revision: projection.revision, choice: 'push', ...projection.authority };
   assert.equal((await ui('action', humanAction)).status, 'proposed');
   const { pairCode } = await ui('pair');
   await tryPair(origin, pairCode, /^bagle-kit player-mcp: pending_effect/m);
@@ -239,7 +258,8 @@ test('a lost surrender reply preserves draining until the trusted receipt and ga
     },
   });
   const { projection } = await ui('state');
-  assert.equal((await ui('action', { key: 'pending-before-lost-surrender', revision: projection.revision, choice: 'push' })).status, 'proposed');
+  assert.equal((await ui('action', { key: 'pending-before-lost-surrender', revision: projection.revision, choice: 'push',
+    ...projection.authority })).status, 'proposed');
   const consent = await ui('pair');
   await tryPair(origin, consent.pairCode, /^bagle-kit player-mcp: unavailable/m);
   assert.deepEqual(await ui('revoke'), { status: 'draining' });
@@ -275,7 +295,8 @@ test('handback recovers the same human after the player UI is suspended', { time
       assert.equal(recovered.projection.authority.seatId, agent.projection.authority.seatId);
       assert.ok(recovered.projection.authority.generation > agent.projection.authority.generation);
       assert.equal(recovered.projection.private.marker, 'private-L');
-      assert.equal((await ui('action', { key: 'after-idle', revision: recovered.projection.revision, choice: 'push' })).status, 'proposed');
+      assert.equal((await ui('action', { key: 'after-idle', revision: recovered.projection.revision, choice: 'push',
+        ...recovered.projection.authority })).status, 'proposed');
       assert.equal((await ui('state')).projection.public.lastGeneration, recovered.projection.authority.generation);
     });
   }

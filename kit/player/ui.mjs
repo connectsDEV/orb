@@ -43,7 +43,7 @@ function render(state) {
   }
   code.hidden = !displayedCode;
   code.textContent = displayedCode ? `Agent: ${displayedCode.agentId}\nCode expires: ${time(displayedCode.expiresAtMs)}\nSet BAGLE_PLAYER_PAIR_CODE privately for this launch:\n${displayedCode.pairCode}\nRun: bagle-kit player-mcp ${location.origin}` : '';
-  pair.disabled = busy || !isHuman || draining || !!active;
+  pair.disabled = busy || pendingAction || !isHuman || draining || !!active;
   stop.disabled = !active && !state.pendingAgentId && !draining;
   const signature = JSON.stringify([projection.revision, projection.authority, projection.choices]);
   if (signature !== current) {
@@ -52,7 +52,8 @@ function render(state) {
       const button = document.createElement('button');
       button.type = 'button';
       button.textContent = typeof choice === 'string' ? choice : JSON.stringify(choice);
-      button.onclick = () => perform('action', { key: crypto.randomUUID(), revision: projection.revision, choice });
+      button.onclick = () => perform('action', { key: crypto.randomUUID(), revision: projection.revision, choice,
+        ...projection.authority });
       return button;
     }));
   }
@@ -88,12 +89,12 @@ async function perform(path, input) {
   busy = true;
   if (path === 'action') {
     pendingAction = true;
+    pair.disabled = true;
     effect.hidden = false;
     effect.textContent = 'Waiting for action response…';
     for (const button of choices.children) button.disabled = true;
   }
   const epoch = ++requestEpoch;
-  delete status.dataset.pairing;
   try {
     const result = await request(path, input);
     if (path === 'action') {
@@ -106,6 +107,7 @@ async function perform(path, input) {
       status.dataset.pairing = 'true';
       status.textContent = 'One-time pairing code issued. The human retains the seat until it is used.';
     } else if (path === 'revoke') {
+      delete status.dataset.pairing;
       displayedCode = null;
       status.textContent = result.status === 'left' ? 'Consent withdrawn. Check the controller above.' : 'Consent withdrawn. Handback is draining; the result is not yet known.';
     }
