@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../src/Bagle.Sdk/Bagle.Sdk.csproj" />
+    <None Include="../../../docs/beacon-v2.json" Link="beacon-v2.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

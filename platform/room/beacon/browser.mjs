@@ -1,0 +1,93 @@
+import { createRoomClient } from '/client.mjs';
+
+const element = id => document.getElementById(id);
+for (let cell = 0; cell < 9; cell++) {
+  const item = document.createElement('li');
+  item.textContent = cell;
+  element('lane').append(item);
+}
+
+let lastBoard;
+function render(projection) {
+  const { position, turn, L, R, winner } = projection.public;
+  for (const [id, value] of Object.entries({ position, turn, L, R, winner: winner ?? '—' })) element(id).textContent = value;
+  for (const item of element('lane').children) item.setAttribute('aria-current', String(Number(item.textContent) === position));
+  const binding = projection.authority;
+  element('authority').textContent = binding ? `${binding.seatId}:${binding.generation}` : 'spectator';
+  const intent = projection.private?.intent;
+  element('intent').textContent = intent ? `${intent.choice} (${intent.status})` : '—';
+  element('choices').textContent = projection.choices.join(', ') || '—';
+  const line = `Turn ${turn}, cell ${position} — L: ${L}, R: ${R}${winner ? `; winner: ${winner}` : ''}`;
+  if (line !== lastBoard) {
+    const entry = document.createElement('li');
+    entry.textContent = line;
+    element('history').append(entry);
+    lastBoard = line;
+  }
+}
+
+function readSurface() {
+  const text = id => element(id).textContent;
+  return {
+    cell: Number(element('lane').querySelector('[aria-current="true"]').textContent),
+    position: Number(text('position')), turn: Number(text('turn')), L: text('L'), R: text('R'),
+    winner: text('winner') === '—' ? null : text('winner'), authority: text('authority'),
+    intent: text('intent'), choices: text('choices'),
+  };
+}
+
+async function call(path, data) {
+  const response = await fetch(path, data === undefined ? {} : {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
+  });
+  if (!response.ok) throw new Error(await response.text());
+  return response.json();
+}
+
+async function run() {
+  let client, events, pushedSurfaces;
+  await call('/start', {});
+  for (;;) {
+    const { op, args } = await call('/next');
+    if (op === 'finish') {
+      element('status').textContent = args[0];
+      element('result').hidden = !args[1];
+      return;
+    }
+    let value, error, surface;
+    events = [];
+    pushedSurfaces = [];
+    try {
+      switch (op) {
+        case 'connect':
+          client = createRoomClient({ ...args[0], onEvent(event) {
+            events.push(event);
+            if (event.result.name === 'projection') {
+              render(event.result.value);
+              pushedSurfaces.push(readSurface());
+            }
+          } });
+          break;
+        case 'request': {
+          value = await client.request(...args);
+          const projection = value.result.projection ?? (['observe', 'snapshot'].includes(args[0]) ? value.result : null);
+          if (projection) {
+            render(projection);
+            surface = readSurface();
+          }
+          break;
+        }
+        case 'poll': value = await client.poll(); break;
+        case 'disconnect': await client.disconnect(); break;
+        default: throw new Error(`Unknown exercise instruction: ${op}`);
+      }
+    } catch (cause) { error = { message: cause.message, code: cause.code }; }
+    await call('/answer', { value, error, surface, events, pushedSurfaces, cursor: client?.cursor });
+  }
+}
+
+element('run').addEventListener('click', () => {
+  element('run').disabled = true;
+  element('status').textContent = 'Running…';
+  run().catch(error => { element('status').textContent = error.message; });
+});

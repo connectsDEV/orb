@@ -1,0 +1,93 @@
+import type { Authority, Outcome, Scope, Selection, Submission, SubmissionStatus } from './client.mjs';
+export { ROOM_VERSION } from './client.mjs';
+
+type ScalarSchema = { type: 'null' | 'boolean' } |
+  { type: 'string'; minLength?: number; maxLength?: number } |
+  { type: 'integer' | 'number'; minimum?: number; maximum?: number };
+export type Schema = ScalarSchema | { const: unknown } | { enum: readonly unknown[] } | { anyOf: readonly Schema[] } |
+  { type: 'array'; items: Schema; minItems?: number; maxItems?: number } |
+  { type: 'object'; properties: Readonly<Record<string, Schema>>; required?: readonly string[]; additionalProperties: false };
+export interface GameSchemas {
+  readonly public: Schema;
+  readonly private: Schema;
+  readonly choice: Schema;
+  readonly input: Schema;
+  readonly events: Readonly<Record<string, Schema>>;
+}
+export interface GameDefinition extends Selection {
+  readonly projectId: string;
+  readonly buildId: string;
+  readonly maxInputAgeMs: number;
+  readonly schemas: GameSchemas;
+}
+export type GameFrame = Authority & Readonly<{ epoch: number; frame: number; sampleTick: number; expiresAtMs: number; value: unknown }>;
+export type GameEvent = Readonly<{ memberId: string; authority: Authority | null; name: string; value: unknown }>;
+export type GameProjection = Readonly<{
+  public: unknown; private: unknown; choices: readonly unknown[]; deadlineMs: number | null; decisionId: string | null;
+}>;
+export type Checkpoint = Readonly<{ checkpointId: string; tick: number }>;
+export interface GameCommands {
+  membership: { memberId: string; change: 'join' | 'leave' | 'claim' | 'revoke'; authority: Authority | null };
+  project: { memberId: string; authority: Authority | null; tick: number; serverTimeMs: number };
+  submit: Authority & { submissionId: string; memberId: string; revision: number; decisionId: string; deadlineMs: number | null; choice: unknown };
+  advance: { tick: number; serverTimeMs: number; frames: readonly GameFrame[] };
+  lookup: { submissionId: string };
+  checkpoint: { tick: number };
+  restore: Checkpoint;
+}
+export interface GameResults {
+  membership: { accepted: boolean };
+  project: GameProjection;
+  submit: { status: 'proposed' | 'rejected' };
+  advance: { events: readonly GameEvent[] };
+  lookup: { status: SubmissionStatus | 'unknown' };
+  checkpoint: Checkpoint;
+  restore: { restored: boolean };
+}
+export type ExchangeMeta = Readonly<{ version: typeof import('./client.mjs').ROOM_VERSION; scope: Scope; messageId: string }>;
+export type GameRequest = { [Op in keyof GameCommands]: ExchangeMeta & Readonly<{ op: Op; data: Readonly<GameCommands[Op]> }> }[keyof GameCommands];
+export type GameReply = ExchangeMeta & (Readonly<{ result: GameResults[keyof GameResults]; error?: never }> |
+  Readonly<{ error: string; result?: never }>);
+export interface GameBinding extends GameDefinition {
+  /** Bind one authenticated game-side endpoint. The endpoint orders and deduplicates by messageId. */
+  exchange(context: Readonly<{ scope: Scope; definition: GameDefinition; clock: () => number }>):
+    ((request: GameRequest) => GameReply | Promise<GameReply>) | Promise<(request: GameRequest) => GameReply | Promise<GameReply>>;
+}
+export type Evidence = Scope & Authority & Submission & Readonly<{ memberId: string; revision: number }>;
+export interface RoomHost {
+  /** Issues a single-use admission bound to the authenticated participant principal. */
+  admit(scope: Scope, principal: string, expiresAtMs: number): string;
+  advance(scope: Scope): Promise<void>;
+  checkpoint(scope: Scope): Promise<Checkpoint>;
+  restore(scope: Scope): Promise<void>;
+  /** Game-only. Report an already durable terminal result; never use this to apply it. */
+  acknowledge(scope: Scope, submissionId: string, outcome: Outcome): Promise<Submission<Outcome>>;
+  reconcile(scope: Scope, submissionId: string): Promise<Submission>;
+  /** Trusted server-only metadata. Neither choice nor credentials cross this seam. */
+  evidence(scope: Scope, submissionId: string): Evidence | null;
+  evidenceByKey(scope: Scope, locator: Authority & { memberId: string; key: string }): Evidence | null;
+  /** Stops this runtime without closing durable rooms; use close on the room protocol to end play. */
+  shutdown(): Promise<void>;
+}
+export function createRoomHost(options: Readonly<{
+  filename?: string;
+  clock?: () => number;
+  graceMs?: number;
+  idleMs?: number;
+  /** Defaults to 50 with the system clock, or 0 (explicit advance) with an injected clock. */
+  tickMs?: number;
+  games: readonly GameBinding[];
+}>): RoomHost;
+export interface ConnectionContext {
+  readonly principal: string;
+  readonly projectId: string;
+  readonly buildId: string;
+}
+export type CredentialContext = ConnectionContext & (
+  Readonly<{ role: 'host' | 'participant'; scope?: Scope }> | Readonly<{ role: 'game'; scope: Scope }>
+);
+export function listenLoopback(host: RoomHost): Promise<Readonly<{
+  url: string;
+  credential(context: CredentialContext): string;
+  close(): Promise<void>;
+}>>;

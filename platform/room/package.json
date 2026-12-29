@@ -1,0 +1,22 @@
+{
+  "name": "@bagle/room",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=26.13.1" },
+  "exports": {
+    ".": { "types": "./client.d.mts", "default": "./client.mjs" },
+    "./client": { "types": "./client.d.mts", "default": "./client.mjs" },
+    "./node": { "types": "./node.d.mts", "node": "./node.mjs" }
+  },
+  "files": [
+    "client.mjs",
+    "client.d.mts",
+    "node.mjs",
+    "node.d.mts",
+    "protocol.mjs",
+    "room.mjs",
+    "store.mjs",
+    "beacon/"
+  ]
+}

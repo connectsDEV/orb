@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Beacon room conformance peer</title>
+<style>
+  body { max-width: 48rem; margin: 3rem auto; padding: 0 1rem; font: 1rem system-ui, sans-serif; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: .5rem 1rem; }
+  dd { margin: 0; }
+  #lane { display: grid; grid-template-columns: repeat(9, 1fr); list-style: none; gap: .3rem; padding: 0; }
+  #lane li { min-width: 1.2em; text-align: center; border: 1px solid; padding: .5rem 0; }
+  [aria-current="true"] { font-weight: bold; outline: 2px solid; background: #f0cd51; color: #222; }
+</style>
+<h1>Beacon · local conformance peer</h1>
+<p>This tab is Dee, a spectator. It uses the public room SDK and receives no private intent.</p>
+<button id="run">Run pinned transcript</button>
+<p id="status" role="status">Ready</p>
+<ol id="lane" aria-label="Nine-cell Beacon lane"></ol>
+<dl aria-live="polite">
+  <dt>Beacon cell</dt><dd id="position">—</dd>
+  <dt>Current turn</dt><dd id="turn">—</dd>
+  <dt>Left controller</dt><dd id="L">—</dd>
+  <dt>Right controller</dt><dd id="R">—</dd>
+  <dt>Winner</dt><dd id="winner">—</dd>
+  <dt>Your seat</dt><dd id="authority">—</dd>
+  <dt>Your intent</dt><dd id="intent">—</dd>
+  <dt>Available choices</dt><dd id="choices">—</dd>
+</dl>
+<a href="/result" id="result" hidden>Download observed browser transcript</a>
+<h2>Public board changes</h2>
+<ol id="history"></ol>
+<script type="module" src="/browser.mjs"></script>
