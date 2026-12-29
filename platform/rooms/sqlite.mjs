@@ -80,7 +80,7 @@ export function openDurableJournal(storage, storageFailed) {
           const iv = randomBytes(12);
           const cipher = createCipheriv('aes-256-gcm', delivery, iv);
           cipher.setAAD(Buffer.from(memberId));
-          const body = cipher.update(JSON.stringify(event));
+          const body = cipher.update(JSON.stringify(event), 'utf8');
           const tail = cipher.final();
           put.run(memberId, Number(event.name === 'offer'), Buffer.concat([iv, cipher.getAuthTag(), body, tail]).toString('base64url'));
         });

@@ -9,7 +9,7 @@ import { exerciseAlarms, exerciseHibernation } from './physical.mjs';
 
 const pin = JSON.parse(await readFile(new URL('../../docs/beacon-v2.json', import.meta.url), 'utf8'));
 const [target, origin, reportPath] = process.argv.slice(2);
-const bundle = new URL('./dist/client.mjs', import.meta.url);
+const bundle = process.env.BAGLE_ROOMS_CLIENT_BUNDLE ?? new URL('./dist/client.mjs', import.meta.url);
 const peers = [...new Set([pin.initial.L.split(':')[0], pin.initial.R.split(':')[0], ...pin.watchers])];
 const readReport = async path => JSON.parse(await readFile(path, 'utf8'));
 
@@ -60,8 +60,11 @@ if (target === 'compare' && origin && reportPath) {
   console.log('Same ordered Beacon outcomes, private deliveries, and browser snapshots');
 } else if (target === 'node' && origin && !reportPath) {
   await serveBeaconBrowser(pin, { reportPath: origin, clientModule: bundle, browserPeers: peers });
-} else if (['cf', 'wrangler', 'wall'].includes(target) && origin && (target === 'wall' || reportPath)) {
-  if (platform() === 'win32' && Number(release().split('.').at(-1)) < 22000) throw new Error('Workers comparison requires a supported host, not Windows 10');
+} else if (['cf', 'wrangler', 'workerd', 'wall'].includes(target) && origin && (target === 'wall' || reportPath)) {
+  if (platform() === 'win32' && Number(release().split('.').at(-1)) < 22000) {
+    if (process.env.BAGLE_EXPERIMENTAL_WINDOWS_10 !== '1') throw new Error('Windows 10 requires an explicit experimental trial');
+    console.warn(`Experimental Windows ${release()} result only; not a supported-host verdict.`);
+  }
   const control = fixtureControl(localOrigin(origin), process.env.BAGLE_FIXTURE_TOKEN);
   if (target === 'wall') {
     console.log(JSON.stringify(await exerciseAlarms(control)));
@@ -72,5 +75,5 @@ if (target === 'compare' && origin && reportPath) {
       replay: (value, options) => replayBeacon(value, { ...options, openLocal: openWorkers(control) }) });
   }
 } else {
-  throw new Error('Usage: conformance.mjs node report.json | cf|wrangler http://127.0.0.1:PORT report.json | wall http://127.0.0.1:PORT | compare node.json workers.json');
+  throw new Error('Usage: conformance.mjs node report.json | cf|wrangler|workerd http://127.0.0.1:PORT report.json | wall http://127.0.0.1:PORT | compare node.json workers.json');
 }

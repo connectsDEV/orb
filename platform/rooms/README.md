@@ -8,6 +8,8 @@ A participant uses its own private short-lived token, not the host or game token
 
 This exercise requires a supported, isolated host with permission to install and run the toolchains. Do not run a migration or start Cloudflare services from the evidence checkout. Use Node 26.13.1, npm 12.2.3 and separate locked dependencies in this directory and `../cf`. The control lock keeps its historical metadata name; this directory contains the maintained transport, not the archived prototype. `cf` 1.4.0 is primary. Its local delegate needs a declared Wrangler installation. The staging command links the reviewed installations into a fresh local project, without changing either lock. Do not copy that project as a release. Wrangler 4.177.0 and its `wrangler.jsonc` remain an independent control. The two use different configuration formats. Never apply either fixture configuration to a managed account.
 
+For a separately authorized Windows 10 experiment only, set `BAGLE_EXPERIMENTAL_WINDOWS_10=1` on the comparison driver. Results describe that machine, not vendor support. Set `BAGLE_ROOMS_CLIENT_BUNDLE` to the absolute path of the reviewed browser bundle when building in a disposable directory. Keep the same bundle for each host.
+
 After separate provisioning, from this directory:
 
 ```sh
@@ -23,5 +25,7 @@ Open the local URL, run the transcript and retain the host report privately. For
 npm run conformance -- cf http://127.0.0.1:8787 cf.json
 npm run conformance -- compare node.json cf.json
 ```
+
+For a separately authorized standalone comparison, use the same prebundled Worker and `workerd serve ./wrangler.jsonc --env-file .dev.vars --data-dir <fresh-store> --socket-addr http=127.0.0.1:8787`. Select `workerd` instead of `cf` and record a distinct report. Failure to observe eviction or a recovered connection is not a successful portability result.
 
 Repeat for `wrangler` with a distinct report. Repeat on fresh state with `BAGLE_FIXTURE_CLOCK=wall` and `npm run conformance -- wall http://127.0.0.1:8787` for real alarm behavior. Retain failure evidence and independently checked delivery, deadline, accepted effect and physical socket observations. Test relay loss and record storage, memory and latency independently on each host. No network credentials are needed for the offline unit checks. The installed binary, hibernation and actual browser results on each host must be verified before claiming parity. No standalone workerd or managed availability result is implied.

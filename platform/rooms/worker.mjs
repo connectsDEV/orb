@@ -45,6 +45,15 @@ function safeClose(connection, code, reason) {
   try { connection.close(code, reason); } catch { /* The carrier already dropped. */ }
 }
 
+// A hibernatable socket closed during onConnect may never deliver its close
+// frame through the upgrade. Refuse outside the object, without a room slot.
+function refuseUpgrade() {
+  const [client, server] = Object.values(new WebSocketPair());
+  server.accept();
+  server.close(1013, 'Room unavailable');
+  return new Response(null, { status: 101, webSocket: client });
+}
+
 /** Bound entry for a creator's reviewed HTTPS Worker, not a loopback fallback. */
 export function createBoundPartyRooms({ serverOrigin, browserOrigins = [], ...options }) {
   if (!httpsOrigin(serverOrigin) || !browserOrigins.every(httpsOrigin)) throw new TypeError('Expected explicit HTTPS origins');
@@ -79,7 +88,7 @@ export function createPartyRooms({ originPolicy, authenticate, openGame, graceMs
         const response = await super.fetch(request);
         // The pinned library can produce a separate 101 with a raw stack on setup failure.
         // Only forward an upgrade that actually reached our own accepted connection hook.
-        if (opening && !this.#accepted.delete(key)) return fail(503, 'unavailable');
+        if (opening && (!this.#accepted.delete(key) || !this.#sockets.has(key))) return fail(503, 'unavailable');
         return response.status >= 500 ? fail(503, 'unavailable') : response;
       } catch {
         return fail(503, 'unavailable');
@@ -178,7 +187,9 @@ export function createPartyRooms({ originPolicy, authenticate, openGame, graceMs
       }
     }
 
-    async onClose(connection) {
+    async onClose(connection, code) {
+      // An empty close frame is reported as 1005, which PartyServer cannot echo.
+      if (code === 1005) safeClose(connection, 1000, '');
       if (!this.#sockets.has(connection.id)) return;
       await this.#room.order(async () => {
         const socket = this.#sockets.get(connection.id);
@@ -263,9 +274,17 @@ export function createPartyRooms({ originPolicy, authenticate, openGame, graceMs
           body = JSON.stringify({ version: ROOM_VERSION, op: 'create', data: { gameId, definitionVersion } });
         }
       } else return fail(404, 'not_found');
-      return await routePartykitRequest(new Request(url, { method: request.method, headers: forward, body }),
-        { Room: env.Room ?? ctx.exports.RoomServer },
-        { routingRetry: false }) ?? fail(404, 'not_found');
+      // cf exposes this Worker's own namespace as a callable loopback binding.
+      // PartyServer discovers only object-valued namespaces.
+      const namespace = env.Room ?? ctx.exports.RoomServer;
+      const Room = typeof namespace === 'function' ? {
+        idFromName: name => namespace.idFromName(name),
+        get: (id, options) => namespace.get(id, options),
+      } : namespace;
+      const response = await routePartykitRequest(new Request(url, { method: request.method, headers: forward, body }),
+        { Room }, { routingRetry: false });
+      if (ws && response?.status === 503) return refuseUpgrade();
+      return response ?? fail(404, 'not_found');
     } catch (error) {
       const code = error instanceof TypeError ? 'malformed' : failure(error).error;
       return fail(code === 'forbidden' ? 403 : code === 'malformed' ? 400 : 503, code);
