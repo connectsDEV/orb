@@ -348,7 +348,7 @@ if (!isMainThread) {
     const guest = players.createGuest(projectId);
     const admin = host.openStaffSession(projectId, administrator.credential);
     const account = createAccount(players, projectId, guest.sessionToken);
-    const roles = ['game-author', 'operator', 'sponsor', 'signer'];
+    const roles = ['game-author', 'operator', 'sponsor', 'signer', 'achievement-issuer', 'achievement-verifier', 'achievement-operator'];
     const staff = roles.map(role => {
       const grant = host.grantRole(projectId, admin.sessionToken, role);
       return { ...grant, ...host.openStaffSession(projectId, grant.credential) };

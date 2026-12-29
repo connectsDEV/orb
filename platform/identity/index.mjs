@@ -5,7 +5,8 @@ import { advanceRestoreFence, attachRestoreFence, initializeWriteHistory, verify
 import { identityStores } from './store.mjs';
 
 const administrator = 'project-administrator';
-const delegatedRoles = new Set(['game-author', 'operator', 'sponsor', 'signer']);
+const delegatedRoles = new Set(['game-author', 'operator', 'sponsor', 'signer',
+  'achievement-issuer', 'achievement-verifier', 'achievement-operator']);
 const idPattern = /^[a-z][a-z0-9_-]{0,31}$/;
 const secretPattern = /^(?:r_)?[A-Za-z0-9_-]{43}$/;
 const newSecret = () => randomBytes(32).toString('base64url');
@@ -91,7 +92,7 @@ const schema = `
   CREATE INDEX IF NOT EXISTS participants_account ON participants(account_id);
   CREATE TABLE IF NOT EXISTS staff (
     id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
-    role TEXT NOT NULL CHECK (role IN ('project-administrator', 'game-author', 'operator', 'sponsor', 'signer')),
+    role TEXT NOT NULL CHECK (role IN (${[administrator, ...delegatedRoles].map(role => `'${role}'`).join(', ')})),
     credential BLOB NOT NULL UNIQUE, UNIQUE (project_id, id)
   ) STRICT;
   CREATE TABLE IF NOT EXISTS sessions (
@@ -121,6 +122,15 @@ const schema = `
 `;
 
 function initializeSchema(db, sql) {
+  const previousStaff = sql.get`SELECT sql FROM main.sqlite_schema WHERE type = 'table' AND name = 'staff'`;
+  const legacyStaff = previousStaff && !previousStaff.sql.includes("'achievement-issuer'");
+  if (legacyStaff) db.exec(`
+    ALTER TABLE sessions RENAME TO legacy_staff_sessions;
+    ALTER TABLE staff RENAME TO legacy_staff;
+    DROP INDEX IF EXISTS sessions_participant;
+    DROP INDEX IF EXISTS sessions_staff;
+    DROP INDEX IF EXISTS sessions_expiry;
+  `);
   const legacy = sql.get`SELECT 1 FROM pragma_table_info('inventory_claims') WHERE name = 'grant_id'`;
   if (legacy) db.exec(`
     ALTER TABLE inventory_claims RENAME TO legacy_inventory_claims;
@@ -128,6 +138,12 @@ function initializeSchema(db, sql) {
     DROP INDEX inventory_grants_player;
   `);
   db.exec(schema);
+  if (legacyStaff) db.exec(`
+    INSERT INTO staff SELECT id, project_id, role, credential FROM legacy_staff;
+    INSERT INTO sessions SELECT credential, project_id, participant_id, staff_id, expires_at FROM legacy_staff_sessions;
+    DROP TABLE legacy_staff_sessions;
+    DROP TABLE legacy_staff;
+  `);
   if (!legacy) return;
   for (const row of sql.iterate`SELECT c.*, g.participant_id, g.item_id, g.quantity, g.evidence, g.revision
     FROM legacy_inventory_claims c LEFT JOIN legacy_inventory_grants g USING (project_id, source, grant_id)`) {
@@ -194,13 +210,19 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
     return session.participant_id;
   }
 
-  function staffSession(projectId, token, role, at) {
-    requireThat(typeof projectId === 'string' && (role === administrator || delegatedRoles.has(role)));
-    const session = sql.get`SELECT staff.id FROM sessions JOIN staff ON staff.id = sessions.staff_id
-      WHERE sessions.credential = ${digest(token)} AND sessions.project_id = ${projectId}
-      AND sessions.expires_at > ${at} AND staff.role = ${role}`;
+  function readStaffSession(projectId, token, at) {
+    requireThat(typeof projectId === 'string');
+    const session = sql.get`SELECT staff.id AS staffId, staff.role FROM sessions JOIN staff ON staff.id = sessions.staff_id
+      WHERE sessions.credential = ${digest(token)} AND sessions.project_id = ${projectId} AND sessions.expires_at > ${at}`;
     requireThat(session);
-    return { staffId: session.id, role };
+    return { staffId: session.staffId, role: session.role };
+  }
+
+  function staffSession(projectId, token, role, at) {
+    requireThat(role === administrator || delegatedRoles.has(role));
+    const actor = readStaffSession(projectId, token, at);
+    requireThat(actor.role === role);
+    return actor;
   }
 
   function participant(projectId, participantId) {
@@ -639,7 +661,7 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
   }
 
   const identity = Object.freeze({ players, host });
-  identityStores.set(identity, { atomic, now, sql, exec: statement => db.exec(statement), staffSession, playerSession,
+  identityStores.set(identity, { atomic, now, sql, exec: statement => db.exec(statement), readStaffSession, staffSession, playerSession,
     fenceRestore: () => advanceRestoreFence(sql),
     grantSeasonReward: data => grantInventory({ ...data, source: 'season-reward' }, 'season-reward') });
   return identity;

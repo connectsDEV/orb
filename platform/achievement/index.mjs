@@ -6,10 +6,10 @@ export const SOURCE_NETWORK = 'fictional-arbor';
 export const TARGET_NETWORK = 'fictional-harbor';
 export const CLAIM = 'completed-event-scorer';
 
-const operatorRole = 'operator';
 const adminRole = 'project-administrator';
 const maxGrantMs = 300_000;
-const roleKeys = ['issuerId', 'verifierId', 'operatorId'];
+const duties = Object.freeze({ issuerId: 'achievement-issuer', verifierId: 'achievement-verifier', operatorId: 'achievement-operator' });
+const roleKeys = Object.keys(duties);
 const scopeKeys = ['schemaVersion', 'claim', 'sourceNetwork', 'targetNetwork', 'projectId', 'seasonId', 'eventId',
   'contentVersion', 'buildId', 'gameId', 'definitionVersion', ...roleKeys, 'expiresAtMs'];
 const presentationKeys = [...scopeKeys, 'subjectId', 'grantId', 'evidenceId'];
@@ -60,11 +60,12 @@ const obligationOf = ({ projectId, subjectId, eventId }) =>
 const schema = `
   CREATE TABLE IF NOT EXISTS achievement_consents (
     project_id TEXT NOT NULL, subject_id TEXT NOT NULL, grant_id TEXT PRIMARY KEY,
-    binding BLOB NOT NULL, evidence BLOB NOT NULL, issued INTEGER NOT NULL DEFAULT 0 CHECK (issued IN (0, 1)),
+    binding BLOB NOT NULL, evidence BLOB NOT NULL, consented_at INTEGER NOT NULL,
     FOREIGN KEY (project_id, subject_id) REFERENCES participants(project_id, id) ON DELETE CASCADE
   ) STRICT;
   CREATE INDEX IF NOT EXISTS achievement_consents_subject ON achievement_consents(project_id, subject_id);
-  CREATE INDEX IF NOT EXISTS achievement_consents_issued_evidence ON achievement_consents(project_id, evidence) WHERE issued = 1;
+  CREATE INDEX IF NOT EXISTS achievement_consents_evidence ON achievement_consents(project_id, evidence);
+  CREATE TABLE IF NOT EXISTS restore_fence.achievement_issuances (binding BLOB PRIMARY KEY, issued_at INTEGER NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS restore_fence.achievement_projects (
     project_id TEXT PRIMARY KEY, issuer_id TEXT NOT NULL, verifier_id TEXT NOT NULL, operator_id TEXT NOT NULL,
     stopped INTEGER NOT NULL DEFAULT 0 CHECK (stopped IN (0, 1))
@@ -80,7 +81,7 @@ const schema = `
 export function openAchievement({ identity, network } = {}) {
   const store = identityStores.get(identity);
   requireThat(store && (network === SOURCE_NETWORK || network === TARGET_NETWORK));
-  const { atomic, now, sql, exec, staffSession, playerSession } = store;
+  const { atomic, now, sql, exec, readStaffSession, staffSession, playerSession } = store;
   atomic(() => { exec(seasonSchema); exec(schema); });
 
   function currentProject(projectId) {
@@ -89,8 +90,9 @@ export function openAchievement({ identity, network } = {}) {
   }
 
   function liveStaff(projectId, { issuerId, verifierId, operatorId }) {
-    const result = sql.get`SELECT count(*) AS total FROM staff WHERE project_id = ${projectId} AND role = ${operatorRole}
-      AND id IN (${issuerId}, ${verifierId}, ${operatorId})`;
+    const result = sql.get`SELECT count(*) AS total FROM staff WHERE project_id = ${projectId}
+      AND ((id = ${issuerId} AND role = ${duties.issuerId}) OR (id = ${verifierId} AND role = ${duties.verifierId})
+        OR (id = ${operatorId} AND role = ${duties.operatorId}))`;
     requireThat(result.total === roleKeys.length, 'forbidden');
   }
 
@@ -112,14 +114,16 @@ export function openAchievement({ identity, network } = {}) {
   }
 
   function exactGrant({ projectId, subjectId, grantId }, binding) {
-    const row = sql.get`SELECT issued, evidence FROM achievement_consents WHERE project_id = ${projectId} AND subject_id = ${subjectId}
-      AND grant_id = ${grantId} AND binding = ${binding}`;
+    const row = sql.get`SELECT consent.consented_at, consent.evidence, issuance.issued_at
+      FROM achievement_consents AS consent LEFT JOIN restore_fence.achievement_issuances AS issuance USING (binding)
+      WHERE consent.project_id = ${projectId} AND consent.subject_id = ${subjectId}
+        AND consent.grant_id = ${grantId} AND consent.binding = ${binding}`;
     requireThat(row, 'forbidden');
     return row;
   }
 
   function staffActor(scope, token, at, key) {
-    requireThat(staffSession(scope.projectId, token, operatorRole, at).staffId === scope[key], 'forbidden');
+    requireThat(staffSession(scope.projectId, token, duties[key], at).staffId === scope[key], 'forbidden');
   }
 
   function checkRevocation(reference, code) {
@@ -168,8 +172,8 @@ export function openAchievement({ identity, network } = {}) {
         const grantId = randomUUID();
         const presentation = { ...subjectScope, grantId, evidenceId: evidence.toString('hex') };
         const binding = bindingOf(presentation);
-        sql.run`INSERT INTO achievement_consents (project_id, subject_id, grant_id, binding, evidence)
-          VALUES (${scope.projectId}, ${subjectId}, ${grantId}, ${binding}, ${evidence})`;
+        sql.run`INSERT INTO achievement_consents (project_id, subject_id, grant_id, binding, evidence, consented_at)
+          VALUES (${scope.projectId}, ${subjectId}, ${grantId}, ${binding}, ${evidence}, ${at})`;
         return Object.freeze(presentation);
       });
     },
@@ -179,8 +183,13 @@ export function openAchievement({ identity, network } = {}) {
       return atomic(() => {
         const at = now();
         staffActor(scope, token, at, 'issuerId');
-        liveGrant(scope, binding, at);
-        sql.run`UPDATE achievement_consents SET issued = 1 WHERE grant_id = ${scope.grantId}`;
+        const grant = liveGrant(scope, binding, at);
+        requireThat(at >= grant.consented_at, 'not_yet_consented');
+        if (grant.issued_at === null) {
+          sql.run`INSERT INTO restore_fence.achievement_issuances VALUES (${binding}, ${at})`;
+        } else {
+          requireThat(at >= grant.issued_at, 'not_yet_issued');
+        }
         return Object.freeze(scope);
       });
     },
@@ -197,17 +206,20 @@ export function openAchievement({ identity, network } = {}) {
       requireThat(id(projectId) && hexDigest(evidenceId));
       const evidence = Buffer.from(evidenceId, 'hex');
       atomic(() => {
-        const actor = staffSession(projectId, token, operatorRole, now());
+        const actor = staffSession(projectId, token, duties.issuerId, now());
         requireThat(currentProject(projectId)?.issuerId === actor.staffId, 'forbidden');
-        requireThat(sql.get`SELECT 1 FROM achievement_consents WHERE project_id = ${projectId}
-          AND evidence = ${evidence} AND issued = 1`, 'forbidden');
+        requireThat(sql.get`SELECT 1 FROM achievement_consents AS consent
+          JOIN restore_fence.achievement_issuances AS issuance USING (binding)
+          WHERE consent.project_id = ${projectId} AND consent.evidence = ${evidence}`, 'forbidden');
         recordRevocation(evidence);
       });
     },
     stop(projectId, token) {
       requireThat(id(projectId));
       atomic(() => {
-        staffSession(projectId, token, adminRole, now());
+        const actor = readStaffSession(projectId, token, now());
+        requireThat(actor.role === adminRole ||
+          (actor.role === duties.operatorId && actor.staffId === currentProject(projectId)?.operatorId), 'forbidden');
         requireThat(sql.run`UPDATE restore_fence.achievement_projects SET stopped = 1 WHERE project_id = ${projectId}`.changes === 1,
           'forbidden');
       });
@@ -221,7 +233,9 @@ export function openAchievement({ identity, network } = {}) {
     return atomic(() => {
       const at = now();
       staffActor(scope, token, at, role);
-      requireThat(liveGrant(scope, binding, at).issued, 'unissued');
+      const { issued_at: issuedAt } = liveGrant(scope, binding, at);
+      requireThat(issuedAt !== null, 'unissued');
+      requireThat(at >= issuedAt, 'not_yet_issued');
       const existing = sql.get`SELECT credited, binding = ${binding} AS same
         FROM restore_fence.achievement_credits WHERE obligation = ${obligation}`;
       if (existing) requireThat(existing.same, existing.credited ? 'already_credited' : 'already_reserved');

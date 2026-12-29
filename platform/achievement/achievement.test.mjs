@@ -56,14 +56,14 @@ async function fixture(t) {
   let identity = openIdentity({ storePath, clock });
   const { projectId, administrator } = identity.host.createProject(projectFields);
   const admin = identity.host.openStaffSession(projectId, administrator.credential).sessionToken;
-  function delegate() {
-    const { credential } = identity.host.grantRole(projectId, admin, 'operator');
+  function delegate(role) {
+    const { credential } = identity.host.grantRole(projectId, admin, role);
     return identity.host.openStaffSession(projectId, credential);
   }
-  const jobs = delegate();
-  const issuer = delegate();
-  const verifier = delegate();
-  const operator = delegate();
+  const jobs = delegate('operator');
+  const issuer = delegate('achievement-issuer');
+  const verifier = delegate('achievement-verifier');
+  const operator = delegate('achievement-operator');
   const roles = { issuerId: issuer.staffId, verifierId: verifier.staffId, operatorId: operator.staffId };
   const games = new Map();
   const roomHost = createRoomHost({ clock, games: [{ projectId, ...content, maxInputAgeMs: 100,
@@ -130,7 +130,7 @@ async function fixture(t) {
     const source = open(SOURCE_NETWORK);
     return source.issue(issuer.sessionToken, source.consent(player.sessionToken, request));
   }
-  return { directory, storePath, clock, score, finish, open, restart, issue, player, other, issuer, verifier, operator, admin,
+  return { directory, storePath, clock, score, finish, open, restart, issue, player, other, issuer, verifier, operator, admin, delegate,
     jobs, season, request, projectId, get identity() { return identity; }, advance: value => { at = value; } };
 }
 
@@ -142,7 +142,9 @@ test('only scored participation in the exact completed event can be issued and i
   const target = f.open(TARGET_NETWORK);
   const { issuerId, verifierId, operatorId } = f.request;
   assert.throws(() => source.configure(f.projectId, f.admin, { issuerId, verifierId, operatorId: verifierId }), code('malformed'));
-  assert.throws(() => source.configure(f.projectId, f.admin, { issuerId, verifierId, operatorId: f.jobs.staffId }), code('conflict'));
+  assert.throws(() => source.configure(f.projectId, f.admin, { issuerId, verifierId, operatorId: f.jobs.staffId }), code('forbidden'));
+  const outsider = f.delegate('achievement-operator');
+  assert.throws(() => source.configure(f.projectId, f.admin, { issuerId, verifierId, operatorId: outsider.staffId }), code('conflict'));
   await f.score(eventId, f.player);
   assert.throws(() => source.consent(f.player.sessionToken, f.request), code('not_earned'));
   await f.score(otherEvent, f.other);
@@ -221,17 +223,66 @@ test('separate adapters racing two approved grants produce only one credit, even
   assert.deepEqual(target.credit(f.operator.sessionToken, winner), { status: 'already_credited' });
 });
 
-test('project Stop between reservation and credit survives restoration and blocks fresh grants', async t => {
+test('achievement staff cannot create season matches or complete the event they verify', async t => {
+  const f = await fixture(t);
+  const actors = [f.issuer, f.verifier, f.operator];
+  f.advance(epoch + 2000);
+  for (const { sessionToken } of actors) {
+    await assert.rejects(f.season.matches.create(f.projectId, sessionToken, eventId), code('forbidden'));
+  }
+  await f.score(eventId, f.player);
+  f.advance(epoch + 10_000);
+  for (const { sessionToken } of actors) {
+    assert.throws(() => f.season.operator.completeEvent(f.projectId, sessionToken, eventId), code('forbidden'));
+  }
+  f.finish();
+  assert.deepEqual(f.open(TARGET_NETWORK).reserve(f.verifier.sessionToken, f.issue()), { status: 'reserved' });
+});
+
+test('the first issuance time fences reserve and credit, even after retry and archive restore', async t => {
+  const f = await fixture(t);
+  await f.score(eventId, f.player);
+  f.finish();
+  let source = f.open(SOURCE_NETWORK);
+  const consent = source.consent(f.player.sessionToken, f.request);
+  const archive = join(f.directory, 'before-issue.sqlite');
+  await f.identity.host.backup(archive);
+  f.advance(epoch + 9000);
+  assert.throws(() => source.issue(f.issuer.sessionToken, consent), code('not_yet_consented'));
+  f.advance(epoch + 12_000);
+  const issued = source.issue(f.issuer.sessionToken, consent);
+  f.advance(epoch + 14_000);
+  source.issue(f.issuer.sessionToken, consent);
+
+  await f.restart(archive);
+  source = f.open(SOURCE_NETWORK);
+  const target = f.open(TARGET_NETWORK);
+  f.advance(epoch + 11_000);
+  assert.throws(() => source.issue(f.issuer.sessionToken, consent), code('not_yet_issued'));
+  assert.throws(() => target.reserve(f.verifier.sessionToken, issued), code('not_yet_issued'));
+  f.advance(epoch + 12_000);
+  assert.deepEqual(target.reserve(f.verifier.sessionToken, issued), { status: 'reserved' });
+  f.advance(epoch + 11_000);
+  assert.throws(() => target.credit(f.operator.sessionToken, issued), code('not_yet_issued'));
+  f.advance(epoch + 12_000);
+  assert.deepEqual(target.credit(f.operator.sessionToken, issued), { status: 'credited' });
+});
+
+test('only the pinned credit operator can Stop pending work without administrator authority', async t => {
   const f = await fixture(t);
   await f.score(eventId, f.player);
   f.finish();
   const first = f.issue();
   const second = f.issue();
+  const outsider = f.delegate('achievement-operator');
+  const source = f.open(SOURCE_NETWORK);
   const archive = join(f.directory, 'before-stop.sqlite');
   await f.identity.host.backup(archive);
   f.open(TARGET_NETWORK).reserve(f.verifier.sessionToken, first);
-  assert.throws(() => f.open(SOURCE_NETWORK).stop(f.projectId, f.verifier.sessionToken), code('forbidden'));
-  f.open(SOURCE_NETWORK).stop(f.projectId, f.admin);
+  for (const actor of [f.issuer, f.verifier, f.jobs, outsider]) {
+    assert.throws(() => source.stop(f.projectId, actor.sessionToken), code('forbidden'));
+  }
+  source.stop(f.projectId, f.operator.sessionToken);
   await f.restart(archive);
   const target = f.open(TARGET_NETWORK);
   assert.throws(() => target.credit(f.operator.sessionToken, first), code('stopped'));

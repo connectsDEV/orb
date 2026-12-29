@@ -10,6 +10,9 @@ import { openIdentity } from './index.mjs';
 const project = 'legacy-project';
 const legacyGuest = 'legacy-player';
 const proof = `r_${'g'.repeat(43)}`;
+const legacyAdmin = 'legacy-admin';
+const legacyStaffToken = 's'.repeat(43);
+const legacyPlayerToken = 'p'.repeat(43);
 const clock = () => 1000;
 
 // The populated subset of the pre-season store format. No inventory claims or restore fence.
@@ -30,24 +33,50 @@ function legacyIdentity(path) {
         CHECK ((source IS NULL AND purpose IS NULL AND expires_at IS NULL) OR
           (source IS NOT NULL AND purpose IS NOT NULL AND expires_at IS NOT NULL))
       ) STRICT;
+      CREATE TABLE staff (
+        id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
+        role TEXT NOT NULL CHECK (role IN ('project-administrator', 'game-author', 'operator', 'sponsor', 'signer')),
+        credential BLOB NOT NULL UNIQUE, UNIQUE (project_id, id)
+      ) STRICT;
+      CREATE TABLE sessions (
+        credential BLOB PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
+        participant_id TEXT, staff_id TEXT, expires_at INTEGER NOT NULL,
+        FOREIGN KEY (project_id, participant_id) REFERENCES participants(project_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (project_id, staff_id) REFERENCES staff(project_id, id) ON DELETE CASCADE,
+        CHECK ((participant_id IS NULL) <> (staff_id IS NULL))
+      ) STRICT;
+      CREATE INDEX sessions_participant ON sessions(participant_id);
+      CREATE INDEX sessions_staff ON sessions(staff_id);
+      CREATE INDEX sessions_expiry ON sessions(expires_at);
     `);
     const digest = createHash('sha256').update(proof).digest();
     db.prepare('INSERT INTO projects VALUES (?, ?, ?)').run(project, '["level"]', '["crest"]');
     db.prepare('INSERT INTO recovery_codes (credential) VALUES (?)').run(digest);
     db.prepare('INSERT INTO participants VALUES (?, ?, NULL, ?, 2, ?, ?)')
       .run(legacyGuest, project, digest, '{"level":9}', '{"crest":1}');
+    db.prepare('INSERT INTO staff VALUES (?, ?, ?, ?)').run(legacyAdmin, project, 'project-administrator',
+      createHash('sha256').update('a'.repeat(43)).digest());
+    const session = db.prepare('INSERT INTO sessions VALUES (?, ?, ?, ?, 2000)');
+    session.run(createHash('sha256').update(legacyStaffToken).digest(), project, null, legacyAdmin);
+    session.run(createHash('sha256').update(legacyPlayerToken).digest(), project, legacyGuest, null);
   } finally {
     db.close();
   }
 }
 
-test('a pre-season database upgrades in place and its returning guest can still save', async t => {
+test('a legacy database preserves staff and player sessions while adding scoped roles', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'bagle-identity-migrate-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const storePath = join(directory, 'identity.sqlite');
   legacyIdentity(storePath);
   const { host, players } = openIdentity({ storePath, clock });
   try {
+    assert.deepEqual(players.readPlayer(project, legacyPlayerToken), { revision: 2, progress: { level: 9 }, inventory: { crest: 1 } });
+    const { credential } = host.grantRole(project, legacyStaffToken, 'achievement-issuer');
+    const issuer = host.openStaffSession(project, credential);
+    assert.throws(() => host.requireRole(project, issuer.sessionToken, 'operator'), { code: 'forbidden' });
+    assert.deepEqual(host.requireRole(project, issuer.sessionToken, 'achievement-issuer'),
+      { staffId: issuer.staffId, role: 'achievement-issuer' });
     const replacement = players.prepareRecoveryCode(project, proof, 'recover-guest');
     const returned = players.recoverGuest(project, proof, 'recover-guest', replacement.recoveryCode);
     assert.equal(returned.participantId, legacyGuest);
