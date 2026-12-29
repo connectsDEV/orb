@@ -183,3 +183,56 @@ test('a lost action reply is unknown, never retried, and never reported as handb
   assert.equal((await policy.leave()).status, 'unknown');
   assert.deepEqual(transport.requests.map(request => request.name), ['game_observe', 'game_act']);
 });
+
+test('an unavailable action remains unknown on an open session after the decision changes', async t => {
+  let revision = 7;
+  const transport = peer(t, ({ name, arguments: args }) => {
+    const current = { ...observed, projection: { ...observed.projection, revision } };
+    if (name === 'game_observe') return success(current);
+    if (name === 'game_act') {
+      assert.equal(args.revision, 7, 'a new revision must not allow a second proposal');
+      return refused('unavailable');
+    }
+    if (name === 'game_wait') return success({ ...current,
+      events: [{ name: 'outcome', value: { submissionId: 'unmatched', status: 'applied' } }] });
+    if (name === 'game_leave') return success({ status: 'draining' });
+    assert.fail(`Unexpected tool: ${name}`);
+  });
+  const policy = await connectPlayerPolicy(transport);
+  const uncertain = await policy.act();
+  assert.equal(uncertain.status, 'unknown');
+  assert.equal(uncertain.code, 'unavailable');
+  revision = 8;
+  assert.equal((await policy.observe()).revision, 8);
+  const next = await policy.wait();
+  assert.equal(next.revision, 8);
+  assert.equal(next.pending, true);
+  assert.equal(next.outcome, undefined);
+  assert.deepEqual(await policy.act(), { status: 'unknown', code: 'pending_effect' });
+  assert.deepEqual(await policy.leave(), { status: 'draining' });
+});
+
+test('a decision that expires in flight is refused without ending the seat lease', async t => {
+  let revision = 7;
+  const transport = peer(t, ({ name, arguments: args }) => {
+    if (name === 'game_observe') return success({ ...observed,
+      projection: { ...observed.projection, revision } });
+    if (name === 'game_act') {
+      assert.equal(args.revision, revision);
+      return revision === 7 ? refused('decision_expired') : success({ status: 'applied', submissionId: 'next' });
+    }
+    assert.fail(`Unexpected tool: ${name}`);
+  });
+  const policy = await connectPlayerPolicy(transport);
+  const refusal = await policy.act();
+  assert.equal(refusal.status, 'rejected');
+  assert.equal(refusal.code, 'decision_expired');
+  assert.match(refusal.explanation, /decision deadline/i);
+  assert.deepEqual(await policy.act(), { status: 'idle' });
+  revision = 8;
+  const authority = await policy.observe();
+  assert.equal(authority.status, 'observed');
+  assert.equal(authority.generation, 2);
+  assert.deepEqual(await policy.act(), { status: 'applied', submissionId: 'next' });
+  policy.close();
+});

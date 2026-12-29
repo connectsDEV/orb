@@ -189,3 +189,129 @@ test('independent policy explains native rejection and cannot act after handback
   assert.equal(after.position, 5);
   assert.equal(after.lastGeneration, human.authority.generation);
 });
+
+test('independent host revocation cannot be reclaimed by a pending code', { timeout: 10_000 }, async t => {
+  for (const revokeDuringRedemption of [false, true]) {
+    await t.test(revokeDuringRedemption ? 'host revokes before the bound surrender reaches the room' : 'host revokes before redemption', async sub => {
+      const { origin, ui, revokeHuman } = await setup(sub, {
+        beforeHumanSurrender: revokeDuringRedemption ? revoke => revoke() : undefined,
+      });
+      const { projection } = await ui('state');
+      const consent = await ui('pair');
+      if (!revokeDuringRedemption) assert.equal((await revokeHuman(projection.authority)).result.status, 'vacant');
+      await tryPair(origin, consent.pairCode, /(?:revoked|forbidden)/);
+      assert.deepEqual((await ui('state')).projection.authority, null);
+      assert.deepEqual(await ui('pair'), { error: 'revoked' });
+      assert.deepEqual(await ui('action', { key: 'not-restored', revision: projection.revision, choice: 'push' }), { error: 'revoked' });
+    });
+  }
+});
+
+test('a draining human surrender is restored only after the game reconciles', { timeout: 10_000 }, async t => {
+  let defer = true;
+  const { origin, ui } = await setup(t, { deferOutcome: () => defer });
+  const { projection } = await ui('state');
+  const humanAction = { key: 'before-pairing', revision: projection.revision, choice: 'push' };
+  assert.equal((await ui('action', humanAction)).status, 'proposed');
+  const { pairCode } = await ui('pair');
+  await tryPair(origin, pairCode, /^bagle-kit player-mcp: pending_effect/m);
+  const draining = await ui('state');
+  assert.equal(draining.projection.authority, null);
+  assert.equal(draining.draining, true);
+  defer = false;
+  const { projection: restored } = await eventually(() => ui('state'), state => !!state.projection.authority);
+  assert.ok(restored.authority.generation > projection.authority.generation);
+  assert.equal(restored.public.turns, 1);
+});
+
+test('trusted UI polling does not keep the player agent alive after room idle and grace', { timeout: 10_000 }, async t => {
+  let time = Date.now();
+  const { origin, ui } = await setup(t, { clock: () => time });
+  const consent = await ui('pair');
+  const { call } = await bridge(t, origin, consent.pairCode);
+  const latest = result(await call('game_observe'));
+  for (const lapse of [20_000, 20_000, 19_000]) {
+    time += lapse;
+    assert.equal((await ui('state')).active.agentId, latest.agentId);
+  }
+  time += 16_000; // exact 60 s idle + 15 s grace, before the 120 s pairing lease expires
+  assert.ok(time < latest.expiresAtMs);
+  const state = await ui('state');
+  assert.equal(state.active, null);
+  await reject(call('game_observe'), /^revoked$/);
+});
+
+test('an expired decision does not expire the independent policy’s seat', { timeout: 10_000 }, async t => {
+  let time = Date.now();
+  const turnMs = 3000;
+  let nextAction = true;
+  const { origin, ui } = await setup(t, { clock: () => time, turnMs,
+    agentRequest: (op, send) => {
+      if (op === 'action' && nextAction) { nextAction = false; time += turnMs; }
+      return send();
+    },
+  });
+  const { pairCode } = await ui('pair');
+  const { policy, close } = await launchPolicy(origin, pairCode);
+  t.after(close);
+  const first = await policy.observe();
+  const refusal = await policy.act();
+  assert.equal(refusal.status, 'rejected');
+  assert.equal(refusal.code, 'decision_expired');
+  assert.equal((await ui('state')).projection.public.turns, 0);
+  const next = await policy.observe();
+  assert.equal(next.status, 'observed');
+  assert.equal(next.generation, first.generation);
+  assert.ok(next.revision > first.revision);
+  assert.equal((await policy.act()).status, 'proposed');
+  assert.equal((await ui('state')).projection.public.turns, 1);
+});
+
+test('losing a committed v2 room reply keeps the independent policy unknown with no resend', { timeout: 10_000 }, async t => {
+  let intercepted = false;
+  const { origin, ui } = await setup(t, { agentRequest: async (op, send) => {
+    const response = await send();
+    if (op === 'action' && !intercepted) {
+      intercepted = true;
+      await response.body.cancel();
+      throw new TypeError('Local carrier disconnected after submitting');
+    }
+    return response;
+  } });
+  const { pairCode } = await ui('pair');
+  const { policy, close } = await launchPolicy(origin, pairCode);
+  t.after(close);
+  const before = await policy.observe();
+  const action = await policy.act();
+  assert.equal(action.status, 'unknown');
+  assert.equal(action.code, 'unavailable');
+  const after = await eventually(() => policy.observe(), view => view.revision > before.revision && view.choiceCount > 0);
+  assert.equal(after.generation, before.generation);
+  assert.equal((await policy.act()).status, 'unknown');
+  assert.equal((await ui('state')).projection.public.turns, 1);
+});
+
+test('a failed snapshot after poll does not discard the original terminal outcome', { timeout: 10_000 }, async t => {
+  let failNextSnapshot = false;
+  const { origin, ui } = await setup(t, { agentRequest: async (op, send) => {
+    const response = await send();
+    if (op === '/events' && (await response.clone().text()).includes('"name":"outcome"')) failNextSnapshot = true;
+    if (op === 'snapshot' && failNextSnapshot) {
+      failNextSnapshot = false;
+      await response.body.cancel();
+      throw new TypeError('Local carrier lost snapshot reply after consuming outcome');
+    }
+    return response;
+  } });
+  const { pairCode } = await ui('pair');
+  const { policy, close } = await launchPolicy(origin, pairCode);
+  t.after(close);
+  const action = await policy.act();
+  assert.equal(action.status, 'proposed');
+  const failure = await eventually(() => policy.wait(0), reply => reply.status === 'unavailable' || !!reply.outcome);
+  assert.equal(failure.status, 'unavailable');
+  const recovered = await policy.wait(0);
+  assert.deepEqual(recovered.outcome, { status: 'applied', submissionId: action.submissionId });
+  assert.equal((await policy.wait(0)).outcome, undefined);
+  assert.equal((await ui('state')).projection.public.turns, 1);
+});

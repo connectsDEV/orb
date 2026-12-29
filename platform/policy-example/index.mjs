@@ -5,9 +5,11 @@ const protocolVersion = '2025-11-25';
 const tools = ['game_observe', 'game_act', 'game_wait', 'game_leave'];
 const scopeFields = ['projectId', 'buildId', 'roomId'];
 const invalidAuthority = ['expired', 'revoked', 'closed', 'forbidden'];
+const unknownAction = ['unconfirmed_reply', 'pending_effect', 'unavailable'];
 const refusals = new Map([
   ['illegal_choice', 'The game refused the proposed choice as illegal.'],
   ['stale', 'The observed decision is no longer current; no replacement was sent.'],
+  ['decision_expired', 'The decision deadline passed. The seat lease is still valid.'],
   ['already_acted', 'The seat has already acted on this decision.'],
   ['conflict', 'The action conflicts with a previous submission.'],
   ['pending_effect', 'A previous action may still have an effect; do not send another.'],
@@ -138,7 +140,7 @@ export async function connectPlayerPolicy({ fromBridge, toBridge, timeoutMs = 70
       attemptedRevision = revision;
       const action = await call('game_act', { revision, key: randomUUID(), choice: reply.value.projection.choices[0] });
       if (invalidAuthority.includes(action.code)) return stop(action.code);
-      if (action.code && action.code !== 'unconfirmed_reply' && action.code !== 'pending_effect') {
+      if (action.code && !unknownAction.includes(action.code)) {
         const explanation = action.code === 'illegal_choice'
           ? 'The game rejected the advertised choice as illegal; no replacement was sent.'
           : explainRejection(action);

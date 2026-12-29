@@ -13,7 +13,7 @@ export const tools = Object.freeze({
 });
 
 const codes = new Set(['malformed', 'unsupported_version', 'unsupported_game', 'forbidden', 'expired', 'revoked',
-  'stale', 'conflict', 'unavailable', 'pending_effect', 'illegal_choice', 'already_acted', 'closed']);
+  'stale', 'conflict', 'unavailable', 'pending_effect', 'illegal_choice', 'already_acted', 'closed', 'decision_expired']);
 export function errorCode(error) {
   return codes.has(error?.code) ? error.code : 'unavailable';
 }

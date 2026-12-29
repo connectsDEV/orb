@@ -109,6 +109,16 @@ export function createRoomHost({ filename = ':memory:', clock = Date.now, graceM
       const room = existing(scope);
       return room.order(() => room.settleClock(true));
     },
+    seatAuthority(scope, seatId) {
+      const room = existing(scope);
+      check(id(seatId));
+      return room.order(async () => {
+        await room.settleClock();
+        const seat = room.state.seats.get(seatId);
+        if (room.state.closed || !seat?.memberId || !room.members.get(seat.memberId)?.connection) return null;
+        return { seatId, generation: seat.generation };
+      });
+    },
     checkpoint(scope) {
       const room = existing(scope);
       return room.order(async () => { await room.settleClock(); return room.checkpoint(); });

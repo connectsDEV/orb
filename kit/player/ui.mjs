@@ -51,6 +51,18 @@ function render(state) {
 }
 
 async function refresh() { render(await request('state')); }
+function showUnavailable() {
+  status.textContent = 'Player UI unavailable. Check authority before continuing.';
+  element('controller').textContent = 'Controller not verified';
+  for (const name of ['authority', 'board', 'observation', 'choices']) element(name).replaceChildren();
+  code.hidden = true;
+  code.textContent = '';
+  displayedCode = null;
+  pair.disabled = true;
+  // Stop remains available even if the last authority read failed.
+  stop.disabled = false;
+}
+
 async function perform(path, input) {
   if (busy && path !== 'revoke') return;
   busy = true;
@@ -66,7 +78,7 @@ async function perform(path, input) {
   } catch (error) { status.textContent = `Refused or unavailable: ${error.message}. Do not retry an unknown action.`; }
   finally {
     busy = false;
-    await refresh().catch(() => { status.textContent = 'Player UI unavailable.'; });
+    await refresh().catch(showUnavailable);
   }
 }
 
@@ -78,7 +90,7 @@ try {
   // No overlapping state reads: a slow host must not queue repeated polls.
   const poll = async () => {
     try { if (!busy) await refresh(); }
-    catch { status.textContent = 'Player UI unavailable.'; }
+    catch { showUnavailable(); }
     setTimeout(poll, 350);
   };
   setTimeout(poll, 350);

@@ -31,12 +31,13 @@ async function readBody(request) {
  * One trusted local player UI for an already admitted human and seat. `authorizeHuman`
  * must revalidate the current player session and return its immutable participant ID.
  * `connectAgent` returns a fresh participant client bound to this scope, not an operator.
+ * `seatAuthority` reads the host's current binding without extending member activity.
  * No identity/room credentials are accepted from the UI or passed to the stdio bridge.
  */
 export async function listenPlayerPairing({ scope, selection, seatId, participantId, authorizeHuman,
-  operator, human, admit, connectAgent, clock = Date.now, codeTtlMs = 45_000, leaseTtlMs = 120_000,
+  operator, human, admit, connectAgent, seatAuthority, clock = Date.now, codeTtlMs = 45_000, leaseTtlMs = 120_000,
 }) {
-  if (!Number.isSafeInteger(codeTtlMs) || codeTtlMs < 1 || codeTtlMs > 60_000 ||
+  if (typeof seatAuthority !== 'function' || !Number.isSafeInteger(codeTtlMs) || codeTtlMs < 1 || codeTtlMs > 60_000 ||
       !Number.isSafeInteger(leaseTtlMs) || leaseTtlMs < 1 || leaseTtlMs > 300_000) refuse('malformed');
   const ownsSession = async () => {
     try { return await authorizeHuman() === participantId; }
@@ -66,6 +67,7 @@ export async function listenPlayerPairing({ scope, selection, seatId, participan
   function end(record, code) {
     if (!record || record.ended) return;
     record.ended = code;
+    record.outcomes = null;
     record.stop.abort();
   }
 
@@ -101,7 +103,7 @@ export async function listenPlayerPairing({ scope, selection, seatId, participan
       await record.agent.disconnect().catch(() => {});
       record.agent = null;
     }
-    if (!await ownsSession()) {
+    if (!record.displacedHuman || !await ownsSession()) {
       record.done = true;
       return 'left';
     }
@@ -130,10 +132,10 @@ export async function listenPlayerPairing({ scope, selection, seatId, participan
       const admission = await admit(scope, record.agentId, record.expiresAtMs);
       await record.agent.request('join', { ...selection, admission }, scope);
       await ensure(record);
-      const current = (await human.request('snapshot', {})).result.authority;
-      if (!equal(current, humanBinding)) refuse('revoked');
-      await ensure(record);
-      const { result } = await operator.request('revoke', current, scope);
+      // Only the currently bound human may surrender the generation consented to.
+      // Host revocation accepts an already vacant generation; it cannot prove this transfer.
+      const { result } = await human.request('revoke', offer.humanBinding, scope);
+      record.displacedHuman = true;
       if (result.status !== 'vacant') refuse('pending_effect');
       await ensure(record);
       record.binding = await claim(record.agent, record.expiresAtMs, () => ensure(record));
@@ -163,8 +165,24 @@ export async function listenPlayerPairing({ scope, selection, seatId, participan
       for (;;) {
         const result = await order(async () => {
           await ensure(record);
-          const deliveries = await record.agent.poll();
-          return inspect(record, deliveries.map(message => message.result).filter(event => !['offer', 'projection'].includes(event.name)));
+          if (signal.aborted) refuse('unavailable');
+          const events = record.outcomes ?? (await record.agent.poll()).map(message => message.result)
+            .filter(event => !['offer', 'projection'].includes(event.name));
+          try {
+            const observation = await inspect(record, events);
+            if (signal.aborted) refuse('unavailable');
+            record.outcomes = null;
+            return observation;
+          } catch (error) {
+            // A poll consumes its pushes even when the following snapshot fails.
+            // Keep only terminal outcomes, which belong to this exact generation.
+            // Other directed events may no longer be authorized by the next snapshot.
+            if (!record.ended && !record.outcomes) {
+              const outcomes = events.filter(event => event.name === 'outcome');
+              if (outcomes.length) record.outcomes = outcomes;
+            }
+            throw error;
+          }
         });
         const remaining = deadline - performance.now();
         if (result.events.length || remaining <= 0 || signal.aborted) return result;
@@ -178,7 +196,16 @@ export async function listenPlayerPairing({ scope, selection, seatId, participan
     return order(async () => {
       if (tool === 'game_observe') return inspect(record);
       await ensure(record);
-      const { result } = await record.agent.request('action', { ...input, ...record.binding });
+      let result;
+      try { ({ result } = await record.agent.request('action', { ...input, ...record.binding })); }
+      catch (error) {
+        // The room means the decision deadline; the bridge checks lease expiry separately.
+        if (error?.code === 'expired') {
+          await ensure(record);
+          refuse('decision_expired');
+        }
+        throw error;
+      }
       await ensure(record);
       return result;
     });
@@ -200,7 +227,7 @@ export async function listenPlayerPairing({ scope, selection, seatId, participan
         if (current?.seatId !== seatId || requestedEpoch !== consentEpoch) refuse('revoked');
         humanBinding = current;
         const pairCode = secret();
-        pending = { code: digest(pairCode), agentId: randomUUID(), expiresAtMs: clock() + codeTtlMs, consentEpoch };
+        pending = { code: digest(pairCode), agentId: randomUUID(), expiresAtMs: clock() + codeTtlMs, consentEpoch, humanBinding };
         return { pairCode, ...scopeOf(pending), seatId };
       }
       if (path === '/ui/action') {
@@ -210,6 +237,11 @@ export async function listenPlayerPairing({ scope, selection, seatId, participan
         return (await human.request('action', { ...input, ...humanBinding })).result;
       }
       const { result: projection } = await human.request('snapshot', {});
+      if (session && !session.ended) {
+        const live = await seatAuthority(scope, seatId);
+        if (session.expiresAtMs <= clock()) end(session, 'expired');
+        else if (!equal(live, session.binding)) end(session, 'revoked');
+      }
       const active = session && !session.ended ? { ...scopeOf(session), authority: session.binding } : null;
       return { scope, seatId, projection, active, draining: !!(session?.ended && !session.done) };
     });

@@ -63,6 +63,8 @@ export interface RoomHost {
   /** Issues a single-use admission bound to the authenticated participant principal. */
   admit(scope: Scope, principal: string, expiresAtMs: number): string;
   advance(scope: Scope): Promise<void>;
+  /** Trusted host-only. Returns the live connected binding without refreshing member activity. */
+  seatAuthority(scope: Scope, seatId: string): Promise<Authority | null>;
   checkpoint(scope: Scope): Promise<Checkpoint>;
   restore(scope: Scope): Promise<void>;
   /** Game-only. Report an already durable terminal result; never use this to apply it. */
