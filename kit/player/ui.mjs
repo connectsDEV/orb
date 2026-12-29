@@ -2,6 +2,9 @@ const element = id => document.getElementById(id);
 const uiKey = location.hash.slice(1);
 if (uiKey) history.replaceState(null, '', location.pathname);
 const status = element('status');
+const effect = element('effect');
+const connection = element('connection');
+let pendingAction = false;
 const pair = element('pair');
 const stop = element('stop');
 const code = element('code');
@@ -21,6 +24,7 @@ async function request(path, input = {}) {
 const show = (id, value) => { element(id).textContent = JSON.stringify(value, null, 2); };
 const time = ms => new Date(ms).toISOString();
 function render(state) {
+  if (!connection.hidden) connection.textContent = 'Connection restored.';
   const { scope, seatId, projection, active, draining } = state;
   const isHuman = projection.authority?.seatId === seatId;
   element('seat').textContent = seatId;
@@ -52,7 +56,7 @@ function render(state) {
       return button;
     }));
   }
-  for (const button of choices.children) button.disabled = busy || !isHuman;
+  for (const button of choices.children) button.disabled = busy || pendingAction || !isHuman;
 }
 
 async function refresh() {
@@ -67,6 +71,8 @@ async function refresh() {
 function showUnavailable() {
   current = undefined;
   element('pending').hidden = true;
+  connection.textContent = 'Connection unavailable. Check authority before continuing.';
+  connection.hidden = false;
   element('controller').textContent = 'Controller not verified';
   for (const name of ['authority', 'board', 'observation', 'choices']) element(name).replaceChildren();
   code.hidden = true;
@@ -78,12 +84,22 @@ function showUnavailable() {
 }
 
 async function perform(path, input) {
-  if (busy && path !== 'revoke') return;
+  if ((busy || pendingAction) && path !== 'revoke') return;
   busy = true;
+  if (path === 'action') {
+    pendingAction = true;
+    effect.hidden = false;
+    effect.textContent = 'Waiting for action response…';
+    for (const button of choices.children) button.disabled = true;
+  }
   const epoch = ++requestEpoch;
   delete status.dataset.pairing;
   try {
     const result = await request(path, input);
+    if (path === 'action') {
+      effect.textContent = `Game action: ${result.status}.`;
+      return;
+    }
     if (epoch !== requestEpoch) return;
     if (path === 'pair') {
       displayedCode = result;
@@ -92,10 +108,12 @@ async function perform(path, input) {
     } else if (path === 'revoke') {
       displayedCode = null;
       status.textContent = result.status === 'left' ? 'Consent withdrawn. Check the controller above.' : 'Consent withdrawn. Handback is draining; the result is not yet known.';
-    } else status.textContent = `Game action: ${result.status}.`;
+    }
   } catch (error) {
-    if (epoch === requestEpoch) status.textContent = `Refused or unavailable: ${error.message}. Do not retry an unknown action.`;
+    if (path === 'action') effect.textContent = `Refused or unavailable: ${error.message}. Do not retry an unknown action.`;
+    else if (epoch === requestEpoch) status.textContent = `Refused or unavailable: ${error.message}.`;
   } finally {
+    if (path === 'action') pendingAction = false;
     if (epoch === requestEpoch) {
       busy = false;
       await refresh().catch(showUnavailable);
