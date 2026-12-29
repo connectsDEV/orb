@@ -80,7 +80,7 @@ From the source checkout, run `node platform/player-demo/demo.mjs` and open the 
 
 ```powershell
 $env:BAGLE_PLAYER_PAIR_CODE = Read-Host -MaskInput 'One-time pairing code'
-try { node platform/player-demo/policy.mjs 'http://127.0.0.1:<port>' } finally { Remove-Item Env:BAGLE_PLAYER_PAIR_CODE }
+try { node platform/player-demo/policy.mjs (Read-Host 'Loopback origin only, without the private link fragment') } finally { Remove-Item Env:BAGLE_PLAYER_PAIR_CODE }
 ```
 
 The independent policy observes and proposes one move. Select **Stop / take back seat**, check that the policy reports revocation, then press **push** when the UI shows that you control the seat. The game reports the human replacement's generation with its effect.
