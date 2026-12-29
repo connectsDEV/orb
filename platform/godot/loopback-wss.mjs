@@ -26,31 +26,33 @@ export async function listenBeaconWss({ key, cert, WebSocketServer, acceptGame, 
   const sockets = new Map();
   let host, closing, rejectStartup;
 
+  // The raw and TLS sockets wrap the same connection to this single IPv4 listener.
+  const endpoint = socket => `${socket.remoteAddress}:${socket.remotePort}`;
   function connected(socket) {
-    if (closing || sockets.size >= SOCKET_LIMIT) { socket.destroy(); return; }
-    const port = socket.remotePort;
+    const address = endpoint(socket);
+    if (closing || sockets.size >= SOCKET_LIMIT || sockets.has(address)) { socket.destroy(); return; }
     const connection = { socket, secure: undefined, deadline: undefined };
     connection.deadline = setTimeout(() => (connection.secure ?? socket).destroy(), HANDSHAKE_MS);
     connection.deadline.unref();
-    sockets.set(port, connection);
-    socket.once('close', () => forget(port, connection));
+    sockets.set(address, connection);
+    socket.once('close', () => forget(address, connection));
   }
-  function forget(port, connection) {
+  function forget(address, connection) {
     clearTimeout(connection.deadline);
-    if (sockets.get(port) === connection) sockets.delete(port);
+    if (sockets.get(address) === connection) sockets.delete(address);
   }
   function secured(socket) {
-    const port = socket.remotePort;
-    const connection = sockets.get(port);
+    const address = endpoint(socket);
+    const connection = sockets.get(address);
     if (closing || !connection) { socket.destroy(); return; }
     connection.secure = socket;
-    socket.once('close', () => forget(port, connection));
+    socket.once('close', () => forget(address, connection));
   }
   function refuse(request, response) {
     response.writeHead(403, { Connection: 'close', 'Content-Length': 0 }).end();
   }
   function upgrade(request, socket, head) {
-    const connection = sockets.get(socket.remotePort);
+    const connection = sockets.get(endpoint(socket));
     if (closing || connection?.secure !== socket || !allowedUpgrade(request, host)) { socket.destroy(); return; }
     wss.handleUpgrade(request, socket, head, peer => {
       clearTimeout(connection.deadline);
