@@ -214,23 +214,36 @@ export async function listenLobby({
     return result;
   }
 
-  async function reconcile(room, seatId, submissionId) {
-    let result;
-    try { result = await sdkHost.reconcile(room.scope, submissionId); }
-    catch (error) {
-      if (error.code === 'unavailable') return; // Delivery is unknown; keep the reservation, never resubmit it.
-      throw error;
-    }
-    if (result.status !== 'proposed') room.pending.delete(seatId);
-    return result;
+  function reconcile(room, seatId, pending) {
+    if (pending.lookup) return;
+    pending.lookup = sdkHost.reconcile(room.scope, pending.submissionId).then(result => {
+      if (result.status === 'proposed') return;
+      room.pending.delete(seatId);
+      const member = room.members.get(pending.memberId);
+      if (member?.authority?.seatId === seatId && member.authority.generation === pending.generation) {
+        member.receipt = { ...result, turn: pending.turn };
+      }
+      return result;
+    }, error => {
+      // An unavailable lookup is not a rejection. Preserve the pending seat.
+      if (error.code !== 'unavailable') console.error('Lobby lookup failed:', error.code ?? 'unavailable');
+    }).finally(() => { pending.lookup = null; });
+    // Allow an immediate receipt, never an entire exchange timeout, in the
+    // serialized lobby request. Later polls observe completion by submission.
+    return Promise.race([pending.lookup, new Promise(resolve => setImmediate(resolve))]);
   }
 
   async function play(room, member, projection, choice) {
     const proposal = await submit(member, projection, choice);
     if (proposal.status !== 'proposed') return proposal;
-    const { seatId } = projection.authority;
-    room.pending.set(seatId, proposal.submissionId);
-    return await reconcile(room, seatId, proposal.submissionId) ?? proposal;
+    const { seatId, generation } = projection.authority;
+    const current = room.pending.get(seatId);
+    if (current) return proposal;
+    member.receipt = null;
+    const pending = { submissionId: proposal.submissionId, memberId: member.id, generation,
+      turn: projection.public.turn, lookup: null };
+    room.pending.set(seatId, pending);
+    return await reconcile(room, seatId, pending) ?? proposal;
   }
 
   async function sample(room) {
@@ -283,7 +296,7 @@ export async function listenLobby({
     if (room.pending.size !== 0) {
       try { await sdkHost.advance(room.scope); }
       catch (error) { if (error.code !== 'unavailable') throw error; }
-      for (const [seatId, submissionId] of room.pending) await reconcile(room, seatId, submissionId);
+      for (const [seatId, pending] of room.pending) await reconcile(room, seatId, pending);
     }
     for (const member of room.members.values()) if (member.role !== 'bot') {
       await sample(room);
@@ -328,6 +341,7 @@ export async function listenLobby({
         })) },
       you: { id: member.id, role: member.role, seatId: member.seatId, connected: active, ready: member.ready,
         isHost, canAct, canStart: isHost && room.phase === 'lobby' && playersReady(room), generation: authority?.generation ?? null,
+        receipt: active && authority ? member.receipt ?? null : null,
         graceUntil: member.graceUntil, promotion: promotion && { seatId: promotion.seatId, expiresAt: promotion.expiresAt } },
     };
   }

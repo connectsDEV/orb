@@ -280,6 +280,44 @@ test('a spectator can consent to replace a bot without minting a new member or r
   assert.equal((await state(host.session)).room.game.public.position, 5);
 });
 
+test('a held lookup leaves the opposite action available and reports rejection only to the submitter', async t => {
+  const held = Promise.withResolvers();
+  let submissionId, submitted = 0, lookups = 0;
+  const { call, create, invite, enter, ready, state } = await open(t, {
+    wrapExchange: exchange => (request, signal) => {
+      const { version, scope, messageId, data, op } = request;
+      if (op === 'submit' && data.seatId === 'R') {
+        submitted++;
+        submissionId = data.submissionId;
+        return { version, scope, messageId, result: { status: 'proposed' } };
+      }
+      if (op === 'lookup' && data.submissionId === submissionId) {
+        const result = status => ({ version, scope, messageId, result: { status } });
+        if (++lookups === 1) return result('unknown');
+        return held.promise.then(() => result('rejected'));
+      }
+      return exchange(request, signal);
+    },
+  });
+  const left = await create('Ada');
+  const right = await enter('Bo', await invite(left.session, 'player'));
+  const watcher = await enter('Cy', await invite(left.session, 'spectator'));
+  await ready(left.session);
+  await ready(right.session);
+  await call('start', {}, left.session);
+  assert.equal((await call('action', { turn: 1, choice: 'push' }, right.session)).action.status, 'proposed');
+  const opposite = await call('action', { turn: 1, choice: 'hold' }, left.session);
+  assert.equal(opposite.action.status, 'applied');
+  assert.equal(lookups, 2);
+  held.resolve();
+  const terminal = await state(right.session);
+  assert.deepEqual(terminal.you.receipt, { turn: 1, status: 'rejected', submissionId });
+  assert.equal(lookups, 2, 'the held lookup did not time out behind another seat');
+  assert.equal(submitted, 1);
+  assert.notEqual((await state(left.session)).you.receipt?.submissionId, submissionId);
+  assert.equal((await state(watcher.session)).you.receipt, null);
+});
+
 test('maintenance reconciles an accepted pending effect after revoke without sending a second action', async t => {
   let dispatches = 0;
   let heldId;

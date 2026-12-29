@@ -181,7 +181,17 @@ export function createRoomHost({ filename = ':memory:', clock = Date.now, graceM
     reconcile(scope, submissionId) {
       const room = existing(scope);
       check(id(submissionId));
-      return room.order(() => room.reconcile(submissionId));
+      // Order the read after submission, but never hold the whole room queue
+      // while the game looks up one seat's receipt. Serialize settlement again.
+      return room.order(() => ({ lookup: room.lookup(submissionId) })).then(({ lookup }) => lookup).then(result => {
+        check(!shutdown, 'closed');
+        return room.order(() => {
+          const row = store.byId(scope, submissionId);
+          if (row.status !== 'proposed') return { submissionId, status: row.status };
+          if (result.status === 'proposed') return result;
+          return room.acknowledge(submissionId, result.status);
+        });
+      });
     },
     evidence(scope, submissionId) {
       check(id(submissionId));

@@ -157,7 +157,10 @@ export class Room {
     for (const row of this.store.pending(this.scope)) {
       // A recoverable cut is not evidence of a particular effect. An unavailable lookup
       // leaves that seat reserved, without making an otherwise restored room unavailable.
-      await tolerateUnavailable(() => this.reconcile(row.submission_id, false));
+      await tolerateUnavailable(async () => {
+        const result = await this.lookup(row.submission_id);
+        if (outcomeValid(result.status)) this.finish(row.submission_id, result.status);
+      });
     }
     await this.settleClock(true);
     this.ready = true;
@@ -652,17 +655,13 @@ export class Room {
     return result;
   }
 
-  async reconcile(submissionId, notify = true) {
+  async lookup(submissionId) {
     const row = this.store.byId(this.scope, submissionId);
     check(row, 'forbidden');
     if (row.status !== 'proposed') return actionResult(submissionId, row.status);
     const result = await this.call('lookup', { submissionId });
     check(fields(result, ['status']) && (result.status === 'unknown' || statusValid(result.status)), 'unavailable');
-    if (outcomeValid(result.status)) {
-      if (notify) return this.acknowledge(submissionId, result.status);
-      return this.finish(submissionId, result.status);
-    }
-    return actionResult(submissionId, 'proposed');
+    return actionResult(submissionId, outcomeValid(result.status) ? result.status : 'proposed');
   }
 
   needsCleanup() {

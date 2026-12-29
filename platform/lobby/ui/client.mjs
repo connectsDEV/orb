@@ -189,6 +189,7 @@ export function mountLobby(container, { mountGame, teamLabel = team => `Team ${t
   let session = window.sessionStorage.getItem(sessionKey);
   const pendingKey = `${sessionKey}:admission`;
   let pending = !session && JSON.parse(window.sessionStorage.getItem(pendingKey));
+  let awaitingReceipt;
   if (session) window.sessionStorage.removeItem(pendingKey);
   let room = null;
   let you = null;
@@ -236,6 +237,12 @@ export function mountLobby(container, { mountGame, teamLabel = team => `Team ${t
     room = state.room;
     you = state.you;
     if (!you?.isHost || !you.connected) invite = null;
+    if (awaitingReceipt && you?.receipt?.submissionId === awaitingReceipt) {
+      const { turn, status } = you.receipt;
+      setText(el.notice, `Turn ${turn} intent ${status === 'applied' ? 'recorded' : 'rejected'}.`);
+      awaitingReceipt = null;
+    }
+    if (!you) awaitingReceipt = null;
   }
 
   function reportFailure(failure, action) {
@@ -314,7 +321,10 @@ export function mountLobby(container, { mountGame, teamLabel = team => `Team ${t
       if (confirmation) setText(el.notice, confirmation);
       if (reply.action?.status === 'applied') setText(el.notice, `Turn ${data.turn} intent recorded.`);
       else if (reply.action?.status === 'rejected') setText(el.notice, `Turn ${data.turn} intent rejected.`);
-      else if (reply.action?.status === 'proposed') setText(el.notice, `Turn ${data.turn} intent is awaiting confirmation.`);
+      else if (reply.action?.status === 'proposed') {
+        awaitingReceipt = reply.action.submissionId;
+        setText(el.notice, `Turn ${data.turn} intent is awaiting confirmation.`);
+      }
     } catch (failure) {
       if (!lifetime.signal.aborted) {
         if (admission && failure.status >= 400 && failure.status < 500) clearAttempt();
