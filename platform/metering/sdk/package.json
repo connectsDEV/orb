@@ -1,0 +1,11 @@
+{
+  "name": "orbit-metadata-control",
+  "version": "0.0.0",
+  "private": true,
+  "dependencies": {
+    "@stellar/mpp": "0.7.1",
+    "@stellar/stellar-sdk": "15.1.x",
+    "mppx": "0.6.29",
+    "viem": "2.53.1"
+  }
+}

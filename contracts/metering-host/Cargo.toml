@@ -1,0 +1,15 @@
+[package]
+name = "bagle-metering-host"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+publish = false
+
+[dependencies]
+base64 = "=0.22.1"
+getrandom = "=0.4.4"
+hex = "=0.4.3"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+sha2 = "=0.10.9"
+soroban-sdk = { version = "=30.1.0", features = ["alloc", "testutils"] }
