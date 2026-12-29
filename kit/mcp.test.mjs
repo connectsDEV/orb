@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { get } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -80,7 +80,7 @@ test('stdio server exits at EOF without unsolicited stdout', { timeout: 5000 }, 
 });
 
 async function projectWorkspace(t) {
-  const root = await mkdtemp(join(tmpdir(), 'bagle-author-mcp-'));
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'bagle-author-mcp-'));
   const directory = join(root, 'my game');
   const sessions = new Set();
   t.after(async () => {
