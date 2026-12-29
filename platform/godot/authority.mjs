@@ -1,0 +1,219 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  AUTHORITY_VERSION, RoomError, cutValid, decode, encode, fields, grantValid, id, int, profileValid,
+  replyValid, requestValid, requireThat, same, scopeValid, watch,
+} from './wire.mjs';
+
+const digest = value => createHash('sha256').update(value).digest('hex');
+const fail = () => new RoomError('unavailable');
+const matches = (value, valid, expected) => valid(value) && same(value, expected);
+
+/** One broker per assigned room; both handles and epoch/session checks are server-only. */
+export function openAuthorityBroker({ filename, scope, profile, clock = Date.now, grantMs = 15_000,
+  callMs = 750, heartbeatMs = 5_000, onInterruption = () => {} }) {
+  requireThat(id(filename) && scopeValid(scope) && profileValid(profile) && typeof clock === 'function' &&
+    int(grantMs, 1) && grantMs <= 30_000 && int(callMs, 1) && callMs <= 30_000 &&
+    int(heartbeatMs, 1) && heartbeatMs <= 30_000 && typeof onInterruption === 'function');
+  scope = Object.freeze({ ...scope });
+  profile = Object.freeze({ ...profile });
+  const db = new DatabaseSync(filename, { timeout: 1000 });
+  let active, closed = false;
+  const connections = new Set();
+  try {
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = FULL;
+      CREATE TABLE IF NOT EXISTS authority (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1), project TEXT NOT NULL, build TEXT NOT NULL,
+        room TEXT NOT NULL, game TEXT NOT NULL, definition TEXT NOT NULL, epoch INTEGER NOT NULL DEFAULT 0,
+        phase TEXT NOT NULL DEFAULT 'new', grant TEXT, expires INTEGER, session TEXT, cut TEXT
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS possible_submission (id TEXT PRIMARY KEY) STRICT;
+    `);
+    db.prepare('INSERT OR IGNORE INTO authority (singleton, project, build, room, game, definition) VALUES (1, ?, ?, ?, ?, ?)')
+      .run(scope.projectId, scope.buildId, scope.roomId, profile.gameId, profile.definitionVersion);
+    const row = db.prepare('SELECT project, build, room, game, definition FROM authority').get();
+    requireThat(row.project === scope.projectId && row.build === scope.buildId && row.room === scope.roomId &&
+      row.game === profile.gameId && row.definition === profile.definitionVersion, 'forbidden');
+  } catch (error) { db.close(); throw error; }
+  const read = db.prepare('SELECT epoch, phase, grant, expires, session, cut FROM authority');
+  const mint = db.prepare(`UPDATE authority SET epoch = epoch + 1, grant = ?, expires = ?, phase = 'offered'
+    WHERE epoch = ? AND phase IN ('new', 'frozen', 'offered')`);
+  const claim = db.prepare(`UPDATE authority SET session = ?, phase = ?, grant = NULL, expires = NULL
+    WHERE epoch = ? AND phase = 'offered' AND grant = ? AND expires > ?`);
+  const freezeEpoch = db.prepare(`UPDATE authority SET phase = ?, session = NULL, grant = NULL, expires = NULL
+    WHERE epoch = ? AND phase <> 'interrupted' AND (phase <> 'frozen' OR ? = 'interrupted')`);
+  const saved = db.prepare('UPDATE authority SET cut = ? WHERE epoch = ? AND session = ?');
+  const move = db.prepare('UPDATE authority SET phase = ? WHERE epoch = ? AND session = ? AND phase = ?');
+  const reserve = db.prepare(`INSERT OR IGNORE INTO possible_submission SELECT ? FROM authority
+    WHERE epoch = ? AND session = ? AND phase = 'ready' AND cut IS NOT NULL`);
+  function now() {
+    const time = clock();
+    requireThat(int(time) && int(time + grantMs), 'unavailable');
+    return time;
+  }
+  const cutOf = row => row.cut === null ? null : JSON.parse(row.cut);
+  function current(connection) {
+    const row = read.get();
+    requireThat(connection && active === connection && row.epoch === connection.epoch && row.session === connection.session, 'unavailable');
+    return row;
+  }
+  function dispose(connection, reason) {
+    if (!connection || connection.closed) return;
+    connection.closed = true;
+    connections.delete(connection);
+    clearInterval(connection.heartbeat);
+    clearTimeout(connection.handshake);
+    connection.unwatch();
+    connection.pending?.reject(fail());
+    if (active === connection) active = undefined;
+    try { connection.socket.close(4000, reason); } catch { /* Socket already lost. */ }
+  }
+  function fence(connection, terminal = false) {
+    if (connection?.closed || closed) return;
+    const row = read.get();
+    const epoch = connection?.epoch ?? row.epoch;
+    const phase = terminal || (!row.cut && row.session) ? 'interrupted' : 'frozen';
+    const changed = (epoch || terminal) && freezeEpoch.run(phase, epoch, phase).changes;
+    dispose(connection ?? active, phase);
+    if (changed) onInterruption(phase);
+  }
+  function send(connection, op, data = {}) {
+    connection.socket.send(encode({ version: AUTHORITY_VERSION, epoch: connection.epoch, session: connection.session, op, ...data }));
+  }
+
+  return Object.freeze({
+    get status() { return closed ? 'closed' : read.get().phase; },
+    get ready() {
+      if (closed || !active) return false;
+      const row = read.get();
+      return row.session === active.session && row.phase === 'ready' && row.cut !== null;
+    },
+    issueGrant() {
+      requireThat(!closed, 'closed');
+      const row = read.get();
+      requireThat(['new', 'offered', 'frozen'].includes(row.phase), 'unavailable');
+      const grant = randomBytes(32).toString('base64url');
+      const expiresAtMs = now() + grantMs;
+      requireThat(int(row.epoch + 1, 1) && mint.run(digest(grant), expiresAtMs, row.epoch).changes === 1, 'conflict');
+      return Object.freeze({ grant, scope, profile, epoch: row.epoch + 1, expiresAtMs });
+    },
+    accept(socket) {
+      requireThat(!closed && socket.readyState === 1, 'unavailable');
+      const connection = { socket, epoch: null, session: null, pong: null, candidate: null };
+      const interrupted = () => connection.session ? fence(connection) : dispose(connection, 'forbidden');
+      connection.unwatch = watch(socket, {
+        lost: interrupted,
+        message(raw) {
+          try {
+            const message = decode(raw);
+            if (!connection.session) {
+              const row = read.get();
+              requireThat(fields(message, 'version', 'op', 'grant', 'scope', 'profile', 'epoch') &&
+                message.version === AUTHORITY_VERSION && message.op === 'attach' && int(message.epoch, 1) &&
+                grantValid(message.grant) && matches(message.scope, scopeValid, scope) && matches(message.profile, profileValid, profile) &&
+                row.epoch === message.epoch && !active, 'forbidden');
+              const session = randomUUID();
+              const cut = cutOf(row);
+              requireThat(claim.run(session, cut ? 'await_restore' : 'ready', message.epoch, digest(message.grant), now()).changes === 1, 'forbidden');
+              connection.session = session;
+              connection.epoch = message.epoch;
+              active = connection;
+              clearTimeout(connection.handshake);
+              send(connection, 'session', { scope, profile, cut });
+              connection.heartbeat = setInterval(() => {
+                try {
+                  current(connection);
+                  requireThat(connection.pong === null, 'unavailable');
+                  connection.pong = randomUUID();
+                  send(connection, 'ping', { nonce: connection.pong });
+                } catch { fence(connection); }
+              }, heartbeatMs);
+              connection.heartbeat.unref();
+              return;
+            }
+            const row = current(connection);
+            requireThat(message.version === AUTHORITY_VERSION && message.epoch === connection.epoch && message.session === connection.session, 'stale');
+            if (message.op === 'pong') {
+              requireThat(fields(message, 'version', 'epoch', 'session', 'op', 'nonce') && connection.pong !== null && message.nonce === connection.pong);
+              connection.pong = null;
+              return;
+            }
+            const pending = connection.pending;
+            requireThat(message.op === 'reply' && fields(message, 'version', 'epoch', 'session', 'op', 'reply') &&
+              pending && replyValid(message.reply, pending.request), 'stale');
+            const { request } = pending;
+            const { result } = message.reply;
+            if (request.op === 'restore') {
+              if (!fields(result, 'restored') || result.restored !== true) { fence(connection, true); return; }
+              requireThat(move.run('recovering', row.epoch, row.session, 'await_restore').changes === 1, 'stale');
+            } else if (request.op === 'checkpoint' && cutValid(result) && result.tick === request.data.tick) {
+              connection.candidate = { ...result };
+            }
+            pending.resolve(message.reply);
+          } catch { interrupted(); }
+        },
+      });
+      connection.handshake = setTimeout(interrupted, callMs);
+      connection.handshake.unref();
+      connections.add(connection);
+    },
+    exchange(request, signal) {
+      requireThat(!closed && requestValid(request, scope), 'forbidden');
+      const connection = active;
+      const row = current(connection);
+      requireThat(!connection.pending && !signal?.aborted, 'unavailable');
+      if (request.op === 'restore') {
+        if (row.phase !== 'await_restore' || !matches(request.data, cutValid, cutOf(row))) {
+          fence(connection, true);
+          throw fail();
+        }
+      } else {
+        requireThat(row.phase === 'ready' || (row.phase === 'recovering' && request.op !== 'submit' &&
+          (request.op !== 'advance' || request.data.frames?.length === 0)), 'unavailable');
+      }
+      if (request.op === 'submit') {
+        requireThat(row.cut !== null, 'unavailable');
+        requireThat(id(request.data.submissionId) && reserve.run(request.data.submissionId, row.epoch, row.session).changes === 1, 'pending_effect');
+      }
+      return new Promise((resolve, reject) => {
+        const cancel = () => fence(connection);
+        const timeout = setTimeout(cancel, callMs);
+        function finish(settle, value) {
+          clearTimeout(timeout);
+          signal?.removeEventListener('abort', cancel);
+          connection.pending = undefined;
+          settle(value);
+        }
+        connection.pending = { request, resolve: value => finish(resolve, value), reject: error => finish(reject, error) };
+        signal?.addEventListener('abort', cancel, { once: true });
+        try { send(connection, 'request', { request }); } catch { cancel(); }
+      });
+    },
+    confirmCheckpoint(cut) {
+      requireThat(!closed, 'closed');
+      const row = current(active);
+      requireThat(active.candidate && matches(cut, cutValid, active.candidate) &&
+        (!row.cut || cut.tick >= cutOf(row).tick), 'conflict');
+      requireThat(saved.run(JSON.stringify(cut), row.epoch, row.session).changes === 1, 'stale');
+      active.candidate = null;
+    },
+    confirmRecovery() {
+      requireThat(!closed, 'closed');
+      const row = current(active);
+      requireThat(move.run('ready', row.epoch, row.session, 'recovering').changes === 1, 'unavailable');
+    },
+    freeze() { fence(); },
+    interrupt() { fence(undefined, true); },
+    close() {
+      if (closed) return;
+      try { if (active) fence(active); }
+      finally {
+        closed = true;
+        for (const connection of connections) dispose(connection, 'authority disconnected');
+        db.close();
+      }
+    },
+  });
+}

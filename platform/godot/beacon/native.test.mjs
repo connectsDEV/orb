@@ -1,0 +1,72 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { localEngine } from '../test-carriers.mjs';
+import { ROOM_VERSION } from '../wire.mjs';
+import { openBeaconSimulation } from './native.mjs';
+
+const scope = { projectId: 'fixture', buildId: 'beacon', roomId: 'match' };
+const command = (op, messageId, data) => ({ version: ROOM_VERSION, scope, op, messageId, data });
+const submit = (submissionId, deadlineMs) => command('submit', `send-${submissionId}`, { submissionId, deadlineMs });
+
+function inertSimulation(onSubmit = () => {}) {
+  return () => localEngine(async ({ op, state, request, nowMs }) => {
+    state ??= { effects: [], submissions: {} };
+    if (op === 'effects') return { state: null, value: state.effects };
+    const { data: { submissionId, deadlineMs } } = request;
+    let status;
+    if (request.op === 'submit') {
+      await onSubmit(submissionId);
+      status = nowMs < deadlineMs ? 'applied' : 'rejected';
+      state.submissions[submissionId] = { deadlineMs, status };
+      if (status === 'applied') state.effects.push(submissionId);
+    } else status = state.submissions[submissionId]?.status ?? 'unknown';
+    const value = { version: ROOM_VERSION, scope, messageId: request.messageId, result: { status } };
+    return { state, value };
+  });
+}
+
+async function fixture(t, clock) {
+  const directory = await mkdtemp(join(tmpdir(), 'orbit-native-journal-'));
+  const simulations = [];
+  t.after(async () => {
+    for (const simulation of simulations) await simulation.stop();
+    await rm(directory, { recursive: true, force: true });
+  });
+  return (epoch, openEngine) => {
+    const simulation = openBeaconSimulation({ directory, scope, clock, epoch, startMs: 100 }, openEngine);
+    simulations.push(simulation);
+    return simulation;
+  };
+}
+
+test('crossing the deadline inside the local pipe cannot leave an applied result in the durable journal', async t => {
+  let now = 100;
+  const open = await fixture(t, () => now);
+  const first = open(1, inertSimulation(id => { if (id === 'deadline') now = 105; }));
+  assert.equal((await first.exchange(submit('on-time', 104))).result.status, 'applied');
+  assert.equal((await first.exchange(submit('deadline', 105))).result.status, 'rejected');
+  assert.deepEqual(await first.effects(), ['on-time']);
+  await first.stop();
+  const second = open(2, inertSimulation(() => assert.fail('restoration re-executed a submission')));
+  assert.equal((await second.exchange(command('lookup', 'reconcile', { submissionId: 'deadline' }))).result.status, 'rejected');
+  assert.deepEqual(await second.effects(), ['on-time']);
+});
+
+test('an old native epoch cannot publish a result computed before the replacement mounted its journal', async t => {
+  const open = await fixture(t, () => 100);
+  let entered, release;
+  const reached = new Promise(resolve => { entered = resolve; });
+  const hold = new Promise(resolve => { release = resolve; });
+  const first = open(1, inertSimulation(async () => { entered(); await hold; }));
+  const old = assert.rejects(first.exchange(submit('stale', 105)), { code: 'unavailable' });
+  await reached;
+  const second = open(2, inertSimulation());
+  release();
+  await old;
+  const lookup = command('lookup', 'reconcile', { submissionId: 'stale' });
+  assert.equal((await second.exchange(lookup)).result.status, 'unknown');
+  assert.deepEqual(await second.effects(), []);
+});

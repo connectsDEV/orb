@@ -1,0 +1,17 @@
+config_version=5
+
+[application]
+config/name="Bagle Beacon"
+run/main_scene="res://beacon/player.tscn"
+run/print_header=false
+run/flush_stdout_on_print=true
+config/features=PackedStringArray("4.5", "GL Compatibility")
+
+[display]
+window/size/viewport_width=760
+window/size/viewport_height=600
+window/stretch/mode="canvas_items"
+
+[rendering]
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"
