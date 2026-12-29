@@ -14,7 +14,7 @@ const schemas = {
   choice: enumeration('push', 'hold'), input: { type: 'null' }, events: {},
 };
 
-export async function fixtureRoom(t, { durable = false } = {}) {
+export async function fixtureRoom(t, { durable = false, acceptClaim = () => true } = {}) {
   let time = 10_000, turn = 1, count = 0;
   const holders = new Map(), entries = new Map(), responses = new Map();
   const recorded = [];
@@ -27,9 +27,10 @@ export async function fixtureRoom(t, { durable = false } = {}) {
       let result;
       switch (op) {
         case 'membership': {
-          if (data.change === 'claim') holders.set(data.authority.seatId, data.memberId);
+          const accepted = data.change !== 'claim' || acceptClaim();
+          if (accepted && data.change === 'claim') holders.set(data.authority.seatId, data.memberId);
           if (data.change === 'revoke') holders.delete(data.authority.seatId);
-          result = { accepted: true }; break;
+          result = { accepted }; break;
         }
         case 'project': {
           const holder = holders.get(data.authority?.seatId) === data.memberId;
@@ -63,9 +64,9 @@ export async function fixtureRoom(t, { durable = false } = {}) {
   t.after(async () => {
     try { await stop(); } finally { if (directory) rmSync(directory, { recursive: true, force: true }); }
   });
-  function client(role, principal) {
+  function client(role, principal, scope) {
     return createRoomClient({
-      url: carrier.url, token: carrier.credential({ role, principal, projectId, buildId }),
+      url: carrier.url, token: carrier.credential({ role, principal, projectId, buildId, ...(scope && { scope }) }),
       fetch(url, init) {
         // Synchronous SQLite/ACL work can hold the test event loop past the
         // carrier's keep-alive. Never race reuse of a socket closed while idle.
@@ -78,9 +79,9 @@ export async function fixtureRoom(t, { durable = false } = {}) {
   async function start() {
     host = open();
     carrier = await listenLoopback(host);
-    admin = client('host', 'room-admin');
   }
   await start();
+  admin = client('host', 'room-admin');
   const { scope } = await admin.request('create', game);
   async function joinParticipant(principal) {
     const player = client('participant', principal);
@@ -119,7 +120,12 @@ export async function fixtureRoom(t, { durable = false } = {}) {
   return { get host() { return host; }, get time() { return time; }, scope,
     join: joinParticipant, seat, offer, claim, resume, binding, acknowledge, recorded,
     revoke: ({ seatId, generation }) => admin.request('revoke', { seatId, generation }, scope),
-    async restart() { await stop(); await start(); await host.restore(scope); },
+    async restart() {
+      await stop();
+      await start();
+      await host.restore(scope);
+      admin = client('host', 'room-admin', scope);
+    },
     async next() { time += 100; turn++; await host.advance(scope); },
   };
 }

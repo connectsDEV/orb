@@ -551,7 +551,6 @@ function handbackRequest({ room, left }, destination) {
   return { scope: room.scope, from: { principal, memberId, seatId, generation },
     toMemberId: destination.memberId, expiresAtMs: room.time + 1_000, handoffId: 'left-handback' };
 }
-const handbackCode = code => ({ code });
 async function timedHandback(t, phase, work) {
   const started = performance.now();
   try { return await work(); }
@@ -582,13 +581,13 @@ test('handback before a paid attempt fences the original consent and retries a l
   const request = handbackRequest(scenario, free);
   const handback = (changes = {}) => offerSponsoredHandback({ roomHost: room.host, ...request, ...changes });
 
-  await assert.rejects(handback({ from: { ...request.from, principal: 'wrong-actor' } }), handbackCode('forbidden'));
-  await assert.rejects(handback({ scope: { ...room.scope, roomId: 'wrong-room' } }), handbackCode('forbidden'));
-  await assert.rejects(handback({ toMemberId: right.memberId }), handbackCode('forbidden'));
-  await assert.rejects(handback({ toMemberId: left.memberId }), handbackCode('forbidden'));
-  await assert.rejects(handback({ expiresAtMs: room.time }), handbackCode('expired'));
+  await assert.rejects(handback({ from: { ...request.from, principal: 'wrong-actor' } }), { code: 'forbidden' });
+  await assert.rejects(handback({ scope: { ...room.scope, roomId: 'wrong-room' } }), { code: 'forbidden' });
+  await assert.rejects(handback({ toMemberId: right.memberId }), { code: 'forbidden' });
+  await assert.rejects(handback({ toMemberId: left.memberId }), { code: 'forbidden' });
+  await assert.rejects(handback({ expiresAtMs: room.time }), { code: 'expired' });
   await free.player.disconnect();
-  await assert.rejects(handback(), handbackCode('forbidden'));
+  await assert.rejects(handback(), { code: 'forbidden' });
   assert.deepEqual(await room.host.seatAuthority(room.scope, left.seatId), { seatId: left.seatId, generation: left.generation });
   const resumed = await room.resume(free);
 
@@ -666,8 +665,8 @@ test('pending paid effect drains once; lost directed offer survives restart with
     assertHandbackReport(t, scenario, { attempts: 1, charges: 1, stroops: '12',
       game: { accepted: 0, rejected: 0, unknown: 1, notSubmitted: 0 }, roomSubmissions: 1 });
     await assert.rejects(timedHandback(t, 'while commit is pending',
-      () => offerSponsoredHandback({ roomHost: room.host, ...request })), handbackCode('pending_effect'));
-    await assert.rejects(room.offer(left.seatId, bystander.memberId), handbackCode('pending_effect'));
+      () => offerSponsoredHandback({ roomHost: room.host, ...request })), { code: 'pending_effect' });
+    await assert.rejects(room.offer(left.seatId, bystander.memberId), { code: 'pending_effect' });
     assert.equal(await room.host.seatAuthority(room.scope, left.seatId), null);
     assert.deepEqual((await free.player.poll()).filter(event => event.result.name === 'offer'), []);
     const other = await localAction(room, right, 'other-seat', 'hold');
@@ -683,7 +682,7 @@ test('pending paid effect drains once; lost directed offer survives restart with
   assert.equal(oldDeliveries.some(({ result }) => result.name === 'outcome' ||
     (result.name === 'projection' && result.value.private !== null)), false);
   await assert.rejects(left.player.request('action', { ...oldBinding, revision: 1, key: 'late-original', choice: 'push' }, room.scope),
-    handbackCode('revoked'));
+    { code: 'revoked' });
 
   const lostReply = new Error('Directed offer reply lost');
   let lostOffer, locator;
@@ -694,9 +693,9 @@ test('pending paid effect drains once; lost directed offer survives restart with
   } };
   await assert.rejects(timedHandback(t, 'after commit settles',
     () => offerSponsoredHandback({ roomHost: dropReply, ...request })), error => error === lostReply);
-  await assert.rejects(room.host.offerAfterSurrender(room.scope, { ...locator, memberId: bystander.memberId }), handbackCode('forbidden'));
-  await assert.rejects(room.host.offerAfterSurrender(room.scope, { ...locator, expiresAtMs: locator.expiresAtMs + 1 }), handbackCode('forbidden'));
-  await assert.rejects(room.claim(bystander, lostOffer), handbackCode('forbidden'));
+  await assert.rejects(room.host.offerAfterSurrender(room.scope, { ...locator, memberId: bystander.memberId }), { code: 'forbidden' });
+  await assert.rejects(room.host.offerAfterSurrender(room.scope, { ...locator, expiresAtMs: locator.expiresAtMs + 1 }), { code: 'forbidden' });
+  await assert.rejects(room.claim(bystander, lostOffer), { code: 'forbidden' });
   const visible = await free.player.poll();
   assert.deepEqual(visible.filter(event => event.result.name === 'offer').map(event => event.result.value), [lostOffer]);
   assert.equal((await bystander.player.poll()).some(event => event.result.name === 'offer' || event.result.name === 'outcome'), false);
@@ -716,7 +715,7 @@ test('pending paid effect drains once; lost directed offer survives restart with
   assert.equal(await scenario.reserve(), null);
   const { memberId, ...binding } = await room.binding(replacement);
   await assert.rejects(replacement.player.request('action', { ...binding, key: 'repeat-original', choice: 'push' }, room.scope),
-    handbackCode('already_acted'));
+    { code: 'already_acted' });
   await room.next();
   const next = await localAction(room, replacement, 'free-replacement');
   await room.acknowledge(next, 'applied');
@@ -724,8 +723,8 @@ test('pending paid effect drains once; lost directed offer survives restart with
   assert.deepEqual(after.public, { count: 2 });
   assert.equal((await room.host.reconcile(room.scope, submissionId)).status, 'applied');
   await room.revoke(replacement);
-  await assert.rejects(offerSponsoredHandback({ roomHost: room.host, ...request }), handbackCode('revoked'));
-  await assert.rejects(room.claim(resumed, recovered), handbackCode('forbidden'));
+  await assert.rejects(offerSponsoredHandback({ roomHost: room.host, ...request }), { code: 'revoked' });
+  await assert.rejects(room.claim(resumed, recovered), { code: 'forbidden' });
   assertHandbackReport(t, scenario, { attempts: 1, charges: 1, stroops: '12',
     game: { accepted: 1, rejected: 0, unknown: 0, notSubmitted: 0 }, roomSubmissions: 3 });
 });
@@ -736,19 +735,19 @@ test('handback cannot refresh an expired offer or replace a competing claim', as
   const free = await room.join('free-controller'), competitor = await room.join('other-controller');
   const handback = request => offerSponsoredHandback({ roomHost: room.host, ...request });
   const expiring = { ...handbackRequest({ room, left }, free), expiresAtMs: room.time + 100 };
-  const l = await timedHandback(t, 'expiring offer', () => handback(expiring));
+  const expiringOffer = await timedHandback(t, 'expiring offer', () => handback(expiring));
   await room.next();
-  await assert.rejects(handback(expiring), handbackCode('expired'));
-  await assert.rejects(handback({ ...expiring, expiresAtMs: room.time + 100 }), handbackCode('revoked'));
-  await assert.rejects(room.claim(free, l), handbackCode('expired'));
+  await assert.rejects(handback(expiring), { code: 'expired' });
+  await assert.rejects(handback({ ...expiring, expiresAtMs: room.time + 100 }), { code: 'revoked' });
+  await assert.rejects(room.claim(free, expiringOffer), { code: 'expired' });
   assert.equal(await room.host.seatAuthority(room.scope, left.seatId), null);
 
   const competing = handbackRequest({ room, left: right }, free);
-  const r = await timedHandback(t, 'competing offer', () => handback(competing));
+  const directedOffer = await timedHandback(t, 'competing offer', () => handback(competing));
   const alternate = await room.offer(right.seatId, competitor.memberId);
   const winner = await room.claim(competitor, alternate);
-  await assert.rejects(room.claim(free, r), handbackCode('forbidden'));
-  await assert.rejects(handback(competing), handbackCode('revoked'));
+  await assert.rejects(room.claim(free, directedOffer), { code: 'forbidden' });
+  await assert.rejects(handback(competing), { code: 'revoked' });
   assert.deepEqual(await room.host.seatAuthority(room.scope, right.seatId), { seatId: right.seatId, generation: winner.generation });
 
   const lostRecipient = handbackRequest({ room, left: winner }, free);
@@ -758,9 +757,40 @@ test('handback cannot refresh an expired offer or replace a competing claim', as
     return result;
   } };
   await assert.rejects(timedHandback(t, 'recipient disconnects after surrender',
-    () => offerSponsoredHandback({ roomHost, ...lostRecipient })), handbackCode('forbidden'));
+    () => offerSponsoredHandback({ roomHost, ...lostRecipient })), { code: 'forbidden' });
   assert.equal(await room.host.seatAuthority(room.scope, right.seatId), null);
   assert.deepEqual((await room.resume(free)).offers, []);
   assert.deepEqual(room.recorded, []);
   t.diagnostic('Expiry, competing claim and disconnected recipient: zero paid attempts, charge authorizations or room submissions.');
 });
+
+for (const competing of [false, true]) {
+  test(`refused ${competing ? 'competing' : 'directed'} claim invalidates the handback offer across restart`, async t => {
+    let accept = true;
+    const room = await fixtureRoom(t, { durable: true, acceptClaim: () => accept });
+    const original = await room.seat('original', 'L');
+    const recipient = await room.join('free-controller'), competitor = await room.join('other-controller');
+    const request = handbackRequest({ room, left: original }, recipient);
+    const handback = () => offerSponsoredHandback({ roomHost: room.host, ...request });
+    const directedOffer = await handback();
+    const ordinaryOffer = await room.offer(original.seatId, competitor.memberId);
+
+    accept = false;
+    await assert.rejects(
+      competing ? room.claim(competitor, ordinaryOffer) : room.claim(recipient, directedOffer),
+      { code: 'unavailable' });
+    assert.deepEqual((await recipient.player.poll()).filter(event => event.result.name === 'offer'), []);
+    assert.equal(await room.host.seatAuthority(room.scope, original.seatId), null);
+
+    await room.restart();
+    const resumedRecipient = await room.resume(recipient);
+    assert.deepEqual(resumedRecipient.offers, []);
+    await assert.rejects(handback(), { code: 'revoked' });
+    accept = true;
+    await assert.rejects(room.claim(resumedRecipient, directedOffer), { code: 'forbidden' });
+    const resumedCompetitor = await room.resume(competitor);
+    assert.deepEqual(resumedCompetitor.offers, [ordinaryOffer]);
+    const winner = await room.claim(resumedCompetitor, ordinaryOffer);
+    assert.equal(winner.generation, original.generation + 2);
+  });
+}

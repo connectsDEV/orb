@@ -514,10 +514,20 @@ export class Room {
     const offerId = randomUUID();
     const offer = { offerId, seatId, expiresAtMs, memberId };
     this.state.offers.set(offerId, offer);
-    if (surrender) surrender.offer = offer;
+    if (surrender) {
+      surrender.offer = offer;
+      // Directed offers are Node-only: persist the receipt before queuing in-memory delivery.
+      try {
+        this.save();
+      } catch (error) {
+        this.state.offers.delete(offerId);
+        delete surrender.offer;
+        throw error;
+      }
+    }
     const value = offerFields(offer);
     this.queue(memberId, 'offer', value);
-    this.save();
+    if (!surrender) this.save();
     return value;
   }
 
@@ -533,6 +543,9 @@ export class Room {
     check(seat.memberId === null, 'unavailable');
     const authority = binding(seatId, ++seat.generation);
     seat.fence = { memberId, messageId: randomUUID() }; // A lost claim reply must be fenced, never inherited.
+    // A directed offer belongs to the surrendered generation, even if membership refuses this claim.
+    const directedOffer = seat.surrender?.offer;
+    if (directedOffer) this.state.offers.delete(directedOffer.offerId);
     this.state.seats.set(seatId, seat);
     this.save();
     const accepted = await this.membership(memberId, 'claim', authority);
