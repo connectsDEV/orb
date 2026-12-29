@@ -86,13 +86,17 @@ export const replyValid = (value, request) => (fields(value, 'version', 'scope',
   scopeValid(value.scope) && same(value.scope, request.scope) && value.messageId === request.messageId;
 
 export function watch(socket, { message, lost, open }) {
-  const abort = new AbortController();
-  const options = { signal: abort.signal };
-  socket.addEventListener('message', event => message(event.data), options);
-  socket.addEventListener('error', lost, options);
-  socket.addEventListener('close', lost, options);
-  if (open) socket.addEventListener('open', open, options);
-  return () => abort.abort();
+  const receive = event => message(event.data);
+  socket.addEventListener('message', receive);
+  socket.addEventListener('error', lost);
+  socket.addEventListener('close', lost);
+  if (open) socket.addEventListener('open', open, { once: true });
+  return () => {
+    socket.removeEventListener('message', receive);
+    socket.removeEventListener('error', lost);
+    socket.removeEventListener('close', lost);
+    if (open) socket.removeEventListener('open', open);
+  };
 }
 
 export function socketUrl(raw) {

@@ -14,6 +14,8 @@ The local Beacon compositor uses `withSession` to serialize each synchronous gam
 
 The original Beacon rules and [exact transcript](../../docs/beacon-v2.json) remain unchanged. Integration files are confined here: `addons/` carries the public room client, `beacon/player.gd` renders only recipient projections, `beacon/authority.gd` computes the original turn rules, and `beacon/native.mjs` journals the simulation. The lane, decisions, cutoff, and win conditions remain game-specific; no imported art or game-specific privilege is required to reuse the add-on.
 
+The default Node replay uses in-memory sockets. `beacon/wss.test.mjs` is a separate opt-in, authorized Node-only loopback trial with ephemeral TLS trust and single-use participant credentials. It exercises the game and room upgrades, not an exported Godot client, browser focus or deployed isolation.
+
 Offline only:
 
 ```sh

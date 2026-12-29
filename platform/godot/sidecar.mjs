@@ -29,7 +29,13 @@ export function connectSidecar({ url, assignment, engine, WebSocket: Socket = gl
     abort.abort();
     try { engine.close(); }
     finally {
-      try { socket.close(4000, 'authority disconnected'); } catch { /* Socket already lost. */ }
+      if (socket.readyState !== 3) {
+        // ws can emit an error after closing a socket whose TLS handshake is still in progress.
+        const ignore = () => {};
+        socket.addEventListener('error', ignore);
+        socket.addEventListener('close', () => socket.removeEventListener('error', ignore), { once: true });
+        try { socket.close(4000, 'authority disconnected'); } catch { /* Socket already lost. */ }
+      }
       rejectReady(new RoomError('unavailable'));
       resolveClosed();
     }
