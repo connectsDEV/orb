@@ -8,6 +8,7 @@ import test from 'node:test';
 import { openCaptureStore, readInspectionScope } from './capture.mjs';
 import { openWalletInspection } from './client.mjs';
 import { checkCircuitArtifacts } from './policy.mjs';
+import { snapshotEventSource } from './snapshot-events.mjs';
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const bytes = (value) => Buffer.from(JSON.stringify(value));
@@ -41,8 +42,7 @@ function documents() {
   };
 }
 
-function bind({ scope, capture }) {
-  const captureBytes = bytes(capture);
+function bind({ scope, capture }, captureBytes = bytes(capture)) {
   const scopeBytes = bytes({ ...scope, captureSha256: sha256(captureBytes) });
   return { scopeBytes, approvedScopeDigest: sha256(scopeBytes), captureBytes };
 }
@@ -90,6 +90,39 @@ test('reorders, replays and cross-token rows are refused even if their enclosing
   }
 });
 
+test('exact approved digests do not permit duplicate or aliased JSON members', async () => {
+  const fixture = documents();
+  const original = JSON.stringify(fixture.capture);
+  for (const text of [
+    original.replace('"token":', '"token":"discarded","token":'),
+    original.replace('"token":', String.raw`"tok\u0065n":`),
+    original.replace('"address":', String.raw`"addr\u0065ss":"discarded","address":`),
+    original.replace('"spendingKey":', '"spendingKey":"discarded","spendingKey":'),
+  ]) {
+    const { captureBytes, ...profile } = bind(fixture, Buffer.from(text));
+    const store = await openCaptureStore(profile);
+    await assert.rejects(store.save(captureBytes), /duplicate keys or aliases/);
+  }
+  const { scopeBytes } = bind(fixture);
+  const aliasedScope = Buffer.from(scopeBytes.toString().replace('"role":', String.raw`"rol\u0065":"auditor","role":`));
+  await assert.rejects(readInspectionScope(aliasedScope, sha256(aliasedScope)), /duplicate keys or aliases/);
+});
+
+test('the captured event page ends at ledger 20 even when all records are at ledger 18', async () => {
+  const token = documents().scope.token;
+  const events = [{ id: '0000000077309411329-0000000000', ledger: 18 },
+    { id: '0000000077309415425-0000000000', ledger: 18 }];
+  const source = snapshotEventSource({ token, fromLedger: 18, throughLedger: 20 }, events);
+  const request = { filters: [{ type: 'contract', contractIds: [token] }], startLedger: 18, limit: 100 };
+  const page = await source.getEvents(request);
+  assert.deepEqual(page.events, events);
+  assert.equal(page.latestLedger, 20);
+  assert.equal(page.cursor, '0000000090194313215-0000000000');
+  await assert.rejects(source.getEvents({ ...request, cursor: page.cursor }), /complete captured ledger interval/);
+  await assert.rejects(source.getEvents({ ...request, startLedger: 19 }), /complete captured ledger interval/);
+  await assert.rejects(source.getEvents({ ...request, limit: 1 }), /complete captured ledger interval/);
+});
+
 test('capture storage will not retain fields outside the public archive format', async () => {
   const fixture = documents();
   fixture.capture.accounts[0].unrecognizedField = 'not approved account data';
@@ -113,7 +146,7 @@ test('native file-backed Web Storage survives restart, is scope-specific, and fa
     const result = spawnSync(process.execPath, [
       `--localstorage-file=${join(work, 'profile.sqlite')}`, '--input-type=module', '--eval', `
         import assert from 'node:assert/strict';
-        import { openCaptureStore } from ${JSON.stringify(new URL('./capture.mjs', import.meta.url).href)};
+        import { forgetLocalCapture, openCaptureStore } from ${JSON.stringify(new URL('./capture.mjs', import.meta.url).href)};
         const input = ${JSON.stringify(data)};
         const storage = globalThis.localStorage;
         const scopeBytes = Buffer.from(input.scopeBytes, 'base64');
@@ -145,6 +178,16 @@ test('native file-backed Web Storage survives restart, is scope-specific, and fa
       store.forget();
     `);
     run('await assert.rejects(store.restore(), /No approved capture saved/);');
+    run(`
+      Date.now = () => Number.MAX_SAFE_INTEGER;
+      await assert.rejects(openCaptureStore({
+        scopeBytes, approvedScopeDigest: input.approvedScopeDigest, storage,
+      }), /authority expired/);
+      forgetLocalCapture({
+        approvedScopeDigest: input.approvedScopeDigest, storage: { removeItem: storage.removeItem.bind(storage) },
+      });
+    `, auditor);
+    run('await assert.rejects(store.restore(), /No approved capture saved/);', auditor);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

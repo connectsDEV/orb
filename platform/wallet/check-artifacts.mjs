@@ -30,6 +30,7 @@ async function requirePlainPath(path, directory) {
   if (directory ? !info.isDirectory() : !info.isFile()) {
     throw new Error(`Expected an ordinary ${directory ? 'directory' : 'file'} in the artifact path.`);
   }
+  if (!directory && info.nlink !== 1) throw new Error('Hard-linked artifact files are not allowed.');
 }
 
 try {

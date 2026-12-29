@@ -23,6 +23,25 @@ const scopeFields = ['format', 'fixture', 'review', 'sdkCommit', 'protocolCommit
   'role', 'holders', 'token', 'auditor', 'fromLedger', 'throughLedger', 'expiresAt'];
 const holderScopeFields = [...scopeFields, 'holder'];
 
+function parseExactJson(text) {
+  const document = JSON.parse(text);
+  // JSON.parse alone silently discards duplicate member names, including
+  // escaped aliases. Exact compact encoding leaves no discarded bytes to save.
+  if (JSON.stringify(document) !== text) throw new Error('Expected exact compact JSON without duplicate keys or aliases.');
+  return document;
+}
+
+function cacheKey(approvedScopeDigest) {
+  if (!matches(approvedScopeDigest, hashPattern) || approvedScopeDigest.length !== 64) {
+    throw new Error('Approved scope SHA-256 is required for profile storage.');
+  }
+  return `bagle:wallet:capture:1:${approvedScopeDigest}`;
+}
+
+export function forgetLocalCapture({ approvedScopeDigest, storage }) {
+  storage.removeItem(cacheKey(approvedScopeDigest));
+}
+
 export function requireUnexpired(scope) {
   if (Date.now() >= scope.expiresAt) throw new Error('Wallet inspection authority expired.');
 }
@@ -31,7 +50,7 @@ export function requireUnexpired(scope) {
 export async function readInspectionScope(bytes, approvedScopeDigest) {
   if (bytes?.length > 8192) throw new Error('Wallet inspection scope is too large.');
   const checked = await requireDigest(bytes, approvedScopeDigest, 'Inspection scope');
-  const scope = JSON.parse(decoder.decode(checked));
+  const scope = parseExactJson(decoder.decode(checked));
   const { holder, holders, role, expiresAt, auditor, token, fromLedger, throughLedger } = scope ?? {};
   if (!fields(scope, role === 'holder' ? holderScopeFields : scopeFields) ||
       scope.format !== 'bagle-wallet-scope/1' || scope.sdkCommit !== SDK_COMMIT || scope.protocolCommit !== OZ_COMMIT ||
@@ -50,7 +69,7 @@ export async function readInspectionScope(bytes, approvedScopeDigest) {
   }
   requireUnexpired(scope);
   return Object.freeze({
-    cacheKey: `bagle:wallet:capture:1:${approvedScopeDigest}`,
+    cacheKey: cacheKey(approvedScopeDigest),
     fixture: scope.fixture,
     role,
     holder,
@@ -68,7 +87,7 @@ async function parseCapture(scope, bytes) {
   requireUnexpired(scope);
   if (bytes?.length > MAX_CAPTURE_BYTES) throw new Error('The approved local capture exceeds the wallet inspection limit.');
   const text = decoder.decode(await requireDigest(bytes, scope.captureSha256, 'Local capture'));
-  const capture = JSON.parse(text);
+  const capture = parseExactJson(text);
   if (!fields(capture, captureFields) || capture.format !== 'bagle-wallet-capture/1' ||
       capture.fixture !== scope.fixture || capture.token !== scope.token ||
       capture.registry !== scope.auditor.registry || capture.auditorId !== scope.auditor.id ||
@@ -127,7 +146,7 @@ export async function openCaptureStore({ scopeBytes, approvedScopeDigest, storag
       return capture;
     },
     forget() {
-      storage.removeItem(scope.cacheKey);
+      forgetLocalCapture({ approvedScopeDigest, storage });
     },
   };
 }

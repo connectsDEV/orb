@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync, rmSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -81,6 +81,14 @@ test('artifact CLI refuses an individual linked artifact even if its target stay
     throw error;
   }
   refuses(root, /Symbolic links and junctions are not allowed/);
+});
+
+test('artifact CLI refuses a hard-linked file before hashing earlier artifacts', (t) => {
+  const root = workspace(t);
+  const linked = 'vks/clawback.vk.bin';
+  stage(root, linked);
+  linkSync(join(root, 'vks', 'register.vk.bin'), join(root, linked));
+  refuses(root, /Hard-linked artifact files are not allowed/);
 });
 
 test('ordinary local staging still requires the exact circuit digests', (t) => {

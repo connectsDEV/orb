@@ -1,4 +1,4 @@
-import { MAX_CAPTURE_BYTES } from './capture.mjs';
+import { forgetLocalCapture, MAX_CAPTURE_BYTES } from './capture.mjs';
 import { openWalletInspection } from './client.mjs';
 import { HOLD_REASON, NON_ZK_WARNING } from './policy.mjs';
 
@@ -27,11 +27,21 @@ export async function mountWalletInspection(root, profile) {
     status.textContent = 'Inspection needs a separately authorized, cross-origin isolated loopback profile.';
     return;
   }
+  const forget = button('Forget saved capture');
   let wallet;
   try {
     wallet = await openWalletInspection({ ...profile, storage: browser.localStorage });
   } catch {
     status.textContent = 'The approved local scope, pinned SDK or private profile storage is unavailable. No inspection was opened.';
+    root.append(forget);
+    forget.addEventListener('click', () => {
+      try {
+        forgetLocalCapture({ approvedScopeDigest: profile.approvedScopeDigest, storage: browser.localStorage });
+        status.textContent = 'Saved capture removed from this profile. No inspection was opened.';
+      } catch {
+        status.textContent = 'The profile’s saved capture could not be removed.';
+      }
+    });
     return;
   }
 
@@ -42,7 +52,6 @@ export async function mountWalletInspection(root, profile) {
   capture.accept = 'application/json,.json';
   captureLabel.append(capture);
   const save = button('Save capture in this profile');
-  const forget = button('Forget saved capture');
   const keyLabel = element('label', wallet.role === 'holder' ? 'Synthetic holder root (hex) ' : 'Scoped auditor view credential (hex) ');
   const key = element('input');
   key.type = 'password';

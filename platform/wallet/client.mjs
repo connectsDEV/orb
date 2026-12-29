@@ -1,5 +1,6 @@
 import { openCaptureStore, requireUnexpired } from './capture.mjs';
 import { HOLD_REASON, NON_ZK_WARNING, requirePinnedSdk } from './policy.mjs';
+import { snapshotEventSource } from './snapshot-events.mjs';
 
 function openSnapshot(scope, capture, sdk, stellar) {
   const point = (hex) => sdk.pointFromBytes(Uint8Array.fromHex(hex));
@@ -22,16 +23,7 @@ function openSnapshot(scope, capture, sdk, stellar) {
   }));
   const client = {
     cfg: { contracts: { token: scope.token } },
-    server: {
-      async getHealth() { return { latestLedger: scope.throughLedger }; },
-      async getEvents({ filters, startLedger, cursor }) {
-        if (filters.length !== 1 || filters[0].contractIds.length !== 1 ||
-            filters[0].contractIds[0] !== scope.token || startLedger !== scope.fromLedger || cursor !== undefined) {
-          throw new Error('Event request does not match the captured ledger interval.');
-        }
-        return { latestLedger: scope.throughLedger, events };
-      },
-    },
+    server: snapshotEventSource(scope, events),
     async confidentialBalanceAt(address) {
       if (!accounts.has(address)) throw new Error('Address falls outside the approved capture.');
       return { account: accounts.get(address), latestLedger: scope.throughLedger };
