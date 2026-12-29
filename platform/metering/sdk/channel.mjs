@@ -43,11 +43,13 @@ export function openChannel({ path, host, key, meter, principals, registryId, ap
   const { pins } = host;
   const { channel, recipient, currency, funder } = pins;
   const { signer, operator, auditor, observer } = principals;
+  meter.checkChannelRoles({ signer, operator, auditor, observer });
   const book = meter.snapshot(auditor);
   requireMatch(book.approvalDigest === meteringApprovalDigest(registryId, approval) &&
     approval.allocationId === channel && approval.fundingId === currency &&
     approval.recipientId === recipient && approval.returnRecipientId === funder &&
-    approval.sponsorId === key.publicKey() && approval.capStroops === pins.balance);
+    approval.sponsorId === key.publicKey() && key.rawPublicKey().toString('hex') === pins.commitmentKey &&
+    approval.capStroops === pins.balance);
   const db = new DatabaseSync(path);
   db.exec(`CREATE TABLE IF NOT EXISTS sdk(role TEXT, key TEXT, value TEXT, PRIMARY KEY(role,key));
     CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY, binding TEXT, receipt TEXT);`);

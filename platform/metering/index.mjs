@@ -409,6 +409,13 @@ function openAllocation({ id, sql, exec, transact }, { approval: terms, approved
     });
   }
 
-  return Object.freeze({ fund, consent, reserve, dispatchStep, observe, beginAuthorization, checkAuthorization, recordDiscard, discardStep,
+  function checkChannelRoles({ signer, operator, observer, auditor }) {
+    allowed(signer, 'signer');
+    allowed(operator, 'operator');
+    allowed(observer, 'observer');
+    allowed(auditor, 'auditor');
+  }
+
+  return Object.freeze({ checkChannelRoles, fund, consent, reserve, dispatchStep, observe, beginAuthorization, checkAuthorization, recordDiscard, discardStep,
     recordAuthorization, reconcileAuthorization, recordClose, reconcileClose, recordReturn, reconcileReturn, stop, snapshot });
 }

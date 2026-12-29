@@ -18,7 +18,15 @@ async function exercise(t) {
   const registryId = f.initial.id;
   const open = (approval = f.approval) => openChannel({ path: `${f.path}.sdk`, host, key,
     meter: f.meter, principals: f.principals, approval, registryId });
-  assert.throws(() => open({ ...f.approval, recipientId: funder }), /binding/);
+  const alternate = Keypair.random();
+  for (const [signingKey, recipientId] of [[alternate, recipient], [key, alternate.publicKey()]]) {
+    const other = meteringFixture(t, { ...f.approval, sponsorId: signingKey.publicKey(), recipientId });
+    assert.throws(() => openChannel({ path: `${other.path}.sdk`, host, key: signingKey, meter: other.meter,
+      principals: other.principals, approval: other.approval, registryId: other.initial.id }), /binding/);
+  }
+  const swapped = { ...f.principals, observer: f.auditor, auditor: f.operator, operator: f.observer };
+  assert.throws(() => openChannel({ path: `${f.path}.sdk`, host, key, meter: f.meter,
+    principals: swapped, approval: f.approval, registryId }), /role required/);
   await host.checkState(balance);
   f.host = host;
   f.sdk = open();

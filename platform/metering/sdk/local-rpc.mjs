@@ -39,7 +39,7 @@ export async function openHost(publicKey) {
     dispose();
     throw error;
   }
-  Object.freeze(pins);
+  pins = Object.freeze({ ...pins, commitmentKey: publicKey });
   const contract = Address.fromString(pins.channel).toScAddress();
   async function read(method, params) {
     if (method !== 'simulateTransaction') throw new Error('Only local channel reads are supported.');
@@ -71,7 +71,8 @@ export async function openHost(publicKey) {
     const { instance } = await call({ op: 'ledger' });
     const data = xdr.LedgerEntryData.fromXDR(instance, 'base64').contractData();
     const storage = data.val().instance().storage();
-    if (!data.contract().toXDR().equals(contract.toXDR()) || !storage ||
+    const commitment = storage?.find(entry => scValToNative(entry.key())?.[0] === 'CommitmentKey');
+    if (!data.contract().toXDR().equals(contract.toXDR()) || commitment?.val().bytes().toString('hex') !== publicKey ||
         storage.some(entry => scValToNative(entry.key())?.[0] === 'CloseEffectiveAtLedger')) {
       throw new Error('Channel closed, disputed or unavailable.');
     }

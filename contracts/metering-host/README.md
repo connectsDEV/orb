@@ -16,7 +16,7 @@ Send one JSON object per stdin line and read one stdout JSON response per line. 
 
 | Request | Response |
 | --- | --- |
-| `{"op":"open","key":"<32-byte public key hex>"}` | `channel` (fixture C address), `recipient` (G address), `currency` (native test-network SAC C address), `balance` (`"100"`) |
+| `{"op":"open","key":"<32-byte public key hex>"}` | `channel` (fixture C address), `recipient` and `funder` (G addresses), `currency` (native test-network SAC C address), `balance` (`"100"`) |
 | `{"op":"prepare","amount":"20"}` | `bytes`: lowercase hex of the raw Wasm `prepare_commitment` bytes |
 | `{"op":"state"}` | `balance`, `paid`, `returned` (decimal strings from token balances), `closed` (boolean from on-ledger instance storage) |
 | `{"op":"close","amount":"35","signature":"<64-byte voucher signature hex>"}` | The same fields as `state`, after invoking the real Wasm close with local recipient source-account authorization |
