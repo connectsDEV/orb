@@ -4,7 +4,6 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.97.1"
 publish = false
-license = "MIT AND Apache-2.0"
 description = "Unaudited Bagle Soroban spending account experiment"
 
 [lib]

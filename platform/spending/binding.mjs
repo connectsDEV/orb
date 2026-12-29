@@ -47,8 +47,12 @@ export function checkedPolicy(value) {
   return select(value, policyKeys);
 }
 
-export function scopeDigest(policy) {
-  return digest('bagle/spending/scope/v1', select(policy, policyKeys.slice(0, policyKeys.indexOf('total'))));
+export function scopeDigest(registry, policy) {
+  return digest('bagle/spending/scope/v1', [registry, select(policy, policyKeys.slice(0, policyKeys.indexOf('total')))]);
+}
+
+export function obligationDigest(policy, obligation) {
+  return digest('bagle/spending/obligation/v1', [policy.projectId, policy.buildId, obligation]);
 }
 
 export function intentFor(policy, scope, value) {
@@ -88,7 +92,7 @@ export function planFor(policy, binding, intent) {
   const payload = hash(buildAuthorizationEntryPreimage(entry, intent.expiresLedger, passphrase).toXdr());
   return {
     source: SOURCE, binding, intent, authorizationXdr: entry.toXdr('base64'),
-    permit: { scope: intent.scope, obligation: digest('bagle/spending/obligation/v1', [intent.scope, intent.obligation]),
+    permit: { scope: intent.scope, obligation: obligationDigest(policy, intent.obligation),
       payload: Buffer.from(payload).toString('hex'), revision: intent.revision, nonce: intent.nonce, amount: transferAmount,
       expiresAt: intent.expiresAt, expiresLedger: intent.expiresLedger },
     passkey: 'fixture-consent-only', policyAuthorization: 'fixture-only', feePayment: 'not-performed',

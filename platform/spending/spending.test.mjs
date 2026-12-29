@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { Worker } from 'node:worker_threads';
-import { SOURCE, openSpendingPolicy, spendingPolicyDigest } from './index.mjs';
+import { SOURCE, openSpendingRegistry } from './index.mjs';
 import { contractAddress, offlineFixture } from './fixture.mjs';
 
 function setup(t, terms) {
@@ -108,6 +109,51 @@ test('different adapters competing for last credit share a durable claim and rec
   } finally { restarted.close(); }
 });
 
+test('one obligation claim spans different sponsors and survives restart without fencing another project', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'bagle-shared-spending-'));
+  const path = join(dir, 'registry.sqlite');
+  const f = offlineFixture(), otherSponsor = offlineFixture({ account: contractAddress(9) });
+  const unrelated = offlineFixture({ account: contractAddress(10), projectId: 'different-project' });
+  let registry = openSpendingRegistry(path);
+  t.after(() => { registry.close(); rmSync(dir, { force: true, recursive: true }); });
+  const firstApproval = f.approval(registry), otherApproval = otherSponsor.approval(registry);
+  const one = registry.openPolicy(firstApproval, f.actors, f.clock);
+  const two = registry.openPolicy(otherApproval, otherSponsor.actors, otherSponsor.clock);
+  const first = f.intent(one, { nonce: '1' }), duplicate = otherSponsor.intent(two, { nonce: '1' });
+  assert.notEqual(first.invocation.from, duplicate.invocation.from);
+  f.approvals(one, first);
+  otherSponsor.approvals(two, duplicate);
+  one.reserve(f.actors.operator, first);
+  assert.throws(() => two.reserve(otherSponsor.actors.operator, duplicate), /Obligation already claimed/);
+  const firstPlan = one.authorize(f.actors.signer, first);
+  registry.close();
+
+  const alternate = openSpendingRegistry(join(dir, 'unrelated.sqlite'));
+  try {
+    assert.throws(() => alternate.openPolicy(otherApproval, otherSponsor.actors, otherSponsor.clock), /Exact offline policy approval/);
+  } finally { alternate.close(); }
+  const copy = join(dir, 'copied.sqlite');
+  copyFileSync(path, copy);
+  assert.throws(() => openSpendingRegistry(copy), /Registry belongs to a different path/);
+
+  registry = openSpendingRegistry(path);
+  const retained = registry.openPolicy(firstApproval, f.actors, f.clock);
+  const competing = registry.openPolicy(otherApproval, otherSponsor.actors, otherSponsor.clock);
+  assert.equal(retained.snapshot(f.actors.auditor).unknown, 1);
+  assert.throws(() => competing.reserve(otherSponsor.actors.operator, duplicate), /Obligation already claimed/);
+
+  const separate = registry.openPolicy(unrelated.approval(registry), unrelated.actors, unrelated.clock);
+  const sameLabel = unrelated.intent(separate, { nonce: '1' });
+  unrelated.approvals(separate, sameLabel);
+  separate.reserve(unrelated.actors.operator, sameLabel);
+  const separatePlan = separate.authorize(unrelated.actors.signer, sameLabel);
+  assert.notEqual(separatePlan.permit.obligation, firstPlan.permit.obligation);
+
+  reconcile(retained, f.actors.auditor, firstPlan, 'not-applied');
+  assert.throws(() => competing.reserve(otherSponsor.actors.operator, duplicate), /Obligation already claimed/);
+  assert.equal(competing.snapshot(otherSponsor.actors.auditor).issued, '0');
+});
+
 test('concurrent operator connections cannot both reserve the last daily credit', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'bagle-spending-race-'));
   const path = join(dir, 'operator.sqlite');
@@ -130,6 +176,44 @@ test('concurrent operator connections cannot both reserve the last daily credit'
   assert.deepEqual((await outcomes).flat().sort(), ['Spending budget exceeded.', 'reserved']);
   assert.equal(book.snapshot(f.actors.auditor).reserved, '30');
 });
+
+for (const [method, expiry, field] of [['authorize', 'expiresAt', 'at'], ['reserve', 'expiresLedger', 'ledger']]) {
+  test(`${method} refuses authority that expires while waiting for the writer lock`, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'bagle-spending-expiry-'));
+    const path = join(dir, 'operator.sqlite');
+    const f = offlineFixture();
+    const a = f.actors;
+    const book = f.open(path);
+    const writer = new DatabaseSync(path);
+    const shared = new Int32Array(new SharedArrayBuffer(3 * Int32Array.BYTES_PER_ELEMENT));
+    shared.set([0, f.now.at, f.now.ledger]);
+    const intent = f.intent(book, { nonce: '1', [expiry]: f.now[field] + 1 });
+    f.approvals(book, intent);
+    if (method === 'authorize') book.reserve(a.operator, intent);
+    const worker = new Worker(new URL('./fixture.mjs', import.meta.url),
+      { workerData: { kind: 'spending-expiry', ticks: shared.buffer, path, method, intent } });
+    t.after(async () => {
+      writer.close();
+      await worker.terminate();
+      book.close();
+      rmSync(dir, { force: true, recursive: true });
+    });
+    assert.deepEqual(await once(worker, 'message'), ['ready']);
+    writer.exec('BEGIN IMMEDIATE');
+    const blocked = once(worker, 'message');
+    Atomics.store(shared, 0, 1);
+    Atomics.notify(shared, 0);
+    assert.deepEqual(await blocked, ['blocked']);
+    const result = once(worker, 'message');
+    Atomics.store(shared, field === 'at' ? 1 : 2, intent[expiry]);
+    writer.exec('ROLLBACK');
+    Atomics.store(shared, 0, 2);
+    Atomics.notify(shared, 0);
+    assert.match((await result)[0], /Spending authority expired/);
+    const exposure = book.snapshot(a.auditor);
+    assert.deepEqual([exposure.reserved, exposure.issued, exposure.unknown], ['0', '0', 0]);
+  });
+}
 
 for (const [method, role, reason] of [['stop', 'operator', 'emergency-stop'], ['revoke', 'administrator', 'delegation-revoked'],
   ['withdraw', 'player', 'passkey-consent-withdrawn']]) {
@@ -226,6 +310,10 @@ test('only exact separate co-approval changes the enforced spending limit', t =>
   book.reserve(a.operator, approved);
   assert.equal(book.authorize(a.signer, approved).permit.revision, 2);
   assert.equal(book.snapshot(a.auditor).issued, '60');
-  assert.throws(() => openSpendingPolicy({ path: ':memory:', policy: { ...policy, daily: '80' },
-    approvedDigest: spendingPolicyDigest(policy) }, a, () => now), /Exact offline policy approval/);
+  const directory = mkdtempSync(join(tmpdir(), 'bagle-spending-pin-'));
+  const registry = openSpendingRegistry(join(directory, 'registry.sqlite'));
+  t.after(() => { registry.close(); rmSync(directory, { force: true, recursive: true }); });
+  const approval = offlineFixture().approval(registry);
+  assert.throws(() => registry.openPolicy({ ...approval, policy: { ...policy, daily: '80' } }, a, () => now),
+    /Exact offline policy approval/);
 });
