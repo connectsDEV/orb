@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import { practiceDirectory } from '../practice/synthetic.mjs';
 import { listenConsole } from './server.mjs';
 
 async function session(app, role, ...projects) {
@@ -20,9 +21,12 @@ async function session(app, role, ...projects) {
   return (action = 'state', data = {}, project = projects[0], origin) => post({ project, action, ...data }, origin);
 }
 
-async function setup(t) {
+async function setup(t, cleanup) {
   const app = await listenConsole();
-  t.after(() => app.close());
+  t.after(async () => {
+    await app.close();
+    cleanup?.();
+  });
   return { app, creator: await session(app, 'creator', 'alpha', 'beta'), operator: await session(app, 'operator', 'alpha'),
     player: await session(app, 'player', 'alpha'), other: await session(app, 'creator', 'beta') };
 }
@@ -72,17 +76,84 @@ async function promote(creator, version) {
 const event = { eventId: 'opening' };
 const content = { version: 'winter', points: 3, price: 125, cosmetic: 'crest' };
 
-async function openEvent(desk) {
+async function openEvent(desk, version = '1.0.0', duration = 90) {
   const { creator, operator, player } = desk;
-  const artifact = await promote(creator, '1.0.0');
+  const artifact = await promote(creator, version);
   await ok(creator('publish', { ...content, artifact }));
   await ok(creator('feature', { version: content.version }));
-  await ok(creator('schedule', { ...event, seasonId: 'winter-cup', duration: 90 }));
+  await ok(creator('schedule', { ...event, seasonId: 'winter-cup', duration }));
   await ok(creator('activate', event));
   await ok(operator('open', event));
   await ok(player('join', event));
   return artifact;
 }
+
+test('a second build cannot consume the other revision until the first is active', async t => {
+  const { creator } = await setup(t);
+  const first = await ok(creator('build', { version: '1.0.1' }));
+  assert.deepEqual(first.state.versions, []);
+  assert.equal((await creator('build', { version: '1.0.0' })).status, 409);
+  assert.deepEqual((await creator()).state.releases.artifacts.map(row => row.version), ['1.0.1']);
+});
+
+test('right-seat revision retains its goal, including through expiry and guest recovery', async t => {
+  const desk = await setup(t);
+  const { creator, operator, player } = desk;
+  await openEvent(desk, '1.0.1', 300);
+  const played = (await ok(player('play', { ...event, choice: 'push', turn: 1 }))).state.events[0];
+  assert.equal(played.room.seatId, 'R');
+  assert.equal(played.room.goal, 8);
+  assert.equal(played.room.position, 5);
+  assert.equal(played.stats.score, 3);
+  await ok(operator('complete', event));
+  for (const seasonId of ['second', 'third']) {
+    await ok(creator('schedule', { eventId: seasonId, seasonId, duration: 300 }));
+    await ok(creator('activate', { eventId: seasonId }));
+    await ok(operator('complete', { eventId: seasonId }));
+  }
+  assert.equal((await creator()).state.events[0].stats, null);
+  assert.equal((await operator()).state.events[0].stats, null);
+  assert.equal((await ok(player('return'))).state.events[0].stats.score, 3);
+});
+
+test('studio expiry fences tabs, new approvals and requests even with recent delegation', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { app } = await setup(t);
+  t.mock.timers.tick(29 * 60_000);
+  const late = await session(app, 'creator', 'alpha');
+  const request = () => fetch(app.url + '/request', { method: 'POST', body: '{}', headers: {
+    origin: app.url, 'content-type': 'application/json', authorization: `Bearer ${randomBytes(32).toString('hex')}`,
+  } });
+  const { code } = await (await request()).json();
+  t.mock.timers.tick(60_000);
+  assert.throws(() => app.allow(code, 'operator', ['alpha']), { code: 'restart_required' });
+  assert.equal((await late('suspend')).error, 'restart_required');
+  assert.equal((await (await request()).json()).error, 'restart_required');
+});
+
+test('an expired sponsored attempt has no dispatch, returns control and cannot be retried', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  let directory;
+  const desk = await setup(t, () => {
+    if (directory) rmSync(directory, { recursive: true, force: true });
+  });
+  const { operator, player, app } = desk;
+  await openEvent(desk, '1.0.1');
+  const room = response => response.state.events[0].room;
+  const { offer, roomId } = room(await ok(player('delegate', event)));
+  directory = practiceDirectory(roomId);
+  await ok(player('consent', { ...event, generation: offer.generation, revision: offer.revision }));
+  t.mock.timers.tick(120_001);
+  const outcome = await ok(operator('dispatch', event));
+  assert.equal(outcome.result.status, 'denied');
+  assert.equal(room(outcome).stage, 'cancelled');
+  assert.equal((await operator('dispatch', event)).status, 409);
+  assert.equal(room(await ok(operator('handback', event))).controller, 'Player');
+  assert.equal(room(await ok(player('play', { ...event, choice: 'push', turn: 1 }))).position, 5);
+  const { charges, effects } = await app.exportCut('alpha', event.eventId);
+  assert.deepEqual(JSON.parse(readFileSync(charges)).attempts, []);
+  assert.deepEqual(JSON.parse(readFileSync(effects)).effects, []);
+});
 
 test('promotions, grant retries, event pins and rollback reach independent player and operator views', async t => {
   const desk = await setup(t);

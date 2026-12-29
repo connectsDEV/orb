@@ -6,7 +6,6 @@ import { check, fields, int } from '../room/protocol.mjs';
 import { beacon, beaconDefinition } from '../room/beacon/index.mjs';
 import { createMatch, gameFactory } from './match.mjs';
 
-const versions = ['1.0.0', '1.0.1'];
 const cosmetics = ['crest', 'banner', 'lantern'];
 const permissions = {
   creator: {
@@ -23,10 +22,15 @@ const permissions = {
 const slug = value => typeof value === 'string' && /^[a-z][a-z0-9-]{0,31}$/.test(value);
 const iso = ms => new Date(ms).toISOString();
 
-export async function openProject(name, studio, storePath) {
+export async function openProject(name, studio, storePath, requireStudio) {
   const command = text => studio.command(`${name} ${text}`);
-  // The candidate hashes are fixed by the reviewed studio, not supplied by a client.
-  const builds = await Promise.all(versions.map(async version => (await command(`plan ${version}`)).id));
+  // Bind seats to reviewed artifacts, never to the mutable release selection.
+  const builds = new Map();
+  for (const [version, seat] of studio.revisions) builds.set((await command(`plan ${version}`)).id, seat);
+  function available({ active, artifacts }) {
+    if (artifacts.length && !active) return [];
+    return [...studio.revisions.keys()].filter(version => !artifacts.some(row => row.version === version));
+  }
   let now = Date.now();
   const clock = () => now;
   const identity = openIdentity({ storePath, clock, sessionTtlMs: 900_000 });
@@ -47,7 +51,7 @@ export async function openProject(name, studio, storePath) {
     }
   }
   const games = new Map();
-  const roomHost = createRoomHost({ clock, games: builds.map(buildId => ({
+  const roomHost = createRoomHost({ clock, games: [...builds.keys()].map(buildId => ({
     ...beaconDefinition(gameFactory(games, clock, scope => season.matches.readContent(scope))), projectId, buildId,
   })) });
   const loopback = await listenLoopback(roomHost);
@@ -58,7 +62,7 @@ export async function openProject(name, studio, storePath) {
   let guest, featured, suspended = false, tail = Promise.resolve();
   const authenticated = () => guest && guest.expiresAtMs > now;
   const save = () => authenticated() ? players.readPlayer(projectId, guest.sessionToken) : undefined;
-  const stats = seasonId => authenticated() ? season.players.readStats(projectId, guest.sessionToken, seasonId) : undefined;
+  const stats = seasonId => authenticated() ? season.players.readStats(projectId, guest.sessionToken, seasonId) : null;
   const active = () => [...matches.values()].find(match => !match.closed);
   const blocked = () => check(!suspended, 'closed');
   function serial(work) {
@@ -82,17 +86,18 @@ export async function openProject(name, studio, storePath) {
     const releases = await command('status');
     const visible = role === 'creator' ? audit : audit.filter(entry => entry.action !== 'grant');
     return { ...common, releases, audit: visible.slice(-60).reverse(), activeUsers: active()?.joined ? 1 : 0,
-      ...(role === 'creator' && { saves, hasPlayer: !!guest, catalog: [...catalog.values()], featured, versions, cosmetics }) };
+      ...(role === 'creator' && { saves, hasPlayer: !!guest, catalog: [...catalog.values()], featured, versions: available(releases), cosmetics }) };
   }
 
   async function release(action, { version, artifact }) {
     if (action === 'build') {
-      check(versions.includes(version));
+      check(studio.revisions.has(version));
+      check(available(await command('status')).includes(version), 'invalid_transition');
       const plan = await command(`plan ${version}`);
       const built = await command(`build ${plan.reviewId}`);
       return { artifact: built.artifact };
     }
-    check(builds.includes(artifact), 'forbidden');
+    check(builds.has(artifact), 'forbidden');
     const status = await command(`select ${artifact}`);
     if (action === 'preview') {
       if (status.active === artifact) blocked();
@@ -162,7 +167,7 @@ export async function openProject(name, studio, storePath) {
         blocked();
         check(!active() && !matches.has(eventId), 'conflict');
         const match = await season.matches.create(projectId, operator, eventId);
-        matches.set(eventId, createMatch({ match, roomHost, games, season, clock, advance, player: () => guest }));
+        matches.set(eventId, createMatch({ match, seatId: builds.get(match.scope.buildId), roomHost, games, season, clock, advance, player: () => guest }));
         break;
       }
       case 'complete': case 'cancel': {
@@ -201,6 +206,7 @@ export async function openProject(name, studio, storePath) {
   return {
     run: (session, action, input) => serial(async () => {
       const { role } = session;
+      requireStudio();
       check(session.until > Date.now(), 'expired');
       if (role !== 'player') host.requireRole(projectId, role === 'creator' ? admin : operator,
         role === 'creator' ? 'project-administrator' : 'operator');
@@ -210,15 +216,22 @@ export async function openProject(name, studio, storePath) {
       const at = Date.now();
       const entry = { at, role, action, eventId: input.eventId,
         target: input.eventId ?? input.artifact ?? input.version ?? input.grantId ?? name };
-      try {
-        const result = await perform(action, input, role);
-        audit.push({ ...entry, outcome: result?.status ?? 'done', elapsedMs: Date.now() - at,
-          ...(action === 'recover' && { cost: result }) });
-        return { result, state: await view(session) };
-      } catch (error) {
+      let result;
+      try { result = await perform(action, input, role); }
+      catch (error) {
         // Invalid input must never become a new text channel in the shared log.
         if (action === 'recover' || action === 'investigate') audit.push({ ...entry, outcome: 'unresolved', elapsedMs: Date.now() - at });
         throw error;
+      }
+      audit.push({ ...entry, outcome: result?.status ?? 'done', elapsedMs: Date.now() - at,
+        ...(action === 'recover' && { cost: result }) });
+      // A projection failure cannot undo a committed operation or turn it into
+      // a retryable error. Acknowledge the receipt separately from telemetry.
+      try {
+        requireStudio();
+        return { result, state: await view(session) };
+      } catch (error) {
+        return { result, state: null, warning: error.code === 'restart_required' ? 'restart_required' : 'telemetry_unavailable' };
       }
     }),
     cut: eventId => serial(() => {

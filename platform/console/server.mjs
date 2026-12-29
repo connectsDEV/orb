@@ -13,7 +13,7 @@ const assets = new Map([['/', 'text/html'], ['/desk.css', 'text/css'], ['/desk.m
   [route, { mime, body: readFileSync(new URL(route === '/' ? 'index.html' : route.slice(1), import.meta.url)) }]));
 const lifetime = 15 * 60_000;
 const reasons = new Map([
-  ['malformed', 400], ['forbidden', 403], ['expired', 403], ['closed', 409], ['conflict', 409], ['stale', 409],
+  ['malformed', 400], ['forbidden', 403], ['expired', 403], ['restart_required', 410], ['closed', 409], ['conflict', 409], ['stale', 409],
   ['unavailable', 409], ['invalid_transition', 409], ['draining', 409], ['pending_effect', 409], ['not_found', 404],
 ]);
 
@@ -22,14 +22,25 @@ const reasons = new Map([
 export async function listenConsole() {
   const directory = mkdtempSync(join(tmpdir(), 'bagle-desk-'));
   const studio = openStudio();
+  // Stop accepting work before the first controller grant expires. The same
+  // boundary applies to freshly paired tabs and requests queued on a project.
+  const restartAt = studio.expiresAtMs - 5000;
+  let expired = false;
+  function requireStudio() {
+    expired ||= Date.now() >= restartAt;
+    check(!expired, 'restart_required');
+  }
   const projects = new Map(), pending = new Map(), sessions = new Map();
   let url;
   function allow(code, role, names) {
+    requireStudio();
     const request = pending.get(code);
     check(request && request.until > Date.now() && ['creator', 'operator', 'player'].includes(role) &&
       names.length && new Set(names).size === names.length && names.every(name => projects.has(name)), 'forbidden');
     pending.delete(code);
-    sessions.set(request.digest, { role, projects: [...names], until: Date.now() + lifetime });
+    const until = Math.min(Date.now() + lifetime, restartAt);
+    sessions.set(request.digest, { role, projects: [...names], until });
+    return until;
   }
 
   async function handle(req, res) {
@@ -53,6 +64,7 @@ export async function listenConsole() {
       for await (const chunk of req) text += chunk;
       const body = decode(text);
       const digest = createHash('sha256').update(credential).digest('hex');
+      requireStudio();
       const now = Date.now();
       if (req.url === '/request') {
         check(fields(body, []));
@@ -68,7 +80,7 @@ export async function listenConsole() {
       const { project = session.projects[0], action, ...input } = body;
       check(session.projects.includes(project), 'forbidden');
       const result = await projects.get(project).run(session, action, input);
-      json(200, result);
+      json(200, { ...result, restartAt });
     } catch (error) {
       if (req.aborted) return;
       // Never reflect private adapter diagnostics, input or filesystem names.
@@ -88,7 +100,7 @@ export async function listenConsole() {
     finally { studio.close(); rmSync(directory, { recursive: true, force: true }); }
   }
   try {
-    for (const name of ['alpha', 'beta']) projects.set(name, await openProject(name, studio, join(directory, `${name}.sqlite`)));
+    for (const name of ['alpha', 'beta']) projects.set(name, await openProject(name, studio, join(directory, `${name}.sqlite`), requireStudio));
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     url = `http://127.0.0.1:${server.address().port}`;
@@ -118,10 +130,13 @@ if (import.meta.main) {
       const [verb, first, second, ...rest] = line.trim().split(/\s+/);
       try {
         if (verb === 'quit') break;
-        if (verb === 'allow') { app.allow(first, second, rest); console.log('Approved for 15 minutes.'); }
+        if (verb === 'allow') console.log(`Approved until ${new Date(app.allow(first, second, rest)).toISOString()}.`);
         else if (verb === 'export' && !rest.length) console.log(JSON.stringify(await app.exportCut(first, second)));
         else console.error('Unknown command.');
-      } catch { console.error('Refused. Check tab, role, project and event.'); }
+      } catch (error) {
+        console.error(error.code === 'restart_required' ? 'Studio expired. Export evidence, quit and restart.' :
+          'Refused. Check tab, role, project and event.');
+      }
     }
   } finally { terminal.close(); await app.close(); }
 }

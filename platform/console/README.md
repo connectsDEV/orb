@@ -7,7 +7,7 @@ node --test platform/console/console.test.mjs
 node platform/console/server.mjs
 ```
 
-Keep the terminal open. Open the printed loopback URL in three **fresh** tabs or isolated browser contexts, not duplicated tabs. Match each displayed tab code in the trusted terminal, substituting that tab's code below. Do not approve a code received from another application. Codes expire after two minutes; tab grants last 15 minutes. Refreshing the page retains the tab's scope. Use **New code** if access has expired.
+Keep the terminal open. Open the printed loopback URL in three **fresh** tabs or isolated browser contexts, not duplicated tabs. Match each displayed tab code in the trusted terminal, substituting that tab's code below. Do not approve a code received from another application. Codes expire after two minutes; tab grants last up to 15 minutes and are capped by the studio deadline shown in the header. Refreshing the page retains the tab's scope. Use **New code** if tab access has expired. When the studio expires, export evidence, quit and restart the host. A successful operation with missing telemetry is not a reason to repeat it.
 
 ```text
 allow <creator-code> creator alpha beta
@@ -33,6 +33,8 @@ Use **Refresh** when switching tabs. Each view is a timestamped snapshot; after 
    ```
 
    Compare the CLI's synthetic 37 authorized, 63 refunded, one rejected and zero accepted/unknown submissions with the desk. Check `interventions` for the single dispatch, Stop, investigation, recovery elapsed time and extra costs. This checks internal consistency, not a provider invoice, payment or live ledger. Read only the scoped redacted cut, not the private journals.
+
+**Boundary checks:** In a fresh project, build 1.0.1 first. The next build is unavailable until promotion. Publish and schedule on that revision, then join: the seat is R, home is 8, and Push moves from 4 to 5. Revision 1.0.0 uses L and home 0. A missing guest session makes stats unavailable; recover the guest to see them again. If a sponsored attempt is denied or late and the meter confirms no submission, hand back directly rather than attempting another dispatch. Unknown delivery still requires investigation.
 
 For desktop and narrow Chromium checks, use a wide viewport and 360 × 800. Navigate from the skip link using Tab/Shift+Tab, Enter, Space and arrow keys. Exercise project and version selection, the preview link, numeric validation, consent, Stop and recovery without pointer input. Check visible focus, announcements, wrapping of artifact IDs, no horizontal page scroll, empty states and stale labels. These checks are not a human or device trial.
 

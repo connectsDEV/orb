@@ -17,10 +17,9 @@ export function gameFactory(games, clock, pin) {
   };
 }
 
-export function createMatch({ match, roomHost, games, season, clock, advance, player }) {
+export function createMatch({ match, seatId, roomHost, games, season, clock, advance, player }) {
   const { scope } = match;
   const game = games.get(scope.roomId);
-  const seatId = 'L';
   let human, agent, binding, offer, sponsor, sample, investigation, handback;
   let closed = false, stage = 'local', requests = 0;
 
@@ -104,14 +103,25 @@ export function createMatch({ match, roomHost, games, season, clock, advance, pl
         stage = 'approved';
         break;
       case 'dispatch': {
-        check(stage === 'approved' && Date.now() < offer.expiresAt, 'unavailable');
+        check(stage === 'approved', 'unavailable');
         // Freeze the actual last observation. Interrupt after submit, before the
         // game commits the intent. Neither a lost reply nor Stop proves an effect.
         sample = observe();
         stage = 'interrupted';
         const result = await adapter.attempt(operator, agent, offer.offerId);
-        check(result.status === 'unknown', 'unavailable');
-        break;
+        if (result.status === 'unknown') break;
+        // A denial before reservation has no row. Late answers can carry a
+        // charge, but only the meter can prove delivery was never claimed.
+        const { charges, effects } = cut();
+        reconcile(charges, effects);
+        const [row] = charges.attempts;
+        const notSubmitted = row ? row.attemptId === result.attemptId && !row.dispatchClaimed &&
+          row.effectStatus === 'not-submitted' : ['denied', 'late'].includes(result.status);
+        if (!notSubmitted) break;
+        adapter.stop(operator);
+        stage = 'cancelled';
+        if (row?.status === 'measured' && row.tariffStroops !== '0') sponsor.settle();
+        return { status: result.status };
       }
       case 'stop':
         check(['offered', 'approved', 'interrupted'].includes(stage), 'unavailable');
@@ -160,7 +170,7 @@ export function createMatch({ match, roomHost, games, season, clock, advance, pl
     const stale = ['interrupted', 'stopped'].includes(stage);
     const telemetry = !sponsor ? 'unavailable' : stale ? 'stale' : 'current';
     const { turn, winner } = game.board();
-    const state = { roomId: scope.roomId, buildId: scope.buildId, closed, joined: !!human && !closed, controller,
+    const state = { roomId: scope.roomId, buildId: scope.buildId, seatId, closed, joined: !!human && !closed, controller,
       generation: authority?.generation, stage, turn, finished: winner !== null, telemetry };
     if (role === 'player') {
       if (stage === 'offered') {
@@ -168,6 +178,7 @@ export function createMatch({ match, roomHost, games, season, clock, advance, pl
         state.offer = { generation, revision, activity, provider, servedModel, tariff, maximumLiabilityStroops, capStroops, expiresAt };
       }
       state.position = game.board().position;
+      state.goal = seatId === 'L' ? 0 : 8;
     } else if (sponsor) state.agent = stale ? sample : observe();
     return state;
   }

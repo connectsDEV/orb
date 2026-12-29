@@ -86,8 +86,8 @@ function releases() {
   const creator = state.role === 'creator';
   if (!artifacts.length) block.append(p('No builds yet. Only reviewed, local Beacon revisions are available.'));
   if (creator) {
-    const available = state.versions.filter(version => !artifacts.some(row => row.version === version));
-    if (available.length) block.append(form('build', 'Build reviewed version', { version: ['Version', available.map(v => [v, v])] }));
+    if (state.versions.length) block.append(form('build', 'Build reviewed version', { version: ['Version', state.versions.map(v => [v, v])] }));
+    else if (!active) block.append(p('Promote the first build before building another revision.', 'note'));
   }
   if (!artifacts.length) return;
   selected ??= active ?? artifacts[0].id;
@@ -143,11 +143,12 @@ function sponsorship(block, room, input) {
       actions(button('Consent to one attempt', 'consent', { ...input, generation: offer.generation, revision: offer.revision })));
   }
   if (room.telemetry === 'stale') block.append(p('Stale telemetry. Do not retry. Stop, then investigate the original decision.', 'warning'));
+  if (stage === 'cancelled') block.append(p('Stopped without a room submission. Do not resend. The operator can hand back the seat.', 'note'));
   if (agent) {
     block.append(el('h3', 'Sponsored activity'), p(`${agent.activity} · ${room.telemetry} at ${time(agent.at)} · Synthetic stroops only`),
       metrics({ Attempts: agent.attempts, Quota: agent.cap, Reserved: agent.reserved, Authorized: agent.authorized,
         Measurement: agent.status, Effect: agent.effect, Settlement: agent.phase, Refunded: agent.refunded }));
-    if (agent.attempt) block.append(el('code', `Attempt ${agent.attempt} · Submission ${agent.submission}`));
+    if (agent.attempt) block.append(el('code', `Attempt ${agent.attempt} · Submission ${agent.submission ?? 'none observed'}`));
     if (agent.extraAttempts !== undefined) block.append(p(`Recovery: ${agent.extraAttempts} extra attempts · ${agent.recoveryTariff} extra tariff · ${agent.recoveryFees} settlement fees. No live spend.`, 'note'));
   } else if (room.telemetry === 'unavailable' && state.role !== 'player') block.append(p('Agent telemetry unavailable · No allocation.'));
   if (room.closed) return;
@@ -177,12 +178,12 @@ function events() {
     const line = el('article', undefined, 'line');
     line.append(el('h3', `${eventId} · ${title(status)}`), p(`${event.seasonId} · ${event.opensAtUtc} → ${event.closesAtUtc}`, 'hint'),
       metrics({ 'Pinned content': content.version, 'Build ID': short(content.buildId), Cosmetic: content.configuration.cosmetic,
-        Price: `$${(content.configuration.price / 100).toFixed(2)}`, Points: stats?.score ?? 0, Confirmed: stats?.confirmedActions ?? 0 }));
+        Price: `$${(content.configuration.price / 100).toFixed(2)}`, Points: stats?.score ?? 'Unavailable', Confirmed: stats?.confirmedActions ?? 'Unavailable' }));
     if (room) {
-      line.append(el('code', `Room ${room.roomId}`), metrics({ Controller: room.controller, Generation: room.generation,
+      line.append(el('code', `Room ${room.roomId}`), metrics({ Seat: room.seatId, Controller: room.controller, Generation: room.generation,
         Turn: room.turn, State: room.closed ? 'Closed' : room.stage }));
       if (state.role === 'player' && !room.closed && !state.suspended) {
-        line.append(p(`Beacon · Cell ${room.position} of 8. Push toward cell 0 or hold in place.`), actions(
+        line.append(p(`Beacon · Cell ${room.position} of 8. Push toward cell ${room.goal} or hold in place.`), actions(
           !room.joined && button('Join room', 'join', input),
           ...['push', 'hold'].map(choice => !room.finished && room.controller === 'Player' && button(title(choice), 'play', { ...input, choice, turn: room.turn })),
           !room.finished && room.joined && room.stage === 'local' && button('Delegate seat to local agent', 'delegate', input, 'quiet')));
@@ -258,11 +259,13 @@ function render() {
 function age() {
   if (!state) return;
   const stale = Date.now() - state.sampledAt > 30_000;
-  $('age').textContent = `${stale ? 'Stale' : 'Snapshot'} · ${time(state.sampledAt)}`;
+  $('age').textContent = `${stale ? 'Stale' : 'Snapshot'} · ${time(state.sampledAt)} · Studio ends ${time(state.restartAt)}`;
   $('age').className = stale ? 'error' : '';
 }
 setInterval(age, 5000);
 const messages = {
+  restart_required: 'Studio expired. Export evidence in the terminal, quit and restart the local host.',
+  telemetry_unavailable: 'Snapshot unavailable. Refresh to inspect the result. Do not repeat the action.',
   forbidden: 'Access not approved for this tab, role or project.', expired: 'Access expired. Request a new code.',
   malformed: 'Check the highlighted fields and use lowercase IDs.', conflict: 'That ID or window is already in use. Check the current record.',
   invalid_transition: 'Check the build state and complete a fresh preview before continuing.',
@@ -288,7 +291,14 @@ async function run(action = 'state', input = {}) {
   desk.setAttribute('aria-busy', 'true');
   announce('Working…');
   try {
-    const { state: next, result } = await post('/api', { project: projects.value || undefined, action, ...input });
+    const { state: next, result, warning, restartAt } = await post('/api', { project: projects.value || undefined, action, ...input });
+    if (warning) {
+      desk.inert = true;
+      announce(`${title(action)} · ${result?.status ?? 'Done'}. ${messages[warning]}`, true);
+      return;
+    }
+    desk.inert = false;
+    next.restartAt = restartAt;
     if (state?.project !== next.project) { selected = null; preview = null; previous = null; }
     if (action === 'build') selected = result.artifact;
     if (action === 'grant') previous = input;
@@ -296,10 +306,15 @@ async function run(action = 'state', input = {}) {
     else if (action !== 'state') preview = null;
     state = next;
     render();
+    if (action === 'dispatch' && result) {
+      announce(`Attempt ${result.status}. No submission. Hand back the seat without retrying.`, true);
+      return;
+    }
     announce(result?.status === 'duplicate' ? 'Already granted. Inventory unchanged.' :
       action === 'state' ? 'Snapshot refreshed.' : `${title(action)} · Done`);
   } catch (error) {
     if (state) projects.value = state.project;
+    if (error.message === 'restart_required') desk.inert = true;
     if (error.message === 'forbidden' && state && action === 'state') {
       desk.replaceChildren(); projects.replaceChildren(); state = null; preview = null; selected = null; previous = null;
       $('tools').hidden = true; $('access').hidden = false;
@@ -317,7 +332,7 @@ async function request() {
     $('challenge').textContent = (await post('/request', {})).code;
     $('enter').disabled = false;
     announce('Waiting for terminal approval.');
-  } catch { announce('Could not request a code. Check the local host.', true); }
+  } catch (error) { announce(messages[error.message] ?? 'Could not request a code. Check the local host.', true); }
 }
 $('reset').onclick = request;
 $('enter').onclick = $('refresh').onclick = projects.onchange = () => run();

@@ -115,10 +115,15 @@ export function openStudio() {
   const { authority, releases } = host;
   const projects = new Map();
   const listeners = new Map();
+  let expiresAtMs = Infinity;
   for (const tenantId of ['alpha', 'beta']) {
     const scope = { tenantId, gameId: 'beacon' };
     authority.register(scope, definition);
-    const role = name => authority.issue(scope, name, lifetime).token;
+    const role = name => {
+      const grant = authority.issue(scope, name, lifetime);
+      expiresAtMs = Math.min(expiresAtMs, grant.expiresAtMs);
+      return grant.token;
+    };
     projects.set(tenantId, { scope, creator: role('creator'), reviewer: role('reviewer'),
       operator: role('operator'), player: role('player') });
   }
@@ -173,7 +178,7 @@ export function openStudio() {
     }
     return status();
   }
-  return { command, close() {
+  return { command, expiresAtMs, revisions: new Map(revisions), close() {
     for (const listener of listeners.values()) listener.close();
     host.close();
   } };
