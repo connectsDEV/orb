@@ -66,11 +66,6 @@ export function observeOftPreflight(treasury, observer, snapshot, evidence) {
   }
   const reason = refusal(snapshot, evidence);
   // A negative observation must fence an earlier quote even if policy rejects the snapshot itself.
-  try {
-    const operation = treasury.observe(observer, { ...snapshot, ready: reason === null });
-    return { operation, ready: reason === null, reason };
-  } catch (error) {
-    treasury.refuseLane(observer, 'oft');
-    throw error;
-  }
+  const operation = treasury.observe(observer, { ...snapshot, ready: reason === null }, 'oft');
+  return { operation, ready: reason === null, reason };
 }

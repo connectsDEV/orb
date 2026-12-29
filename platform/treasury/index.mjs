@@ -58,7 +58,7 @@ export function openTreasury({ path, principals, clock }) {
     insist(!closed && roles.includes(roleOf.get(actor)), 'Treasury role required.');
   }
 
-  function run(action) {
+  function run(action, onRefusal) {
     const result = transact(() => {
       const { at, stopped } = state.get();
       const now = clock();
@@ -69,6 +69,7 @@ export function openTreasury({ path, principals, clock }) {
         return { value: action(now, stopped) };
       } catch (error) {
         db.exec('ROLLBACK TO instruction');
+        onRefusal?.(now);
         return { error };
       } finally {
         db.exec('RELEASE instruction');
@@ -80,15 +81,23 @@ export function openTreasury({ path, principals, clock }) {
 
   // A failed preflight must supersede even a still-fresh positive snapshot.
   // Never store the rejected fee or route as approved evidence.
-  function refuseLane(actor, lane) {
-    allowed(actor, 'observer');
-    laneFor(lane);
-    run(now => db.prepare('INSERT OR REPLACE INTO lane_refusal VALUES (?, ?)').run(lane, now));
+  function fence(lane, at, now) {
+    if (!time(at) || at > now) at = now;
+    db.prepare(`INSERT INTO lane_refusal VALUES (?, ?) ON CONFLICT(lane)
+      DO UPDATE SET at = max(at, excluded.at)`).run(lane, at);
   }
 
-  function observe(actor, evidence) {
+  function refuseLane(actor, lane, at) {
     allowed(actor, 'observer');
+    laneFor(lane);
+    run(now => fence(lane, at, now));
+  }
+
+  function observe(actor, evidence, reviewedLane) {
+    allowed(actor, 'observer');
+    if (reviewedLane !== undefined) laneFor(reviewedLane);
     return run(now => {
+      insist(reviewedLane === undefined || reviewedLane === evidence.lane, 'Wrong preflight lane.');
       readSnapshot(evidence, now);
       const old = needFor.get(evidence.obligation);
       const root = digest(ARTIFACT, PROJECT, evidence.obligation);
@@ -119,7 +128,7 @@ export function openTreasury({ path, principals, clock }) {
         DO UPDATE SET root = excluded.root, leg = excluded.leg, ambiguous = excluded.ambiguous`)
         .run(evidence.lane, root, evidence.direction, Number(ambiguous));
       return root;
-    });
+    }, reviewedLane === undefined ? undefined : now => fence(reviewedLane, evidence.at, now));
   }
 
   function assess(root, direction, lane, now) {

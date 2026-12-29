@@ -40,10 +40,12 @@ function reviewedSnapshot({ snapshot, burn, standardFee }) {
  * These are synthetic identities: this function does not check deployed state or authorize a transaction.
  */
 export function observeCctpReserve(treasury, observer, input) {
+  let snapshot;
   try {
-    return treasury.observe(observer, reviewedSnapshot(input));
+    snapshot = reviewedSnapshot(input);
   } catch (error) {
-    treasury.refuseLane(observer, 'cctp');
+    treasury.refuseLane(observer, 'cctp', input?.snapshot?.at);
     throw error;
   }
+  return treasury.observe(observer, snapshot, 'cctp');
 }

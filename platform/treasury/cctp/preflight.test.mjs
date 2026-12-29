@@ -157,6 +157,20 @@ test('CCTP refusal fences an earlier reservation across restart', async t => {
   });
 });
 
+test('a delayed observation cannot fence a newer approved reservation', t => {
+  const f = fixture(t);
+  const p = f.principals;
+  const older = snapshot(f);
+  f.now++;
+  review(f);
+  const plan = f.host.propose(p.proposer, REQUEST);
+  grant(f, plan, 'initial');
+  f.host.reserve(p.operator, plan.planId, 'initial');
+  assert.throws(() => review(f, older), /must advance/);
+  f.restart();
+  assert.equal(f.host.dispatch(p.operator, plan.planId, 'initial').synthetic, true);
+});
+
 test('CCTP restart holds the original burn until usable credit and refuses attestation replay', t => {
   const f = fixture(t);
   const p = f.principals;
