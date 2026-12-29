@@ -242,7 +242,7 @@ export async function listenLobby({
     const { seatId, generation } = projection.authority;
     const current = room.pending.get(seatId);
     if (current) return proposal;
-    member.receipt = { ...proposal, turn: projection.public.turn };
+    member.receipt = null;
     const pending = { submissionId: proposal.submissionId, memberId: member.id, generation,
       turn: projection.public.turn, lookup: null };
     room.pending.set(seatId, pending);
