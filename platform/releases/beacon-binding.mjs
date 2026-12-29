@@ -20,10 +20,12 @@ const actions = new Set(['board', 'turn', 'denied', 'work', 'capacity', 'canary'
 const tenants = new Set(['alpha', 'beta']);
 const responseLimit = 8192;
 
-export function getBeaconBinding(trial) {
+// A trial's in-memory storage has exactly one controller cursor table.
+export function claimBeaconBinding(trial) {
   if (trial === undefined) return null;
   const binding = trusted.get(trial);
   requireThat(binding, 'isolation_unavailable');
+  trusted.delete(trial);
   return binding;
 }
 

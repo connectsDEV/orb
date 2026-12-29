@@ -48,13 +48,20 @@ function checkPreviewWorkBudget(trial) {
 
 test('standalone WorkerLoader serves only pinned Beacon revisions and isolates release recovery',
   { skip: !executable && 'requires the separately approved pinned Windows standalone binary' }, async t => {
+    const limited = await startBeaconTrial(executable);
+    try {
+      checkPreviewWorkBudget(limited);
+      deny('isolation_unavailable', () => openReleaseController({ ...controller, beaconTrial: limited }));
+    } finally {
+      await limited.close();
+    }
     const trial = await startBeaconTrial(executable);
     let host;
     try {
-      checkPreviewWorkBudget(trial);
       let now = 1000;
       const requests = 32;
       host = openReleaseController({ ...controller, beaconTrial: trial, clock: () => now, limits: { requests } });
+      deny('isolation_unavailable', () => openReleaseController({ ...controller, beaconTrial: trial }));
       const { authority, releases } = host;
       function register(scope) {
         authority.register(scope, trial.definition);

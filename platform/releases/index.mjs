@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { getBeaconBinding } from './beacon-binding.mjs';
+import { claimBeaconBinding } from './beacon-binding.mjs';
 import {
   artifactId, candidateManifest, diff, executionRequirements, filePath, originPolicy, ReleaseError,
   positive, projectManifest, protocol, record, requireThat, scopeOf, sha256,
@@ -26,7 +26,7 @@ const beaconCheck = '@beacon-board'; // Not a legal public file path.
  * Local builds package reviewed bytes. Only the explicit, pinned Beacon trial executes.
  */
 export function openReleaseController({ database, gameDomain, controlOrigins, limits = {}, clock = Date.now, beaconTrial }) {
-  const beacon = getBeaconBinding(beaconTrial);
+  const beacon = claimBeaconBinding(beaconTrial);
   const mode = beacon ? 'local-beacon' : 'local-inert';
   const origin = originPolicy(gameDomain, controlOrigins);
   requireThat(Object.keys(limits).every(key => Object.hasOwn(defaults, key)));
