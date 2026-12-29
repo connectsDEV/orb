@@ -10,9 +10,15 @@ import { openIdentity } from './index.mjs';
 const firstSave = { progress: { level: 2 }, inventory: { lantern: 1 } };
 const secondSave = { progress: { level: 3 }, inventory: { lantern: 2 } };
 const fields = { progressKeys: ['level'], itemIds: ['lantern'] };
-const newAccount = { consent: 'link-guest', target: 'new-account' };
+const newAccount = replacementCode => ({ consent: 'link-guest', target: 'new-account', replacementCode });
+const unissued = `r_${'A'.repeat(43)}`;
 const linkTo = recoveryCode => ({ consent: 'link-guest', target: 'existing-account', recoveryCode });
 const forbidden = { code: 'forbidden' };
+
+function createAccount(players, projectId, token) {
+  const { recoveryCode } = players.prepareRecoveryCode(projectId, token, 'link-new-account');
+  return { ...players.linkGuest(projectId, token, newAccount(recoveryCode)), recoveryCode };
+}
 
 async function fixture(t) {
   const directory = await mkdtemp(join(tmpdir(), 'bagle-identity-'));
@@ -88,22 +94,23 @@ if (!isMainThread) {
     const restarted = reopen(identity);
     const returning = restarted.players;
     assert.throws(() => returning.readPlayer(projectId, guest.sessionToken), forbidden);
-    assert.throws(() => returning.linkGuest(projectId, guest.sessionToken, newAccount), forbidden);
+    assert.throws(() => returning.linkGuest(projectId, guest.sessionToken, newAccount(unissued)), forbidden);
     assert.throws(() => returning.recoverGuest(projectId, guest.recoveryCode, true), { code: 'consent_required' });
-    assert.throws(() => returning.recoverGuest(projectId, guest.participantId, 'recover-guest'), forbidden);
-    assert.throws(() => returning.recoverGuest(otherProject, guest.recoveryCode, 'recover-guest'), forbidden);
-    const resumed = returning.recoverGuest(projectId, guest.recoveryCode, 'recover-guest');
+    assert.throws(() => returning.prepareRecoveryCode(projectId, guest.participantId, 'recover-guest'), forbidden);
+    assert.throws(() => returning.prepareRecoveryCode(otherProject, guest.recoveryCode, 'recover-guest'), forbidden);
+    const { recoveryCode } = returning.prepareRecoveryCode(projectId, guest.recoveryCode, 'recover-guest');
+    const resumed = returning.recoverGuest(projectId, guest.recoveryCode, 'recover-guest', recoveryCode);
     assert.equal(resumed.participantId, guest.participantId);
     assert.deepEqual(returning.readPlayer(projectId, resumed.sessionToken), { revision: 1, ...firstSave });
-    assert.throws(() => returning.recoverGuest(projectId, guest.recoveryCode, 'recover-guest'), forbidden);
+    assert.throws(() => returning.prepareRecoveryCode(projectId, guest.recoveryCode, 'recover-guest'), forbidden);
     assert.throws(() => returning.linkGuest(projectId, resumed.sessionToken, { target: 'new-account' }), { code: 'consent_required' });
-    assert.throws(() => returning.linkGuest(otherProject, resumed.sessionToken, newAccount), forbidden);
-    const linked = returning.linkGuest(projectId, resumed.sessionToken, newAccount);
+    assert.throws(() => returning.linkGuest(otherProject, resumed.sessionToken, newAccount(unissued)), forbidden);
+    const linked = createAccount(returning, projectId, resumed.sessionToken);
     assert.notEqual(linked.accountId, guest.participantId);
     assert.equal(linked.participantId, guest.participantId);
     assert.deepEqual(returning.readPlayer(projectId, linked.sessionToken), { revision: 1, ...firstSave });
     assert.throws(() => returning.readPlayer(projectId, resumed.sessionToken), forbidden);
-    assert.throws(() => returning.recoverGuest(projectId, resumed.recoveryCode, 'recover-guest'), forbidden);
+    assert.throws(() => returning.prepareRecoveryCode(projectId, recoveryCode, 'recover-guest'), forbidden);
     assert.throws(() => returning.recoverAccount(otherProject, linked.recoveryCode, 'recover-account'), forbidden);
     assert.throws(() => returning.recoverAccount(projectId, linked.recoveryCode, 'recover-guest'), { code: 'consent_required' });
     const afterLink = reopen(restarted);
@@ -115,6 +122,97 @@ if (!isMainThread) {
     assert.deepEqual(afterLink.players.readPlayer(projectId, signedIn.sessionToken), { revision: 2, ...secondSave });
   });
 
+  test('retained handoffs survive lost recovery, linking and rotation responses across restarts', async t => {
+    const { identity, reopen } = await fixture(t);
+    let connection = identity;
+    const { projectId } = connection.host.createProject(fields);
+    const guest = connection.players.createGuest(projectId);
+    connection.host.savePlayer(projectId, guest.sessionToken, 0, firstSave);
+
+    function prepare(proof, purpose, scope = projectId) {
+      const { recoveryCode } = connection.players.prepareRecoveryCode(scope, proof, purpose);
+      connection = reopen(connection);
+      return recoveryCode;
+    }
+
+    const recoveredCode = prepare(guest.recoveryCode, 'recover-guest');
+    connection.players.recoverGuest(projectId, guest.recoveryCode, 'recover-guest', recoveredCode);
+    connection = reopen(connection);
+    assert.throws(() => connection.players.prepareRecoveryCode(projectId, guest.recoveryCode, 'recover-guest'), forbidden);
+    const latestGuestCode = prepare(recoveredCode, 'recover-guest');
+    const returned = connection.players.recoverGuest(projectId, recoveredCode, 'recover-guest', latestGuestCode);
+    assert.equal(returned.participantId, guest.participantId);
+    assert.deepEqual(connection.players.readPlayer(projectId, returned.sessionToken), { revision: 1, ...firstSave });
+
+    const accountCode = prepare(returned.sessionToken, 'link-new-account');
+    connection.players.linkGuest(projectId, returned.sessionToken, newAccount(accountCode));
+    connection = reopen(connection);
+    assert.throws(() => connection.players.prepareRecoveryCode(projectId, latestGuestCode, 'recover-guest'), forbidden);
+    const linked = connection.players.recoverAccount(projectId, accountCode, 'recover-account');
+    assert.equal(linked.participantId, guest.participantId);
+    assert.deepEqual(connection.players.readPlayer(projectId, linked.sessionToken), { revision: 1, ...firstSave });
+
+    const rotatedCode = prepare(accountCode, 'rotate-account-recovery', null);
+    connection.players.rotateAccountRecovery(accountCode, 'rotate-account-recovery', rotatedCode);
+    connection = reopen(connection);
+    assert.throws(() => connection.players.recoverAccount(projectId, accountCode, 'recover-account'), forbidden);
+    assert.throws(() => connection.players.readPlayer(projectId, linked.sessionToken), forbidden);
+    const resumed = connection.players.recoverAccount(projectId, rotatedCode, 'recover-account');
+    assert.equal(resumed.accountId, linked.accountId);
+    assert.deepEqual(connection.players.readPlayer(projectId, resumed.sessionToken), { revision: 1, ...firstSave });
+  });
+
+  test('foreign, unissued, expired and spent handoffs cannot change live credentials', async t => {
+    const { identity: { host, players }, advance } = await fixture(t);
+    const projectId = host.createProject(fields).projectId;
+    const otherProjectId = host.createProject(fields).projectId;
+    const guest = players.createGuest(projectId);
+    const foreign = players.createGuest(otherProjectId);
+    host.savePlayer(projectId, guest.sessionToken, 0, firstSave);
+    const expiredCode = players.prepareRecoveryCode(projectId, guest.recoveryCode, 'recover-guest').recoveryCode;
+    advance(1000);
+    assert.throws(() => players.recoverGuest(projectId, guest.recoveryCode, 'recover-guest', expiredCode), forbidden);
+    const foreignRecovery = players.prepareRecoveryCode(otherProjectId, foreign.recoveryCode, 'recover-guest').recoveryCode;
+    const replacement = players.prepareRecoveryCode(projectId, guest.recoveryCode, 'recover-guest').recoveryCode;
+    assert.throws(() => players.recoverGuest(otherProjectId, guest.recoveryCode, 'recover-guest', replacement), forbidden);
+    for (const code of [foreignRecovery, unissued, guest.recoveryCode]) {
+      assert.throws(() => players.recoverGuest(projectId, guest.recoveryCode, 'recover-guest', code), forbidden);
+    }
+    const recovered = players.recoverGuest(projectId, guest.recoveryCode, 'recover-guest', replacement);
+    assert.deepEqual(players.readPlayer(projectId, recovered.sessionToken), { revision: 1, ...firstSave });
+    for (const code of [foreignRecovery, unissued, replacement]) {
+      assert.throws(() => players.linkGuest(projectId, recovered.sessionToken, newAccount(code)), forbidden);
+    }
+    assert.deepEqual(players.readPlayer(projectId, recovered.sessionToken), { revision: 1, ...firstSave });
+    const account = createAccount(players, projectId, recovered.sessionToken);
+    assert.throws(() => players.recoverAccount(otherProjectId, account.recoveryCode, 'recover-account'), forbidden);
+    const staged = players.prepareRecoveryCode(null, account.recoveryCode, 'rotate-account-recovery').recoveryCode;
+    for (const code of [account.recoveryCode, replacement, foreignRecovery, unissued]) {
+      assert.throws(() => players.rotateAccountRecovery(account.recoveryCode, 'rotate-account-recovery', code), forbidden);
+    }
+    assert.equal(players.exportAccount(account.recoveryCode, 'export-account').accountId, account.accountId);
+    players.rotateAccountRecovery(account.recoveryCode, 'rotate-account-recovery', staged);
+    assert.throws(() => players.rotateAccountRecovery(staged, 'rotate-account-recovery', account.recoveryCode), forbidden);
+    assert.equal(players.exportAccount(staged, 'export-account').accountId, account.accountId);
+  });
+
+  test('competing prepared new-account links activate only the winning retained code', async t => {
+    const { identity: { host, players }, raceLinks } = await fixture(t);
+    const projectId = host.createProject(fields).projectId;
+    const guest = players.createGuest(projectId);
+    host.savePlayer(projectId, guest.sessionToken, 0, firstSave);
+    const codes = [0, 1].map(() => players.prepareRecoveryCode(projectId, guest.sessionToken, 'link-new-account').recoveryCode);
+    const replies = await raceLinks(...codes.map(code => [projectId, guest.sessionToken, newAccount(code)]));
+    const winner = replies.findIndex(reply => 'sessionToken' in reply);
+    assert.notEqual(winner, -1);
+    assert.deepEqual(replies[1 - winner], { error: 'forbidden' });
+    assert.throws(() => players.recoverAccount(projectId, codes[1 - winner], 'recover-account'), forbidden);
+    const account = players.recoverAccount(projectId, codes[winner], 'recover-account');
+    assert.equal(account.accountId, replies[winner].accountId);
+    assert.equal(account.participantId, guest.participantId);
+    assert.deepEqual(players.readPlayer(projectId, account.sessionToken), { revision: 1, ...firstSave });
+  });
+
   test('simultaneous links of one guest to different accounts consume the guest once', async t => {
     const { identity: { host, players }, raceLinks } = await fixture(t);
     const sourceProject = host.createProject(fields).projectId;
@@ -122,7 +220,7 @@ if (!isMainThread) {
     const guest = players.createGuest(projectId);
     const accounts = [0, 1].map(() => {
       const source = players.createGuest(sourceProject);
-      return players.linkGuest(sourceProject, source.sessionToken, newAccount);
+      return createAccount(players, sourceProject, source.sessionToken);
     });
     host.savePlayer(projectId, guest.sessionToken, 0, firstSave);
 
@@ -132,7 +230,7 @@ if (!isMainThread) {
     const [winner] = winners;
     assert.deepEqual(replies.filter(reply => 'error' in reply), [{ error: 'forbidden' }]);
     assert.deepEqual(host.gamePlayer(projectId, winner.sessionToken), { participantId: guest.participantId });
-    assert.throws(() => players.recoverGuest(projectId, guest.recoveryCode, 'recover-guest'), forbidden);
+    assert.throws(() => players.prepareRecoveryCode(projectId, guest.recoveryCode, 'recover-guest'), forbidden);
     for (const account of accounts) {
       const exported = players.exportAccount(account.recoveryCode, 'export-account');
       const own = exported.projects.find(data => data.projectId === projectId);
@@ -152,7 +250,7 @@ if (!isMainThread) {
     const projectId = host.createProject(fields).projectId;
     const source = players.createGuest(sourceProject);
     host.savePlayer(sourceProject, source.sessionToken, 0, firstSave);
-    const account = players.linkGuest(sourceProject, source.sessionToken, newAccount);
+    const account = createAccount(players, sourceProject, source.sessionToken);
     const guests = [players.createGuest(projectId), players.createGuest(projectId)];
     const saves = [firstSave, secondSave];
     for (const [i, guest] of guests.entries()) host.savePlayer(projectId, guest.sessionToken, 0, saves[i]);
@@ -171,7 +269,7 @@ if (!isMainThread) {
     assert.throws(() => players.readPlayer(projectId, replies[winner].sessionToken), forbidden);
     assert.throws(() => host.savePlayer(projectId, replies[winner].sessionToken, 1, firstSave), forbidden);
     assert.throws(() => host.gamePlayer(projectId, replies[winner].sessionToken), forbidden);
-    assert.throws(() => players.linkGuest(projectId, replies[winner].sessionToken, newAccount), forbidden);
+    assert.throws(() => players.linkGuest(projectId, replies[winner].sessionToken, newAccount(unissued)), forbidden);
     const resumed = players.recoverAccount(projectId, account.recoveryCode, 'recover-account');
     assert.equal(resumed.participantId, guests[winner].participantId);
     assert.deepEqual(players.readPlayer(projectId, resumed.sessionToken), { revision: 1, ...saves[winner] });
@@ -189,7 +287,7 @@ if (!isMainThread) {
     host.savePlayer(a, guestA.sessionToken, 0, firstSave);
     host.savePlayer(b, guestB.sessionToken, 0, secondSave);
     host.savePlayer(b, neighbor.sessionToken, 0, firstSave);
-    const account = players.linkGuest(a, guestA.sessionToken, newAccount);
+    const account = createAccount(players, a, guestA.sessionToken);
     const linkedB = players.linkGuest(b, guestB.sessionToken, linkTo(account.recoveryCode));
     assert.throws(() => players.exportAccount(account.sessionToken, 'export-account'), forbidden);
     assert.throws(() => players.deleteAccount(neighbor.recoveryCode, 'delete-account'), forbidden);
@@ -198,7 +296,8 @@ if (!isMainThread) {
     assert.throws(() => players.rotateAccountRecovery(account.recoveryCode, 'recover-account'), { code: 'consent_required' });
 
     assert.equal(players.exportAccount(account.recoveryCode, 'export-account').accountId, account.accountId);
-    const { recoveryCode } = otherConnection.players.rotateAccountRecovery(account.recoveryCode, 'rotate-account-recovery');
+    const { recoveryCode } = players.prepareRecoveryCode(null, account.recoveryCode, 'rotate-account-recovery');
+    otherConnection.players.rotateAccountRecovery(account.recoveryCode, 'rotate-account-recovery', recoveryCode);
     assert.throws(() => players.exportAccount(account.recoveryCode, 'export-account'), forbidden);
     assert.throws(() => players.readPlayer(a, account.sessionToken), forbidden);
     assert.throws(() => players.readPlayer(b, linkedB.sessionToken), forbidden);
@@ -220,8 +319,8 @@ if (!isMainThread) {
       for (const proof of [account.recoveryCode, recoveryCode, account.accountId, oldAccountSession.sessionToken]) {
         assert.throws(() => restarted.players.recoverAccount(projectId, proof, 'recover-account'), forbidden);
       }
-      assert.throws(() => restarted.players.recoverGuest(projectId, oldGuest.recoveryCode, 'recover-guest'), forbidden);
-      assert.throws(() => restarted.players.linkGuest(projectId, oldAccountSession.sessionToken, newAccount), forbidden);
+      assert.throws(() => restarted.players.prepareRecoveryCode(projectId, oldGuest.recoveryCode, 'recover-guest'), forbidden);
+      assert.throws(() => restarted.players.linkGuest(projectId, oldAccountSession.sessionToken, newAccount(unissued)), forbidden);
       assert.throws(() => restarted.players.readPlayer(projectId, oldAccountSession.sessionToken), forbidden);
       assert.throws(() => restarted.host.savePlayer(projectId, oldAccountSession.sessionToken, 1, firstSave), forbidden);
       const fresh = restarted.players.createGuest(projectId);
@@ -232,12 +331,13 @@ if (!isMainThread) {
     assert.throws(() => restarted.players.exportAccount(recoveryCode, 'export-account'), forbidden);
     assert.deepEqual(restarted.players.readPlayer(b, neighbor.sessionToken), { revision: 1, ...firstSave });
     otherConnection.players.revokeSession(b, neighbor.sessionToken);
-    assert.throws(() => restarted.players.linkGuest(b, neighbor.sessionToken, newAccount), forbidden);
-    const recovered = restarted.players.recoverGuest(b, neighbor.recoveryCode, 'recover-guest');
+    assert.throws(() => restarted.players.linkGuest(b, neighbor.sessionToken, newAccount(unissued)), forbidden);
+    const replacement = restarted.players.prepareRecoveryCode(b, neighbor.recoveryCode, 'recover-guest').recoveryCode;
+    const recovered = restarted.players.recoverGuest(b, neighbor.recoveryCode, 'recover-guest', replacement);
     assert.deepEqual(restarted.players.readPlayer(b, recovered.sessionToken), { revision: 1, ...firstSave });
     assert.throws(() => restarted.players.deleteGuest(b, recovered.sessionToken, 'delete-account'), { code: 'consent_required' });
     restarted.players.deleteGuest(b, recovered.sessionToken, 'delete-guest');
-    assert.throws(() => restarted.players.recoverGuest(b, recovered.recoveryCode, 'recover-guest'), forbidden);
+    assert.throws(() => restarted.players.prepareRecoveryCode(b, replacement, 'recover-guest'), forbidden);
     assert.throws(() => restarted.players.readPlayer(b, recovered.sessionToken), forbidden);
   });
 
@@ -247,7 +347,7 @@ if (!isMainThread) {
     const other = host.createProject(fields);
     const guest = players.createGuest(projectId);
     const admin = host.openStaffSession(projectId, administrator.credential);
-    const account = players.linkGuest(projectId, guest.sessionToken, newAccount);
+    const account = createAccount(players, projectId, guest.sessionToken);
     const roles = ['game-author', 'operator', 'sponsor', 'signer'];
     const staff = roles.map(role => {
       const grant = host.grantRole(projectId, admin.sessionToken, role);
@@ -264,7 +364,7 @@ if (!isMainThread) {
       }
       assert.throws(() => host.requireRole(other.projectId, actor.sessionToken, role), forbidden);
       assert.throws(() => players.readPlayer(projectId, actor.sessionToken), forbidden);
-      assert.throws(() => players.linkGuest(projectId, actor.sessionToken, newAccount), forbidden);
+      assert.throws(() => players.linkGuest(projectId, actor.sessionToken, newAccount(unissued)), forbidden);
       assert.throws(() => players.revokeSession(projectId, actor.sessionToken), forbidden);
     }
     for (const value of [account.sessionToken, account.recoveryCode, account.accountId, guest.participantId]) {
