@@ -4,5 +4,9 @@
   "private": true,
   "type": "module",
   "engines": { "node": ">=26.13.1" },
-  "exports": { ".": { "node": "./index.mjs" } }
+  "exports": {
+    ".": { "node": "./index.mjs" },
+    "./audit": { "node": "./audit.mjs" },
+    "./dispatch": { "node": "./dispatch.mjs" }
+  }
 }
