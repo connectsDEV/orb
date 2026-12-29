@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Beacon · Local release</title>
+<style>
+  :root { color-scheme: dark; font: 17px/1.5 system-ui; background: #101a25; color: #eff8fb }
+  main { max-width: 38rem; margin: 8vh auto; padding: 1rem }
+  h1 { font-size: 2.5rem; margin: 0 }
+  p,small { color: #bcceda }
+  code { display: block; overflow-wrap: anywhere; font-size: .8rem }
+  ol { display: flex; list-style: none; padding: 0; gap: .25rem; margin-block: 2rem }
+  li { flex: 1; text-align: center; background: #284055; border-radius: .35rem; padding: .7rem 0 }
+  li:first-child,li:last-child { outline: 1px solid #a3bcd1 }
+  li[aria-current],button { background: #7be5c8; color: #102433; font-weight: 700 }
+  button { padding: .7rem 1.6rem; border: none; border-radius: .35rem; font-size: 1rem; cursor: pointer }
+  button:disabled { opacity: .5; cursor: default }
+</style>
+<main>
+  <small>Trusted local build · Solo rehearsal</small>
+  <h1>Beacon</h1>
+  <strong id="release"></strong>
+  <p id="goal"></p>
+  <ol aria-label="Beacon track"></ol>
+  <p role="status">Checking access…</p>
+  <button disabled value="push">Push</button>
+  <button disabled value="hold">Hold</button>
+  <p>Push moves one cell toward home. Hold spends a turn in place. The other seat is empty. Closest side wins after 15 turns.</p>
+  <small>Artifact</small><code></code>
+</main>
+<script type="module">
+// BEACON_RULES
+
+const code = sessionStorage.getItem('pair');
+sessionStorage.removeItem('pair');
+const status = document.querySelector('[role=status]');
+const controls = document.querySelectorAll('button');
+const enable = allowed => controls.forEach(button => { button.disabled = !allowed; });
+const cells = Array.from({ length: 9 }, (_, i) => {
+  const cell = document.createElement('li');
+  cell.textContent = i;
+  document.querySelector('ol').append(cell);
+  return cell;
+});
+
+async function access(path) {
+  const response = await fetch(path, { method: 'POST', credentials: 'omit', body: `code=${code}` });
+  if (!response.ok) throw new Error('Access ended');
+  return response;
+}
+
+async function play() {
+  const { tenant, artifact, version, seat } = await (await access('/revision')).json();
+  document.querySelector('#release').textContent = `${tenant} · ${version} · Seat ${seat}`;
+  document.querySelector('code').textContent = artifact;
+  document.querySelector('#goal').textContent = `Bring the beacon home to cell ${seat === 'L' ? 0 : 8}.`;
+  const scope = { projectId: tenant, buildId: artifact, roomId: location.host };
+  const receipts = new Map();
+  let snapshot;
+  const game = createBeaconGame({ scope, startMs: 0, clock: () => 0, label: member => member,
+    store: {
+      load: () => snapshot, fingerprint: body => body, recall: id => receipts.get(id),
+      save(next, receipt) {
+        if (next) snapshot = next;
+        if (receipt) receipts.set(receipt.id, { fingerprint: receipt.fingerprint, body: JSON.stringify(receipt.result) });
+      },
+    },
+  });
+  let tick = 0, sequence = 0, serverTimeMs = 0;
+  const run = (op, data) => game.exchange({ version: ROOM_VERSION, scope, messageId: String(++sequence), op, data }).result;
+  const memberId = 'solo';
+  const authority = { seatId: seat, generation: 1 };
+  if (!run('membership', { change: 'claim', memberId, authority }).accepted) throw new Error('Seat unavailable');
+  function render() {
+    const view = run('project', { memberId, authority, tick, serverTimeMs });
+    const { position, resolvedTurn, winner } = view.public;
+    cells.forEach((cell, i) => {
+      if (i === position) cell.setAttribute('aria-current', 'true');
+      else cell.removeAttribute('aria-current');
+    });
+    status.textContent = `Cell ${position} · ${resolvedTurn} turns resolved` + (winner ? ` · Finished: ${winner}` : '');
+    enable(!winner);
+    return view;
+  }
+  let view = render();
+  async function turn(choice) {
+    enable(false);
+    await access('/revision');
+    const { deadlineMs, decisionId } = view;
+    const submissionId = `turn-${decisionId}`;
+    const proposal = run('submit', { submissionId, memberId, ...authority, revision: ++tick, decisionId, deadlineMs, choice });
+    if (proposal.status !== 'proposed' || game.report(submissionId) !== 'applied') throw new Error('Turn refused');
+    serverTimeMs = deadlineMs;
+    run('advance', { tick, serverTimeMs, frames: [] });
+    view = render();
+    if (view.public.winner) {
+      await access('/end');
+      status.textContent += ' · Ticket ended';
+    }
+  }
+  for (const button of controls) button.onclick = () => turn(button.value).catch(stop);
+}
+function stop(error) {
+  enable(false);
+  status.textContent = error.message;
+}
+play().catch(stop);
+</script>
+</html>
