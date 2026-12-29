@@ -124,9 +124,13 @@ export function createRoomHost({ filename = ':memory:', clock = Date.now, graceM
     },
     surrenderSeat(scope, request) {
       const room = existing(scope);
-      check(fields(request, ['memberId', 'principal', 'seatId', 'generation', 'surrenderId']));
-      const { memberId, principal, seatId, generation, surrenderId } = request;
+      check(fields(request, ['memberId', 'principal', 'seatId', 'generation', 'surrenderId'], ['recipient']));
+      const { memberId, principal, seatId, generation, surrenderId, recipient } = request;
       check([memberId, principal, seatId, surrenderId].every(id) && int(generation, 1));
+      if (Object.hasOwn(request, 'recipient')) {
+        check(fields(recipient, ['memberId', 'expiresAtMs']) && id(recipient.memberId) && int(recipient.expiresAtMs));
+      }
+      const toMemberId = recipient?.memberId, expiresAtMs = recipient?.expiresAtMs;
       return room.order(async () => {
         check(room.ready && !room.state.closed, 'closed');
         await room.settleClock();
@@ -134,9 +138,10 @@ export function createRoomHost({ filename = ':memory:', clock = Date.now, graceM
         check(member?.principal === principal && room.members.get(memberId)?.connection, 'forbidden');
         const seat = room.state.seats.get(seatId);
         check(seat?.memberId === memberId && seat.generation === generation, 'revoked');
+        if (recipient) room.checkOfferRecipient(toMemberId, memberId, expiresAtMs);
         const binding = { seatId, generation };
         room.startRevoke(memberId, binding, false);
-        seat.surrender = { generation, surrenderId };
+        seat.surrender = { generation, surrenderId, memberId };
         room.save(); // The displacement and its attribution are one durable cut.
         return room.revoke(null, binding);
       });
@@ -153,6 +158,20 @@ export function createRoomHost({ filename = ':memory:', clock = Date.now, graceM
         if (matches(snapshot.state.seats.get(seatId)?.surrender)) return true;
         check(!matches(room.state.seats.get(seatId)?.surrender), 'unavailable');
         return false;
+      });
+    },
+    offerAfterSurrender(scope, request) {
+      const room = existing(scope);
+      check(fields(request, ['seatId', 'generation', 'surrenderId', 'memberId', 'expiresAtMs']));
+      const { seatId, generation, surrenderId, memberId, expiresAtMs } = request;
+      check([seatId, surrenderId, memberId].every(id) && int(generation, 1) && int(expiresAtMs));
+      return room.order(async () => {
+        check(room.ready && !room.state.closed, 'closed');
+        await room.settleClock();
+        const seat = room.state.seats.get(seatId), surrender = seat?.surrender;
+        check(seat?.generation === generation && seat.memberId === null && surrender?.generation === generation &&
+          surrender.surrenderId === surrenderId && id(surrender.memberId), 'revoked');
+        return room.offer({ seatId, memberId, expiresAtMs }, surrender);
       });
     },
     checkpoint(scope) {

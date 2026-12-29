@@ -11,6 +11,7 @@ import { buildSynthetic } from '../../tools/stellar/fixtures/build-synthetic.mjs
 import { makeCaptureRpc } from '../../tools/stellar/fixtures/capture-rpc.mjs';
 import { SCHEMA, SOURCE } from './accounting.mjs';
 import { digest, openSponsorship } from '@bagle/sponsor';
+import { offerSponsoredHandback } from '@bagle/sponsor/handoff';
 import { reconcile } from '@bagle/sponsor/reconcile';
 import { fixtureRoom } from './room-fixture.mjs';
 
@@ -27,8 +28,8 @@ const reached = (gate, attempt, phase) => Promise.race([
 ]);
 
 async function setup(t, { settlement = 'separate', gateway, authorizeFixture = async intent => intent, wrapClient,
-  transformCaptures } = {}) {
-  const room = await fixtureRoom(t);
+  transformCaptures, durableRoom } = {}) {
+  const room = await fixtureRoom(t, { durable: durableRoom });
   let left = await room.seat('player-left', 'L');
   const right = await room.seat('player-right', 'R');
   const operator = {}, sponsor = {}, players = [{}, {}];
@@ -58,7 +59,7 @@ async function setup(t, { settlement = 'separate', gateway, authorizeFixture = a
   }
   let plan = await fixture();
   const calls = [];
-  const hooks = { operator, sponsor, roomHost: room.host,
+  const hooks = { operator, sponsor, get roomHost() { return room.host; },
     verifyPlayer(actor, binding) {
       const seat = actors.get(actor);
       return !!seat && seat.memberId === binding.memberId && seat.seatId === binding.seatId && seat.generation === binding.generation;
@@ -95,7 +96,13 @@ async function setup(t, { settlement = 'separate', gateway, authorizeFixture = a
     assert.equal(adapter.consent(players[seat], { offerId: offer.offerId, consent: true }), true);
     return offer;
   }
-  return { room, left, right, operator, sponsor, players, calls, launch, open, credit, observe, activate, reserve,
+  function useLeft(seat) {
+    left = seat;
+    players[0] = {};
+    actors.set(players[0], left);
+    return left;
+  }
+  return { room, left, right, operator, sponsor, players, calls, launch, open, credit, observe, activate, reserve, useLeft,
     get approval() { return plan.approval; },
     get captures() { return plan.captures; },
     async anotherAllocation(run) {
@@ -107,10 +114,7 @@ async function setup(t, { settlement = 'separate', gateway, authorizeFixture = a
     get adapter() { return adapter; },
     async replaceLeft() {
       await room.revoke(left);
-      left = await room.seat('replacement-left', 'L');
-      players[0] = {};
-      actors.set(players[0], left);
-      return left;
+      return useLeft(await room.seat('replacement-left', 'L'));
     },
     async restart() { await adapter.close(operator); adapter = open(); },
     run: (offer, seat = 0) => adapter.attempt(operator, players[seat], offer.offerId),
@@ -540,4 +544,223 @@ test('a pre-dispatch member mismatch cannot reserve or invoke the fixture', asyn
   assert.deepEqual(await scenario.run(await scenario.reserve()), { status: 'denied' });
   assert.equal(scenario.calls.length, 0);
   assert.deepEqual(scenario.read().attempts, []);
+});
+
+function handbackRequest({ room, left }, destination) {
+  const { principal, memberId, seatId, generation } = left;
+  return { scope: room.scope, from: { principal, memberId, seatId, generation },
+    toMemberId: destination.memberId, expiresAtMs: room.time + 1_000, handoffId: 'left-handback' };
+}
+const handbackCode = code => ({ code });
+async function timedHandback(t, phase, work) {
+  const started = performance.now();
+  try { return await work(); }
+  finally { t.diagnostic(`${phase}: ${(performance.now() - started).toFixed(2)} ms (one handback call)`); }
+}
+function assertHandbackReport(t, scenario, { attempts, charges, stroops, game, roomSubmissions }) {
+  const report = scenario.read();
+  const outcome = reconcile(report, scenario.effects());
+  const counts = { attempts: report.attempts.length, charges: report.increments.filter(row => row.status === 'acknowledged').length,
+    stroops: outcome.charges.authorizedStroops, game: outcome.game, roomSubmissions: scenario.room.recorded.length };
+  assert.deepEqual(counts, { attempts, charges, stroops, game, roomSubmissions });
+  assert.equal(scenario.calls.length, attempts);
+  t.diagnostic(JSON.stringify(counts));
+}
+async function localAction(room, seat, key, choice = 'push') {
+  const { memberId, ...binding } = await room.binding(seat);
+  const { result } = await seat.player.request('action', { ...binding, key, choice }, room.scope);
+  assert.equal(result.status, 'proposed');
+  return result.submissionId;
+}
+
+test('handback before a paid attempt fences the original consent and retries a lost surrender reply once', async t => {
+  const scenario = await setup(t);
+  const { room, left, right, operator } = scenario;
+  scenario.activate();
+  const paid = await scenario.reserve();
+  const free = await room.join('free-controller');
+  const request = handbackRequest(scenario, free);
+  const handback = (changes = {}) => offerSponsoredHandback({ roomHost: room.host, ...request, ...changes });
+
+  await assert.rejects(handback({ from: { ...request.from, principal: 'wrong-actor' } }), handbackCode('forbidden'));
+  await assert.rejects(handback({ scope: { ...room.scope, roomId: 'wrong-room' } }), handbackCode('forbidden'));
+  await assert.rejects(handback({ toMemberId: right.memberId }), handbackCode('forbidden'));
+  await assert.rejects(handback({ toMemberId: left.memberId }), handbackCode('forbidden'));
+  await assert.rejects(handback({ expiresAtMs: room.time }), handbackCode('expired'));
+  await free.player.disconnect();
+  await assert.rejects(handback(), handbackCode('forbidden'));
+  assert.deepEqual(await room.host.seatAuthority(room.scope, left.seatId), { seatId: left.seatId, generation: left.generation });
+  const resumed = await room.resume(free);
+
+  let displacements = 0;
+  const roomHost = { ...room.host, async surrenderSeat(...args) {
+    displacements++;
+    await room.host.surrenderSeat(...args);
+    throw new Error('Surrender reply lost after durable displacement');
+  } };
+  const directed = await timedHandback(t, 'before paid attempt', () => handback({ roomHost }));
+  assert.deepEqual(await handback({ roomHost }), directed);
+  assert.equal(displacements, 1);
+  assert.deepEqual(await scenario.run(paid), { status: 'denied' });
+  assert.equal(await room.host.seatAuthority(room.scope, left.seatId), null);
+  const { result: unclaimed } = await resumed.player.request('snapshot', {}, room.scope);
+  assert.equal(unclaimed.private, null);
+  assert.equal(unclaimed.authority, null);
+  const replacement = scenario.useLeft(await room.claim(resumed, directed));
+  assert.equal(replacement.generation, left.generation + 1);
+  assert.deepEqual(await scenario.run(paid), { status: 'denied' });
+  const fresh = scenario.adapter.offer(scenario.players[0], await room.binding(replacement));
+  assert.equal(fresh.generation, replacement.generation);
+  assert.deepEqual(await scenario.adapter.attempt(operator, scenario.players[0], fresh.offerId), { status: 'denied' });
+  assert.equal((await left.player.request('snapshot', {}, room.scope)).result.private, null);
+  assertHandbackReport(t, scenario, { attempts: 0, charges: 0, stroops: '0',
+    game: { accepted: 0, rejected: 0, unknown: 0, notSubmitted: 0 }, roomSubmissions: 0 });
+});
+
+test('handback after measurement preserves only the original authorization and drops its late reply', async t => {
+  const offered = deferred(), disposition = deferred();
+  const scenario = await setup(t, { authorizeFixture: intent => { offered.resolve(intent); return disposition.promise; } });
+  const { room, left } = scenario;
+  scenario.activate();
+  const free = await room.join('free-controller'), request = handbackRequest(scenario, free);
+  const running = scenario.run(await scenario.reserve());
+  let assertion;
+  try {
+    assertion = await reached(offered, running, 'handback authorization');
+    assert.equal(assertion.cumulativeStroops, '12');
+    assert.equal(scenario.read().settlement.pendingHoldStroops, '12');
+    const directed = await timedHandback(t, 'during authorization', () => offerSponsoredHandback({ roomHost: room.host, ...request }));
+    const replacement = await room.claim(free, directed);
+    assert.equal(replacement.generation, left.generation + 1);
+  } finally {
+    disposition.resolve(assertion);
+  }
+  assert.equal((await running).status, 'late');
+  const [attempt] = scenario.read().attempts;
+  assert.equal(attempt.generation, left.generation);
+  assert.equal(attempt.submissionId, null);
+  assertHandbackReport(t, scenario, { attempts: 1, charges: 1, stroops: '12',
+    game: { accepted: 0, rejected: 0, unknown: 0, notSubmitted: 1 }, roomSubmissions: 0 });
+});
+
+test('pending paid effect drains once; lost directed offer survives restart without leaking or rebilling', async t => {
+  const enqueued = deferred(), reply = deferred();
+  const scenario = await setup(t, { durableRoom: true, wrapClient: player => ({
+    memberId: player.memberId, scope: player.scope,
+    async request(op, ...args) {
+      const response = await player.request(op, ...args);
+      if (op === 'action') { enqueued.resolve(response.result.submissionId); await reply.promise; }
+      return response;
+    },
+  }) });
+  const { left, right, room, sponsor, operator } = scenario;
+  scenario.activate();
+  const free = await room.join('free-controller'), bystander = await room.join('bystander');
+  const request = handbackRequest(scenario, free);
+  const paid = await scenario.reserve();
+  const running = scenario.run(paid);
+  let submissionId;
+  try {
+    submissionId = await reached(enqueued, running, 'held room reply');
+    assert.equal((await room.host.reconcile(room.scope, submissionId)).status, 'proposed');
+    assertHandbackReport(t, scenario, { attempts: 1, charges: 1, stroops: '12',
+      game: { accepted: 0, rejected: 0, unknown: 1, notSubmitted: 0 }, roomSubmissions: 1 });
+    await assert.rejects(timedHandback(t, 'while commit is pending',
+      () => offerSponsoredHandback({ roomHost: room.host, ...request })), handbackCode('pending_effect'));
+    await assert.rejects(room.offer(left.seatId, bystander.memberId), handbackCode('pending_effect'));
+    assert.equal(await room.host.seatAuthority(room.scope, left.seatId), null);
+    assert.deepEqual((await free.player.poll()).filter(event => event.result.name === 'offer'), []);
+    const other = await localAction(room, right, 'other-seat', 'hold');
+    await room.acknowledge(other, 'applied');
+  } finally {
+    reply.resolve();
+  }
+  assert.equal((await running).status, 'unknown');
+  assert.deepEqual(await room.acknowledge(submissionId, 'applied'), { submissionId, status: 'applied' });
+  assert.deepEqual(await room.host.reconcile(room.scope, submissionId), { submissionId, status: 'applied' });
+  const oldBinding = { seatId: left.seatId, generation: left.generation };
+  const oldDeliveries = await left.player.poll();
+  assert.equal(oldDeliveries.some(({ result }) => result.name === 'outcome' ||
+    (result.name === 'projection' && result.value.private !== null)), false);
+  await assert.rejects(left.player.request('action', { ...oldBinding, revision: 1, key: 'late-original', choice: 'push' }, room.scope),
+    handbackCode('revoked'));
+
+  const lostReply = new Error('Directed offer reply lost');
+  let lostOffer, locator;
+  const dropReply = { ...room.host, async offerAfterSurrender(scope, details) {
+    locator = details;
+    lostOffer = await room.host.offerAfterSurrender(scope, details);
+    throw lostReply;
+  } };
+  await assert.rejects(timedHandback(t, 'after commit settles',
+    () => offerSponsoredHandback({ roomHost: dropReply, ...request })), error => error === lostReply);
+  await assert.rejects(room.host.offerAfterSurrender(room.scope, { ...locator, memberId: bystander.memberId }), handbackCode('forbidden'));
+  await assert.rejects(room.host.offerAfterSurrender(room.scope, { ...locator, expiresAtMs: locator.expiresAtMs + 1 }), handbackCode('forbidden'));
+  await assert.rejects(room.claim(bystander, lostOffer), handbackCode('forbidden'));
+  const visible = await free.player.poll();
+  assert.deepEqual(visible.filter(event => event.result.name === 'offer').map(event => event.result.value), [lostOffer]);
+  assert.equal((await bystander.player.poll()).some(event => event.result.name === 'offer' || event.result.name === 'outcome'), false);
+
+  scenario.adapter.stop(sponsor);
+  assert.equal(await scenario.reserve(1), null);
+  await room.restart();
+  const resumed = await room.resume(free);
+  assert.deepEqual(resumed.offers, [lostOffer]);
+  await scenario.restart();
+  const recovered = await timedHandback(t, 'recover after room and sponsor restart',
+    () => offerSponsoredHandback({ roomHost: room.host, ...request }));
+  assert.deepEqual(recovered, lostOffer);
+  const replacement = scenario.useLeft(await room.claim(resumed, recovered));
+  assert.equal(replacement.generation, left.generation + 1);
+  assert.deepEqual(await scenario.run(paid), { status: 'denied' });
+  assert.equal(await scenario.reserve(), null);
+  const { memberId, ...binding } = await room.binding(replacement);
+  await assert.rejects(replacement.player.request('action', { ...binding, key: 'repeat-original', choice: 'push' }, room.scope),
+    handbackCode('already_acted'));
+  await room.next();
+  const next = await localAction(room, replacement, 'free-replacement');
+  await room.acknowledge(next, 'applied');
+  const { result: after } = await replacement.player.request('snapshot', {}, room.scope);
+  assert.deepEqual(after.public, { count: 2 });
+  assert.equal((await room.host.reconcile(room.scope, submissionId)).status, 'applied');
+  await room.revoke(replacement);
+  await assert.rejects(offerSponsoredHandback({ roomHost: room.host, ...request }), handbackCode('revoked'));
+  await assert.rejects(room.claim(resumed, recovered), handbackCode('forbidden'));
+  assertHandbackReport(t, scenario, { attempts: 1, charges: 1, stroops: '12',
+    game: { accepted: 1, rejected: 0, unknown: 0, notSubmitted: 0 }, roomSubmissions: 3 });
+});
+
+test('handback cannot refresh an expired offer or replace a competing claim', async t => {
+  const room = await fixtureRoom(t);
+  const left = await room.seat('original-left', 'L'), right = await room.seat('original-right', 'R');
+  const free = await room.join('free-controller'), competitor = await room.join('other-controller');
+  const handback = request => offerSponsoredHandback({ roomHost: room.host, ...request });
+  const expiring = { ...handbackRequest({ room, left }, free), expiresAtMs: room.time + 100 };
+  const l = await timedHandback(t, 'expiring offer', () => handback(expiring));
+  await room.next();
+  await assert.rejects(handback(expiring), handbackCode('expired'));
+  await assert.rejects(handback({ ...expiring, expiresAtMs: room.time + 100 }), handbackCode('revoked'));
+  await assert.rejects(room.claim(free, l), handbackCode('expired'));
+  assert.equal(await room.host.seatAuthority(room.scope, left.seatId), null);
+
+  const competing = handbackRequest({ room, left: right }, free);
+  const r = await timedHandback(t, 'competing offer', () => handback(competing));
+  const alternate = await room.offer(right.seatId, competitor.memberId);
+  const winner = await room.claim(competitor, alternate);
+  await assert.rejects(room.claim(free, r), handbackCode('forbidden'));
+  await assert.rejects(handback(competing), handbackCode('revoked'));
+  assert.deepEqual(await room.host.seatAuthority(room.scope, right.seatId), { seatId: right.seatId, generation: winner.generation });
+
+  const lostRecipient = handbackRequest({ room, left: winner }, free);
+  const roomHost = { ...room.host, async surrenderSeat(...args) {
+    const result = await room.host.surrenderSeat(...args);
+    await free.player.disconnect();
+    return result;
+  } };
+  await assert.rejects(timedHandback(t, 'recipient disconnects after surrender',
+    () => offerSponsoredHandback({ roomHost, ...lostRecipient })), handbackCode('forbidden'));
+  assert.equal(await room.host.seatAuthority(room.scope, right.seatId), null);
+  assert.deepEqual((await room.resume(free)).offers, []);
+  assert.deepEqual(room.recorded, []);
+  t.diagnostic('Expiry, competing claim and disconnected recipient: zero paid attempts, charge authorizations or room submissions.');
 });

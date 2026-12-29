@@ -487,15 +487,34 @@ export class Room {
     }
   }
 
-  offer({ seatId, memberId, expiresAtMs }) {
-    const seat = this.state.seats.get(seatId);
-    check(this.state.members.has(memberId), 'unavailable');
+  checkOfferRecipient(memberId, sourceMemberId, expiresAtMs) {
+    check(memberId !== sourceMemberId && this.state.members.get(memberId)?.authority === null &&
+      this.members.get(memberId)?.connection, 'forbidden');
     check(this.time < expiresAtMs, 'expired');
+  }
+
+  offer({ seatId, memberId, expiresAtMs }, surrender) {
+    const seat = this.state.seats.get(seatId);
+    if (surrender) {
+      const previous = surrender.offer;
+      if (previous) {
+        check(previous.memberId === memberId && previous.expiresAtMs === expiresAtMs, 'forbidden');
+        const outstanding = this.state.offers.get(previous.offerId);
+        check(outstanding, 'revoked');
+        this.checkOfferRecipient(memberId, surrender.memberId, expiresAtMs);
+        return offerFields(outstanding);
+      }
+      this.checkOfferRecipient(memberId, surrender.memberId, expiresAtMs);
+    } else {
+      check(this.state.members.has(memberId), 'unavailable');
+      check(this.time < expiresAtMs, 'expired');
+    }
     check(!seat?.fence && !this.pending.has(seatId), 'pending_effect');
     check(!seat?.memberId, 'unavailable');
     const offerId = randomUUID();
     const offer = { offerId, seatId, expiresAtMs, memberId };
     this.state.offers.set(offerId, offer);
+    if (surrender) surrender.offer = offer;
     const value = offerFields(offer);
     this.queue(memberId, 'offer', value);
     this.save();

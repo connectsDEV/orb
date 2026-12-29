@@ -1,4 +1,4 @@
-import type { Authority, Outcome, Scope, Selection, Submission, SubmissionStatus } from './client.mjs';
+import type { Authority, Offer, Outcome, Scope, Selection, Submission, SubmissionStatus } from './client.mjs';
 export { ROOM_VERSION } from './client.mjs';
 
 type ScalarSchema = { type: 'null' | 'boolean' } |
@@ -65,11 +65,13 @@ export interface RoomHost {
   advance(scope: Scope): Promise<void>;
   /** Trusted host-only. Returns the live connected binding without refreshing member activity. */
   seatAuthority(scope: Scope, seatId: string): Promise<Authority | null>;
-  /** Compare the current connected human principal, member and generation before recording displacement. */
-  surrenderSeat(scope: Scope, request: Authority & { memberId: string; principal: string; surrenderId: string }):
-    Promise<{ status: 'vacant' | 'draining' }>;
+  /** Compare the current connected principal, member and generation; preflight a directed recipient if supplied. */
+  surrenderSeat(scope: Scope, request: Authority & { memberId: string; principal: string; surrenderId: string;
+    recipient?: { memberId: string; expiresAtMs: number } }): Promise<{ status: 'vacant' | 'draining' }>;
   /** Reads the latest durable displacement receipt for this seat and matches the exact operation. */
   surrenderedSeat(scope: Scope, locator: Authority & { surrenderId: string }): Promise<boolean>;
+  /** Trusted host-only. Offer the surrendered generation to one recipient, who must explicitly claim it. */
+  offerAfterSurrender(scope: Scope, request: Authority & { surrenderId: string; memberId: string; expiresAtMs: number }): Promise<Offer>;
   checkpoint(scope: Scope): Promise<Checkpoint>;
   restore(scope: Scope): Promise<void>;
   /** Game-only. Report an already durable terminal result; never use this to apply it. */

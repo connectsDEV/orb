@@ -6,6 +6,7 @@
   "engines": { "node": ">=26.13.1" },
   "exports": {
     ".": { "node": "./index.mjs" },
+    "./handoff": { "node": "./handoff.mjs" },
     "./reconcile": { "node": "./reconcile.mjs" }
   }
 }

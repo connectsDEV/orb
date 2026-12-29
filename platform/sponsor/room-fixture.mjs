@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createRoomClient } from '../room/client.mjs';
 import { createRoomHost, listenLoopback } from '../room/node.mjs';
 
@@ -11,11 +14,14 @@ const schemas = {
   choice: enumeration('push', 'hold'), input: { type: 'null' }, events: {},
 };
 
-export async function fixtureRoom(t) {
+export async function fixtureRoom(t, { durable = false } = {}) {
   let time = 10_000, turn = 1, count = 0;
   const holders = new Map(), entries = new Map(), responses = new Map();
   const recorded = [];
-  const host = createRoomHost({ clock: () => time, games: [{ ...game, projectId, buildId, schemas,
+  const directory = durable ? mkdtempSync(join(tmpdir(), 'bagle-sponsor-room-')) : null;
+  const filename = directory ? join(directory, 'room.sqlite') : ':memory:';
+  let host, carrier, admin;
+  const open = () => createRoomHost({ filename, clock: () => time, games: [{ ...game, projectId, buildId, schemas,
     maxInputAgeMs: 100, exchange: () => ({ version, scope, messageId, op, data }) => {
       if (responses.has(messageId)) return responses.get(messageId);
       let result;
@@ -51,8 +57,12 @@ export async function fixtureRoom(t) {
       return response;
     },
   }] });
-  const carrier = await listenLoopback(host);
-  t.after(async () => { await carrier.close(); await host.shutdown(); });
+  async function stop() {
+    try { await carrier?.close(); } finally { await host?.shutdown(); }
+  }
+  t.after(async () => {
+    try { await stop(); } finally { if (directory) rmSync(directory, { recursive: true, force: true }); }
+  });
   function client(role, principal) {
     return createRoomClient({
       url: carrier.url, token: carrier.credential({ role, principal, projectId, buildId }),
@@ -65,16 +75,35 @@ export async function fixtureRoom(t) {
       },
     });
   }
-  const admin = client('host', 'room-admin');
+  async function start() {
+    host = open();
+    carrier = await listenLoopback(host);
+    admin = client('host', 'room-admin');
+  }
+  await start();
   const { scope } = await admin.request('create', game);
-  async function seat(principal, seatId) {
+  async function joinParticipant(principal) {
     const player = client('participant', principal);
     const admission = host.admit(scope, principal, time + 30_000);
-    const joined = await player.request('join', { ...game, admission }, scope);
-    const memberId = joined.result.memberId;
-    const { result: offer } = await admin.request('offer', { seatId, memberId, expiresAtMs: time + 20_000 }, scope);
-    const { result: { generation } } = await player.request('claim', { offerId: offer.offerId }, scope);
-    return { player, memberId, seatId, generation };
+    const { result: { memberId } } = await player.request('join', { ...game, admission }, scope);
+    return { principal, player, memberId };
+  }
+  async function resume({ principal, memberId }) {
+    const player = client('participant', principal);
+    const { result } = await player.request('resume', { ...game, memberId, after: null }, scope);
+    return { principal, memberId, player, offers: result.offers };
+  }
+  async function claim(participant, { offerId }) {
+    const { result } = await participant.player.request('claim', { offerId }, scope);
+    return { ...participant, ...result };
+  }
+  async function offer(seatId, memberId, expiresAtMs = time + 20_000) {
+    const { result } = await admin.request('offer', { seatId, memberId, expiresAtMs }, scope);
+    return result;
+  }
+  async function seat(principal, seatId) {
+    const participant = await joinParticipant(principal);
+    return claim(participant, await offer(seatId, participant.memberId));
   }
   async function binding({ player, memberId, seatId, generation }) {
     const { result } = await player.request('snapshot', {}, scope);
@@ -87,8 +116,10 @@ export async function fixtureRoom(t) {
     entry.status = status;
     return host.acknowledge(scope, submissionId, status);
   }
-  return { host, scope, seat, binding, acknowledge, recorded,
+  return { get host() { return host; }, get time() { return time; }, scope,
+    join: joinParticipant, seat, offer, claim, resume, binding, acknowledge, recorded,
     revoke: ({ seatId, generation }) => admin.request('revoke', { seatId, generation }, scope),
+    async restart() { await stop(); await start(); await host.restore(scope); },
     async next() { time += 100; turn++; await host.advance(scope); },
   };
 }
