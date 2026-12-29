@@ -4,7 +4,11 @@
   "private": true,
   "type": "module",
   "engines": { "node": ">=26.13.1" },
-  "exports": { ".": { "node": "./index.mjs" } },
-  "files": ["index.mjs", "policy.mjs", "store.mjs", "settlement.mjs", "reconcile.mjs"],
+  "exports": {
+    ".": { "node": "./index.mjs" },
+    "./cctp": { "node": "./cctp/preflight.mjs" },
+    "./oft": { "node": "./oft/preflight.mjs" }
+  },
+  "files": ["index.mjs", "policy.mjs", "store.mjs", "settlement.mjs", "reconcile.mjs", "cctp/preflight.mjs", "oft/preflight.mjs"],
   "bin": { "bagle-treasury-reconcile": "./reconcile.mjs" }
 }
