@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createTournament, pins, rules, verifyStandings } from '@bagle/tournament';
-import { choose } from '@bagle/rival-policy';
+import { runCompetition } from './consumer.mjs';
 import { checkRival } from './rival/policy.test.mjs';
 
-test('the packaged rival meets its author’s seat and strategy cases', () => checkRival(choose));
+test('the packaged rival meets its author’s seat and strategy cases', async () => {
+  checkRival((await import('@bagle/rival-policy')).choose);
+});
 
 const accept = grant => grant.id;
 const ports = cup => pins.map(pin => cup.invite(pin.author));
@@ -70,6 +72,9 @@ test('mirrored rooms finish with confirmed actions and independent joint firsts'
     copy => { copy.legs[1].seats.reverse(); },
     copy => { copy.legs[0].effects[0].choice = 'hold'; },
     copy => { copy.legs[0].effects[1].status = 'proposed'; },
+    copy => { copy.legs[0].effects[1].elapsedMs = null; delete copy.qualifications; },
+    copy => { copy.legs[0].seats[0].elapsedMs = null; delete copy.qualifications; },
+    copy => { copy.legs[0].elapsedMs = null; delete copy.qualifications; },
     copy => { copy.legs[0].effects.splice(0, 2); },
     copy => { copy.legs[0].effects[1].memberId = copy.legs[1].effects[0].memberId; },
     copy => { copy.legs[0].applied[0][0] = copy.legs[1].applied[0][0]; },
@@ -117,6 +122,53 @@ test('registration consent is not a seat claim', async () => {
   await assert.rejects(cup.play(entries), /Pair consent/);
 });
 
+for (const [action, index] of [['revoke', 0], ['dispute', 1]]) {
+  test(`${action} interrupts another pending pair without waiting for consent or timeout`, { timeout: 3000 }, async () => {
+    const pending = Promise.withResolvers();
+    const { cup, entries, entrants } = await enter([accept, grant => {
+      if (grant.kind !== 'pair') return grant.id;
+      pending.resolve();
+      return new Promise(() => {});
+    }]);
+    const playing = cup.play(entries);
+    await pending.promise;
+    if (action === 'revoke') entrants[index].revoke();
+    else cup.dispute(entries[index]);
+    await assert.rejects(playing, /Pair interrupted/);
+    assert.throws(() => cup.checkService(entries[0]), /eligible/);
+  });
+}
+
+test('pairing has a deadline even without a stop', { timeout: 3000 }, async () => {
+  const { cup, entries } = await enter([grant => grant.kind === 'pair' ? new Promise(() => {}) : grant.id]);
+  await assert.rejects(cup.play(entries), /Pair timeout/);
+});
+
+test('the package consumer preserves interrupted play and does not seek service', async () => {
+  const { report, checked, eligibility } = await runCompetition(grant => {
+    assert.notEqual(grant.kind, 'service');
+    return grant.kind === 'decision' && grant.seatId === 'L' ? false : grant.id;
+  });
+  assert.equal(report.legs[0].handoffs[0].reason, 'revoked');
+  assert.equal(report.standings, null);
+  assert.equal(checked, null);
+  assert.deepEqual(eligibility, []);
+});
+
+test('a synchronous overrun by the second seat cannot time out the first', async () => {
+  const slow = grant => {
+    if (grant.kind === 'decision' && grant.turn === 1) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, rules.decisionMs + 5);
+    }
+    return grant.id;
+  };
+  const { cup, entries } = await enter([accept, slow]);
+  const { legs: [leg] } = await cup.play(entries);
+  assert.deepEqual(leg.handoffs.map(h => [h.seatId, h.reason]), [['R', 'timeout']]);
+  assert.equal(leg.finish.winner, 'L');
+  assert.equal(leg.finish.resolvedTurn, 4);
+});
+
 for (const reason of ['revoked', 'timeout']) {
   test(`${reason} displaces only the affected seat; fallback holds from the open turn without qualifying`, async () => {
     const { cup, entries, entrants } = await enter([grant => {
@@ -132,7 +184,7 @@ for (const reason of ['revoked', 'timeout']) {
     assert.deepEqual(report.qualifications, []);
     assert.equal(report.legs.length, 1);
     assert.equal(leg.finish.winner, 'R');
-    assert.equal(leg.finish.resolvedTurn, 5);
+    assert.equal(leg.finish.resolvedTurn, 6);
     const [handoff] = leg.handoffs;
     assert.equal(handoff.reason, reason);
     assert.equal(handoff.late, 'revoked');
@@ -140,8 +192,13 @@ for (const reason of ['revoked', 'timeout']) {
     assert.equal(handoff.afterPrivate, true);
     assert.equal(handoff.generation, 2);
     assert.notEqual(handoff.memberId, leg.seats[0].memberId);
-    assert.deepEqual(leg.effects.filter(e => e.seatId === 'L').map(e => [e.revision, e.generation, e.choice]), [
-      [1, 1, 'push'], [2, 2, 'hold'], [3, 2, 'hold'], [4, 2, 'hold'], [5, 2, 'hold'],
+    assert.deepEqual(leg.effects.map(e => [e.revision, e.seatId, e.generation, e.choice]), [
+      [1, 'L', 1, 'push'], [1, 'R', 1, 'push'],
+      [2, 'L', 2, 'hold'], [2, 'R', 1, 'push'],
+      [3, 'L', 2, 'hold'], [3, 'R', 1, 'push'],
+      [4, 'L', 2, 'hold'], [4, 'R', 1, 'hold'],
+      [5, 'L', 2, 'hold'], [5, 'R', 1, 'push'],
+      [6, 'L', 2, 'hold'], [6, 'R', 1, 'push'],
     ]);
     await assert.rejects(entrants[1].permitService(entries[1]), /eligible/);
   });

@@ -5,6 +5,7 @@ import { playLeg } from './play.mjs';
 import { verifyStandings } from './verify.mjs';
 
 export { pins, rules, verifyStandings };
+export { practicePolicy } from './rules.mjs';
 
 // Score the two public final boards. The checker independently replays every move.
 function score(legs) {
@@ -25,6 +26,7 @@ export function createTournament() {
   const tournamentId = randomUUID();
   const slots = pins.map(pin => ({ pin, entry: null, stopped: null, permit: null }));
   let started = false, qualifications = [];
+  const interrupted = Promise.withResolvers();
 
   function invite(author) {
     const slot = slots.find(s => s.pin.author === author);
@@ -44,6 +46,7 @@ export function createTournament() {
       revoke() {
         if (!slot.entry) throw new Error('No entry.');
         slot.stopped = 'revoked';
+        interrupted.resolve();
       },
       async permitService(record) {
         const qualification = qualifications.find(q => q.entry === slot.entry);
@@ -68,6 +71,7 @@ export function createTournament() {
       const slot = slots.find(s => s.entry && same(entry, s.entry));
       if (!slot) throw new Error('Unknown entry.');
       slot.stopped = 'disputed';
+      interrupted.resolve();
     },
     async play(entries) {
       if (started || !current() || !slots.every(s => s.entry) || !same(entries, slots.map(s => s.entry))) {
@@ -76,7 +80,7 @@ export function createTournament() {
       started = true;
       const legs = [];
       for (const pair of [slots, [slots[1], slots[0]]]) {
-        const leg = await playLeg(pair);
+        const leg = await playLeg(pair, interrupted.promise);
         legs.push(leg);
         if (!current()) return { legs, standings: null, qualifications: [] };
       }

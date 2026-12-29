@@ -14,6 +14,17 @@ async function refusal(request, expected) {
   throw new Error(`Expected ${expected}.`);
 }
 
+const expired = Symbol();
+async function timedConsent(slot, grant, interrupted) {
+  let timer;
+  try {
+    const cutoff = new Promise(resolve => { timer = setTimeout(resolve, rules.decisionMs, expired); });
+    const pending = [slot.consent(grant), cutoff];
+    if (interrupted) pending.push(interrupted);
+    return await Promise.race(pending);
+  } finally { clearTimeout(timer); }
+}
+
 // The controller gets exactly its projection. The entrant approves a scope, not a choice.
 async function decide(player, view) {
   const { slot, seatId, client } = player;
@@ -21,23 +32,18 @@ async function decide(player, view) {
   const grant = Object.freeze({ kind: 'decision', id: randomUUID(), entry: slot.entry,
     roomId: client.scope.roomId, seatId, generation: view.authority.generation, turn: view.revision, rules });
   const start = performance.now();
-  let timer;
-  try {
-    const expired = Symbol();
-    const cutoff = new Promise(resolve => { timer = setTimeout(resolve, rules.decisionMs, expired); });
-    const answer = await Promise.race([slot.consent(grant), cutoff]);
-    if (slot.stopped) return null;
-    const choice = answer === grant.id && performance.now() - start < rules.decisionMs ? choose(slot.pin, view) : null;
-    const elapsedMs = performance.now() - start;
-    if (elapsedMs >= rules.decisionMs || answer === expired) slot.stopped = 'timeout';
-    else if (answer !== grant.id) slot.stopped = 'revoked';
-    else if (!view.choices.includes(choice)) slot.stopped = 'illegal_choice';
-    else return { choice, consent: grant.id, elapsedMs };
-    return null;
-  } finally { clearTimeout(timer); }
+  const answer = await timedConsent(slot, grant);
+  if (slot.stopped) return null;
+  const choice = answer === grant.id && performance.now() - start < rules.decisionMs ? choose(slot.pin, view) : null;
+  const elapsedMs = performance.now() - start;
+  if (elapsedMs >= rules.decisionMs || answer === expired) slot.stopped = 'timeout';
+  else if (answer !== grant.id) slot.stopped = 'revoked';
+  else if (!view.choices.includes(choice)) slot.stopped = 'illegal_choice';
+  else return { choice, consent: grant.id, elapsedMs };
+  return null;
 }
 
-export async function playLeg(pair) {
+export async function playLeg(pair, interrupted) {
   const started = performance.now();
   const labels = new Map();
   let time = 0, game, carrier;
@@ -76,7 +82,12 @@ export async function playLeg(pair) {
       const consent = randomUUID();
       if (slot) {
         const grant = Object.freeze({ kind: 'pair', id: consent, roomId, seatId, memberId, entry: slot.entry, rules });
-        if (slot.stopped || await slot.consent(grant) !== consent || slot.stopped) throw new Error('Pair consent refused.');
+        if (pair.some(s => s.stopped)) throw new Error('Pair interrupted.');
+        const requested = performance.now();
+        const answer = await timedConsent(slot, grant, interrupted);
+        if (pair.some(s => s.stopped)) throw new Error('Pair interrupted.');
+        if (answer === expired || performance.now() - requested >= rules.decisionMs) throw new Error('Pair timeout.');
+        if (answer !== consent) throw new Error('Pair consent refused.');
       }
       const { result: authority } = await client.request('claim', { offerId });
       const view = await snapshot(client);
@@ -126,7 +137,9 @@ export async function playLeg(pair) {
         if (!same(view.public, finish) || view.authority?.seatId !== players[i].seatId || view.private?.intent !== null ||
             view.revision !== finish.turn || view.deadlineMs !== time + rules.turnMs) throw new Error('Incomparable projection.');
       }
-      const decisions = await Promise.all(players.map((player, i) => decide(player, views[i])));
+      // A synchronous callback must not consume the other seat's wall-clock allowance.
+      const decisions = [];
+      for (const [i, player] of players.entries()) decisions.push(await decide(player, views[i]));
       for (const [i, player] of players.entries()) {
         if (player.slot.stopped && !player.fallback) views[i] = await fallback(player, views[i]);
         const { client } = player;

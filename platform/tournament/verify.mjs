@@ -1,6 +1,8 @@
 import { isDeepStrictEqual as same } from 'node:util';
 import { checkInstall, choose, digest, pins, rules } from './rules.mjs';
 
+const duration = ms => Number.isFinite(ms) && ms >= 0;
+
 function requireMatch(condition) {
   if (!condition) throw new Error('Invalid tournament evidence.');
 }
@@ -26,7 +28,7 @@ export function verifyStandings(report) {
   for (const [legIndex, leg] of legs.entries()) {
     const { roomId, seats, effects, applied } = leg;
     once(roomId);
-    requireMatch(leg.handoffs.length === 0 && seats.length === 2 && effects.length === applied.length);
+    requireMatch(duration(leg.elapsedMs) && leg.handoffs.length === 0 && seats.length === 2 && effects.length === applied.length);
     const order = [legIndex, 1 - legIndex];
     const labels = { L: `${pins[order[0]].author}:1`, R: `${pins[order[1]].author}:1` };
     requireMatch(same(leg.start, { ...labels, position: 4, turn: 1, resolvedTurn: 0, winner: null }));
@@ -35,7 +37,7 @@ export function verifyStandings(report) {
       once(seat.memberId);
       once(seat.consent);
       requireMatch(seat.seatId === seatId && seat.generation === 1 && seat.registration === entries[order[i]].registration &&
-        seat.beforePrivate === false && seat.afterPrivate === true &&
+        duration(seat.elapsedMs) && seat.beforePrivate === false && seat.afterPrivate === true &&
         same(seat.refused, { illegal: 'illegal_choice', wrongSeat: 'revoked', offer: 'forbidden' }));
     }
     let position = 4, offset = 0;
@@ -50,7 +52,7 @@ export function verifyStandings(report) {
         const choice = choose(pins[order[i]], { authority: { seatId, generation }, revision: turn,
           choices: ['push', 'hold'], deadlineMs: turn * rules.turnMs, public: before,
           private: { intent: null, distanceToHome: i ? 8 - before.position : before.position } });
-        requireMatch(row.elapsedMs >= 0 && row.elapsedMs < rules.decisionMs && same(row, {
+        requireMatch(duration(row.elapsedMs) && row.elapsedMs < rules.decisionMs && same(row, {
           projectId: rules.projectId, buildId: rules.buildId, roomId, memberId, seatId, generation,
           revision: turn, submissionId: row.submissionId, status: 'applied', consent: row.consent,
           elapsedMs: row.elapsedMs, choice,
