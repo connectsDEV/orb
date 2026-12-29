@@ -77,15 +77,15 @@ export function verifyFleetCapture(observation, files) {
     match(value.creator, contract, `${role}: creator identity`);
   }
   assert.notEqual(a.project, b.project, 'two different enrolled projects');
-  assert.notEqual(a.creator, b.creator, 'two different creators');
   assert.deepEqual([pinned.project, pinned.creator], [a.project, a.creator], 'pinned control matches project A');
   assert.deepEqual([late.project, late.creator], [b.project, b.creator], 'late enrollment belongs to project B');
 
   const controls = before.controls;
   match(controls.verifier.id, contract, 'verifier identity');
   payment(controls.payment);
-  const ids = [a.id, b.id, pinned.id, late.id, observation.factory, observation.player, controls.verifier.id, controls.payment.asset];
-  assert.equal(new Set(ids).size, ids.length, 'distinct instances, factory, inventory subject, verifier and payment asset');
+  const ids = [a.id, b.id, pinned.id, late.id, a.creator, b.creator, observation.factory, observation.player,
+    controls.verifier.id, controls.payment.asset];
+  assert.equal(new Set(ids).size, ids.length, 'distinct instances, creators, factory, inventory subject, verifier and payment asset');
   match(controls.verifier.configuration, digest, 'pinned verifier configuration');
   assert.equal(controls.verifier.executable, verdict, 'control verifier has its own immutable Wasm');
   assert.equal(controls.verifier.accepted, true, 'existing sealed verdict is accepted');

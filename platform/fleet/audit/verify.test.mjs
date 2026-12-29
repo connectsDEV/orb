@@ -39,10 +39,12 @@ test('refuses changed or missing observations even when the artifact hashes matc
   denies(report => { delete report.snapshots.before.controls.verifier.changedOutcomeAccepted; }, /changed outcome must be rejected/);
   denies(report => { report.snapshots.rolledBack.controls.activeRules.outcome = 3; }, /rolled back: active rules/);
   denies(report => { delete report.snapshots.updated.controls.payment; }, /updated: active rules, payment and verifier/);
-  denies(report => {
-    const asset = report.snapshots.before.controls.verifier.id;
-    for (const snapshot of Object.values(report.snapshots)) snapshot.controls.payment.asset = asset;
-    report.settledBalances.asset = asset;
-  }, /distinct .* verifier and payment asset/);
+  const { issuers, controls } = capture.snapshots.before;
+  for (const asset of [controls.verifier.id, issuers.a.creator, issuers.b.creator]) {
+    denies(report => {
+      for (const snapshot of Object.values(report.snapshots)) snapshot.controls.payment.asset = asset;
+      report.settledBalances.asset = asset;
+    }, /distinct .* verifier and payment asset/);
+  }
   denies(report => { report.settledBalances.artist.stroops = '0'; }, /settles once to the original recipients/);
 });
