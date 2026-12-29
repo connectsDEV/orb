@@ -23,11 +23,35 @@ test('the release controller cannot be supplied a substitute execution binding',
     'runtime_changed' : 'isolation_unavailable'));
 });
 
+function checkPreviewWorkBudget(trial) {
+  const candidate = trial.candidate('1.0.0');
+  const workBytes = candidate.manifest.files
+    .filter(file => file.visibility === 'server').reduce((sum, file) => sum + file.bytes, 0) - 1;
+  const { authority, releases, close } = openReleaseController({ ...controller, beaconTrial: trial, limits: { workBytes } });
+  try {
+    authority.register(alpha, trial.definition);
+    const creator = authority.issue(alpha, 'creator', 60_000).token;
+    const reviewer = authority.issue(alpha, 'reviewer', 60_000).token;
+    const operator = authority.issue(alpha, 'operator', 60_000).token;
+    const review = releases.plan(creator, alpha, candidate.manifest);
+    releases.approve(reviewer, alpha, candidate.manifest, review.reviewId);
+    const { artifact } = releases.build(creator, alpha, candidate.manifest, candidate.inputs);
+    const ticket = releases.preview(creator, alpha, artifact);
+    const page = releases.invoke(ticket.token, alpha, { origin: ticket.origin, op: 'read', path: trial.definition.preview });
+    assert.match(Buffer.from(page).toString(), /<h1>Beacon · private release preview<\/h1>/);
+    deny('work_quota', () => releases.invoke(ticket.token, alpha, { origin: ticket.origin, op: 'execute', path: 'board' }));
+    deny('invalid_transition', () => releases.stage(operator, alpha, artifact));
+  } finally {
+    close();
+  }
+}
+
 test('standalone WorkerLoader serves only pinned Beacon revisions and isolates release recovery',
   { skip: !executable && 'requires the separately approved pinned Windows standalone binary' }, async t => {
     const trial = await startBeaconTrial(executable);
     let host;
     try {
+      checkPreviewWorkBudget(trial);
       let now = 1000;
       const requests = 32;
       host = openReleaseController({ ...controller, beaconTrial: trial, clock: () => now, limits: { requests } });
@@ -113,8 +137,16 @@ test('standalone WorkerLoader serves only pinned Beacon revisions and isolates r
       releases.end(privateTicket.token, alpha);
       await promote(alpha, a, a1.artifact, v1);
       await promote(beta, b, b1.artifact, v1);
+      const revokedPlayer = authority.issue(alpha, 'player', 180_000).token;
+      const revoked = releases.admit(revokedPlayer, alpha);
+      const unconfirmedTurn = call(alpha, revoked, 'turn');
+      authority.revoke(alpha, revokedPlayer);
+      await assert.rejects(unconfirmedTurn, error('forbidden'));
       const old = releases.admit(a.player, alpha);
       const neighbor = releases.admit(b.player, beta);
+      const afterRevocation = await observe(alpha, old, 'board', v1);
+      assert.equal(afterRevocation.board.position, 4);
+      assert.equal(afterRevocation.storedBytes, 0);
       const firstTurn = await observe(alpha, old, 'turn', v1);
       assert.equal(firstTurn.board.position, 3);
       assert.ok(firstTurn.storedBytes > 0 && firstTurn.storedBytes <= 4096);
@@ -142,7 +174,7 @@ test('standalone WorkerLoader serves only pinned Beacon revisions and isolates r
       assert.equal(outbound.outboundBody, 'blocked by local Beacon trial');
       assert.deepEqual(outbound.bindings, ['KEY', 'TENANT']);
       for (const op of ['secrets', 'shell', 'egress', 'storage']) deny('capability_denied', () => call(alpha, current, 'board', op));
-      await assert.rejects(call(alpha, current, 'unapproved'), error('capability_denied'));
+      deny('capability_denied', () => call(alpha, current, 'unapproved'));
       const work = await observe(alpha, current, 'work', v2);
       assert.deepEqual([work.workBytes, work.checksum], [262_144, 33_423_360]);
       const canary = await observe(alpha, current, 'canary', v2, 503);

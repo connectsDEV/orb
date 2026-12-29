@@ -79,6 +79,10 @@ export function openReleaseController({ database, gameDomain, controlOrigins, li
       PRIMARY KEY(tenant, bucket)
     );
   `);
+  // Cursor lifetime cannot exceed the local controller and its ephemeral workerd stores.
+  if (beacon) db.exec(`CREATE TEMP TABLE release_beacon_cursors (
+    scope TEXT NOT NULL, artifact TEXT NOT NULL, cursor TEXT NOT NULL, PRIMARY KEY(scope, artifact)
+  )`);
   const statements = new Map();
   function statement(sql) {
     let result = statements.get(sql);
@@ -348,9 +352,13 @@ export function openReleaseController({ database, gameDomain, controlOrigins, li
           const manifest = JSON.parse(a.manifest);
           const action = request.path;
           requireThat(ticket.role === 'live' || action === 'board', 'capability_denied');
+          beacon.checkAction(action);
           beacon.check(scope, JSON.parse(project(scope).manifest), manifest, a.manifest);
+          const work = manifest.files.reduce((sum, file) => sum + (file.visibility === 'server' ? file.bytes : 0), 0);
+          requireThat(work <= quota.workBytes, 'work_quota');
           for (const file of manifest.files) if (file.visibility === 'server') checkedBlob(scope, a.id, file);
-          execute = { scope, version: manifest.version, action };
+          const cursor = get('SELECT cursor FROM release_beacon_cursors WHERE scope = ? AND artifact = ?', scope.key, a.id)?.cursor;
+          execute = { scope, version: manifest.version, action, cursor };
           return;
         }
         requireThat(request.op === 'read', 'capability_denied');
@@ -366,12 +374,15 @@ export function openReleaseController({ database, gameDomain, controlOrigins, li
         return bytes;
       }, 'requests');
       if (!execute) return result;
-      // No controller transaction spans an asynchronous call. Before releasing a reply,
-      // fence grants revoked or releases failed while the admitted invocation was running.
-      const { scope, version, action } = execute;
-      return beacon.invoke(scope, version, action).then(reply =>
+      // The Durable Object can prepare a snapshot but cannot select it. Publish the
+      // cursor in the same transaction that reauthorizes the grant and artifact.
+      const { scope, version, action, cursor } = execute;
+      return beacon.invoke(scope, version, action, cursor, (reply, proposed) =>
         scoped(token, requested, ['preview', 'live'], (scope, ticket) => {
           const a = admittedArtifact(scope, ticket);
+          if (proposed !== undefined) {
+            run('INSERT INTO release_beacon_cursors VALUES (?, ?, ?)', scope.key, a.id, proposed);
+          }
           if (action === 'board' && reply.status === 200) {
             checkPreview(scope, ticket, a, JSON.parse(a.manifest).files, beaconCheck);
           }
@@ -440,6 +451,7 @@ export function openReleaseController({ database, gameDomain, controlOrigins, li
         const p = project(scope);
         requireThat(p.fallback !== id && ['built', 'previewed', 'failed', 'retired'].includes(artifact(scope, id).state), 'invalid_transition');
         run('DELETE FROM release_grants WHERE scope = ? AND artifact = ?', scope.key, id);
+        if (beacon) run('DELETE FROM release_beacon_cursors WHERE scope = ? AND artifact = ?', scope.key, id);
         run('DELETE FROM release_artifacts WHERE scope = ? AND id = ?', scope.key, id);
       });
     },

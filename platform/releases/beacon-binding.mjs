@@ -33,10 +33,10 @@ async function executableDigest(path) {
   return hash.digest('hex');
 }
 
-function loopback(port, nonce, path) {
+function loopback(port, path, headers) {
   return new Promise((resolve, reject) => {
     const outgoing = request({ hostname: '127.0.0.1', port, path, method: 'GET', family: 4,
-      agent: false, signal: AbortSignal.timeout(2000), headers: nonce ? { 'x-beacon-trial': nonce } : {} });
+      agent: false, signal: AbortSignal.timeout(2000), headers });
     outgoing.once('error', reject);
     outgoing.once('response', async incoming => {
       try {
@@ -115,7 +115,7 @@ export async function startBeaconTrial(executable) {
     for (;;) {
       if (fault) throw runtimeError('did not start', fault);
       try {
-        const { status, body } = await loopback(port, null, '/ready');
+        const { status, body } = await loopback(port, '/ready');
         if (status !== 200 || body !== ready) throw runtimeError('unexpected responder on the trial port');
         break;
       } catch (error) {
@@ -146,19 +146,24 @@ export async function startBeaconTrial(executable) {
       requireThat(scope.gameId === 'beacon' && tenants.has(scope.tenantId) && project.runtime === definition.runtime &&
         project.entry === entry && project.preview === preview && candidates.get(manifest.version)?.json === json, 'fixture_not_reviewed');
     },
-    async invoke({ tenantId }, version, action) {
-      requireThat(actions.has(action), 'capability_denied');
+    checkAction(action) { requireThat(actions.has(action), 'capability_denied'); },
+    async invoke({ tenantId }, version, action, cursor, publish) {
       requireThat(!closing && !fault, 'isolation_unavailable');
       requireThat(!pending.has(tenantId), 'request_quota');
       pending.add(tenantId);
       try {
         const start = performance.now();
-        const { status, body } = await loopback(port, nonce, `/beacon/${tenantId}/${version}/${action}`);
+        const headers = { 'x-beacon-trial': nonce };
+        if (cursor !== undefined) headers['x-beacon-cursor'] = cursor;
+        const { status, body } = await loopback(port, `/beacon/${tenantId}/${version}/${action}`, headers);
         const elapsedMs = performance.now() - start;
         if (status !== 200 && !(action === 'capacity' && status === 413) && !(action === 'canary' && status === 503)) {
           throw runtimeError(`unexpected HTTP ${status} for ${tenantId}/${version}/${action}`);
         }
-        return { ...JSON.parse(body), status, elapsedMs };
+        const { proposed, ...reply } = JSON.parse(body);
+        requireThat(proposed === undefined || (action === 'turn' && status === 200 && cursor === undefined &&
+          typeof proposed === 'string' && /^[0-9a-f-]{36}$/.test(proposed)), 'artifact_changed');
+        return publish({ ...reply, status, elapsedMs }, proposed);
       } finally {
         pending.delete(tenantId);
       }

@@ -2,7 +2,7 @@
 export const beaconPins = Object.freeze(Object.fromEntries([
   ['beacon.capnp.in', './beacon.capnp.in', 'd2224d21ef741a0a4ccd91b88af818ba8decaffb93182b337c833804482cc869'],
   ['beacon-entry.mjs', './beacon-entry.mjs', 'd7d22c515a63b6216e3bcbe2ae5e5452d05e0ed6394ee3dd0702947e803b9a95'],
-  ['beacon-dispatch.mjs', './beacon-dispatch.mjs', 'a684d2281ea2382afbe08cd04521799090afc32252e7d50b23aca7747d9e184a'],
+  ['beacon-dispatch.mjs', './beacon-dispatch.mjs', '6cd9ef61435e97db29770b49cf17d2276c74588f10265435b6a902b3ba9a2507'],
   ['beacon-denied.mjs', './beacon-denied.mjs', '3a34edc0aee4410ea74798ceb030219b6c1e729443e754541c8cc6e2dc79dcb3'],
   ['beacon-v1.mjs', './beacon-v1.mjs', '08bf45a6b30c1e2d5154075d46065e46a298f991f25783d334b69f4979d8310f'],
   ['beacon-v2.mjs', './beacon-v2.mjs', 'ba088ac15603877a9e3789eab940417fffa271ef2fa947129c6cc22f503fe875'],

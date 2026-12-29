@@ -24,7 +24,12 @@ export class BeaconStore extends DurableObject {
     const key = keyOf(tenant, version);
     // These objects are addressed only by the dispatcher's fixed tenant/revision matrix.
     return this.ctx.blockConcurrencyWhile(async () => {
-      const source = await this.ctx.storage.get('board') ?? 'null';
+      const cursor = request.headers.get('x-beacon-cursor');
+      const prepared = cursor !== null || action === 'turn' ? await this.ctx.storage.get('turn') : undefined;
+      if (cursor !== null && cursor !== prepared?.id) return new Response(null, { status: 409 });
+      // An unselected snapshot is invisible, even when another controller call follows.
+      const source = cursor === null ? 'null' : prepared.body;
+      const retained = cursor === null ? 0 : encoder.encode(source).byteLength;
       const worker = this.env.LOADER.get(key, () => ({
         compatibilityDate: '2026-12-23',
         mainModule: 'beacon-entry.mjs',
@@ -41,17 +46,19 @@ export class BeaconStore extends DurableObject {
       if (response.status !== 200 && response.status !== 503) return new Response(null, { status: 502 });
       const { snapshot, ...reply } = await response.json();
       if (reply.key !== key || reply.tenant !== tenant || reply.version !== version) return new Response(null, { status: 502 });
-      let retained = source;
-      if (snapshot !== undefined) {
-        const next = JSON.stringify(snapshot);
-        if (encoder.encode(next).byteLength > storageBytes) {
-          return Response.json({ ...reply, error: 'fixture_storage_quota', storedBytes: source === 'null' ? 0 : encoder.encode(source).byteLength },
-            { status: 413 });
-        }
-        await this.ctx.storage.put('board', next);
-        retained = next;
+      if (snapshot === undefined) return Response.json({ ...reply, storedBytes: retained }, { status: response.status });
+      const next = JSON.stringify(snapshot);
+      const size = encoder.encode(next).byteLength;
+      if (size > storageBytes) {
+        return Response.json({ ...reply, error: 'fixture_storage_quota', storedBytes: retained }, { status: 413 });
       }
-      return Response.json({ ...reply, storedBytes: retained === 'null' ? 0 : encoder.encode(retained).byteLength }, { status: response.status });
+      if (action !== 'turn' || cursor !== null || response.status !== 200) return new Response(null, { status: 502 });
+      // Beacon permits one fixed turn per revision. At most one immutable snapshot is
+      // staged, and a fresh invocation must independently produce it before selection.
+      if (prepared && prepared.body !== next) return new Response(null, { status: 502 });
+      const proposal = prepared ?? { id: crypto.randomUUID(), body: next };
+      if (!prepared) await this.ctx.storage.put('turn', proposal);
+      return Response.json({ ...reply, storedBytes: size, proposed: proposal.id });
     });
   }
 }
