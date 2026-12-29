@@ -61,7 +61,7 @@ function physical(url) {
   };
 }
 
-export async function exerciseHibernation(control) {
+export async function exerciseHibernation(control, restart) {
   const { scope } = await control.create();
   const sentinel = randomUUID();
   const provisioned = await control.fixture(scope, 'probe', { sentinel });
@@ -138,6 +138,28 @@ export async function exerciseHibernation(control) {
     assert.deepEqual(recovery.result.projection.authority, lease);
     assert.deepEqual((await resumed.command(scope, 'action', choice)).result, { submissionId, status: 'applied' });
     assert.deepEqual(await control.fixture(scope, 'effects'), [[submissionId, 'Probe:1']]);
+    if (restart) {
+      const prior = await control.fixture(scope, 'probe');
+      const cursor = resumed.cursor;
+      await restart();
+      assert(resumed.closed, 'The previous process connection did not drop');
+      const next = await control.fixture(scope, 'probe');
+      assert.notEqual(next.startup, prior.startup);
+      assert.equal(next.sentinel, sentinel);
+      const start = performance.now();
+      const replacement = connect();
+      assert.deepEqual(await replacement.frame({ op: 'authenticate', token }), { op: 'authenticated' });
+      const reply = await replacement.command(scope, 'resume', { ...beacon, memberId, after: cursor });
+      assert.deepEqual(reply.result.projection.authority, lease);
+      assert(replacement.cursor.epoch > cursor.epoch);
+      const resumeMs = performance.now() - start;
+      assert.equal((await replacement.command(scope, 'input', {
+        ...lease, epoch: cursor.epoch, frame: 1, sampleTick: snapshot.tick, value: null,
+      })).error, 'stale');
+      assert.deepEqual((await replacement.command(scope, 'action', choice)).result, { submissionId, status: 'applied' });
+      assert.deepEqual(await control.fixture(scope, 'effects'), [[submissionId, 'Probe:1']]);
+      return { resumeMs, previousEpoch: cursor.epoch, resumedEpoch: replacement.cursor.epoch, effects: 1 };
+    }
   } finally {
     for (const wire of wires) wire.close();
     await control.command(scope, 'close', {});

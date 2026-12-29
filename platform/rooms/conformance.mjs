@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { platform, release } from 'node:os';
+import { createInterface } from 'node:readline/promises';
 import { serveBeaconBrowser } from '../room/beacon/browser-host.mjs';
 import { replayBeacon } from '../room/beacon/replay.mjs';
 import { compareBrowserReports } from './report.mjs';
@@ -60,7 +61,7 @@ if (target === 'compare' && origin && reportPath) {
   console.log('Same ordered Beacon outcomes, private deliveries, and browser snapshots');
 } else if (target === 'node' && origin && !reportPath) {
   await serveBeaconBrowser(pin, { reportPath: origin, clientModule: bundle, browserPeers: peers });
-} else if (['cf', 'wrangler', 'workerd', 'wall'].includes(target) && origin && (target === 'wall' || reportPath)) {
+} else if (origin && (['wall', 'restart'].includes(target) ? !reportPath : ['cf', 'wrangler', 'workerd'].includes(target) && reportPath)) {
   if (platform() === 'win32' && Number(release().split('.').at(-1)) < 22000) {
     if (process.env.BAGLE_EXPERIMENTAL_WINDOWS_10 !== '1') throw new Error('Windows 10 requires an explicit experimental trial');
     console.warn(`Experimental Windows ${release()} result only; not a supported-host verdict.`);
@@ -68,6 +69,15 @@ if (target === 'compare' && origin && reportPath) {
   const control = fixtureControl(localOrigin(origin), process.env.BAGLE_FIXTURE_TOKEN);
   if (target === 'wall') {
     console.log(JSON.stringify(await exerciseAlarms(control)));
+  } else if (target === 'restart') {
+    const result = await exerciseHibernation(control, async () => {
+      const input = createInterface({ input: process.stdin, output: process.stdout });
+      try {
+        const answer = await input.question('Restart the standalone process with the same private store, then type ready: ');
+        assert.equal(answer, 'ready');
+      } finally { input.close(); }
+    });
+    console.log(JSON.stringify(result));
   } else {
     await exerciseHibernation(control);
     console.log('First physical WebSocket, hibernation, overload and drain recovery matched; start the browser transcript.');
@@ -75,5 +85,5 @@ if (target === 'compare' && origin && reportPath) {
       replay: (value, options) => replayBeacon(value, { ...options, openLocal: openWorkers(control) }) });
   }
 } else {
-  throw new Error('Usage: conformance.mjs node report.json | cf|wrangler|workerd http://127.0.0.1:PORT report.json | wall http://127.0.0.1:PORT | compare node.json workers.json');
+  throw new Error('Usage: conformance.mjs node report.json | cf|wrangler|workerd http://127.0.0.1:PORT report.json | wall|restart http://127.0.0.1:PORT | compare node.json workers.json');
 }
