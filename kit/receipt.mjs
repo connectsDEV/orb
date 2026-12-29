@@ -1,7 +1,7 @@
 import { parameter, sha256 } from './proof.mjs';
 import { checkStatement, exact, statementFields, verifyLocal, verifyProof } from './verify.mjs';
 import { corroborateLedger, loadRelease, networkPassphrase, rpcClient,
-  validateConfirmed, validateDeployment } from './ledger.mjs';
+  validateConfirmed, validateDeployment, validateRelease } from './ledger.mjs';
 
 const limit = 2 * 1024 * 1024;
 const proofKeyHash = () => sha256(parameter('vk-contract.json'));
@@ -56,8 +56,8 @@ export function buildReceipt(statement, pins, records) {
   return {...statement, codeHash:pins.codeHash, keyHash:proofKeyHash(), ...records, transfers};
 }
 
-/** Verify proof and archived evidence independently of optional fresh RPC corroboration. */
-export async function verifyReceipt(bytes, {digest, context, rpc} = {}) {
+/** Verify proof and archived evidence against separately supplied release pins, with optional RPC corroboration. */
+export async function verifyReceipt(bytes, {digest, context, rpc, pins: trustedPins} = {}) {
   if (!(bytes instanceof Uint8Array) || bytes.length > limit || sha256(bytes) !== digest)
     throw new Error('Receipt digest mismatch.');
   if (context !== undefined && (typeof context !== 'string' || !/^[0-9a-f]{64}$/.test(context)))
@@ -66,7 +66,7 @@ export async function verifyReceipt(bytes, {digest, context, rpc} = {}) {
   if (record?.networkPassphrase === 'local' || record?.contractId === 'local')
     return {status:rpc === undefined ? 'valid' : 'unavailable', context:await verifyLocal(bytes, digest, context)};
   exact(record, paidFields);
-  const pins = loadRelease();
+  const pins = trustedPins === undefined ? loadRelease() : validateRelease(trustedPins);
   if (!pins) throw new Error('Paid receipt verification needs separately trusted BAGLE_RELEASE_CONFIG pins.');
   if (record.codeHash !== pins.codeHash || record.keyHash !== proofKeyHash())
     throw new Error('Verdict code or key differs from release pins.');

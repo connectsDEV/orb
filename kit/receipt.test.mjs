@@ -17,6 +17,26 @@ test('local certificate verifies but cannot be corroborated through any RPC', as
   assert.deepEqual(result, {status:'unavailable', context});
 });
 
+test('explicit paid pins are validated instead of falling back to process configuration', async () => {
+  const parties = participants();
+  const deployed = deployment(parties).record;
+  const {pins} = parties;
+  const statement = {...fixture(), networkPassphrase, contractId:pins.contractId};
+  const context = contextFor(statement);
+  const [hi, lo] = [context.slice(0, 32), context.slice(32)].map(value => BigInt('0x' + value).toString());
+  statement.publicSignals = [hi, lo, '1', '2', '3', '4', '5', '6', '7', '2'];
+  const archive = ({signer, func, authorization, events}, ledger) =>
+    evidence(transaction(signer, func, authorization), ledger, events);
+  const seal = archive(meeting(parties, 'seal', {context,
+    firstSix:['1', '2', '3', '5', '6', '7'].map(value => value.padStart(64, '0'))}), 12);
+  const certify = archive(meeting(parties, 'certify', {context, finalCommitment:'4'.padStart(64, '0')}), 13);
+  const bytes = encoded(buildReceipt(statement, pins, {deployment:deployed, seal, certify}));
+  const digest = sha256(bytes);
+  await assert.rejects(verifyReceipt(bytes, {digest, context, pins:null}), /evidence fields/);
+  await assert.rejects(verifyReceipt(bytes, {digest, context, pins:{...pins, artist:pins.author}}), /invalid release/);
+  await assert.rejects(verifyReceipt(bytes, {digest, context, pins:{...pins, codeHash:'e3'.repeat(32)}}), /differs from release pins/);
+});
+
 test('changed digest and mismatched context fail separately', async () => {
   const otherContext = contextFor({...fixture(), meetingId:'2'});
   await assert.rejects(verifyReceipt(local, {digest:'0'.repeat(64)}), /digest mismatch/);

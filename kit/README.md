@@ -82,6 +82,12 @@ Use the checked-in demo parameters. Only to make a different verifier, run `arti
  
  Expected: “Proof valid; ledger inclusion not checked”. Get a real receipt’s digest and context from an independent source. Use `verify <file> --sha256 <digest> --context <64-hex-context>`; add `--rpc <credential-free-https-url>` for testnet corroboration. A conflict exits 1. Missing RPC history is unavailable (2), not proof of payment. There is no live receipt in this rehearsal.
  
+## Server-side checkout verification
+
+Use `@bagle/game-kit/operator` only in a trusted Node process, never in a game client or coding agent. Give `verifyReceipt(bytes, {digest, context, pins})` an independently supplied file digest, expected context and validated release pins for the chosen project. A local proof is not a paid receipt. `valid` alone does not establish ledger inclusion. A missing or conflicting result never permits resubmission.
+
+`prepareSplit` prepares an unsigned two-recipient test transaction. Checking an envelope and result is not authority to sign, submit, grant inventory or bypass the proof required by `certify`. Keep deployment and recipient checks independent of the buyer's claims.
+
  ## Testnet operator only
  
  No deployment is configured. Testnet transactions are public. Require explicit authorization of the exact source, proof key, deployment, accounts, game, amounts, total fees, expiry and disclosure before proceeding. Never enter a seed in Bagle. Never use mainnet.
