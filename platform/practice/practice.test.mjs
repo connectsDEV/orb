@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import test from 'node:test';
 import { practice } from './local.mjs';
 import { choose, reference } from './policy/index.mjs';
@@ -23,6 +25,30 @@ test('the pinned strategy protects a locked lead, contests a reachable tie and a
   assert.equal(choose({ ...projection, choices: [] }), null);
 });
 
+test('refusing the second inference preserves the first authorization and original recovery inputs', async t => {
+  const { practiceDirectory } = await import('./synthetic.mjs');
+  const { digest } = await import('../sponsor/index.mjs');
+  const { reconcile } = await import('../sponsor/reconcile.mjs');
+  let directory, offers = 0;
+  t.after(() => { if (directory) rmSync(directory, { recursive: true, force: true }); });
+  await assert.rejects(practice({ policyRef: reference, synthetic: true, consent(grant) {
+    directory ??= practiceDirectory(grant.roomId);
+    if (grant.controller === 'synthetic-inference' && ++offers === 2) return null;
+    return grant.id;
+  } }), /Consent refused for synthetic-inference/);
+  const read = name => JSON.parse(readFileSync(join(directory, name), 'utf8'));
+  const { approval, approvedDigest, captures } = read('recovery.json');
+  const { report, effects } = read('evidence.json');
+  assert.equal(digest(approval), approvedDigest);
+  assert.deepEqual(approval.scope, report.scope);
+  assert.equal(digest(captures.close), approval.stages.close);
+  assert.equal(digest(captures.refund), approval.stages.refund);
+  const { charges, game } = reconcile(report, effects);
+  assert.equal(charges.authorizedStroops, '37');
+  assert.equal(charges.closeObserved, false);
+  assert.equal(game.accepted, 1);
+});
+
 test('one lobby seat changes controller without moving private history, actions or funding', async t => {
   const grants = [];
   const report = await practice({ policyRef: reference, synthetic: true, selfReportedTokens: 909,
@@ -33,6 +59,8 @@ test('one lobby seat changes controller without moving private history, actions 
     [1, 'human'], [2, reference], [3, 'player-mcp'], [4, reference], [5, 'synthetic'], [6, reference],
   ]);
   assert.equal(new Set(report.effects.map(row => row.submissionId)).size, 6);
+  assert.deepEqual(report.botEffects.map(row => row.turn), [1, 2, 3, 4, 5, 6]);
+  assert.equal(new Set(report.botEffects.map(row => row.submissionId)).size, 6);
   assert.equal(report.effects.every(row => row.status === 'applied'), true);
   assert.equal(report.effects.every((row, i) => !i || row.generation > report.effects[i - 1].generation), true);
   assert.equal(report.handoffs.every(row => row.recipientPrivate && !row.previousPrivate && row.previousIntent === false), true);

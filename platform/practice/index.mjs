@@ -85,11 +85,22 @@ export async function runPractice(kit, { policyRef, consent, synthetic = false, 
     const session = { kit, match, local, approve, record, swap, playLocal, confirm, refused };
     report.player = { ...await playerTurns(session), selfReportedTokens, measuredTokens: null };
     if (synthetic) report.sponsorship = await sponsoredTurns(session);
-    const applied = match.effects().filter(([id]) => host.evidence(scope, id)?.seatId === 'L');
+    const applied = [], botEffects = [];
+    for (const [submissionId, label] of match.effects()) {
+      const { seatId, revision, generation, status } = host.evidence(scope, submissionId);
+      if (seatId === 'L') applied.push([submissionId, label]);
+      else {
+        if (label !== `Bot R:${generation}` || status !== 'applied') throw new Error('Unconfirmed lobby bot effect.');
+        botEffects.push({ turn: revision, submissionId });
+      }
+    }
+    if (botEffects.length !== report.effects.length || botEffects.some((row, i) => row.turn !== i + 1)) {
+      throw new Error('Missing or repeated lobby bot move.');
+    }
     if (applied.length !== report.effects.length || applied.some(([id, label], i) => {
       const row = report.effects[i];
       return id !== row.submissionId || label !== `${row.controller}:${row.generation}`;
     })) throw new Error('Beacon and room attribution disagree.');
-    return { ...report, elapsedMs: performance.now() - started };
+    return { ...report, botEffects, elapsedMs: performance.now() - started };
   } finally { await match.close(); }
 }

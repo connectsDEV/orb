@@ -91,6 +91,7 @@ export async function openMatch({ listenLobby, createRoomClient, createRoomHost,
       async nextTurn() {
         time = game.nextWake();
         await host.advance(scope);
+        if (await this.authorizeHuman() !== human.principal) throw new Error('Lobby session lost.');
       },
       delayReport() { delayed = true; },
       report(submissionId) { delayed = false; game.report(submissionId); },
