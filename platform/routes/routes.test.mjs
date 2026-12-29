@@ -185,11 +185,12 @@ test('wrong scope, tags, senders, forwarding, authorization, asset and epoch nev
 test('conflicting native transfer positions in the same envelope cannot credit again after restart', t => {
   const f = routeFixture();
   const conventional = f.deposit(90, f.sourceA, f.w(tagA), 500);
-  const shifted = f.deposit(90, f.sourceA, f.w(tagA), 500, { shiftEvent: true });
+  const shifted = f.deposit(90, f.sourceA, f.w(tagA), 500, { shiftEvent: true, position: 2n });
+  const observed = f.balances(91, 525, 3000, 4500);
   assert.equal(shifted.transaction.hash, conventional.transaction.hash);
   assert.notEqual(shifted.coordinates[0].eventIndex, conventional.coordinates[0].eventIndex);
   for (const [initial, conflicting] of [[conventional, shifted], [shifted, conventional]]) {
-    const { open } = setup(t, f, [conventional, shifted]);
+    const { open, opening } = setup(t, f, [conventional, shifted, observed]);
     {
       using sdk = open();
       sdk.issue(sponsorA, tagA);
@@ -199,6 +200,10 @@ test('conflicting native transfer positions in the same envelope cannot credit a
       using sdk = open();
       assert.throws(() => sdk.credit(operator, roomA, conflicting), /Replayed transaction/);
       assert.deepEqual(monetary(sdk.read(sponsorA, tagA)), ['500', '500', '0', '0']);
+      const cut = sdk.reconcile(operator, opening, observed);
+      assert.equal(cut.pool.matches, true);
+      assert.equal(cut.pool.observedStroops, '525');
+      assert(cut.recipients.every(row => row.matches));
     }
   }
 });
