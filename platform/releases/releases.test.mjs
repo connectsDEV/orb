@@ -392,6 +392,11 @@ for (const [description, settings, code = 'unreviewed_dependency'] of [
   ['a CommonJS load of a pinned name', {
     server: 'module["require"]("@fixture/runtime");', dependencies: { '@fixture/runtime': 'opaque bytes' },
   }],
+  ['a destructured CommonJS loader', { server: 'const { require: load } = module; load("omitted");' }],
+  ['a reassigned CommonJS loader', { server: 'let load; ({ ["require"]: load } = globalThis); load("omitted");' }],
+  ['an embedded document with its own script', {
+    html: '<iframe srcdoc="&lt;script src=omitted.js&gt;&lt;/script&gt;"></iframe>',
+  }],
   ['an import map', { html: '<script type="importmap">{"imports":{}}</script>' }],
   ['a base URL', { html: '<base href="/"><title>Closure</title>' }],
   ['a script loader with an unreviewed module type', {

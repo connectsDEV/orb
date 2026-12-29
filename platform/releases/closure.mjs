@@ -26,6 +26,12 @@ function staticString(node) {
   return null;
 }
 
+function checkLoaderProperty(owner, key, computed) {
+  if (owner?.type !== 'Identifier' || !['module', 'globalThis', 'global'].includes(owner.name)) return;
+  const name = computed || key.type === 'Literal' ? staticString(key) : key.name;
+  reviewed(typeof name === 'string' && name !== 'require');
+}
+
 function walkScript(source, sourceType, edge) {
   let tree;
   try {
@@ -51,10 +57,17 @@ function walkScript(source, sourceType, edge) {
         reviewed(!node.options);
         edge(staticString(node.source));
         break;
-      case 'MemberExpression': {
-        const owner = node.object;
-        if (owner.type === 'Identifier' && ['module', 'globalThis', 'global'].includes(owner.name)) {
-          reviewed((node.computed ? staticString(node.property) : node.property.name) !== 'require');
+      case 'MemberExpression':
+        checkLoaderProperty(node.object, node.property, node.computed);
+        break;
+      case 'VariableDeclarator':
+      case 'AssignmentExpression':
+      case 'AssignmentPattern': {
+        const pattern = node.id ?? node.left;
+        if (pattern.type === 'ObjectPattern') {
+          for (const property of pattern.properties) {
+            if (property.key) checkLoaderProperty(node.init ?? node.right, property.key, property.computed);
+          }
         }
         break;
       }
@@ -109,7 +122,7 @@ function walkHtml(source, load, importFromInline) {
       if (rel.includes('modulepreload') || (rel.includes('preload') && as === 'script')) load(attr('href'), 'script');
       if (rel.includes('stylesheet') || (rel.includes('preload') && as === 'style')) load(attr('href'), 'stylesheet');
     } else {
-      reviewed(node.tagName !== 'base');
+      reviewed(node.tagName !== 'base' && !(node.tagName === 'iframe' && attr('srcdoc') !== undefined));
     }
     if (node.content) pending.push(node.content); // parse5 stores template descendants separately.
     if (node.childNodes) for (const child of node.childNodes) pending.push(child);
