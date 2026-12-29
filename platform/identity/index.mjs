@@ -1,5 +1,8 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
+import { closeSync, openSync, rmSync } from 'node:fs';
+import { backup, DatabaseSync } from 'node:sqlite';
+import { advanceRestoreFence, attachRestoreFence, verifyRestoreFence } from './restore.mjs';
+import { identityStores } from './store.mjs';
 
 const administrator = 'project-administrator';
 const delegatedRoles = new Set(['game-author', 'operator', 'sponsor', 'signer']);
@@ -8,6 +11,11 @@ const secretPattern = /^(?:r_)?[A-Za-z0-9_-]{43}$/;
 const newSecret = () => randomBytes(32).toString('base64url');
 const credentialDigest = value => createHash('sha256').update(value).digest();
 const validCount = n => Number.isSafeInteger(n) && n >= 0;
+const grantSources = new Set(['purchase', 'season-reward', 'creator']);
+const grantKey = value => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(value);
+const hex64 = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const payerId = value => typeof value === 'string' && /^G[A-Z2-7]{55}$/.test(value);
+const storeFilename = value => typeof value === 'string' && value.length > 0 && value !== ':memory:' && !value.startsWith('file:');
 
 export class IdentityError extends Error {
   constructor(code) {
@@ -95,21 +103,39 @@ const schema = `
   CREATE INDEX IF NOT EXISTS sessions_participant ON sessions(participant_id);
   CREATE INDEX IF NOT EXISTS sessions_staff ON sessions(staff_id);
   CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires_at);
+  CREATE TABLE IF NOT EXISTS inventory_claims (
+    project_id TEXT NOT NULL REFERENCES projects(id), source TEXT NOT NULL,
+    grant_id TEXT NOT NULL, receipt_digest BLOB UNIQUE,
+    PRIMARY KEY (project_id, source, grant_id)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS inventory_grants (
+    project_id TEXT NOT NULL, source TEXT NOT NULL, grant_id TEXT NOT NULL,
+    participant_id TEXT NOT NULL, item_id TEXT NOT NULL, quantity INTEGER NOT NULL,
+    evidence TEXT, revision INTEGER NOT NULL,
+    PRIMARY KEY (project_id, source, grant_id),
+    FOREIGN KEY (project_id, source, grant_id) REFERENCES inventory_claims(project_id, source, grant_id),
+    FOREIGN KEY (project_id, participant_id) REFERENCES participants(project_id, id) ON DELETE CASCADE
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS inventory_grants_player ON inventory_grants(project_id, participant_id, item_id);
 `;
 
 /** Open a private SQLite file for the trusted host. See README.md for the player and host interfaces. */
 export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.now } = {}) {
-  requireThat(typeof storePath === 'string' && storePath.length > 0 && storePath !== ':memory:' && !storePath.startsWith('file:') &&
-    typeof clock === 'function' && Number.isSafeInteger(sessionTtlMs) && sessionTtlMs > 0 && sessionTtlMs <= 900_000, 'malformed');
+  requireThat(storeFilename(storePath) && typeof clock === 'function' &&
+    Number.isSafeInteger(sessionTtlMs) && sessionTtlMs > 0 && sessionTtlMs <= 900_000, 'malformed');
   const db = new DatabaseSync(storePath);
+  const sql = db.createTagStore();
   try {
     db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON; PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL;');
-    db.exec(`BEGIN IMMEDIATE; ${schema} COMMIT;`);
+    attachRestoreFence(db, sql, storePath, requireThat);
+    atomic(() => {
+      verifyRestoreFence(db, sql, requireThat);
+      db.exec(schema);
+    });
   } catch (error) {
     db.close();
     throw error;
   }
-  const sql = db.createTagStore();
 
   function now() {
     const value = clock();
@@ -152,6 +178,62 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
       AND sessions.expires_at > ${at} AND staff.role = ${role}`;
     requireThat(session);
     return { staffId: session.id, role };
+  }
+
+  function participant(projectId, participantId) {
+    requireThat(typeof projectId === 'string' && typeof participantId === 'string');
+    const row = sql.get`SELECT p.revision, p.inventory, projects.item_ids FROM participants p
+      JOIN projects ON projects.id = p.project_id WHERE p.project_id = ${projectId} AND p.id = ${participantId}`;
+    requireThat(row);
+    return row;
+  }
+
+  function itemAllowed(projectId, itemId) {
+    const project = sql.get`SELECT item_ids FROM projects WHERE id = ${projectId}`;
+    requireThat(project);
+    requireThat(JSON.parse(project.item_ids).includes(itemId), 'malformed');
+  }
+
+  function grantInventory(data, source) {
+    const purchase = source === 'purchase';
+    const required = ['projectId', 'participantId', 'grantId', 'itemId', 'quantity'];
+    if (source !== 'creator') required.push('source');
+    if (purchase) required.push('evidence');
+    requireThat(hasFields(data, ...required), 'malformed');
+    const { projectId, participantId, grantId, itemId, quantity, evidence } = data;
+    requireThat(grantKey(grantId) && validCount(quantity) && quantity > 0, 'malformed');
+    let proof = null;
+    let receiptDigest = null;
+    if (purchase) {
+      requireThat(hasFields(evidence, 'receiptId', 'productPin', 'context', 'payer') && hex64(evidence.receiptId) &&
+        hex64(evidence.productPin) && hex64(evidence.context) && payerId(evidence.payer), 'malformed');
+      const { receiptId, productPin, context, payer } = evidence;
+      proof = JSON.stringify({ receiptId, productPin, context, payer });
+      receiptDigest = credentialDigest(receiptId);
+    }
+    const player = participant(projectId, participantId);
+    const previous = sql.get`SELECT g.participant_id, g.item_id, g.quantity, g.evidence, g.revision
+      FROM inventory_claims c LEFT JOIN inventory_grants g USING (project_id, source, grant_id)
+      WHERE c.project_id = ${projectId} AND c.source = ${source} AND c.grant_id = ${grantId}`;
+    if (previous) {
+      requireThat(previous.participant_id === participantId && previous.item_id === itemId &&
+        previous.quantity === quantity && previous.evidence === proof, 'conflict');
+      return { status: 'duplicate', revision: previous.revision };
+    }
+    requireThat(JSON.parse(player.item_ids).includes(itemId), 'malformed');
+    const inventory = JSON.parse(player.inventory);
+    const balance = (Object.hasOwn(inventory, itemId) ? inventory[itemId] : 0) + quantity;
+    const revision = player.revision + 1;
+    requireThat(validCount(balance) && validCount(revision), 'limit');
+    inventory[itemId] = balance;
+    const claim = sql.run`INSERT INTO inventory_claims VALUES (${projectId}, ${source}, ${grantId}, ${receiptDigest})
+      ON CONFLICT(receipt_digest) DO NOTHING`;
+    requireThat(claim.changes === 1, 'conflict');
+    sql.run`INSERT INTO inventory_grants VALUES
+      (${projectId}, ${source}, ${grantId}, ${participantId}, ${itemId}, ${quantity}, ${proof}, ${revision})`;
+    sql.run`UPDATE participants SET inventory = ${JSON.stringify(inventory)}, revision = ${revision}
+      WHERE project_id = ${projectId} AND id = ${participantId}`;
+    return { status: 'granted', revision };
   }
 
   function getAccount(proof) {
@@ -254,6 +336,7 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
         const replacement = claimRecoveryCode(replacementCode, source, 'recover-guest', at);
         sql.run`UPDATE participants SET recovery = ${replacement} WHERE id = ${participantId}`;
         dropPlayerSessions(participantId);
+        advanceRestoreFence(sql);
         return issuePlayer(projectId, participantId, at);
       });
     },
@@ -280,6 +363,7 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
         retireHandoffs(guest.recovery);
         sql.run`UPDATE participants SET account_id = ${accountId}, recovery = NULL WHERE id = ${participantId}`;
         dropPlayerSessions(participantId);
+        advanceRestoreFence(sql);
         return { ...issuePlayer(projectId, participantId, at), accountId };
       });
     },
@@ -292,7 +376,19 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
         const participant = sql.get`SELECT id FROM participants WHERE project_id = ${projectId} AND account_id = ${accountId}`;
         requireThat(participant);
         dropPlayerSessions(participant.id);
+        advanceRestoreFence(sql);
         return { ...issuePlayer(projectId, participant.id, now()), accountId };
+      });
+    },
+
+    openAccountSession(projectId, recoveryCode, consent) {
+      consentTo(consent, 'open-account-session');
+      return atomic(() => {
+        requireThat(typeof projectId === 'string');
+        const accountId = getAccount(digest(recoveryCode));
+        const participant = sql.get`SELECT id FROM participants WHERE project_id = ${projectId} AND account_id = ${accountId}`;
+        requireThat(participant);
+        return issuePlayer(projectId, participant.id, now());
       });
     },
 
@@ -310,6 +406,7 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
         const proof = digest(token);
         retireHandoffs(proof);
         sql.run`DELETE FROM sessions WHERE credential = ${proof}`;
+        advanceRestoreFence(sql);
       });
     },
 
@@ -322,6 +419,7 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
         retireHandoffs(guest.recovery);
         dropPlayerSessions(participantId);
         sql.run`DELETE FROM participants WHERE id = ${participantId}`;
+        advanceRestoreFence(sql);
       });
     },
 
@@ -342,6 +440,7 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
         const accountId = getAccount(source);
         retireHandoffs(source);
         sql.run`DELETE FROM accounts WHERE id = ${accountId}`;
+        advanceRestoreFence(sql);
       });
     },
 
@@ -354,6 +453,7 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
         const replacement = claimRecoveryCode(replacementCode, source, 'rotate-account-recovery', at);
         sql.run`UPDATE accounts SET recovery = ${replacement} WHERE id = ${accountId}`;
         sql.run`DELETE FROM sessions WHERE participant_id IN (SELECT id FROM participants WHERE account_id = ${accountId})`;
+        advanceRestoreFence(sql);
       });
     },
   });
@@ -392,6 +492,7 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
         staffSession(projectId, token, administrator, now());
         requireThat(typeof staffId === 'string' && sql.run`DELETE FROM staff WHERE id = ${staffId}
           AND project_id = ${projectId} AND role <> ${administrator}`.changes === 1);
+        advanceRestoreFence(sql);
       });
     },
 
@@ -404,6 +505,7 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
         const at = now();
         requireThat(typeof projectId === 'string' && sql.run`DELETE FROM sessions WHERE credential = ${digest(token)}
           AND project_id = ${projectId} AND staff_id IS NOT NULL AND expires_at > ${at}`.changes === 1);
+        advanceRestoreFence(sql);
       });
     },
 
@@ -412,22 +514,86 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
     },
 
     savePlayer(projectId, token, expectedRevision, data) {
-      requireThat(validCount(expectedRevision) && expectedRevision < Number.MAX_SAFE_INTEGER &&
-        hasFields(data, 'progress', 'inventory'), 'malformed');
+      requireThat(hasFields(data, 'progress', 'inventory'), 'malformed');
+      return save(projectId, token, expectedRevision, data.progress, data);
+    },
+
+    saveProgress(projectId, token, expectedRevision, progress) {
+      return save(projectId, token, expectedRevision, progress);
+    },
+
+    // Purchases must be independently verified by the trusted checkout host first.
+    grantInventory(data) {
+      requireThat(data?.source === 'purchase', 'forbidden');
+      return atomic(() => grantInventory(data, 'purchase'));
+    },
+
+    grantCreatorInventory(projectId, token, data) {
+      requireThat(hasFields(data, 'participantId', 'grantId', 'itemId', 'quantity'), 'malformed');
       return atomic(() => {
-        const participantId = playerSession(projectId, token, now());
-        const project = sql.get`SELECT progress_keys, item_ids FROM projects WHERE id = ${projectId}`;
-        const progress = counts(data.progress, JSON.parse(project.progress_keys), 0);
-        const inventory = counts(data.inventory, JSON.parse(project.item_ids), 1);
-        const nextRevision = expectedRevision + 1;
-        requireThat(sql.run`UPDATE participants SET revision = ${nextRevision}, progress = ${progress}, inventory = ${inventory}
-          WHERE id = ${participantId} AND revision = ${expectedRevision}`.changes === 1, 'stale');
-        return nextRevision;
+        staffSession(projectId, token, administrator, now());
+        return grantInventory({ ...data, projectId }, 'creator');
       });
+    },
+
+    inventoryGrant(projectId, token, source, grantId) {
+      requireThat(grantSources.has(source) && grantKey(grantId), 'malformed');
+      const row = sql.get`SELECT g.item_id, g.quantity, g.evidence, g.revision FROM inventory_grants g
+        JOIN sessions s ON s.project_id = g.project_id AND s.participant_id = g.participant_id
+        WHERE s.project_id = ${projectId} AND s.credential = ${digest(token)} AND s.expires_at > ${now()}
+          AND g.source = ${source} AND g.grant_id = ${grantId}`;
+      if (!row) {
+        playerSession(projectId, token, now());
+        return null;
+      }
+      const { item_id: itemId, quantity, evidence, revision } = row;
+      return { source, grantId, itemId, quantity, evidence: evidence === null ? null : JSON.parse(evidence), revision };
+    },
+
+    async backup(destination) {
+      requireThat(storeFilename(destination), 'malformed');
+      closeSync(openSync(destination, 'wx', 0o600));
+      try {
+        await backup(db, destination);
+      } catch (error) {
+        rmSync(destination, { force: true });
+        throw error;
+      }
     },
 
     close() { db.close(); },
   });
 
-  return Object.freeze({ players, host });
+  function save(projectId, token, expectedRevision, values, replacement) {
+    requireThat(validCount(expectedRevision) && expectedRevision < Number.MAX_SAFE_INTEGER, 'malformed');
+    return atomic(() => {
+      const participantId = playerSession(projectId, token, now());
+      const project = sql.get`SELECT progress_keys, item_ids FROM projects WHERE id = ${projectId}`;
+      const progress = counts(values, JSON.parse(project.progress_keys), 0);
+      const nextRevision = expectedRevision + 1;
+      if (replacement) {
+        const inventory = counts(replacement.inventory, JSON.parse(project.item_ids), 1);
+        const current = sql.get`SELECT inventory, revision FROM participants WHERE id = ${participantId}`;
+        requireThat(current.revision === expectedRevision, 'stale');
+        const before = JSON.parse(current.inventory);
+        const after = JSON.parse(inventory);
+        for (const { item_id: itemId } of sql.iterate`SELECT DISTINCT item_id FROM inventory_grants
+          WHERE project_id = ${projectId} AND participant_id = ${participantId}`) {
+          requireThat(Object.hasOwn(after, itemId) && after[itemId] === before[itemId], 'forbidden');
+        }
+        sql.run`UPDATE participants SET revision = ${nextRevision}, progress = ${progress}, inventory = ${inventory}
+          WHERE id = ${participantId}`;
+      } else {
+        requireThat(sql.run`UPDATE participants SET revision = ${nextRevision}, progress = ${progress}
+          WHERE id = ${participantId} AND revision = ${expectedRevision}`.changes === 1, 'stale');
+      }
+      return nextRevision;
+    });
+  }
+
+  const identity = Object.freeze({ players, host });
+  identityStores.set(identity, { atomic, now, sql, exec: statement => db.exec(statement), staffSession, playerSession, itemAllowed,
+    fenceRestore: () => advanceRestoreFence(sql),
+    grantSeasonReward: data => grantInventory({ ...data, source: 'season-reward' }, 'season-reward') });
+  return identity;
 }
