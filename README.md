@@ -1,14 +1,24 @@
 # Bagle
 
- **Bagle Game Kit** lets game authors hand a bot decision to a guest and optionally prove a private tally. In the kit checkout, start with `kit/README.md`. Detention is the playable showcase; Night Council is the independent author starter. The included kit proof is local, not a testnet receipt.
- 
- ## Earlier Ship and inference study
- 
- The separate browser edition below hosts Impostor Ship on the operator’s machine for one person and three AI companions. Its campaign tooling, evidence format and permissions are independent of kit room passes. No game download, account, wallet, model key or third-party room service is required for local play.
+## Bagle Game Kit
+
+Bagle is a game development kit. The goal is to let creators bring an existing game and their coding agent, add multiplayer with humans, bots and agents, deploy, operate and monetize it, and use Stellar where independent evidence or settlement matters.
+
+### What works in this checkout
+
+The private v1 kit lets a compatible game offer a ballot on loopback. The server hosts the decision, the client proposes a choice for a leased seat, and the game confirms the effect. Free play needs neither a wallet nor paid AI. An optional local proof checks a seven-seat tally against commitments, not the origin of the votes or a testnet payment.
+
+Night Council is an in-house starter, not independent adoption. Detention is a showcase, not the boundary of the product. General multiplayer, hosting, a creator console, markets and cross-network operation are qualification targets, not features of this version.
 
 ## How to run
 
-On the **host** use Windows x64, .NET SDK 11.0.100, Node 26.13.1 and the native build prerequisites below. From a clean checkout, run `dotnet restore Bagle.slnx --locked-mode` then `./publish.cmd` once. Start the private game with:
+For the kit in a full checkout, start with `kit/README.md`. In the private package, use its included README. For the separate Ship source archive, follow the study below.
+
+### Historical Ship and inference study
+
+The separate browser edition below hosts Impostor Ship on the operator’s machine for one person and three AI companions. Its campaign tooling, evidence format and permissions are independent of kit room passes. No game download, account, wallet, model key or third-party room service is required for local play.
+
+On the **host** use Windows x64, .NET SDK 11.0.100, Node 26.13.1 and the native build prerequisites below. From a clean checkout, run `dotnet restore Bagle.slnx --locked-mode` then `./publish.cmd` once. **Ship only:** start the private game with:
 
 ```powershell
 node games/ship/server.mjs
@@ -30,7 +40,7 @@ dotnet run --project src/Bagle.Cli --no-restore -- inspect evidence/synthetic.js
 
 `inspect` checks whether a receipt bundle can be read under the evidence contract. It does not query the network or establish that a payment or a match happened. `evidence/synthetic.json` is invented example data, not Stellar evidence.
 
-## Opening a private lobby
+#### Opening a private lobby
 
 Open a preset on a machine with locally reviewed inputs. From the repository root:
 
@@ -46,7 +56,7 @@ Docker Agent v1.153.0 is the opt-in external runtime. `runtime profile dmr ai/qw
 
 The default ship uses the Native AOT `bagle room` command as a private controller process. Its local policies receive legal choices for one seat at a time and must await a game acknowledgment. No LLM is required. Source digests in `games/ship/crew/` check the approved rule and agent source snapshots, not the integrity of a compiled executable. After native publish, run `node --test games/ship/*.test.mjs tools/rooms/*.test.mjs` for the local match, privacy and handover checks.
 
-## Building the native command
+#### Building the native command
 
 Install the Visual Studio C++ desktop workload with MSVC 14.51.36231 and Windows SDK 10.0.26100.0. The native build script selects and checks those versions. After locked restore:
 
@@ -58,7 +68,7 @@ dotnet test Bagle.slnx --no-restore
 
 Successful restore, tests, publish and `check` each exit 0. The executable prints `Bagle win-x64 / offline: local prerequisites checked. No services or game tested.` A missing file, unsupported target or missing prerequisite exits 1; invalid command syntax exits 2.
 
-## Checking captured evidence
+#### Checking captured evidence
 
 Build the native reader above, then use Node 26.13.1 and npm 12.2.3. Restore the independent Stellar decoder once with `npm ci --prefix tools/stellar --ignore-scripts --no-audit --no-fund`. The check itself runs offline:
 
@@ -70,13 +80,13 @@ This example is synthetic, not an entry or a receipt for a real payment. It incl
 
 For a recorded run only, `--rpc https://...` asks a judge-selected Stellar testnet RPC to corroborate ledger anchors, transactions and event identities. The endpoint sees public metadata including the transaction hashes. Missing or expired history is reported as unavailable, not as live confirmation. Contradictory records fail. No tool sends a transaction.
 
-## Operator controls
+#### Operator controls
 
 The testnet-only receiving contract (`contracts/receiver`) restricts authorized releases to preset campaign treasuries. It cannot distinguish the original deposit routes inside a pooled balance. `tools/stellar/campaign.mjs` records decoded transfers by event and position and reconciles the released allocation. Use a dedicated persistent database and independently approved sources and treasury mapping for real operation, never values supplied by a player.
 
 `tools/sponsor/` wraps a fixed operator Otari instance. A single operator process owns a durable database per funded allocation. Configure and verify the provider, input bound, output limit and independent USD budget before use. Disable retries, routing fallbacks, tool loops and content capture at every layer. Only measured totals can produce a charge. A missing result or pending authorization must not be retried blindly. Do not store credentials in a crew file.
 
-## Optional hosted ballot
+#### Optional hosted ballot
 
 The ordinary command supplies **no sponsorship**. On a separately funded host, review the sponsor, provider, cap, tariff (1 stroop per input token, 5 per output token) and expiry. Choose local control or an uncast vote on interruption, then explicitly accept that offer. A shared crew link carries no consent. A rematch is free.
 
@@ -91,7 +101,7 @@ cargo test --locked --manifest-path contracts/receiver/Cargo.toml
 stellar contract build --manifest-path contracts/receiver/Cargo.toml --locked
 ```
 
-### Channel operator
+##### Channel operator
 
 Only with current, separate permission for each run, from a reviewed clean checkout:
 

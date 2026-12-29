@@ -1,26 +1,39 @@
 # Bagle Game Kit
 
-Give a guest one bot decision. The game keeps its rules, clock and final say. A room invite joins a running session; it grants no payment rights.
+## Is this version a fit?
 
- ## Play locally
+**Can your existing game expose this choice and acknowledge one effect?** Private `@bagle/game-kit` 0.1.0 supports scoped ballot decisions on loopback. Even in free mode, seat IDs are 1–7, choices are `seat-1` through `seat-7` excluding self, or `skip`, and observations are public strings only. Movement, steering, arbitrary RPC, internet hosting and streaming are unsupported.
 
-From the source root with Node 26.13.1 and npm 12.2.3:
+The game keeps its rules, clock and final say. A room invite is for admission; a revocable lease controls one seat, not spending. Free decisions need no proof. Proof rooms require six locked ballots with seat 4 voting last. A room pass buys certification, not a vote.
+
+## Try the author workflow
+
+Use Node 26.13.1 and npm 12.2.3. Choose one path and a fresh `sample` directory. Night Council is an in-house starter, not an independent port.
+
+### From the source root
 
 ```sh
 npm ci --prefix kit --ignore-scripts --no-audit --no-fund
- node kit/cli.mjs demo
+node kit/cli.mjs doctor
+node kit/cli.mjs init sample
+node kit/cli.mjs check sample
+node kit/cli.mjs demo sample
 ```
 
- Open http://127.0.0.1:48373/ on **this computer**. No account, model, wallet or blockchain toolchain required. All invites are loopback links. Do not forward them to an external service.
- 
- - **Detention, Please!** (source checkout): select Free, then **Host guest meeting**. Open the guest invite in a separate tab. Start the round in the host tab, press M, pick Meeting bell in the hall and ring after the cooldown. Finish discussion. The guest gets 20 seconds to cast Rue’s ballot, not movement or private notes. Returning the seat or receiving no ballot uses the original policy choice. Five other policies vote. As Seat 4, you lock the final vote only after the first six are fixed. Named ballots belong in the host recap only. Ordinary **Enter school** stays offline. For the portable edition, run `node pack-school.ts` with Node 26.15.1 from `examples/detention` and open `.scratch/after-the-bell.html`.
- - **Night Council** (also in the package): start a free council, invite a guest, open the link in another tab and open the guest ballot. A unique non-Skip leader wins; ties and a leading Skip leave the position vacant.
- 
- ## Try the author workflow
- 
- From the root, run `node kit/cli.mjs doctor` and `node kit/cli.mjs check kit/examples/council`. In a new project with the private tarball installed, use `npx --no-install bagle-kit init sample`, then `npx --no-install bagle-kit check sample` and `npx --no-install bagle-kit demo sample`. Check imports and run only trusted game code. The starter needs no private checkout. The package does not include the school, the proving key or a native executable.
- 
- For a coding assistant: `npx --no-install bagle-kit install-skill codex` (or `claude`) in your project. Ask: “Let my friend take a bot’s seat, lock everyone else’s votes before I choose, and let anyone check the result without seeing our votes.” For read-only MCP, use `node <absolute-path-to-kit>/cli.mjs mcp` over stdio. The tools inspect public inputs, not wallets, game files or arbitrary receipts. Only the fixed seven-seat profile supports proofs.
+To check the bundled starter in place, use `node kit/cli.mjs check kit/examples/council`.
+
+### From a project with the private package already installed
+
+```sh
+npx --no-install bagle-kit doctor
+npx --no-install bagle-kit init sample
+npx --no-install bagle-kit check sample
+npx --no-install bagle-kit demo sample
+```
+
+The starter needs no private checkout. The package does not include the school, the proving key or a native executable. Review imports first: `check` executes trusted `game.mjs` and exercises the harness and room, not the whole app. `demo <directory>` serves only `index.html`, `client.mjs`, `game.mjs` and `council.css` from that directory. Use it for a Council-shaped starter, not an arbitrary project.
+
+For a coding assistant, run `npx --no-install bagle-kit install-skill codex` (or `claude`) in your project. This project-local install does not overwrite an existing skill. Ask: “Let my friend take a bot’s seat, lock everyone else’s votes before I choose, and let anyone check the result without seeing our votes.” For read-only MCP, use `node <absolute-path-to-kit>/cli.mjs mcp` over stdio. The tools inspect public inputs, not wallets, game files or arbitrary receipts. Only the fixed seven-seat profile supports proofs.
 
 ## Attach one decision
 
@@ -31,8 +44,10 @@ import { createRoom } from '/bagle/client.mjs';
 const room = await createRoom({ gameId: 'council', rules: 'plurality-7-v1' });
 const lease = await room.offer({ seat: 1, controller: 'guest' });
 // Share lease.invite privately. Start the deadline at the decision, not at invitation.
-const view = game.readSeat(1);
-const proposal = await room.decide({ ...view, lease, ttlMs: 20_000 });
+const view = game.readSeat(lease.seat);
+if (view?.seat !== lease.seat) throw new Error('Expected the offered seat on its active turn');
+const { meetingId, revision, choices, observations } = view;
+const proposal = await room.decide({ lease, meetingId, revision, choices, observations, ttlMs: 20_000 });
 if (proposal) {
   const accepted = game.tryApply(proposal);
   await room.acknowledge(proposal.submissionId, accepted);
@@ -42,6 +57,16 @@ if (proposal) {
 Pass only public strings in `observations` and legal `choices` (`seat-1` through `seat-7`, excluding self, or `skip`). Never pass the game object or a raw log. A policy lease takes `policy: { decide(view, signal) { … } }` and receives the same view. Accept only live, matching proposals. If no proposal arrives, the game may explicitly fall back. An uncertain effect is different: reconcile `room.pending(lease)` with the game's applied submission ID, never play it again. Revoke with `room.revoke(lease)`; close the room for a rematch.
 
 On the guest page, `joinSeat({ invite: location.hash })` consumes the fragment and removes it from the address bar. Poll `guest.view()` every 500 ms. Call `guest.propose(view, choiceId)` once, then wait for the game's acknowledgment. Refresh a stale view instead of resending. Protect the invite like a password. Loopback tabs demonstrate separate controllers, not internet hosting or isolation from a hostile machine owner.
+
+Test the actual integration in your own reviewed loopback host with your app’s static files. Use two browser sessions: submit one legal guest choice and check the game records it once. In a fresh room revoke before submission, reject the old proposal and verify the original controller can act.
+
+## Play locally
+
+**Night Council** (source or package): at the printed starter URL, start a free council, invite a guest, open the link in another tab and open the guest ballot. A unique non-Skip leader wins; ties and a leading Skip leave the position vacant.
+
+**Detention, Please!** (source checkout only): after the source install above, run `node kit/cli.mjs demo` from the root. Open http://127.0.0.1:48373/ on **this computer**. No account, model, wallet or blockchain toolchain required. All invites are loopback links. Do not forward them to an external service.
+
+Select Free, then **Host guest meeting**. Open the guest invite in a separate tab. Start the round in the host tab, press M, pick Meeting bell in the hall and ring after the cooldown. Finish discussion. The guest gets 20 seconds to cast Rue’s ballot, not movement or private notes. Returning the seat or receiving no ballot uses the original policy choice. Five other policies vote. As Seat 4, you lock the final vote only after the first six are fixed. Named ballots belong in the host recap only. Ordinary **Enter school** stays offline. For the portable edition, run `node pack-school.ts` with Node 26.15.1 from `examples/detention` and open `.scratch/after-the-bell.html`.
 
 ## Optional local proof
 

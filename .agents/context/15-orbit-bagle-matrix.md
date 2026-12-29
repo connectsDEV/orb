@@ -1,5 +1,7 @@
 # 15 — Full Orbit feature map: what belongs in Bagle?
 
+> Historical research only. The 21 December prioritization, including “Skip” and “Overkill”, is superseded by [Verify all Full Orbit protocol prompts against official implementations](https://github.com/brianzilla/orbit/issues/113) and [Bagle Game Kit — Build, deploy, operate and monetize multiplayer games with your coding agent](https://github.com/brianzilla/orbit/issues/50). Use the live tracker, not these notes, for current scope.
+
 21 December 2026. Proposal, not implementation. [Earlier briefs](14-earlier-stellar-briefs.md) · [Otari accounting](12-otari-peeblo.md) · [Gaming precedents](13-bagle-stellar-games.md). The [Full Orbit brief](https://dorahacks.io/hackathon/stellar-hacks-full-orbit/detail) is a retrospective. A network release, an ecosystem product, a hackathon suggestion and a judging criterion are four different things. The [rules](https://dorahacks.io/hackathon/stellar-hacks-full-orbit/rules) award working product 30 (also tiebreak), innovation 25, market fit 25 and code quality 20. No multiplier for difficulty or number of tracks.
 
 ## Six mainnet upgrades
