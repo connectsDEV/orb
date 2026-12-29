@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createRoomClient } from '../room/client.mjs';
 import { identityStores } from '../identity/store.mjs';
 import { seasonSchema } from './schema.mjs';
@@ -96,6 +97,7 @@ export function openSeason({ identity, roomHost, loopback } = {}) {
     typeof loopback?.credential === 'function' && typeof loopback.url === 'string');
   const { atomic, now, sql, exec, staffSession, playerSession, fenceRestore, grantSeasonReward } = store;
   atomic(() => exec(seasonSchema));
+  const initializing = new Map();
 
   function staff(projectId, token, role, operation) {
     return atomic(() => {
@@ -239,12 +241,16 @@ export function openSeason({ identity, roomHost, loopback } = {}) {
       return staff(projectId, token, creatorRole, () => {
         group(projectId, groupId);
         requireThat(sql.get`SELECT 1 FROM participants WHERE project_id = ${projectId} AND id = ${participantId}`, 'forbidden');
+        const membership = createHash('sha256').update(JSON.stringify([projectId, groupId, participantId])).digest();
         if (member) {
           sql.run`INSERT INTO season_group_players VALUES (${projectId}, ${groupId}, ${participantId}) ON CONFLICT DO NOTHING`;
+          sql.run`DELETE FROM restore_fence.season_group_withdrawals WHERE membership_digest = ${membership}`;
         } else {
           const { changes } = sql.run`DELETE FROM season_group_players WHERE project_id = ${projectId} AND group_id = ${groupId}
             AND participant_id = ${participantId}`;
-          if (changes) fenceRestore();
+          // Same-fence archives can contain a grant missing from this snapshot.
+          const withdrawal = sql.run`INSERT INTO restore_fence.season_group_withdrawals VALUES (${membership}) ON CONFLICT DO NOTHING`;
+          if (changes || withdrawal.changes) fenceRestore();
         }
       });
     },
@@ -325,13 +331,13 @@ export function openSeason({ identity, roomHost, loopback } = {}) {
     },
   });
 
-  function roomClient(context, onEvent) {
-    return createRoomClient({ url: loopback.url, token: loopback.credential(context), onEvent });
+  function roomClient(context, onEvent, prepareCreate) {
+    return createRoomClient({ url: loopback.url, token: loopback.credential(context, prepareCreate), onEvent });
   }
 
-  async function abandon(client, op, initialized) {
+  async function abandon(client, op, initialized, scope) {
     try {
-      if (initialized) await client.request(op, {});
+      if (initialized) await client.request(op, {}, scope);
     } catch {
       // Closing the transport still fences this carrier. The room uses its own grace period.
     } finally {
@@ -383,7 +389,13 @@ export function openSeason({ identity, roomHost, loopback } = {}) {
         row: openEvent(event(projectId, eventId), at), actor,
       }));
       const buildId = row.build_id;
-      const client = roomClient({ role: 'host', principal: actor.staffId, projectId, buildId });
+      let reservation;
+      let accepting = true;
+      const client = roomClient({ role: 'host', principal: actor.staffId, projectId, buildId }, undefined, scope => {
+        requireThat(accepting, 'closed');
+        reservation = scope;
+        initializing.set(scope.roomId, { scope, row });
+      });
       try {
         const reply = await client.request('create', selection(row));
         const scope = client.scope;
@@ -393,8 +405,12 @@ export function openSeason({ identity, roomHost, loopback } = {}) {
         });
         return { scope, client, reply, content: content(row) };
       } catch (error) {
-        await abandon(client, 'close', client.scope);
+        accepting = false;
+        const scope = client.scope ?? reservation;
+        await abandon(client, 'close', scope, scope);
         throw error;
+      } finally {
+        if (reservation) initializing.delete(reservation.roomId);
       }
     },
 
@@ -407,9 +423,13 @@ export function openSeason({ identity, roomHost, loopback } = {}) {
       return enter(scope, playerToken, { memberId, after });
     },
 
-    // Resolve immutable rules by the room's authenticated scope before playing a match.
+    // Resolve immutable rules in the trusted factory, even before the first room advance.
+    // Provisional pins only authorize this read, never admission or scoring.
     readContent(scope) {
-      return content(match(scopeOf(scope)));
+      const { projectId, roomId, buildId } = scopeOf(scope);
+      const pending = initializing.get(roomId);
+      if (pending?.scope.projectId === projectId && pending.scope.buildId === buildId) return content(pending.row);
+      return content(match(scope));
     },
 
     recordScore(scope, submissionId, units) {

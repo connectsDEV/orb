@@ -46,8 +46,8 @@ export function initializeWriteHistory(db, sql, bindGrant) {
     ) STRICT;
   `);
   for (const row of sql.iterate`SELECT g.*, c.receipt_digest FROM inventory_grants g
-    JOIN inventory_claims c USING (project_id, source, grant_id)`) {
-    bindGrant(row.project_id, row.source, row.grant_id, row.participant_id, row.item_id, row.quantity,
+    JOIN inventory_claims c USING (project_id, source, grant_digest)`) {
+    bindGrant(row.grant_digest, row.participant_id, row.item_id, row.quantity,
       row.evidence, row.receipt_digest);
   }
 }
@@ -55,4 +55,6 @@ export function initializeWriteHistory(db, sql, bindGrant) {
 export function advanceRestoreFence(sql) {
   sql.run`UPDATE main.identity_recovery_cut SET fence = fence + 1`;
   sql.run`UPDATE restore_fence.identity_recovery_cut SET fence = fence + 1`;
+  // This cut makes archives containing an absent participant unreachable.
+  sql.run`DELETE FROM restore_fence.save_revisions WHERE participant_id NOT IN (SELECT id FROM main.participants)`;
 }

@@ -34,6 +34,9 @@ export const seasonSchema = `
     FOREIGN KEY (project_id, participant_id) REFERENCES participants(project_id, id) ON DELETE CASCADE
   ) STRICT;
   CREATE INDEX IF NOT EXISTS season_groups_by_player ON season_group_players(project_id, participant_id, group_id);
+  CREATE TABLE IF NOT EXISTS restore_fence.season_group_withdrawals (
+    membership_digest BLOB PRIMARY KEY
+  ) STRICT;
   CREATE TABLE IF NOT EXISTS season_matches (
     project_id TEXT NOT NULL, room_id TEXT NOT NULL, build_id TEXT NOT NULL, event_id TEXT NOT NULL,
     PRIMARY KEY (project_id, room_id),

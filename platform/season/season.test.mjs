@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { copyFile, mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -23,7 +23,7 @@ const opening = { eventId: 'opening.day', seasonId: 'spring', opensAtUtc: at(2),
   reward: { itemId: 'crest', quantity: 1, minimumScore: 6 } };
 const summerEvent = { eventId: 'summer', seasonId: 'summer', opensAtUtc: at(20), closesAtUtc: at(30) };
 
-async function fixture(t) {
+async function fixture(t, initializeGame) {
   const directory = await mkdtemp(join(tmpdir(), 'bagle-season-'));
   const storePath = join(directory, 'project.sqlite');
   let time = Date.parse(at(0));
@@ -36,7 +36,8 @@ async function fixture(t) {
   const project = { projectId, buildId };
   const games = new Map();
   const roomHost = createRoomHost({ clock, games: [{ ...project, ...selection, maxInputAgeMs: 100, schemas,
-    exchange({ scope }) {
+    async exchange({ scope }) {
+      const initialScore = initializeGame ? await initializeGame(scope, season.matches) : 0;
       const actions = new Map();
       const leases = new Map();
       const deadline = clock() + 20_000;
@@ -65,7 +66,7 @@ async function fixture(t) {
           case 'advance': result = { events: [] }; break;
           case 'project': {
             const authority = data.authority;
-            result = { public: total, private: null, choices: authority && total === 0 ? ['step'] : [],
+            result = { public: initialScore + total, private: null, choices: authority && total === 0 ? ['step'] : [],
               decisionId: authority ? 'turn-one' : null, deadlineMs: authority ? deadline : null };
             break;
           }
@@ -132,9 +133,89 @@ async function fixture(t) {
     season = openSeason({ identity, roomHost, loopback });
   }
 
-  return { directory, projectId, admin: admin.sessionToken, jobs: jobs.sessionToken, configure, returning, propose, commit, restore,
+  return { directory, storePath, roomHost, projectId, admin: admin.sessionToken, jobs: jobs.sessionToken, configure, returning, propose, commit, restore,
     time: seconds => { time = Date.parse(at(seconds)); }, get identity() { return identity; }, get season() { return season; } };
 }
+
+test('concurrent room factories read their own content pins before the first advance', async t => {
+  const firstEntered = Promise.withResolvers();
+  const releaseFirst = Promise.withResolvers();
+  const f = await fixture(t, async (scope, matches) => {
+    const pin = matches.readContent(scope);
+    if (pin.version === v1.version) {
+      assert.throws(() => matches.readContent({ ...scope, buildId: 'other' }), notAllowed);
+      firstEntered.resolve();
+      await releaseFirst.promise;
+      assert.deepEqual(matches.readContent(scope), v1);
+    } else {
+      assert.deepEqual(pin, v2);
+    }
+    return pin.pointsPerUnit;
+  });
+  const { projectId: project, admin, jobs, season } = f;
+  f.configure();
+  season.creator.activateEvent(project, admin, opening.eventId);
+  f.time(2);
+  const first = season.matches.create(project, jobs, opening.eventId);
+  const initial = await Promise.race([firstEntered.promise, first]);
+  assert.equal(initial, undefined);
+  try {
+    season.creator.publishContent(project, admin, v2);
+    season.creator.promoteContent(project, admin, v2.version);
+    const next = { ...opening, eventId: 'second.day' };
+    season.creator.scheduleEvent(project, admin, next);
+    season.creator.activateEvent(project, admin, next.eventId);
+    const second = await season.matches.create(project, jobs, next.eventId);
+    assert.deepEqual(season.matches.readContent(second.scope), v2);
+    assert.equal(second.reply.result.public, 5);
+  } finally {
+    releaseFirst.resolve();
+  }
+  const match = await first;
+  assert.deepEqual(season.matches.readContent(match.scope), v1);
+  assert.equal(match.reply.result.public, 3);
+});
+
+test('an invalidated room initialization releases its provisional content pin', async t => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const f = await fixture(t, async (scope, matches) => {
+    assert.deepEqual(matches.readContent(scope), v1);
+    entered.resolve(scope);
+    await release.promise;
+    return 3;
+  });
+  const { projectId: project, admin, jobs, season } = f;
+  f.configure();
+  season.creator.activateEvent(project, admin, opening.eventId);
+  f.time(2);
+  const openingRoom = season.matches.create(project, jobs, opening.eventId);
+  const scope = await Promise.race([entered.promise, openingRoom]);
+  try {
+    season.creator.stopEvent(project, admin, opening.eventId);
+  } finally {
+    release.resolve();
+  }
+  await assert.rejects(openingRoom, { code: 'closed' });
+  assert.throws(() => season.matches.readContent(scope), notAllowed);
+  assert.throws(() => f.roomHost.admit(scope, 'runner', Date.parse(at(3))), { code: 'closed' });
+});
+
+test('a failed game factory leaves no content pin', async t => {
+  let failedScope;
+  const f = await fixture(t, (scope, matches) => {
+    matches.readContent(scope);
+    failedScope = scope;
+    throw new Error('game setup failed');
+  });
+  const { projectId: project, admin, jobs, season } = f;
+  f.configure();
+  season.creator.activateEvent(project, admin, opening.eventId);
+  f.time(2);
+  await assert.rejects(season.matches.create(project, jobs, opening.eventId), { code: 'unavailable' });
+  assert.throws(() => season.matches.readContent(failedScope), notAllowed);
+  assert.throws(() => f.roomHost.admit(failedScope, 'runner', Date.parse(at(3))), notAllowed);
+});
 
 test('a private season pins content across rooms and counts an applied action once across guest return and room reconnect', async t => {
   const f = await fixture(t);
@@ -203,7 +284,7 @@ test('a completed event and independent creator grant survive restart and backup
   const stranger = players.createGuest(project);
   const other = host.createProject(projectData);
   const foreign = players.createGuest(other.projectId);
-  const grant = { participantId: guest.participantId, grantId: 'welcome', itemId: 'banner', quantity: 2 };
+  const grant = { participantId: guest.participantId, grantId: `welcome:${guest.participantId}`, itemId: 'banner', quantity: 2 };
   assert.throws(() => host.grantCreatorInventory(project, jobs, grant), notAllowed);
   assert.throws(() => host.grantCreatorInventory(other.projectId, admin, grant), notAllowed);
   assert.throws(() => host.grantCreatorInventory(project, admin, { ...grant, participantId: foreign.participantId }), notAllowed);
@@ -244,6 +325,22 @@ test('a completed event and independent creator grant survive restart and backup
     { participantId: guest.participantId, score: 6, rank: 1 },
   ]);
   assert.equal(f.season.players.readEvent(project, returned.sessionToken, opening.eventId).status, 'completed');
+  assert.equal(f.identity.host.inventoryGrant(project, returned.sessionToken, 'season-reward',
+    `${opening.eventId}:${guest.participantId}`).revision, 3);
+  f.identity.players.deleteGuest(project, returned.sessionToken, 'delete-guest');
+  assert.throws(() => f.season.operator.grantEventReward(project, jobs, opening.eventId, guest.participantId), notAllowed);
+  assert.throws(() => f.identity.host.grantCreatorInventory(project, admin, { ...grant, participantId: stranger.participantId }),
+    { code: 'conflict' });
+  assert.deepEqual(f.season.players.leaderboard(project, stranger.sessionToken, spring.seasonId), []);
+  const afterDeletion = join(f.directory, 'deleted.sqlite');
+  await f.identity.host.backup(afterDeletion);
+  for (const path of [afterDeletion, `${f.storePath}.restore`]) {
+    assert.equal((await readFile(path)).includes(guest.participantId), false, 'retained data must not contain the deleted ID');
+  }
+  await assert.rejects(f.restore(backup), { code: 'unsafe_restore' });
+  await f.restore(afterDeletion);
+  assert.throws(() => f.identity.host.grantCreatorInventory(project, admin, { ...grant, participantId: stranger.participantId }),
+    { code: 'conflict' });
 });
 
 test('removing a player from a group keeps its leaderboard private after restart and rejects an older backup', async t => {
@@ -272,6 +369,29 @@ test('removing a player from a group keeps its leaderboard private after restart
   await assert.rejects(f.restore(before), { code: 'unsafe_restore' });
   await f.restore(after);
   assertRemoved();
+});
+
+test('withdrawing a membership missing from the restored view fences a same-fence grant archive', async t => {
+  const f = await fixture(t);
+  const { projectId: project, admin } = f;
+  const guest = f.identity.players.createGuest(project);
+  const groupId = 'sparrows';
+  f.configure();
+  f.season.creator.createGroup(project, admin, groupId);
+  const before = join(f.directory, 'before-grant.sqlite');
+  const withGrant = join(f.directory, 'with-grant.sqlite');
+  const withdrawn = join(f.directory, 'withdrawn.sqlite');
+  await f.identity.host.backup(before);
+  f.season.creator.setGroupMembership(project, admin, groupId, guest.participantId, true);
+  await f.identity.host.backup(withGrant);
+  await f.restore(before);
+  assert.deepEqual(f.season.players.groups(project, guest.sessionToken), []);
+  f.season.creator.setGroupMembership(project, admin, groupId, guest.participantId, false);
+  await f.identity.host.backup(withdrawn);
+  f.season.creator.setGroupMembership(project, admin, groupId, guest.participantId, false);
+  await assert.rejects(f.restore(withGrant), { code: 'unsafe_restore' });
+  await f.restore(withdrawn);
+  assert.throws(() => f.season.players.leaderboard(project, guest.sessionToken, spring.seasonId, { groupId }), notAllowed);
 });
 
 test('UTC cutoffs, rejected outcomes, Stop and rollover fence unrecorded scores and rewards', async t => {

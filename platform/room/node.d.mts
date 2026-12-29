@@ -103,5 +103,7 @@ export type CredentialContext = ConnectionContext & (
 export function listenLoopback(host: RoomHost): Promise<Readonly<{
   url: string;
   credential(context: CredentialContext): string;
+  /** Trusted unscoped host only. The synchronous callback runs once, after scope allocation and before game setup. */
+  credential(context: ConnectionContext & Readonly<{ role: 'host'; scope?: never }>, prepareCreate: (scope: Scope) => void): string;
   close(): Promise<void>;
 }>>;

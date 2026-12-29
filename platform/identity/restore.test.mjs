@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { copyFile, mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -57,6 +57,89 @@ test('a pre-season database upgrades in place and its returning guest can still 
   } finally {
     host.close();
   }
+});
+
+test('opening a legacy inventory keeps live grants and tombstone conflicts without retaining raw claim IDs', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'bagle-inventory-migrate-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const storePath = join(directory, 'identity.sqlite');
+  const deletedId = 'deleted-player';
+  const liveGrant = `event:${legacyGuest}`;
+  legacyIdentity(storePath);
+  const db = new DatabaseSync(storePath);
+  try {
+    db.exec(`
+      CREATE TABLE inventory_claims (
+        project_id TEXT NOT NULL REFERENCES projects(id), source TEXT NOT NULL, grant_id TEXT NOT NULL,
+        receipt_digest BLOB UNIQUE, PRIMARY KEY (project_id, source, grant_id)
+      ) STRICT;
+      CREATE TABLE inventory_grants (
+        project_id TEXT NOT NULL, source TEXT NOT NULL, grant_id TEXT NOT NULL,
+        participant_id TEXT NOT NULL, item_id TEXT NOT NULL, quantity INTEGER NOT NULL,
+        evidence TEXT, revision INTEGER NOT NULL,
+        PRIMARY KEY (project_id, source, grant_id),
+        FOREIGN KEY (project_id, source, grant_id) REFERENCES inventory_claims(project_id, source, grant_id),
+        FOREIGN KEY (project_id, participant_id) REFERENCES participants(project_id, id) ON DELETE CASCADE
+      ) STRICT;
+      CREATE INDEX inventory_grants_player ON inventory_grants(project_id, participant_id, item_id);
+    `);
+    db.prepare('INSERT INTO inventory_claims VALUES (?, ?, ?, NULL)').run(project, 'season-reward', liveGrant);
+    db.prepare('INSERT INTO inventory_claims VALUES (?, ?, ?, NULL)').run(project, 'purchase', deletedId);
+    db.prepare('INSERT INTO inventory_grants VALUES (?, ?, ?, ?, ?, 1, NULL, 2)')
+      .run(project, 'season-reward', liveGrant, legacyGuest, 'crest');
+  } finally {
+    db.close();
+  }
+  const { host, players } = openIdentity({ storePath, clock });
+  try {
+    const replacement = players.prepareRecoveryCode(project, proof, 'recover-guest');
+    const { sessionToken } = players.recoverGuest(project, proof, 'recover-guest', replacement.recoveryCode);
+    assert.deepEqual(host.inventoryGrant(project, sessionToken, 'season-reward', liveGrant), {
+      source: 'season-reward', grantId: liveGrant, itemId: 'crest', quantity: 1, evidence: null, revision: 2,
+    });
+    assert.throws(() => host.grantInventory({ projectId: project, participantId: legacyGuest, source: 'purchase',
+      grantId: deletedId, itemId: 'crest', quantity: 1,
+      evidence: { receiptId: 'a'.repeat(64), productPin: 'b'.repeat(64), context: 'c'.repeat(64), payer: `G${'A'.repeat(55)}` },
+    }), { code: 'conflict' });
+    const archive = join(directory, 'upgraded.sqlite');
+    await host.backup(archive);
+    const bytes = await readFile(archive);
+    assert.equal(bytes.includes(deletedId), false);
+    assert.equal(bytes.includes(liveGrant), false);
+  } finally {
+    host.close();
+  }
+});
+
+test('a revocation cut prunes unreachable participant revisions without losing same-fence recovery', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'bagle-unreachable-revisions-'));
+  const storePath = join(directory, 'identity.sqlite');
+  const before = join(directory, 'before-guest.sqlite');
+  const after = join(directory, 'after-guest.sqlite');
+  let identity = openIdentity({ storePath, clock });
+  t.after(async () => {
+    identity?.host.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  async function restore(archive) {
+    identity?.host.close();
+    identity = undefined;
+    await copyFile(archive, storePath);
+    identity = openIdentity({ storePath, clock });
+  }
+  const { projectId, administrator } = identity.host.createProject({ progressKeys: ['level'], itemIds: [] });
+  const admin = identity.host.openStaffSession(projectId, administrator.credential);
+  await identity.host.backup(before);
+  const guest = identity.players.createGuest(projectId);
+  assert.equal(identity.host.saveProgress(projectId, guest.sessionToken, 0, { level: 1 }), 1);
+  await identity.host.backup(after);
+  await restore(before);
+  await restore(after);
+  assert.deepEqual(identity.players.readPlayer(projectId, guest.sessionToken).progress, { level: 1 });
+  await restore(before);
+  identity.host.revokeStaffSession(projectId, admin.sessionToken);
+  assert.equal((await readFile(`${storePath}.restore`)).includes(guest.participantId), false);
+  await assert.rejects(restore(after), { code: 'unsafe_restore' });
 });
 
 test('restoring an earlier save does not reissue discarded revisions or let a receipt bind to a different grant', async t => {

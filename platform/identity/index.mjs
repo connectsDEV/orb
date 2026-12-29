@@ -10,6 +10,7 @@ const idPattern = /^[a-z][a-z0-9_-]{0,31}$/;
 const secretPattern = /^(?:r_)?[A-Za-z0-9_-]{43}$/;
 const newSecret = () => randomBytes(32).toString('base64url');
 const credentialDigest = value => createHash('sha256').update(value).digest();
+const inventoryGrantDigest = (projectId, source, grantId) => credentialDigest(JSON.stringify([projectId, source, grantId]));
 const validCount = n => Number.isSafeInteger(n) && n >= 0;
 const grantSources = new Set(['purchase', 'season-reward', 'creator']);
 const grantKey = value => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(value);
@@ -105,19 +106,40 @@ const schema = `
   CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires_at);
   CREATE TABLE IF NOT EXISTS inventory_claims (
     project_id TEXT NOT NULL REFERENCES projects(id), source TEXT NOT NULL,
-    grant_id TEXT NOT NULL, receipt_digest BLOB UNIQUE,
-    PRIMARY KEY (project_id, source, grant_id)
+    grant_digest BLOB NOT NULL, receipt_digest BLOB UNIQUE,
+    PRIMARY KEY (project_id, source, grant_digest)
   ) STRICT;
   CREATE TABLE IF NOT EXISTS inventory_grants (
-    project_id TEXT NOT NULL, source TEXT NOT NULL, grant_id TEXT NOT NULL,
+    project_id TEXT NOT NULL, source TEXT NOT NULL, grant_digest BLOB NOT NULL,
     participant_id TEXT NOT NULL, item_id TEXT NOT NULL, quantity INTEGER NOT NULL,
     evidence TEXT, revision INTEGER NOT NULL,
-    PRIMARY KEY (project_id, source, grant_id),
-    FOREIGN KEY (project_id, source, grant_id) REFERENCES inventory_claims(project_id, source, grant_id),
+    PRIMARY KEY (project_id, source, grant_digest),
+    FOREIGN KEY (project_id, source, grant_digest) REFERENCES inventory_claims(project_id, source, grant_digest),
     FOREIGN KEY (project_id, participant_id) REFERENCES participants(project_id, id) ON DELETE CASCADE
   ) STRICT;
   CREATE INDEX IF NOT EXISTS inventory_grants_player ON inventory_grants(project_id, participant_id, item_id);
 `;
+
+function initializeSchema(db, sql) {
+  const legacy = sql.get`SELECT 1 FROM pragma_table_info('inventory_claims') WHERE name = 'grant_id'`;
+  if (legacy) db.exec(`
+    ALTER TABLE inventory_claims RENAME TO legacy_inventory_claims;
+    ALTER TABLE inventory_grants RENAME TO legacy_inventory_grants;
+    DROP INDEX inventory_grants_player;
+  `);
+  db.exec(schema);
+  if (!legacy) return;
+  for (const row of sql.iterate`SELECT c.*, g.participant_id, g.item_id, g.quantity, g.evidence, g.revision
+    FROM legacy_inventory_claims c LEFT JOIN legacy_inventory_grants g USING (project_id, source, grant_id)`) {
+    const { project_id: projectId, source, grant_id: grantId, receipt_digest: receiptDigest,
+      participant_id: participantId, item_id: itemId, quantity, evidence, revision } = row;
+    const grant = inventoryGrantDigest(projectId, source, grantId);
+    sql.run`INSERT INTO inventory_claims VALUES (${projectId}, ${source}, ${grant}, ${receiptDigest})`;
+    if (participantId !== null) sql.run`INSERT INTO inventory_grants VALUES
+      (${projectId}, ${source}, ${grant}, ${participantId}, ${itemId}, ${quantity}, ${evidence}, ${revision})`;
+  }
+  db.exec('DROP TABLE legacy_inventory_grants; DROP TABLE legacy_inventory_claims;');
+}
 
 /** Open a private SQLite file for the trusted host. See README.md for the player and host interfaces. */
 export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.now } = {}) {
@@ -130,7 +152,7 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
     attachRestoreFence(db, sql, storePath, requireThat);
     atomic(() => {
       verifyRestoreFence(db, sql, requireThat);
-      db.exec(schema);
+      initializeSchema(db, sql);
       initializeWriteHistory(db, sql, bindGrant);
     });
   } catch (error) {
@@ -204,8 +226,7 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
     return revision;
   }
 
-  function bindGrant(projectId, source, grantId, participantId, itemId, quantity, proof, receiptDigest) {
-    const grant = credentialDigest(JSON.stringify([projectId, source, grantId]));
+  function bindGrant(grant, participantId, itemId, quantity, proof, receiptDigest) {
     const payload = credentialDigest(JSON.stringify([participantId, itemId, quantity, proof]));
     sql.run`INSERT INTO restore_fence.inventory_bindings VALUES (${grant}, ${payload}, ${receiptDigest})
       ON CONFLICT DO NOTHING`;
@@ -231,9 +252,11 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
       receiptDigest = credentialDigest(receiptId);
     }
     const player = participant(projectId, participantId);
+    // A retained claim must not reveal a caller-supplied ID, even after its live grant is deleted.
+    const grant = inventoryGrantDigest(projectId, source, grantId);
     const previous = sql.get`SELECT g.participant_id, g.item_id, g.quantity, g.evidence, g.revision
-      FROM inventory_claims c LEFT JOIN inventory_grants g USING (project_id, source, grant_id)
-      WHERE c.project_id = ${projectId} AND c.source = ${source} AND c.grant_id = ${grantId}`;
+      FROM inventory_claims c LEFT JOIN inventory_grants g USING (project_id, source, grant_digest)
+      WHERE c.project_id = ${projectId} AND c.source = ${source} AND c.grant_digest = ${grant}`;
     if (previous) {
       requireThat(previous.participant_id === participantId && previous.item_id === itemId &&
         previous.quantity === quantity && previous.evidence === proof, 'conflict');
@@ -243,14 +266,14 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
     const inventory = JSON.parse(player.inventory);
     const balance = (Object.hasOwn(inventory, itemId) ? inventory[itemId] : 0) + quantity;
     requireThat(validCount(balance), 'limit');
-    bindGrant(projectId, source, grantId, participantId, itemId, quantity, proof, receiptDigest);
+    bindGrant(grant, participantId, itemId, quantity, proof, receiptDigest);
     const revision = nextSaveRevision(participantId, player.revision);
     inventory[itemId] = balance;
-    const claim = sql.run`INSERT INTO inventory_claims VALUES (${projectId}, ${source}, ${grantId}, ${receiptDigest})
+    const claim = sql.run`INSERT INTO inventory_claims VALUES (${projectId}, ${source}, ${grant}, ${receiptDigest})
       ON CONFLICT(receipt_digest) DO NOTHING`;
     requireThat(claim.changes === 1, 'conflict');
     sql.run`INSERT INTO inventory_grants VALUES
-      (${projectId}, ${source}, ${grantId}, ${participantId}, ${itemId}, ${quantity}, ${proof}, ${revision})`;
+      (${projectId}, ${source}, ${grant}, ${participantId}, ${itemId}, ${quantity}, ${proof}, ${revision})`;
     sql.run`UPDATE participants SET inventory = ${JSON.stringify(inventory)}, revision = ${revision}
       WHERE project_id = ${projectId} AND id = ${participantId}`;
     return { status: 'granted', revision };
@@ -438,7 +461,6 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
         requireThat(guest);
         retireHandoffs(guest.recovery);
         dropPlayerSessions(participantId);
-        sql.run`DELETE FROM restore_fence.save_revisions WHERE participant_id = ${participantId}`;
         sql.run`DELETE FROM participants WHERE id = ${participantId}`;
         advanceRestoreFence(sql);
       });
@@ -460,8 +482,6 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
         const source = digest(recoveryCode);
         const accountId = getAccount(source);
         retireHandoffs(source);
-        sql.run`DELETE FROM restore_fence.save_revisions
-          WHERE participant_id IN (SELECT id FROM participants WHERE account_id = ${accountId})`;
         sql.run`DELETE FROM accounts WHERE id = ${accountId}`;
         advanceRestoreFence(sql);
       });
@@ -563,10 +583,12 @@ export function openIdentity({ storePath, sessionTtlMs = 300_000, clock = Date.n
 
     inventoryGrant(projectId, token, source, grantId) {
       requireThat(grantSources.has(source) && grantKey(grantId), 'malformed');
+      requireThat(typeof projectId === 'string');
+      const grant = inventoryGrantDigest(projectId, source, grantId);
       const row = sql.get`SELECT g.item_id, g.quantity, g.evidence, g.revision FROM inventory_grants g
         JOIN sessions s ON s.project_id = g.project_id AND s.participant_id = g.participant_id
         WHERE s.project_id = ${projectId} AND s.credential = ${digest(token)} AND s.expires_at > ${now()}
-          AND g.source = ${source} AND g.grant_id = ${grantId}`;
+          AND g.source = ${source} AND g.grant_digest = ${grant}`;
       if (!row) {
         playerSession(projectId, token, now());
         return null;

@@ -80,6 +80,9 @@ export function createRoomHost({ filename = ':memory:', clock = Date.now, graceM
     check(definition?.public.gameId === request.data.gameId &&
       definition.public.definitionVersion === request.data.definitionVersion, 'unsupported_game');
     const scope = { projectId: definition.public.projectId, buildId: definition.public.buildId, roomId: randomUUID() };
+    const prepareCreate = connection.prepareCreate;
+    connection.prepareCreate = undefined;
+    if (prepareCreate) prepareCreate(Object.freeze({ ...scope }));
     const room = new Room({ state: newState(scope, definition), tick: 0, time: now() }, definition, options);
     const job = room.order(() => room.create());
     opening.set(scope.roomId, job);
@@ -204,14 +207,16 @@ export function createRoomHost({ filename = ':memory:', clock = Date.now, graceM
   });
 
   controls.set(host, {
-    context(context) {
+    context(context, prepareCreate) {
       check(fields(context, ['role', 'principal', 'projectId', 'buildId'], ['scope']) &&
         ['host', 'participant', 'game'].includes(context.role) && [context.principal, context.projectId, context.buildId].every(id));
       check(context.scope === undefined || (scopeValid(context.scope) && context.scope.projectId === context.projectId && context.scope.buildId === context.buildId));
       check(context.role !== 'game' || scopeValid(context.scope));
+      check(prepareCreate === undefined ||
+        (typeof prepareCreate === 'function' && context.role === 'host' && context.scope === undefined));
       check(definitions.has(bindingId(context)), 'forbidden');
       const copy = structuredClone(context);
-      return { context: copy, scope: context.role === 'participant' ? null : copy.scope ?? null,
+      return { context: copy, scope: context.role === 'participant' ? null : copy.scope ?? null, prepareCreate,
         memberId: null, fenced: false, disconnected: false, tail: Promise.resolve() };
     },
     error(error) { const time = clock(); return envelope(int(time) ? time : 0, 0, null, { error: wireCode(error) }); },
@@ -303,9 +308,9 @@ export async function listenLoopback(host) {
   const url = `http://127.0.0.1:${server.address().port}`;
   return Object.freeze({
     url,
-    credential(context) {
+    credential(context, prepareCreate) {
       check(!closing, 'closed');
-      const connection = control.context(context);
+      const connection = control.context(context, prepareCreate);
       const credential = token();
       sessions.set(credential, connection);
       return credential;
