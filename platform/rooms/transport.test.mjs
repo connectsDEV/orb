@@ -60,6 +60,17 @@ function harness(t) {
   return {
     at: offset => { time = startMs + offset; },
     failNextCommit: () => { failCommit = true; },
+    failDelivery() {
+      const before = db.prepare('SELECT ordinal FROM room_delivery_outbox ORDER BY ordinal').all();
+      db.exec(`CREATE TEMP TRIGGER reject_delivery BEFORE INSERT ON room_delivery_outbox
+        WHEN EXISTS (SELECT 1 FROM submissions WHERE status = 'applied')
+        BEGIN SELECT RAISE(ABORT, 'Rejected delivery'); END;`);
+      return id => {
+        db.exec('DROP TRIGGER reject_delivery');
+        assert.equal(db.prepare('SELECT status FROM submissions WHERE submission_id=?').get(id).status, 'proposed');
+        assert.deepEqual(db.prepare('SELECT ordinal FROM room_delivery_outbox ORDER BY ordinal').all(), before);
+      };
+    },
     dispatched,
     adapter: (sockets = new Map()) => new DurableRoom({
       scope, storage, sockets, graceMs: 15_000, idleMs: 60_000, exchangeTimeoutMs: 1000, maxQueue: 1,
@@ -252,8 +263,9 @@ test('a rolled-back poll poisons the carrier and preserves its undelivered RPC f
   assert.deepEqual((await awake.poll(replacement)).filter(reply => reply.result.name !== 'projection'), []);
 });
 
-test('terminal receipt and targeted confirmation roll back together and recover without resubmission', async t => {
-  const { adapter, failNextCommit, dispatched } = harness(t);
+for (const failure of ['insert', 'commit']) {
+test(`terminal receipt and confirmation recover together after failed ${failure} without resubmission`, async t => {
+  const { adapter, failNextCommit, failDelivery, dispatched } = harness(t);
   const room = adapter();
   await room.create(beacon);
   const ada = link();
@@ -262,12 +274,12 @@ test('terminal receipt and targeted confirmation roll back together and recover 
   const action = { ...lease, revision, choice: 'hold', key: 'terminal-rollback' };
   const { epoch, sequence, result: { submissionId } } = await command(room, ada, 'action', action);
 
-  // The game confirms durably first. Abort the room transaction after both SQL
-  // operations run but before commit; the next actor must reconcile, not submit.
-  failNextCommit();
+  // Abort between the receipt update and delivery, or just before commit.
+  const verifyRollback = failure === 'insert' ? failDelivery() : failNextCommit();
   await assert.rejects(() => room.order(() => room.fixture({ submissionId })), { code: 'unavailable' });
   await assert.rejects(() => room.order(() => room.fixture({ submissionId })), { code: 'unavailable' });
 
+  verifyRollback?.(submissionId);
   const recovered = adapter();
   await recovered.start();
   const replacement = link();
@@ -282,6 +294,7 @@ test('terminal receipt and targeted confirmation roll back together and recover 
   assert.deepEqual((await recovered.poll(replacement)).filter(reply => reply.result.name !== 'projection'), []);
   assert.deepEqual(dispatched, [submissionId]);
 });
+}
 
 test('expiry during hibernation starts reconnect grace at the expired grant, without extending it', async t => {
   const { adapter, at } = harness(t);
