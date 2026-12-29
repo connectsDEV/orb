@@ -108,7 +108,8 @@ export function orderedCaptureHistory(captures) {
   const closed = close ?? closeStart;
   requireThat((!release || deposits.every(deposit => prior(deposit, release))) && (!open || prior(release, open)) &&
     (!closed || Number(open.chain.evidenceLedger) < Number(closed.transaction.ledger)) &&
-    (!refund || prior(closed, refund)), 'ledger movements are missing, duplicated, or out of order');
+    (!refund || Number(closed.chain.evidenceLedger) < Number(refund.transaction.ledger)),
+    'ledger movements are missing, duplicated, or out of order');
   const sorted = [...deposits, release, open, closed, refund].filter(Boolean);
   if (!sorted.length) return { sorted, last: null };
   const last = refund ?? closed ?? open ?? release ??

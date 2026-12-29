@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -217,6 +217,11 @@ function pinMode(root, files, name, mode) {
     if (!readFileSync(marker).equals(required)) throw failure();
     return;
   }
+  // An interrupted first pin is not authority. Under the exclusive owner
+  // lock discard only our private staging file and classify the root anew.
+  const staging = `${name}.pending`;
+  const pending = join(root,staging);
+  if (checkFiles(root,[staging],() => false).has(staging)) unlinkSync(pending);
   const names = readdirSync(root);
   if (mode === 'synthetic-offline') {
     // Unmarked roots might predate the mode marker. Never adopt them for fixtures.
@@ -237,7 +242,9 @@ function pinMode(root, files, name, mode) {
         // A crash can leave an unbound sibling between file creation and
         // schema setup. It has no mode to adopt. Its own open still fails
         // the history check below; don't strand a healthy operator run.
-        if (channels.size === 1 && uninitializedChannel(root,dir,run,db)) continue;
+        const initial = channels.size === 1 ||
+          (channels.size === 2 && channels.get(`${db}-journal`)?.size === 0);
+        if (initial && uninitializedChannel(root,dir,run,db)) continue;
         throw failure();
       }
       // The private owner lock is held and this file was verified above. SQLite
@@ -251,7 +258,9 @@ function pinMode(root, files, name, mode) {
       if (rows.length !== 1 || rows[0].id !== 1 || Object.hasOwn(JSON.parse(rows[0].pins),'syntheticFixture')) throw failure();
     }
   }
-  exclusive(marker,required);
+  exclusive(pending,required);
+  renameSync(pending,marker);
+  syncDirectory(root);
 }
 
 // The historical operator uses the live storage mode, including when it checks

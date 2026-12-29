@@ -157,6 +157,14 @@ for (const settlement of ['immediate', 'separate-refund']) {
   });
 }
 
+test('a pending close snapshot cannot already include the separate refund ledger', async () => {
+  const input = await bundleInputs('separate-refund');
+  const {close,refund} = input.captures;
+  close.chain.evidenceLedger = refund.chain.evidenceLedger;
+  close.chain.evidenceLedgerHash = refund.chain.evidenceLedgerHash;
+  assert.throws(() => assembleRun(input), /out of order/);
+});
+
 test('assembly refuses missing settlement, missing or swapped action, and mixed provenance', async () => {
   const input = await bundleInputs('separate-refund');
   assert.throws(() => assembleRun({...input, captures:{...input.captures, refund:undefined}}), /remainder|return/i);

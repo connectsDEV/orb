@@ -141,6 +141,22 @@ test('a legacy live root recovers a hot channel rollback journal before pinning 
   finally { channel.close(); }
 });
 
+test('interrupted mode publication never grants a fixture access to a legacy live root', t => {
+  const {root,open} = setup(t);
+  const files = open();
+  new ChannelJournal(files.path('channel.sqlite'),{capStroops:'100',resetAnchor:{ledger:'1'}}).close();
+  initializeRun(files);
+  files.close();
+  rmSync(join(root,'operator.mode'));
+  const pending = join(root,'operator.mode.pending');
+  writeFileSync(pending,'synthetic-offline',{mode:0o600});
+  assert.throws(() => open(anotherRelease,digest,root,{mode:'synthetic-offline'}));
+  writeFileSync(pending,'',{mode:0o600});
+  open().close();
+  assert.equal(statSync(pending,{throwIfNoEntry:false}),undefined);
+  assert.throws(() => open(anotherRelease,digest,root,{mode:'synthetic-offline'}));
+});
+
 test('an unbound empty legacy sibling cannot strand a healthy channel or reopen as a new one', t => {
   const {root,open} = setup(t);
   const first = open();
@@ -151,10 +167,17 @@ test('an unbound empty legacy sibling cannot strand a healthy channel or reopen 
   first.close();
 
   const other = open(anotherRelease);
-  writeFileSync(other.path('channel.sqlite'),'',{mode:0o600});
+  const emptyPath = other.path('channel.sqlite');
+  writeFileSync(emptyPath,'',{mode:0o600});
   other.close();
   rmSync(join(root,'operator.mode'));
 
+  open().close();
+  rmSync(join(root,'operator.mode'));
+  const sidecar = `${emptyPath}-journal`;
+  writeFileSync(sidecar,'unknown',{mode:0o600});
+  assert.throws(() => open());
+  writeFileSync(sidecar,'');
   const resumed = open();
   const original = new ChannelJournal(resumed.path('channel.sqlite'),pins);
   try { assert.equal(original.read().phase,'initial'); }
