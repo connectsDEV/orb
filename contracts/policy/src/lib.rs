@@ -2,9 +2,12 @@
 //! Unaudited experimental account. Only exact, preauthorized SAC transfers are supported.
 
 use soroban_sdk::{
-    Address, BytesN, Env, IntoVal, Vec, contract, contracterror, contractimpl, contracttype,
+    Address, Bytes, BytesN, Env, IntoVal, Vec, contract, contracterror, contractimpl, contracttype,
     auth::{Context, CustomAccountInterface}, crypto::Hash, symbol_short,
 };
+
+mod hybrid;
+pub use hybrid::{HybridAction, HybridChange};
 
 const DAY: u64 = 86_400;
 // Bound the cost of scanning exact rolling-window debits even for a hostile request pattern.
@@ -15,6 +18,7 @@ const DAILY_TRANSFERS: u32 = 64;
 pub struct Policy {
     pub administrator: Address,
     pub co_approver: Address,
+    pub hybrid_key: Option<BytesN<1952>>,
     pub signer: Address,
     pub network: BytesN<32>,
     pub scope: BytesN<32>,
@@ -112,6 +116,7 @@ pub enum Denial {
     Invocation = 9,
     Budget = 10,
     Proposal = 11,
+    CoApproval = 12,
 }
 
 #[contract]
@@ -133,6 +138,9 @@ impl SpendingAccount {
             lifetime > env.storage().max_ttl()
         {
             return Err(Denial::Policy);
+        }
+        if policy.hybrid_key.is_some() && policy.network != hybrid::offline_network(&env) {
+            return Err(Denial::Scope);
         }
         env.storage().instance().set(&Key::Policy, &policy);
         env.storage().instance().set(&Key::Usage, &Usage {
@@ -181,9 +189,10 @@ impl SpendingAccount {
         Ok(())
     }
 
-    /// Ordinary separate Soroban authority in this unaudited experiment, not ML-DSA.
+    /// Ordinary separate Soroban authority for legacy fixture accounts only.
     pub fn propose_budget(env: Env, change: BudgetChange) -> Result<(), Denial> {
         let policy = policy(&env);
+        if policy.hybrid_key.is_some() { return Err(Denial::CoApproval); }
         policy.administrator.require_auth();
         let mut usage = usage(&env);
         let now = active(&env, &policy, &usage)?;
@@ -197,6 +206,7 @@ impl SpendingAccount {
     /// Activate only the exact active proposal approved in a separate action.
     pub fn apply_budget(env: Env, change: BudgetChange) -> Result<(), Denial> {
         let mut policy = policy(&env);
+        if policy.hybrid_key.is_some() { return Err(Denial::CoApproval); }
         policy.co_approver.require_auth();
         let mut usage = usage(&env);
         let now = active(&env, &policy, &usage)?;
@@ -212,6 +222,39 @@ impl SpendingAccount {
         storage.set(&Key::Policy, &policy);
         storage.set(&Key::Usage, &usage);
         storage.remove(&Key::Proposal);
+        Ok(())
+    }
+
+    /// Apply an exact budget or key transition with live administrator and ML-DSA approval.
+    /// There is no recovery, resume or contract upgrade entry point.
+    pub fn apply_hybrid(env: Env, change: HybridChange, signature: BytesN<3309>, possession: Option<BytesN<3309>>) -> Result<(), Denial> {
+        let mut policy = policy(&env);
+        let key = policy.hybrid_key.as_ref().ok_or(Denial::CoApproval)?;
+        let mut usage = usage(&env);
+        let now = active(&env, &policy, &usage)?;
+        let replacement = hybrid::validate(&env, &policy, &usage, key, &change, now)?;
+        if replacement.is_some() != possession.is_some() { return Err(Denial::CoApproval); }
+        policy.administrator.require_auth_for_args((&change,).into_val(&env));
+
+        let message = hybrid::message(&env, &change);
+        let context = Bytes::new(&env);
+        env.crypto().ml_dsa_65_verify(key, &message, &signature, &context);
+        if let Some((replacement, proof)) = replacement.zip(possession) {
+            env.crypto().ml_dsa_65_verify(replacement, &message, &proof, &context);
+        }
+
+        match change.action {
+            HybridAction::Budget(total, daily) => {
+                policy.total = total;
+                policy.daily = daily;
+            }
+            HybridAction::Rotate(replacement) => policy.hybrid_key = Some(replacement),
+        }
+        usage.time = now;
+        usage.revision = change.revision;
+        let storage = env.storage().instance();
+        storage.set(&Key::Policy, &policy);
+        storage.set(&Key::Usage, &usage);
         Ok(())
     }
 

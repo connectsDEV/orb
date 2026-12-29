@@ -1,6 +1,6 @@
 # Spending policy — unaudited offline experiment
 
-`@bagle/spending-policy` is a private Node operator interface for issue #117. It creates exact, single-use **fixture plans**, not funded transactions. The separate `bagle-spending-policy` Soroban smart account independently enforces spending limits in the account authorization path. No provider, real account, transaction signatures, fees, or external spend is used. This is not an alternative to the v1 campaign or cumulative channel authorization interfaces: Stop does not revoke an already signed voucher or erase an issued obligation.
+`@bagle/spending-policy` is a private Node operator interface for issues #117 and #120. It creates exact, single-use **fixture plans**, not funded transactions. The separate `bagle-spending-policy` Soroban smart account independently enforces spending limits in the account authorization path. No provider, real account, transaction signatures, fees, or external spend is used. This is not an alternative to the v1 campaign or cumulative channel authorization interfaces: Stop does not revoke an already signed voucher or erase an issued obligation.
 
 ## Operator interface
 
@@ -23,7 +23,33 @@ The account signer uses Soroban authority to approve an exact permit on the acco
 
 The total limit is cumulative, the daily limit is the immediately preceding 86,400 seconds (including the current transfer), and at most 64 authorizations can consume that rolling window. Time moving backwards does not reset capacity. Synthetic fee exposure has separate per-request resource/inclusion and cumulative fee ceilings. Immutable initial sponsor ceilings bound every later change.
 
-`proposeBudget(administrator, { total, daily, expiresAt })` records a binding to the account, scope, active policy digest and next revision, but leaves the active budget unchanged. `approveBudget(coApprover, proposal)` requires the separate fixture principal and the exact live proposal. The smart account mirrors this separation with separately authorized `propose_budget` and `apply_budget` calls. After activation the next spending decision uses the updated budget, prior-revision pending authority cannot be used, and already consumed exposure still counts. This is ordinary separate authority, **not ML-DSA or hybrid protection**. Issue #120 owns cryptographic co-approval and protection against bypass through rotation, recovery or upgrades. Issue #141 owns any separately authorized testnet exercise. No account keys are given to games, rooms, coding agents or player agents.
+Existing **non-hybrid** fixtures retain `proposeBudget(administrator, { total, daily, expiresAt })`, `approveBudget(coApprover, proposal)`, and the account's separately authorized `propose_budget` and `apply_budget`. This is ordinary separate authority, not ML-DSA. A hybrid fixture refuses those entry points; it cannot switch modes.
+
+### Hybrid budget and key changes
+
+1. Pin a raw FIPS 204 ML-DSA-65 public key as `policy.hybridPublicKey` (1952 bytes, lowercase hex) in the operator's initial approval. Give the account constructor the corresponding `hybrid_key` bytes and the operator's hybrid `scope`; use the same sponsored terms and **the actual offline fixture network and account**. Register the policy account as direct Wasm, not an external executable reference or a fleet member. The operator's `registryPolicyDigest` continues to pin genesis configuration to its original registry; it is not the account's live `policyDigest`.
+2. As administrator, call `proposeHybridChange(administrator, { action: { kind: 'budget', total, daily }, expiresAt, expiresLedger })`. The proposal records exact scopes and exclusive time and ledger expiries and leaves both caps unchanged until approval. An independent co-approver reviews the exact terms and supplies a raw pure ML-DSA-65 signature over the decoded `proposal.message` with empty FIPS context. Do not sign the hex text, JSON, or hash of the proposal. This package does not sign.
+3. `approveHybridChange(administrator, proposal, { signature })` requires the exact live proposal and current key. `signature` is 3309 bytes as lowercase hex. Independently submit the same semantic `HybridChange` to the local host's `apply_hybrid(change, signatureBytes, None)`, with the current administrator authorizing the `(change,)` Soroban arguments. Translate camelCase to the contract's fields (`networkId` to `network`, `policyDigest` to `policy_digest`, `keyDigest` to `key_digest`, and expiry fields to snake case); actions are `Budget(total, daily)` and `Rotate(publicKeyBytes)`. The account rebuilds the bytes itself. An operator receipt alone is not an account approval; the package does not sign or submit a Stellar transaction.
+4. For owner-directed rotation use `action: { kind: 'rotate', publicKey }`, then supply `{ signature, possession }`: first the current key's signature, then the replacement key's signature over the same proposal. Pass both proofs to `apply_hybrid` (the second as `Some(possessionBytes)`). Rotation advances revision without changing the caps. It invalidates old permits and proposals; the retired key no longer authorizes fresh changes. Reopen with the original registry pin and genesis configuration; the active key and revision are read from durable state.
+5. The next spending decision uses the new limits; previously consumed exposure still counts. Stop and revocation are permanent on this account and cannot change policy. There is no resume, recovery override, alternate key setter, fleet hook, or upgrade entry point. A lost co-approval key cannot be replaced unilaterally. The account is an unaudited local experiment: the hybrid claim covers these budget changes and key rotations only, not ordinary Stellar signatures, the full account, or network-level quantum safety. No game, room, coding agent or player agent receives an account or approval key. Any testnet experiment is separately scoped by #141.
+
+### Canonical hybrid proposal
+
+Use Stellar `ScVal` XDR. Each bracket is `ScVec`; text is `ScString`, network/scope/digests are `ScBytes`, and principals and the contract are `ScAddress`. Revisions, ledger sequences and action tags are `ScU32`, Unix seconds are `ScU64`, and asset terms are `ScI128`. Fingerprints hash raw keys with SHA-256.
+
+```text
+context = [networkId, account, scope]
+policyDigest = SHA256(XDR([
+  "bagle/spending/active-policy/xdr/v1", context,
+  [administratorAccount, coApproverAccount, policySignerAccount, asset, merchant],
+  [activeTotal, activeDaily, maximumTotal, maximumDaily, policyExpiresAt, policyExpiresLedger],
+  activeRevision, activeKeyFingerprint
+]))
+message = XDR([
+  "bagle/spending/hybrid-change/xdr/v1", context, [policyDigest, activeKeyFingerprint, nextRevision],
+  [expiresAt, expiresLedger], [0, [total, daily]] OR [1, replacementKeyFingerprint]
+])
+```
 
 ## Local verification
 
@@ -33,11 +59,13 @@ With the existing locked `tools/stellar` SDK and approved local Rust 1.97.1, Sor
 export CARGO_HOME=D:/DATA/cargo
 export RUSTUP_HOME=D:/dev/brianzilla/orbit/artifacts/wasm-tools/rustup
 export CARGO_NET_OFFLINE=true
-node --test platform/spending/spending.test.mjs
+node --test platform/spending/spending.test.mjs platform/spending/hybrid.test.mjs
 cargo +1.97.1 test --locked --manifest-path contracts/policy/Cargo.toml
 ./artifacts/wasm-tools/stellar.exe contract build --manifest-path contracts/policy/Cargo.toml --locked
 BAGLE_POLICY_TEST_WASM="$PWD/contracts/policy/target/wasm32v1-none/release/bagle_spending_policy.wasm" \
   cargo +1.97.1 test --locked --manifest-path contracts/policy/Cargo.toml
 ```
 
-The native and Wasm-backed checks consume the public Node operator output in the Soroban host and verify the merchant balance of a local Stellar asset contract. Fixture principals use SDK test authorization for setup and the two administrative actions; the transfer itself exercises the real account callback and a host-computed authorization payload, without signing or using a network.
+The native and Wasm-backed checks consume the public Node operator output in the Soroban host and verify the merchant balance of a local Stellar asset contract. SDK test authorization supplies administrator authority; ML-DSA is verified by the operator's Node/OpenSSL and by the SDK host, never mocked. The test subprocess alone generates ephemeral synthetic ML-DSA keys in memory; they are not exported, logged, stored, or used outside the test process. The account performs a real local SAC transfer using a host-computed authorization payload, without signing a transaction or using a network.
+
+The [NIST ACVP FIPS 204 prompts](https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-DSA-sigVer-FIPS204/prompt.json) and [expected results](https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-DSA-sigVer-FIPS204/expectedResults.json) are pinned to test group 3, cases 32 and 40 (pure ML-DSA-65). The interoperability tests check valid and invalid published vectors without generating signatures. The hybrid acceptance test also refuses insufficient host instructions and reports local instruction/memory use for budget and rotation with `-- --nocapture`; local meter output is neither a network fee quote nor a testnet verdict.

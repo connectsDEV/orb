@@ -1,6 +1,7 @@
 import { DAY, MAX_DAILY_TRANSFERS, SOURCE, checkedPolicy, digest, exact, intentFor, isDigest, ledger,
   obligationDigest, planFor, proposedLimits, requireCondition, scopeDigest, time } from './binding.mjs';
 import { openSpendingStore } from './registry.mjs';
+import { canonicalProposal, checkedKey, fingerprint, hybridPolicyDigest, hybridScope, matchesProposal, verifyApproval } from './hybrid.mjs';
 
 export { OFFLINE_NETWORK_ID, SOURCE } from './binding.mjs';
 export { playerConsent } from './passkey.mjs';
@@ -8,7 +9,13 @@ const roles = ['administrator', 'coApprover', 'sponsor', 'player', 'operator', '
 const pin = (registry, policy) => digest('bagle/spending/policy/v1', [registry, policy]);
 export function spendingPolicyDigest(registry, policy) {
   requireCondition(isDigest(registry), 'A pinned spending registry is required.');
-  return pin(registry, checkedPolicy(policy));
+  return pin(registry, checkedTerms(policy));
+}
+
+function checkedTerms(value) {
+  const policy = checkedPolicy(value);
+  if (Object.hasOwn(policy, 'hybridPublicKey')) checkedKey(policy.hybridPublicKey);
+  return policy;
 }
 
 export function openSpendingRegistry(path) {
@@ -27,24 +34,29 @@ export function openSpendingRegistry(path) {
  */
 function openSpendingPolicy(store, { policy: terms, approvedDigest }, principals, clock) {
   const { db, transact } = store;
-  const policy = checkedPolicy(terms);
+  const policy = checkedTerms(terms);
   requireCondition(isDigest(approvedDigest) && pin(store.id, policy) === approvedDigest && exact(principals, roles) &&
     roles.every(role => principals[role] !== null && typeof principals[role] === 'object') &&
     new Set(roles.map(role => principals[role])).size === roles.length && typeof clock === 'function',
     'Exact offline policy approval and separated principals required.');
   const actors = { ...principals };
-  const scope = scopeDigest(store.id, policy);
+  const hybrid = Object.hasOwn(policy, 'hybridPublicKey');
+  const scope = hybrid ? hybridScope(policy) : scopeDigest(store.id, policy);
   let closed = false;
   transact(() => {
-    db.prepare(`INSERT OR IGNORE INTO policy (id, account, at, ledger, revision, total, daily)
+    const created = db.prepare(`INSERT OR IGNORE INTO policy (id, account, at, ledger, revision, total, daily)
       VALUES (?, ?, 0, 0, 1, ?, ?)`).run(approvedDigest, policy.account, policy.total, policy.daily);
     requireCondition(db.prepare('SELECT id FROM policy WHERE account = ?').get(policy.account).id === approvedDigest,
       'Account belongs to a different spending policy.');
+    if (hybrid && created.changes === 1) {
+      db.prepare('INSERT INTO hybrid_key (policy, active) VALUES (?, ?)').run(approvedDigest, policy.hybridPublicKey);
+    }
   });
 
-  const state = db.prepare('SELECT at, ledger, stop, revision, total, daily, proposal FROM policy WHERE id = ?');
-  const activePin = ({ revision, total, daily }) => revision === 1 ? approvedDigest :
-    digest('bagle/spending/active-policy/v1', [approvedDigest, revision, total, daily]);
+  const state = db.prepare(`SELECT at, ledger, stop, revision, total, daily, proposal, active AS active_key
+    FROM policy LEFT JOIN hybrid_key ON hybrid_key.policy = policy.id WHERE policy.id = ?`);
+  const activePin = current => current.revision === 1 ? approvedDigest :
+      digest('bagle/spending/active-policy/v1', [approvedDigest, current.revision, current.total, current.daily]);
   const lookup = db.prepare('SELECT binding, passkey, fee, ordinary, phase FROM obligation WHERE policy = ? AND id = ?');
   const entries = db.prepare(`SELECT amount, fees, issued_at, phase FROM obligation
     WHERE policy = ? AND phase IN ('reserved','unknown','applied','not-applied')`);
@@ -198,14 +210,18 @@ function openSpendingPolicy(store, { policy: terms, approvedDigest }, principals
       const currentPolicy = state.get(approvedDigest);
       const { at, ledger: sequence, stop: reason, revision, total, daily } = currentPolicy;
       const { reserved, issued, rolling, fees, unknown } = exposure(at);
-      return { source: SOURCE, scope, policyDigest: activePin(currentPolicy), revision, at, ledger: sequence,
+      const keyDigest = hybrid ? fingerprint(currentPolicy.active_key) : undefined;
+      const policyDigest = hybrid ? hybridPolicyDigest(policy, scope, currentPolicy, keyDigest) : activePin(currentPolicy);
+      return { source: SOURCE, scope, policyDigest, revision, at, ledger: sequence,
         stop: reason, unknown, reserved: String(reserved), issued: String(issued), rolling: String(rolling), fees: String(fees),
-        limits: { total, daily, totalFees: policy.totalFees } };
+        limits: { total, daily, totalFees: policy.totalFees },
+        ...(hybrid ? { registryPolicyDigest: approvedDigest, keyDigest } : {}) };
     });
   }
 
   function proposeBudget(actor, request) {
     allowed(actor, 'administrator');
+    requireCondition(!hybrid, 'Hybrid policy requires an exact ML-DSA-65 proposal.');
     const limits = proposedLimits(request);
     return current((now, currentPolicy) => {
       active(now, currentPolicy);
@@ -224,16 +240,53 @@ function openSpendingPolicy(store, { policy: terms, approvedDigest }, principals
 
   function approveBudget(actor, proposal) {
     allowed(actor, 'coApprover');
+    requireCondition(!hybrid, 'Hybrid policy requires ML-DSA-65 approval.');
     return current((now, currentPolicy) => {
       active(now, currentPolicy);
       const pending = JSON.parse(currentPolicy.proposal);
       requireCondition(pending && exact(proposal, Object.keys(pending)) &&
         Object.keys(pending).every(key => proposal[key] === pending[key]) &&
         pending.policyDigest === activePin(currentPolicy) && pending.expiresAt > now.at, 'Stale or mismatched budget proposal.');
-      db.prepare('UPDATE policy SET total = ?, daily = ?, revision = ?, proposal = NULL WHERE id = ?').run(
-        pending.total, pending.daily, pending.revision, approvedDigest);
-      db.prepare("UPDATE obligation SET phase = 'void' WHERE policy = ? AND phase IN ('proposed','reserved')").run(approvedDigest);
+      advance(pending.total, pending.daily, pending.revision);
       return { revision: pending.revision, total: pending.total, daily: pending.daily, approvalMode: pending.approvalMode };
+    });
+  }
+
+  function advance(total, daily, revision) {
+    db.prepare('UPDATE policy SET total = ?, daily = ?, revision = ?, proposal = NULL WHERE id = ?').run(total, daily, revision, approvedDigest);
+    db.prepare("UPDATE obligation SET phase = 'void' WHERE policy = ? AND phase IN ('proposed','reserved')").run(approvedDigest);
+  }
+
+  function proposeHybridChange(actor, request) {
+    allowed(actor, 'administrator');
+    requireCondition(hybrid, 'No pinned hybrid policy.');
+    return current((now, currentPolicy) => {
+      active(now, currentPolicy);
+      const proposal = canonicalProposal(policy, scope, currentPolicy, now, request);
+      db.prepare('UPDATE policy SET proposal = ? WHERE id = ?').run(JSON.stringify(proposal), approvedDigest);
+      return proposal;
+    });
+  }
+
+  function approveHybridChange(actor, proposal, proofs) {
+    allowed(actor, 'administrator');
+    requireCondition(hybrid, 'No pinned hybrid policy.');
+    return current((now, currentPolicy) => {
+      active(now, currentPolicy);
+      const pending = JSON.parse(currentPolicy.proposal);
+      requireCondition(pending && matchesProposal(proposal, pending), 'Stale or mismatched hybrid proposal.');
+      const { action, expiresAt, expiresLedger } = pending;
+      const canonical = canonicalProposal(policy, scope, currentPolicy, now, { action, expiresAt, expiresLedger });
+      requireCondition(matchesProposal(pending, canonical), 'Stale or mismatched hybrid proposal.');
+      verifyApproval(currentPolicy.active_key, canonical, proofs);
+
+      if (action.kind === 'rotate') {
+        db.prepare('UPDATE hybrid_key SET active = ? WHERE policy = ?').run(action.publicKey, approvedDigest);
+      }
+      const total = action.kind === 'budget' ? action.total : currentPolicy.total;
+      const daily = action.kind === 'budget' ? action.daily : currentPolicy.daily;
+      advance(total, daily, pending.revision);
+      return { revision: pending.revision, total, daily, approvalMode: 'administrator-and-ml-dsa-65' };
     });
   }
 
@@ -241,7 +294,7 @@ function openSpendingPolicy(store, { policy: terms, approvedDigest }, principals
     consent: (actor, request) => approve(actor, 'player', 'passkey', request),
     approveFee: (actor, request) => approve(actor, 'feePayer', 'fee', request),
     approveTransaction: (actor, request) => approve(actor, 'transactionSigner', 'ordinary', request),
-    reserve, authorize, reconcile, snapshot, proposeBudget, approveBudget,
+    reserve, authorize, reconcile, snapshot, proposeBudget, approveBudget, proposeHybridChange, approveHybridChange,
     stop: actor => stop(actor, ['operator', 'administrator', 'sponsor'], 'emergency-stop'),
     revoke: actor => stop(actor, ['administrator'], 'delegation-revoked'),
     withdraw: actor => stop(actor, ['player'], 'passkey-consent-withdrawn'),

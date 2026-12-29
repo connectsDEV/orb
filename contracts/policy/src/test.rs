@@ -3,7 +3,7 @@ extern crate std;
 use super::*;
 use serde_json::Value;
 use soroban_sdk::{
-    Bytes, MuxedAddress, testutils::{Address as _, EnvTestConfig, Ledger, MockAuth, MockAuthInvoke},
+    Bytes, Map, MuxedAddress, Symbol, TryFromVal, Val, testutils::{Address as _, EnvTestConfig, Ledger, MockAuth, MockAuthInvoke},
     token::{StellarAssetClient, TokenClient}, vec,
     xdr::{Limits, ReadXdr, SorobanAuthorizationEntry},
 };
@@ -28,6 +28,7 @@ impl Harness {
         let asset = env.register_stellar_asset_contract_v2(asset_admin.clone()).address();
         let policy = Policy {
             administrator: Address::generate(&env), co_approver: Address::generate(&env), signer: Address::generate(&env),
+            hybrid_key: None,
             network: network.to_bytes(), scope: BytesN::from_array(&env, &[42; 32]), asset,
             merchant: Address::generate(&env), total: 100, daily: 50, maximum_total: 150, maximum_daily: 100,
             expires_at: 500_000, expires_ledger: 2000,
@@ -37,11 +38,15 @@ impl Harness {
     }
 
     fn register(&self) {
+        // Use the old constructor wire shape for #117 fixtures.
+        let configuration: Val = self.policy.into_val(&self.env);
+        let mut configuration = Map::<Symbol, Val>::try_from_val(&self.env, &configuration).unwrap();
+        if self.policy.hybrid_key.is_none() { configuration.remove(Symbol::new(&self.env, "hybrid_key")); }
         if let Some(path) = std::env::var_os("BAGLE_POLICY_TEST_WASM") {
             let wasm = fs::read(path).expect("read BAGLE_POLICY_TEST_WASM");
-            self.env.register_at(&self.account, wasm.as_slice(), (self.policy.clone(),));
+            self.env.register_at(&self.account, wasm.as_slice(), (configuration,));
         } else {
-            self.env.register_at(&self.account, SpendingAccount, (self.policy.clone(),));
+            self.env.register_at(&self.account, SpendingAccount, (configuration,));
         }
     }
 
@@ -172,15 +177,18 @@ fn expiry_stop_and_revocation_fence_future_authorizations_not_past_debits() {
     }
 }
 
-fn bytes_from_json(env: &Env, value: &Value) -> BytesN<32> {
-    let bytes = value.as_str().unwrap().as_bytes();
-    assert_eq!(bytes.len(), 64);
-    let mut decoded = [0; 32];
-    for (out, pair) in decoded.iter_mut().zip(bytes.chunks_exact(2)) {
-        *out = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
-    }
-    BytesN::from_array(env, &decoded)
+fn bytes_from_json<const N: usize>(env: &Env, value: &Value) -> BytesN<N> {
+    Bytes::from_slice(env, &hex(value)).try_into().unwrap()
 }
+
+fn hex(value: &Value) -> std::vec::Vec<u8> {
+    let bytes = value.as_str().unwrap().as_bytes();
+    assert_eq!(bytes.len() % 2, 0);
+    bytes.chunks_exact(2).map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()).collect()
+}
+
+#[path = "test_hybrid.rs"]
+mod hybrid_acceptance;
 
 #[test]
 fn public_operator_coapproval_changes_the_real_sac_spending_decision() {

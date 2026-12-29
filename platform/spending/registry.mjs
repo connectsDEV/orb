@@ -34,6 +34,9 @@ export function openSpendingStore(path) {
           at INTEGER NOT NULL, ledger INTEGER NOT NULL, stop TEXT,
           revision INTEGER NOT NULL, total TEXT NOT NULL, daily TEXT NOT NULL, proposal TEXT
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS hybrid_key (
+          policy TEXT PRIMARY KEY REFERENCES policy(id), active TEXT NOT NULL
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS obligation (
           policy TEXT NOT NULL REFERENCES policy(id), id TEXT NOT NULL, nonce TEXT NOT NULL, binding TEXT NOT NULL,
           amount TEXT NOT NULL, fees TEXT NOT NULL, expires_at INTEGER NOT NULL, expires_ledger INTEGER NOT NULL,

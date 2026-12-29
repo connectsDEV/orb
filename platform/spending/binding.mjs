@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 // Use the approved, separately locked Stellar SDK; this package cannot install another copy.
 const { Address, StrKey, buildAuthorizationEntryPreimage, hash, nativeToScVal, xdr } =
   createRequire(new URL('../../tools/stellar/package.json', import.meta.url))('@stellar/stellar-sdk');
+export { Address, hash, nativeToScVal, xdr };
 
 export const SOURCE = 'synthetic-offline-unaudited';
 export const DAY = 86_400;
@@ -34,7 +35,8 @@ export const digest = (domain, value) => createHash('sha256').update(JSON.string
 export const requireCondition = (condition, denial) => { if (!condition) throw new Error(denial); };
 
 export function checkedPolicy(value) {
-  requireCondition(exact(value, policyKeys) && value.source === SOURCE && value.networkId === OFFLINE_NETWORK_ID &&
+  const keys = value && Object.hasOwn(value, 'hybridPublicKey') ? [...policyKeys, 'hybridPublicKey'] : policyKeys;
+  requireCondition(exact(value, keys) && value.source === SOURCE && value.networkId === OFFLINE_NETWORK_ID &&
     identifier(value.projectId) && identifier(value.buildId) && cAddress(value.account) && cAddress(value.asset) &&
     address(value.merchant) && address(value.administratorAccount) && address(value.coApproverAccount) && address(value.policySignerAccount) &&
     gAddress(value.transactionSource) && gAddress(value.feePayerAccount) && new Set([value.account,
@@ -44,7 +46,7 @@ export function checkedPolicy(value) {
     BigInt(value.total) <= BigInt(value.maximumTotal) && BigInt(value.daily) <= BigInt(value.maximumDaily) &&
     BigInt(value.maximumDaily) <= BigInt(value.maximumTotal) && i64(value.perResourceFee) && i64(value.perInclusionFee) &&
     positive(value.totalFees) && time(value.expiresAt) && ledger(value.expiresLedger), 'Invalid offline policy.');
-  return select(value, policyKeys);
+  return select(value, keys);
 }
 
 export function scopeDigest(registry, policy) {
@@ -100,8 +102,10 @@ export function planFor(policy, binding, intent) {
   };
 }
 
+export const validLimits = (total, daily) => positive(total) && positive(daily) && BigInt(daily) <= BigInt(total);
+
 export function proposedLimits(value) {
-  requireCondition(exact(value, ['total', 'daily', 'expiresAt']) && positive(value.total) &&
-    positive(value.daily) && BigInt(value.daily) <= BigInt(value.total) && time(value.expiresAt), 'Invalid budget proposal.');
+  requireCondition(exact(value, ['total', 'daily', 'expiresAt']) && validLimits(value.total, value.daily) &&
+    time(value.expiresAt), 'Invalid budget proposal.');
   return select(value, ['total', 'daily', 'expiresAt']);
 }
