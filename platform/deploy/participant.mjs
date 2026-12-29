@@ -6,7 +6,7 @@ import { RoomError } from '../room/client.mjs';
  * across RoomHost restarts, including when there is no room left to resume. */
 export function openParticipant(notices, onView) {
   const changes = new EventEmitter();
-  let client, view, generation = 0;
+  let client, view, failure, generation = 0;
   function publish(status, board) {
     view = Object.freeze({ status, board: board && Object.freeze(board) });
     onView?.(view);
@@ -15,7 +15,11 @@ export function openParticipant(notices, onView) {
   notices.on('message', status => {
     if (view?.status === 'interrupted') return;
     generation++;
-    publish(status === 'frozen' ? 'frozen' : 'interrupted', null);
+    try { publish(status === 'frozen' ? 'frozen' : 'interrupted', null); }
+    catch (cause) {
+      failure = new Error('Participant status delivery failed', { cause });
+      changes.emit('view', view);
+    }
   });
   async function enter(connection, op, data, scope) {
     const before = generation;
@@ -44,7 +48,8 @@ export function openParticipant(notices, onView) {
       return reply;
     },
     async observe(status) {
-      if (view?.status !== status) await once(changes, 'view', { signal: AbortSignal.timeout(3000) });
+      if (!failure && view?.status !== status) await once(changes, 'view', { signal: AbortSignal.timeout(3000) });
+      if (failure) throw failure;
       if (view?.status !== status) throw new RoomError('unavailable');
       return view;
     },

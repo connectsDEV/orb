@@ -15,7 +15,7 @@ export async function pinnedWs() {
   const pin = lock.packages['node_modules/ws'];
   requireThat(pin.version === '8.23.4' && pin.integrity ===
     'sha512-fCvBW950sCPQdxt9hnxMvBNfEuoVX+yoX47AfFV1lrNkH2UVa51ek9M44MbNYqJ8yL6akB3JNdzSYGjeDv3DMw==' &&
-    require.resolve('ws/package.json') === await realpath(new URL('node_modules/ws/package.json', kit)) &&
+    await realpath(require.resolve('ws/package.json')) === await realpath(new URL('node_modules/ws/package.json', kit)) &&
     require('ws/package.json').version === pin.version, 'ws_pin_changed');
   return require('ws');
 }

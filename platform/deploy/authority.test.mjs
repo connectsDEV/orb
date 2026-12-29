@@ -1,6 +1,18 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { rehearseBeacon } from './rehearse.mjs';
+import { MessageChannel } from 'node:worker_threads';
+import { openParticipant } from './participant.mjs';
+
+test('a failing loss notification reaches the participant waiting for recovery', async () => {
+  const { port1, port2 } = new MessageChannel();
+  const participant = openParticipant(port1, () => { throw new Error('offline display'); });
+  try {
+    port2.postMessage('frozen');
+    await assert.rejects(participant.observe('frozen'), /status delivery failed/);
+    await assert.rejects(participant.observe('frozen'), /status delivery failed/);
+  } finally { participant.close(); port2.close(); }
+});
 
 test('packaged Beacon: drop, fence, rehydrate, resnapshot and interrupt on a lost cut', {
   skip: process.env.BAGLE_DEPLOY_TLS_TEST !== '1', timeout: 45000,
