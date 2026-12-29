@@ -32,7 +32,14 @@ export function three(parent) {
       beacon.position.set(cell - 4, .36, 0);
       renderer.render(scene, camera);
     },
-    read: () => Math.round(disc.transform.baseVal.getItem(0).matrix.e / 80) + 4,
+    read() {
+      const tile = renderer.domElement.querySelector('path');
+      if (!tile?.checkVisibility() || getComputedStyle(tile).stroke === 'none' ||
+          getComputedStyle(tile).fill === getComputedStyle(disc).fill) {
+        throw new Error('Three.js lane is not visible');
+      }
+      return Math.round(disc.transform.baseVal.getItem(0).matrix.e / 80) + 4;
+    },
     destroy() {
       geometry.dispose();
       material.dispose();

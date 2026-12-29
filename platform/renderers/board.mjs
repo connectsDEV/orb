@@ -40,7 +40,10 @@ export function board(parent, name) {
       const marker = parent.querySelector('.beacon-cell[aria-current="true"]');
       if (marker) {
         const other = marker.nextElementSibling ?? marker.previousElementSibling;
-        if (!marker.checkVisibility() || getComputedStyle(marker).backgroundColor === getComputedStyle(other).backgroundColor) {
+        const active = getComputedStyle(marker);
+        const inactive = getComputedStyle(other);
+        if (!marker.checkVisibility() || (active.backgroundColor === inactive.backgroundColor &&
+            active.borderTopWidth === inactive.borderTopWidth)) {
           throw new Error('Beacon marker is not visible');
         }
       }

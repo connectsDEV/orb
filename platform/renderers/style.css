@@ -5,6 +5,12 @@ button, select { touch-action: manipulation; }
 .track { min-width: 0; }
 .track iframe, .track svg, .scene canvas { display: block; border: 0; width: 100% !important; height: auto !important; aspect-ratio: 720 / 128; }
 .scene { margin: 0; overflow: hidden; }
+/* SVGRenderer's inline styles are unavailable under the lobby content policy. */
+.track svg path { fill: #729cc4 !important; stroke: #243445; stroke-width: .5; }
+@media (forced-colors: active) {
+  .track svg path { fill: Canvas !important; stroke: CanvasText; }
+  .track svg circle { fill: Highlight; }
+}
 .orbit .beacon-cell { border-radius: 50%; }
 .orbit .beacon-cell[aria-current="true"] { background: #8bd8ff; border-color: #8bd8ff; }
 [data-event]:empty { display: none; }
