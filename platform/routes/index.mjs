@@ -14,6 +14,7 @@ const opaque = value => typeof value === 'string' && value.length > 0 && value.l
 const exact = (value, keys) => capability(value) && Object.keys(value).length === keys.length &&
   keys.every(key => Object.hasOwn(value, key));
 const amount = value => uint(value, 127) && value !== '0';
+const validReleaseId = value => typeof value === 'string' && /^[0-9a-f]{32}$/.test(value);
 const scopeKeys = ['projectId', 'gameId', 'campaignId', 'roomId'];
 const scopeOf = ({ projectId, gameId, campaignId, roomId }) => ({ projectId, gameId, campaignId, roomId });
 
@@ -71,8 +72,8 @@ export function openSponsorRoutes({ path, approval, approvedDigest }, { creator,
   const epoch = JSON.stringify([TESTNET, pins.resetAnchor.ledger, pins.resetAnchor.ledgerHash]);
   const db = new DatabaseSync(path);
   const sql = statement => db.prepare(statement);
-  function atomic(action, begin = 'BEGIN IMMEDIATE') {
-    db.exec(begin);
+  function atomic(action) {
+    db.exec('BEGIN IMMEDIATE');
     try {
       const result = action();
       db.exec('COMMIT');
@@ -102,9 +103,11 @@ export function openSponsorRoutes({ path, approval, approvedDigest }, { creator,
         epoch TEXT NOT NULL, event_id TEXT NOT NULL, tx_hash TEXT NOT NULL,
         operation_index INTEGER NOT NULL, event_index INTEGER NOT NULL, ledger INTEGER NOT NULL,
         evidence_digest TEXT NOT NULL, kind TEXT NOT NULL, owner TEXT NOT NULL,
-        PRIMARY KEY (epoch, event_id), UNIQUE (epoch, tx_hash, operation_index, event_index),
+        PRIMARY KEY (epoch, event_id), UNIQUE (epoch, tx_hash),
         FOREIGN KEY (epoch) REFERENCES w_route_epoch_v2(epoch)
       ) STRICT;
+      CREATE UNIQUE INDEX IF NOT EXISTS w_event_position_v2
+        ON w_event_v2 (epoch, substr(event_id, 1, 19));
     `);
     atomic(() => {
       const pinned = sql('SELECT approval FROM w_route_epoch_v2 WHERE epoch = ?').get(epoch);
@@ -144,9 +147,11 @@ export function openSponsorRoutes({ path, approval, approvedDigest }, { creator,
   }
   function record(transfer, evidenceDigest, kind, owner) {
     const { transactionHash, eventId, operationIndex, eventIndex, ledger } = transfer;
-    insist(!sql(`SELECT 1 FROM w_event_v2 WHERE epoch = ? AND (event_id = ? OR
-      (tx_hash = ? AND operation_index = ? AND event_index = ?))`)
-      .get(epoch, eventId, transactionHash, operationIndex, eventIndex), 'Replayed event identity or coordinates');
+    // Each one-operation envelope yields one accepted transfer. The validated TOID prefix
+    // identifies its ledger and application order independently of the transfer event index.
+    insist(!sql(`SELECT 1 FROM w_event_v2 WHERE epoch = ? AND
+      (tx_hash = ? OR substr(event_id, 1, 19) = ?)`)
+      .get(epoch, transactionHash, eventId.slice(0, 19)), 'Replayed transaction or event coordinates');
     sql('INSERT INTO w_event_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .run(epoch, eventId, transactionHash, operationIndex, eventIndex, Number(ledger), evidenceDigest, kind, owner);
   }
@@ -212,7 +217,7 @@ export function openSponsorRoutes({ path, approval, approvedDigest }, { creator,
       operating(actor);
       insist(exact(request, ['routeId', 'releaseId', 'amountStroops']), 'Invalid release reservation');
       const { routeId, releaseId, amountStroops } = request;
-      insist(typeof releaseId === 'string' && /^[0-9a-f]{32}$/.test(releaseId) && amount(amountStroops), 'Invalid release reservation');
+      insist(validReleaseId(releaseId) && amount(amountStroops), 'Invalid release reservation');
       return atomic(() => {
         const prior = releaseRow(releaseId);
         if (prior) {
@@ -233,7 +238,7 @@ export function openSponsorRoutes({ path, approval, approvedDigest }, { creator,
     },
     confirmRelease(actor, releaseId, capture) {
       operating(actor);
-      insist(typeof releaseId === 'string' && /^[0-9a-f]{32}$/.test(releaseId), 'Invalid release ID');
+      insist(validReleaseId(releaseId), 'Invalid release ID');
       const pinnedCapture = evidence(capture);
       return atomic(() => {
         const release = releaseRow(releaseId);

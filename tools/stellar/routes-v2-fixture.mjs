@@ -61,24 +61,31 @@ export function routeFixture(epochByte) {
   const chain = ledger => ({ networkPassphrase: TESTNET, xlmSac: XLM_SAC, receivingContract, resetAnchor,
     evidenceLedger: String(ledger), evidenceLedgerHash: String(ledger) === resetAnchor.ledger
       ? resetAnchor.ledgerHash : hex(hash(Buffer.from(`offline route ledger ${ledger}`))) });
-  const captured = (tx, entries = [], position = 1n) => ({ version: ROUTE_VERSION, chain: chain(tx.ledger), transaction: tx, entries,
-    coordinates: [{ transactionHash: tx.hash, scope: 'operation', operationIndex: 0, eventIndex: 0,
-      eventId: `${String((BigInt(tx.ledger) << 32n) | (position << 12n)).padStart(19, '0')}-0000000000` }] });
-  function deposit(ledger, from, to, units, { wrapper, signer = from, token = XLM_SAC, eventTag, position } = {}) {
+  const captured = (tx, entries = [], { position = 1n, eventIndex = 0, evidenceLedger = tx.ledger } = {}) => ({
+    version: ROUTE_VERSION, chain: chain(evidenceLedger), transaction: tx, entries,
+    coordinates: [{ transactionHash: tx.hash, scope: 'operation', operationIndex: 0, eventIndex,
+      eventId: `${String((BigInt(tx.ledger) << 32n) | (position << 12n)).padStart(19, '0')}-${String(eventIndex).padStart(10, '0')}` }],
+  });
+  function deposit(ledger, from, to, units, { wrapper, signer = from, token = XLM_SAC, eventTag, position, shiftEvent = false } = {}) {
     const destination = sc(to);
     const tag = destination.type === 'scAddressTypeMuxedContract' ? destination.value.id.toString() : null;
     const receiver = tag === null ? to : StrKey.encodeContract(destination.value.contractId.value);
     const direct = call(token, 'transfer', [addr(from), addr(to), value(units)]);
+    const events = [transfer(from, receiver, units, eventTag === undefined ? tag : eventTag, token)];
+    // Negative control: alternate result and metadata, but identical envelope.
+    if (shiftEvent) events.unshift(transfer(from, receiver, 1, null, contract(0x44)));
     return captured(transaction(ledger, signer, wrapper ? call(contract(0x77), 'forward', []) : direct,
-      [transfer(from, receiver, units, eventTag === undefined ? tag : eventTag, token)], { authCall: direct }), [], position);
+      events, { authCall: direct }), [], { position, eventIndex: Number(shiftEvent) });
   }
-  function release(ledger, { signer = authority, id = releaseId, tag = treasuryRouteId, to = treasury, units = 100n } = {}) {
+  function release(ledger, { signer = authority, id = releaseId, tag = treasuryRouteId,
+    to = treasury, units = 100n, receiverConfigLedger = Number(receiverInstance.lastModifiedLedger) } = {}) {
     const idVal = xdr.ScVal.scvBytes(Buffer.from(id, 'hex'));
     const marker = data(receivingContract, vec([sym('Released'), idVal]), xdr.ScVal.scvBool(true));
     const markerChange = xdr.LedgerEntryChange.ledgerEntryCreated(new xdr.LedgerEntry({ ext, data: marker, lastModifiedLedgerSeq: ledger }));
     return captured(transaction(ledger, signer, call(receivingContract, 'release', [idVal, xdr.ScVal.scvU64(BigInt(tag)), value(units)]),
       [transfer(receivingContract, to, units, null, XLM_SAC)], { changes: [markerChange] }),
-    [receiverInstance, receiverCode, contractSnapshot(marker, ledger)]);
+    [{ ...receiverInstance, lastModifiedLedger: String(receiverConfigLedger) }, receiverCode, contractSnapshot(marker, ledger)],
+    { evidenceLedger: Math.max(ledger, receiverConfigLedger) });
   }
   function balances(ledger, pool, first, second) {
     const poolData = data(XLM_SAC, vec([sym('Balance'), addr(receivingContract)]), map({ amount: value(pool),

@@ -49,7 +49,7 @@ test('two sponsors fund separate rooms in one campaign; one sponsor funds a seco
   const badTreasury = f.balances(100, 2175, 3101, 4500);
   const movedOtherTreasury = f.balances(100, 2175, 3100, 4501);
   const request = { routeId: tagA, releaseId: f.releaseId, amountStroops: '100' };
-  const held = { routeId: tagB, releaseId: '77'.repeat(16), amountStroops: '140' };
+  const held = { routeId: tagB, releaseId: '77'.repeat(16), amountStroops: '100' };
   const { open, opening } = setup(t, f, [first, second, third, release, beforeRelease, afterRelease, badPool, badTreasury, movedOtherTreasury]);
   {
     using sdk = open();
@@ -74,8 +74,8 @@ test('two sponsors fund separate rooms in one campaign; one sponsor funds a seco
     assert.equal(sdk.reserveRelease(operator, request).state, 'reserved');
     assert.equal(sdk.reserveRelease(operator, held).state, 'reserved');
     const before = sdk.reconcile(operator, opening, beforeRelease);
-    assert.deepEqual(before.pool, { openingStroops: '25', observedStroops: '2275', availableStroops: '2010',
-      reservedStroops: '240', unattributedStroops: '0', matches: true });
+    assert.deepEqual(before.pool, { openingStroops: '25', observedStroops: '2275', availableStroops: '2050',
+      reservedStroops: '200', unattributedStroops: '0', matches: true });
     assert.deepEqual(before.recipients, [
       { treasury: f.treasury, openingStroops: '3000', observedStroops: '3000', releasedStroops: '0', matches: true },
       { treasury: f.otherTreasury, openingStroops: '4500', observedStroops: '4500', releasedStroops: '0', matches: true },
@@ -88,6 +88,7 @@ test('two sponsors fund separate rooms in one campaign; one sponsor funds a seco
     // Stop fences new work; existing reservations are still recoverable without authorizing a resend.
     sdk.stop(creator);
     assert.throws(() => sdk.reserveRelease(operator, { ...request, releaseId: '44'.repeat(16) }), /stopped/);
+    assert.throws(() => sdk.confirmRelease(operator, held.releaseId, release), /snapshot entries/);
     const observed = sdk.confirmRelease(operator, f.releaseId, release);
     assert.equal(observed.state, 'released');
     assert.equal(observed.treasury, f.treasury);
@@ -95,8 +96,8 @@ test('two sponsors fund separate rooms in one campaign; one sponsor funds a seco
     assert.throws(() => sdk.reconcile(operator, opening, beforeRelease), /predates/);
     assert.throws(() => sdk.reconcile(auditor, opening, afterRelease), /authority/);
     const cut = sdk.reconcile(operator, opening, afterRelease);
-    assert.deepEqual(cut.pool, { openingStroops: '25', observedStroops: '2175', availableStroops: '2010',
-      reservedStroops: '140', unattributedStroops: '0', matches: true });
+    assert.deepEqual(cut.pool, { openingStroops: '25', observedStroops: '2175', availableStroops: '2050',
+      reservedStroops: '100', unattributedStroops: '0', matches: true });
     assert.deepEqual(cut.recipients, [
       { treasury: f.treasury, openingStroops: '3000', observedStroops: '3100', releasedStroops: '100', matches: true },
       { treasury: f.otherTreasury, openingStroops: '4500', observedStroops: '4500', releasedStroops: '0', matches: true },
@@ -115,7 +116,7 @@ test('two sponsors fund separate rooms in one campaign; one sponsor funds a seco
     assert.throws(() => sdk.confirmRelease(operator, f.releaseId, release), /already confirmed/);
     assert.throws(() => sdk.credit(operator, roomA, first), /stopped/);
     assert.deepEqual(monetary(sdk.read(sponsorA, tagA)), ['1000', '900', '0', '100']);
-    assert.deepEqual(monetary(sdk.read(sponsorB, tagB)), ['1000', '860', '140', '0']);
+    assert.deepEqual(monetary(sdk.read(sponsorB, tagB)), ['1000', '900', '100', '0']);
     assert.deepEqual(monetary(sdk.read(sponsorA, tagC)), ['250', '250', '0', '0']);
   }
 });
@@ -181,16 +182,60 @@ test('wrong scope, tags, senders, forwarding, authorization, asset and epoch nev
   assert.deepEqual(monetary(reset.read(sponsorA, tagA)), ['500', '500', '0', '0']);
 });
 
+test('conflicting native transfer positions in the same envelope cannot credit again after restart', t => {
+  const f = routeFixture();
+  const conventional = f.deposit(90, f.sourceA, f.w(tagA), 500);
+  const shifted = f.deposit(90, f.sourceA, f.w(tagA), 500, { shiftEvent: true });
+  assert.equal(shifted.transaction.hash, conventional.transaction.hash);
+  assert.notEqual(shifted.coordinates[0].eventIndex, conventional.coordinates[0].eventIndex);
+  for (const [initial, conflicting] of [[conventional, shifted], [shifted, conventional]]) {
+    const { open } = setup(t, f, [conventional, shifted]);
+    {
+      using sdk = open();
+      sdk.issue(sponsorA, tagA);
+      sdk.credit(operator, roomA, initial);
+    }
+    {
+      using sdk = open();
+      assert.throws(() => sdk.credit(operator, roomA, conflicting), /Replayed transaction/);
+      assert.deepEqual(monetary(sdk.read(sponsorA, tagA)), ['500', '500', '0', '0']);
+    }
+  }
+});
+
+test('a ledger application position belongs to one envelope across restart, independent of transfer index', t => {
+  const f = routeFixture();
+  const first = f.deposit(90, f.sourceA, f.w(tagA), 500);
+  const conflict = f.deposit(90, f.sourceB, f.w(tagB), 200, { shiftEvent: true });
+  const second = f.deposit(90, f.sourceB, f.w(tagB), 200, { position: 2n });
+  const { open } = setup(t, f, [first, conflict, second]);
+  {
+    using sdk = open();
+    sdk.issue(sponsorA, tagA);
+    sdk.issue(sponsorB, tagB);
+    sdk.credit(operator, roomA, first);
+  }
+  {
+    using sdk = open();
+    assert.throws(() => sdk.credit(operator, roomB, conflict), /event coordinates/);
+    assert.deepEqual(monetary(sdk.read(sponsorB, tagB)), ['0', '0', '0', '0']);
+    sdk.credit(operator, roomB, second);
+    assert.deepEqual(monetary(sdk.read(sponsorB, tagB)), ['200', '200', '0', '0']);
+    assert.deepEqual(monetary(sdk.read(sponsorA, tagA)), ['500', '500', '0', '0']);
+  }
+});
+
 test('only the exact operator-authorized release clears a held reservation', t => {
   const f = routeFixture();
   const deposit = f.deposit(91, f.sourceA, f.w(tagA), 1000);
   const excess = f.deposit(92, f.sourceA, f.w(tagA), 501);
   const early = f.release(90), permitted = f.release(99), sameReservationAgain = f.release(100);
+  const newerConfig = f.release(98, { receiverConfigLedger: 99 });
   const denied = [f.release(93, { signer: f.sourceA }), f.release(94, { to: f.otherTreasury }),
     f.release(95, { id: '23'.repeat(16) }), f.release(96, { tag: f.otherTreasuryRouteId }), f.release(97, { units: 99 })];
   const unknown = f.balances(100, 925, 3100, 4500);
   const request = { routeId: tagA, releaseId: f.releaseId, amountStroops: '100' };
-  const { open, opening } = setup(t, f, [deposit, excess, early, permitted, sameReservationAgain, unknown, ...denied]);
+  const { open, opening } = setup(t, f, [deposit, excess, early, permitted, sameReservationAgain, newerConfig, unknown, ...denied]);
   {
     using sdk = open();
     sdk.issue(sponsorA, tagA);
@@ -201,6 +246,7 @@ test('only the exact operator-authorized release clears a held reservation', t =
     sdk.reserveRelease(operator, request);
     assert.throws(() => sdk.reserveRelease(operator, { ...request, routeId: tagB }), /Conflicting/);
     assert.throws(() => sdk.confirmRelease(operator, f.releaseId, early), /predates/);
+    assert.throws(() => sdk.confirmRelease(operator, f.releaseId, newerConfig), /configuration snapshot is newer/);
     for (const capture of denied) assert.throws(() => sdk.confirmRelease(operator, f.releaseId, capture), /Ledger:/);
     assert.deepEqual(monetary(sdk.read(sponsorA, tagA)), ['1000', '900', '100', '0']);
     assert.equal(sdk.reconcile(operator, opening, unknown).pool.matches, false);
