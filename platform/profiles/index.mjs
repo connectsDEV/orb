@@ -33,10 +33,37 @@ function fromBytes(bytes) {
   return utf8.decode(bytes);
 }
 
+function parsePublicJson(text) {
+  // Check member names before JSON.parse can discard duplicates or normalize escapes.
+  // Consume entire strings so syntax inside string values cannot affect object nesting.
+  const objects = [];
+  const colon = /[ \t\r\n]*:/y;
+  for (const match of text.matchAll(/"(?:[^"\\]|\\[\s\S])*"|[{}]/g)) {
+    const token = match[0];
+    if (token === '{') objects.push(new Set());
+    else if (token === '}') objects.pop();
+    else {
+      colon.lastIndex = match.index + token.length;
+      if (!colon.test(text)) continue;
+      const members = objects.at(-1);
+      if (!members) throw new Error('Invalid public JSON member.');
+      if (token.includes('\\')) throw new Error('Escaped public JSON member name.');
+      if (members.has(token)) throw new Error('Duplicate public JSON member name.');
+      members.add(token);
+    }
+  }
+  return JSON.parse(text);
+}
+
+export function parsePublicProfileJson(bytes) {
+  return parsePublicJson(fromBytes(bytes));
+}
+
 function versionId(ruleId, version) {
-  if (!identifier(ruleId) || !Number.isSafeInteger(version) || version < 1 || ruleId === 'plurality-7-v1') {
+  if (!identifier(ruleId) || !Number.isSafeInteger(version) || version < 1) {
     throw new Error('Invalid proof profile identity.');
   }
+  if (ruleId === 'plurality-7-v1' || ruleId === 'lap-target-3-v1') throw new Error('Reserved proof profile identity.');
   return `${ruleId}/${version}`;
 }
 
@@ -57,7 +84,7 @@ function reviewedRule(definition, keyBytes) {
     return true;
   })) throw new Error('Invalid proof profile public inputs.');
   const keyText = fromBytes(keyBytes);
-  const key = JSON.parse(keyText);
+  const key = parsePublicJson(keyText);
   const keyFields = ['protocol', 'curve', 'nPublic', 'vk_alpha_1', 'vk_beta_2', 'vk_gamma_2', 'vk_delta_2', 'IC'];
   if (Object.hasOwn(key ?? {}, 'vk_alphabeta_12')) {
     keyFields.push('vk_alphabeta_12');
@@ -193,7 +220,7 @@ export function createProfileRegistry({ reviews }) {
       const rule = registeredRule(id);
       if (binding.reviewSha256 !== rule.reviewSha256) throw new Error('Proof profile review mismatch.');
       const text = evidence instanceof Uint8Array ? fromBytes(evidence) : undefined;
-      const record = publicEvidence(text === undefined ? evidence : JSON.parse(text), binding, rule);
+      const record = publicEvidence(text === undefined ? evidence : parsePublicJson(text), binding, rule);
       if (text !== undefined && text !== JSON.stringify(record) + '\n') throw new Error('Proof evidence is not canonical.');
       const signals = [...halves(binding.contextSha256), ...rule.fields.map(({ name }) => record.publicInputs[name])];
       if (await verifyOffline({ key: rule.key, signals, proof: record.proof }) !== true) throw new Error('Invalid proof profile proof.');

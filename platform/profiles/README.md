@@ -23,16 +23,17 @@ Assign a fresh session ID for each event occurrence. The adapter derives a synth
 
 ## Author a new rule without a kit fork
 
-1. Specify a distinct `ruleId`, integer `version`, public statement and private witness. Prove the exact predicate with an already trusted implementation; package the prover independently. This registry supports Groth16/BN254 keys and proofs in the snarkjs JSON format. The first two public field elements are the high and low 128-bit big-endian halves of the **context SHA-256**, in that order as canonical decimal strings (`contextSignals(binding)` gives both). A circuit must constrain them as part of the claim, not merely declare unused public inputs. The remaining signals are in `publicInputs` declaration order. A schema range check is not a substitute for a constraint that the intended claim needs.
+1. Specify a distinct `ruleId`, integer `version`, public statement and private witness. The built-in IDs `plurality-7-v1` and `lap-target-3-v1` are reserved; an extension cannot enroll either ID. Prove the exact predicate with an already trusted implementation; package the prover independently. This registry supports Groth16/BN254 keys and proofs in the snarkjs JSON format. The first two public field elements are the high and low 128-bit big-endian halves of the **context SHA-256**, in that order as canonical decimal strings (`contextSignals(binding)` gives both). A circuit must constrain them as part of the claim, not merely declare unused public inputs. The remaining signals are in `publicInputs` declaration order. A schema range check is not a substitute for a constraint that the intended claim needs.
 2. Run a separately reviewed setup for that circuit. Record the source SHA-256, setup identifier, tool versions and setup provenance; protect or destroy setup secrets according to the reviewed process. Export only the verification key, never the proving witness or setup secrets. A fresh in-memory development setup like the example below is **not** a release setup or independent security audit.
 3. Supply `{ruleId,version,sourceSha256,setupId,publicInputs}`; each field declaration is exactly `{name,min,max}` with inclusive, canonical unsigned decimal-string bounds in the BN254 scalar range. Names are unique and ordered. IDs use 1–128 characters, starting with an ASCII letter or digit and continuing with letters, digits, `.`, `_`, `:`, or `-`; SHA-256 values are 64 lowercase hex digits. No executable author code or dependencies enter the verifier. The evidence has exactly `format`, `binding`, `publicInputs`, and `proof`. The statement values, proof points and any commitments must themselves be approved for disclosure; a public field name is not a privacy guarantee. Use no witness-derived debug output, game checkpoint, witness, opening, raw private choice or secret in exports.
 4. An independent verifier reviewer checks the pinned source and build, predicate vs. declared bounds and signal order, public context binding and disclosure, setup trust and exact verification-key bytes, and positive/negative vectors. Required negatives include a transplant with rewritten metadata, altered key/version and a boundary violation. Review both the implementation and the actual public files. `profileReviewDigest(candidate)` fingerprints this combination of definition, key, and verifier format. Computing the digest is **not** approval. Distribute the reviewed digest and active/retired state to operators and verifiers over a trusted configuration path separate from the evidence; never trust a key, review policy or expected context supplied by a claimant.
 
 ```js
-import { createProfileRegistry } from '@bagle/proof-profiles';
+import { createProfileRegistry, parsePublicProfileJson } from '@bagle/proof-profiles';
 
 const registry = createProfileRegistry({ reviews: [reviewedProfile] });
 // reviewedProfile = { ruleId, version, reviewSha256, state: 'active' }
+const definition = parsePublicProfileJson(definitionBytes);
 registry.register({ definition, keyBytes }); // keyBytes: raw verification-key.json bytes
 const binding = registry.bind({ ruleId: reviewedProfile.ruleId, version: reviewedProfile.version, scope });
 // Give binding.contextSha256 to the private prover. It returns only the public inputs and proof.
@@ -41,6 +42,8 @@ const evidenceBytes = registry.encodeEvidence(binding, publicInputs, proof);
 // derives its expected binding from the event it was asked to verify.
 const { status, contextSha256 } = await registry.verify(evidenceBytes, binding);
 ```
+
+Public setup and evidence files use UTF-8 with unique, unescaped JSON member names at every depth. Use `parsePublicProfileJson` for byte input such as `definition.json` so duplicate or escaped names are refused before decoding; the registry applies the same rule to raw verification keys and evidence files.
 
 The binding locks the definition, verifier format, key bytes, rule version and `{projectId,buildId,eventId,sessionId,networkId}`. A compatible event can use a new binding without a new setup; never reuse a proof across bindings. The registry never selects a profile by guessing from an event or interpreting signals from a different profile. `verify()` also accepts an already-decoded data object; for file interchange use the canonical UTF-8 bytes produced by `encodeEvidence()`, which reject ambiguous JSON or extra fields. The byte limit is 16,384 per key or evidence artifact, and a profile has 1–32 named inputs in addition to two context signals. No extended input types or curves are implied. Verification errors are denials, never retries or permission to dispatch.
 

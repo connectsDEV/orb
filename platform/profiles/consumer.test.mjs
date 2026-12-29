@@ -120,12 +120,32 @@ test('a clean verifier accepts the private resource budget boundary, not altered
   assert.equal(inputs.budgetUnits, '4294967295');
   const bytes = registry.encodeEvidence(binding, inputs, proof);
   await writeFile(evidenceFile, bytes);
-  const { stdout } = await exec(process.execPath, [verifier, policyFile, publicDir, evidenceFile], { timeout: 15_000 });
+  const verifyFile = () => exec(process.execPath, [verifier, policyFile, publicDir, evidenceFile], { timeout: 15_000 });
+  const { stdout } = await verifyFile();
   const result = JSON.parse(stdout);
   assert.equal(result.status, 'valid');
   assert.equal(result.contextSha256, binding.contextSha256);
   assert.equal(result.ledger, 'not_checked');
   t.diagnostic(JSON.stringify({ author: metrics, verifier: result }));
+
+  const definitionFile = join(publicDir, 'definition.json');
+  const keyFile = join(publicDir, 'verification-key.json');
+  const originalDefinition = await readFile(definitionFile, 'utf8');
+  const keyText = candidate.keyBytes.toString('utf8');
+  const evidenceText = bytes.toString('utf8');
+  for (const [file, original, altered, error] of [
+    [definitionFile, originalDefinition, originalDefinition.replace('"min"', '"min":"0","min"'), /Duplicate public JSON member name/],
+    [definitionFile, originalDefinition, originalDefinition.replace('"max"', '"\\u006dax"'), /Escaped public JSON member name/],
+    [keyFile, keyText, keyText.replace('"protocol"', '"protocol":"groth16","protocol"'), /Duplicate public JSON member name/],
+    [keyFile, keyText, keyText.replace('"protocol"', '"\\u0070rotocol"'), /Escaped public JSON member name/],
+    [evidenceFile, evidenceText, evidenceText.replace('"budgetUnits"', '"budgetUnits":"0","budgetUnits"'), /Duplicate public JSON member name/],
+    [evidenceFile, evidenceText, evidenceText.replace('"budgetUnits"', '"\\u0062udgetUnits"'), /Escaped public JSON member name/],
+  ]) {
+    assert.notEqual(altered, original);
+    await writeFile(file, altered);
+    await assert.rejects(verifyFile(), failure => error.test(failure.stderr) && failure.stdout === '');
+    await writeFile(file, original);
+  }
 
   const { ruleId, version } = binding;
   const record = JSON.parse(bytes);
@@ -135,7 +155,16 @@ test('a clean verifier accepts the private resource budget boundary, not altered
   await assert.rejects(registry.verify(transplanted, other), /Invalid proof profile proof/);
   await assert.rejects(registry.verify({ ...record, binding: { ...binding, version: 2 } }, binding), /context mismatch/);
   assert.throws(() => registry.bind({ ruleId, version: 2, scope }), /not reviewed/);
-  assert.throws(() => registry.bind({ ruleId: 'lap-target-3-v1', version, scope }), /not reviewed/);
+  for (const reserved of ['plurality-7-v1', 'lap-target-3-v1']) {
+    const definition = { ...candidate.definition, ruleId: reserved };
+    assert.throws(() => profileReviewDigest({ ...candidate, definition }), /Reserved proof profile identity/);
+    assert.throws(() => registry.register({ ...candidate, definition }), /Reserved proof profile identity/);
+    assert.throws(() => createProfileRegistry({ reviews: [{ ...review, ruleId: reserved }] }), /Reserved proof profile identity/);
+    await writeFile(policyFile, JSON.stringify({ review: { ...review, ruleId: reserved }, scope }));
+    await writeFile(definitionFile, JSON.stringify(definition));
+    await assert.rejects(verifyFile(), failure =>
+      /Reserved proof profile identity/.test(failure.stderr) && failure.stdout === '');
+  }
   const alteredKey = JSON.parse(candidate.keyBytes);
   alteredKey.vk_alpha_1 = alteredKey.IC[0];
   const fresh = createProfileRegistry({ reviews: [review] });
@@ -150,7 +179,8 @@ test('a clean verifier accepts the private resource budget boundary, not altered
   await assert.rejects(registry.verify({ ...record, publicInputs: { ...inputs, budgetUnits: '4294967294' } }, binding), /Invalid proof profile proof/);
   assert.throws(() => registry.encodeEvidence(binding, { ...inputs, witness: 'private' }, proof), /public fields/);
   assert.throws(() => registry.encodeEvidence(binding, inputs, { ...proof, opening: 'private' }), /public fields/);
-  await assert.rejects(registry.verify(Buffer.concat([Buffer.from('{"publicInputs":{},'), bytes.subarray(1)]), binding), /not canonical/);
+  await assert.rejects(registry.verify(Buffer.concat([Buffer.from('{"publicInputs":{},'), bytes.subarray(1)]), binding), /Duplicate public JSON member name/);
+  await assert.rejects(registry.verify(Buffer.concat([bytes, Buffer.from('\n')]), binding), /not canonical/);
   const pending = registry.verify(record, binding);
   registry.retire(ruleId, version);
   await assert.rejects(pending, /retired/);
