@@ -74,6 +74,7 @@ export function select(path, kit) {
     if (path === 'AGENTS.md' || path.startsWith('.agents/') || path.startsWith('artifacts/') ||
         path === 'docs/adr/0001-public-harness-interface.md' ||
         path === 'docs/room-v2.md' || path === 'docs/beacon-v2.json' ||
+        path.startsWith('platform/') ||
         kitRoots.some(root => path.startsWith(`${root}/`))) return false;
   }
   throw new Error(`Unclassified committed path: ${JSON.stringify(path)}`);
