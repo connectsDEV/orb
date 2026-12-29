@@ -2,6 +2,8 @@
 
 Beacon is an original, offline fixture for the public `@bagle/room` client and `@bagle/room/node` loopback host. It is not a hosted service, playtest, or game-engine qualification. Use the repository's pinned `docs/beacon-v2.json` as input; the package does not carry a second transcript.
 
+Node hosts can import `beacon`, `beaconBuild`, `beaconDefinition`, `createBeaconGame` and `openBeaconGameStore` from `@bagle/room/beacon` without importing room internals. The [lobby example](../../lobby/demo.mjs) shows the original game running behind a ready check and a delayed spectator surface.
+
 ## Run from the repository root
 
 Use Node 26.13.1 or later:

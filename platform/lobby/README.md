@@ -1,0 +1,84 @@
+# Bagle lobby
+
+`@bagle/lobby` is a private Node package for local matchmaking, room invites and ready checks. It gives a game author a waiting room and keeps seat assignment, actions and reconnects on the public `bagle/room/v2` interface. The bundled Beacon demo uses the original first-party nine-cell game harness. No provider, account, payment, signup or installation is needed.
+
+## Baseline and launch
+
+Use Node 26.13.1 or later. From the Orbit root:
+
+```sh
+# Before lobby integration: the original Beacon conformance replay, not a human join workflow.
+node platform/room/beacon/replay.mjs docs/beacon-v2.json
+
+# With lobby integration: print an ephemeral loopback URL and keep the terminal open.
+node platform/lobby/local.mjs
+
+# Deterministic public HTTP checks with the original Beacon and real room transport.
+node --test platform/lobby/lobby.test.mjs
+```
+
+The pre-lobby Beacon runs the same lane, legal actions, three-second turns, hidden opposing intents and revocable generations. Its replay provisions peers in the driver using public room commands; it does not offer a ready room, match queue or an invitation for an unscripted human. Use the replay to compare the game rules and observations, not as a measured participant time or evidence of a human trial. For a time-to-player workflow comparison, separately time an equivalent manual integration with the public room primitives and record its actual edits; do not count “not available” as zero. Stop the lobby with Ctrl+C; rooms and credentials are kept in memory and do not survive shutdown.
+
+### Exact integration edits
+
+1. `demo.mjs` supplies the unchanged public `@bagle/room/beacon` fixture to `listenLobby`, identifies the two teams (`L` and `R`) and uses a `push` bot. It pauses Beacon's game clock until Start, then maps game deadlines back to the room clock. The game reports its own effects; the room verifies and reconciles them. No game rule or game store was replaced.
+2. `ui/index.html` loads `ui/client.mjs` and `ui/style.css` from the same host; `ui/beacon.mjs` provides the game-specific lane and choices. The lobby browser client and style are exposed as `@bagle/lobby/client` and `@bagle/lobby/style.css` for another game page.
+3. A creator replacing Beacon changes the game binding, seat/team identifiers, win predicate, bot choices and game-specific UI. They do not edit lobby policy, the room authority protocol, or admission and reconnect code. `local.mjs` wires the source checkout to `demo.mjs`; `consumer.mjs` runs the same integration through the two packaged interfaces. Unused invitations and outstanding offers are canceled when the host changes.
+
+### Rehearse with only the two private packages
+
+From the repository root in PowerShell, unpack the two tarballs into a fresh temporary directory. No install scripts or public registry required. Keep the game page and adapter outside the packages.
+
+```powershell
+$work = Join-Path ([IO.Path]::GetTempPath()) ('beacon-lobby-' + [guid]::NewGuid())
+foreach ($name in 'room','lobby') {
+  $pkg = Join-Path $work "node_modules/@bagle/$name"
+  New-Item -ItemType Directory -Force $pkg | Out-Null
+  $archive = (npm pack "./platform/$name" --offline --ignore-scripts --pack-destination $work --json | ConvertFrom-Json).filename
+  tar -xf (Join-Path $work $archive) -C $pkg --strip-components 1
+}
+New-Item -ItemType Directory "$work/ui" | Out-Null
+Copy-Item platform/lobby/demo.mjs,platform/lobby/lobby.test.mjs $work
+Copy-Item platform/lobby/ui/index.html,platform/lobby/ui/beacon.mjs "$work/ui"
+Copy-Item platform/lobby/consumer.mjs "$work/local.mjs"
+node --test "$work/lobby.test.mjs"
+node "$work/local.mjs"
+```
+
+### API for game authors
+
+Import `listenLobby` from `@bagle/lobby`, `createRoomClient` from `@bagle/room`, and `createRoomHost` / `listenLoopback` from `@bagle/room/node`. Pass those three functions as `room` to `await listenLobby({ room, definition, seats, chooseBot, isFinished, assets })`. `definition` is a public room game binding; its `exchange` factory also receives a `startedAt()` getter (epoch milliseconds or `null`). Before Start, freeze the game's clock and expose no actionable decision. The HTTP fixture accepts string choices and uses the game's integer `public.turn` to fence stale clicks; optionally provide seat-private object fields or `null`. Each seat entry is a unique `{ id, team }`. `chooseBot(projection, seat)` picks a legal choice from that bot's own projection (or `undefined` to abstain). `isFinished(publicProjection)` defines game completion. `assets` is a `Map` from exact URL paths to `{ type, body }`, where `type` is the Content-Type and `body` is a string or Buffer. `onRoomClose(scope)` is optional for disposing a retired game's resources; also dispose any remaining game resources when shutting down the creator's host. The returned `{ url, close }` owns both loopback listeners.
+
+A player opts in by selecting public matching or creating a public room. Matching uses the oldest public waiting room with a free player seat. Private rooms never enter that queue. A host can invite a player into a waiting room or invite a spectator. A fragment link and the typed code are the same one-use admission: the issued code is consumed when it is exchanged for one short-lived, principal-bound room admission. A full room does not consume an unused code. Neither code nor link contains a bearer, member ID, authority generation or payment. Joining reserves a team position but cannot acquire game authority until the host starts with every human player connected and ready. Empty positions get bots at Start. Spectators can watch without readying. Host nomination plus the spectator's explicit acceptance is required to take an empty or bot seat; it never displaces a present human. Kicks and departures revoke through public room operations before anyone else can claim the seat. Beacon still applies at most one action per seat per turn, so an action recorded before a replacement remains in that turn and is not transferred as the replacement's private intent.
+
+A connected human player is the lobby host, not the game authority or creator/operator. On host disconnect or leave, the oldest connected player becomes host; if none are connected, there is no host until a human player connects. The old host's return does not undo succession. Disconnect reserves a member and seat for 15 seconds; Resume uses the same bearer and public room cursor. Reload continues the existing bearer in that tab and does not ask for a new admission. Inactivity (60 seconds without a lobby request) also enters grace. Kicked, departed or expired members cannot resume. Spectators see historical public samples, including delayed phase and finish (2 seconds by default), with no private projection, choice, submission or authoritative live board in the payload. The public room roster and moderation remain current, independent of that game projection.
+
+### Same-origin HTTP interface
+
+Use the exact printed origin. JSON POST requests require `Content-Type: application/json`; authenticated requests set `Authorization: Bearer <session>`. `GET /api/state` returns `{ state }`, or `{ state: { room: null, you: null } }` without a bearer. The room contains `members`, `seats`, `phase`, `hostId` and `game`; when present, `game.public` is the safe projection and `game.private` belongs only to the requesting seat. Spectators receive `game: null` until delayed play is available. `you` includes `canStart`, `canAct`, `promotion`, `graceUntil` and the caller's current `generation` or `null`.
+
+| POST path under `/api/` | Body | Meaning |
+| --- | --- | --- |
+| `create` | `{name, visibility}` | Create a `private` or `public` waiting room; return `{state, session}`. |
+| `match` | `{name, optIn: true}` | Find or create a public waiting room; return `{state, session}`. |
+| `join` | `{name, code}` | Exchange the code for admission; return `{state, session}`. |
+| `invite` | `{role}` | Host issues a `player` or `spectator` invite; return `{state, invite: {code, link, expiresAt, role}}`. |
+| `ready` | `{ready}` | Set own ready flag (`true` or `false`) in the waiting room. |
+| `start` | `{}` | Ready check and bot fill, then start the game. |
+| `action` | `{choice, turn}` | Submit against the current turn and live seat generation; return `{state, action}` with the room's submission ID and status. |
+| `disconnect`, `resume`, `leave` | `{}` | Drop the carrier within grace, return with a new carrier, or end membership. |
+| `kick` | `{memberId}` | Host removes another human member and fences any authority. |
+| `promote` | `{memberId}` | Host nominates a spectator; the same spectator calls with their own ID to accept. |
+
+Other successful calls return `{state}`. Errors return `{error}` with a stable code, e.g. `full`, `invite_used`, `invite_expired`, `not_ready`, `stale`, `revoked` or `expired`. Invalidating a session is an HTTP 401; a stale move or full seat is not a sign-out. Never log or copy a bearer into invite material, transcripts, or URLs.
+
+## Consented private trial
+
+Use two people and a third consenting spectator on separate browser profiles or isolated contexts on the same workstation. Share only the fragment link or code with its intended recipient. The host serves both browser assets and HTTP on `127.0.0.1` only. This cannot reach a second physical device; cross-device transport, hosted availability and independent acceptance are not established by this local exercise. Do not change the bind address, install a proxy, or use an external QR provider for this trial.
+
+1. Start a timer before opening the printed URL; create a private room as Ada. Invite Bo into the other seat. Stop the join timer when both profiles show Bo on team R. The third profile uses a separate spectator invite; it should not occupy a team. Try the first link again in a fresh context and confirm it is denied. For the last-seat race, use a new room with two valid player invitations and submit them concurrently: exactly one gets the seat. Test an invite after its displayed expiry; it must not admit.
+2. Confirm Start is unavailable until both players ready. Start and make a move from each player; inspect each profile before the turn resolves: only its own intention is visible. The spectator must not get the live turn or terminal state ahead of the configured delay and must never get choices or either intention. Capture safe observations rather than bearer, invite or raw response credentials.
+3. Disconnect and Resume Bo within grace, recording the elapsed time, same member/seat/generation and unchanged roster size. Kick Bo; a stale move and Resume from that context must be denied. Nominate the spectator and have them Accept; their member ID stays the same, their new seat generation advances, and they can act without seeing Bo's intent. Have Ada leave and verify the remaining player becomes host. Use a separate room to test a return at or after grace expiry, which must not recover the old seat.
+4. Open separate fresh profiles for public matchmaking: both deliberately opt in and land together; a private waiting room must remain undiscoverable. Run one more room with only a ready host. Start, hold the human side, and observe the bot fill R and move the beacon right. Ordinary play needs no wallet or paid service.
+
+Record the pinned revision, commands, OS and Node version, consent, baseline and exact edits, elapsed setup-to-second-player and reconnect times (seconds, per attempt), observed member/seat changes, delay and denial outcomes, corrections, and remaining game-specific work. No measurements, participant verdict, owner acceptance or managed-runtime claim are inferred from automation. The later owner should repeat the consented run and record their verdict separately against the same candidate and known limitations.

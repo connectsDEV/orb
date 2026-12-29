@@ -3,7 +3,8 @@ import test from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { beacon, openLocalBeacon } from './local.mjs';
+import { beacon } from '@bagle/room/beacon';
+import { openLocalBeacon } from './local.mjs';
 
 const startMs = 10_000;
 

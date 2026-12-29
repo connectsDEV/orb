@@ -7,7 +7,8 @@
   "exports": {
     ".": { "types": "./client.d.mts", "default": "./client.mjs" },
     "./client": { "types": "./client.d.mts", "default": "./client.mjs" },
-    "./node": { "types": "./node.d.mts", "node": "./node.mjs" }
+    "./node": { "types": "./node.d.mts", "node": "./node.mjs" },
+    "./beacon": { "node": "./beacon/index.mjs" }
   },
   "files": [
     "client.mjs",

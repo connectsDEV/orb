@@ -1,0 +1,14 @@
+{
+  "name": "@bagle/lobby",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=26.13.1" },
+  "exports": {
+    ".": { "node": "./server.mjs" },
+    "./client": "./ui/client.mjs",
+    "./style.css": "./ui/style.css"
+  },
+  "files": ["server.mjs", "ui/client.mjs", "ui/style.css"],
+  "scripts": { "demo": "node local.mjs", "test": "node --test lobby.test.mjs" }
+}
