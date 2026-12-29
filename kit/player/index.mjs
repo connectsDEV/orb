@@ -279,7 +279,8 @@ export async function listenPlayerPairing({ scope, selection, seatId, participan
       const active = session && !session.ended ? { ...scopeOf(session), authority: session.binding } : null;
       const pendingConsent = pending != null && pending.expiresAtMs > clock() &&
         pending.consentEpoch === consentEpoch && equal(projection.authority, pending.humanBinding);
-      return { scope, seatId, projection, active, pendingConsent, draining: !!(session?.ended && !session.done) };
+      return { scope, seatId, projection, active, pendingAgentId: pendingConsent ? pending.agentId : null,
+        draining: !!(session?.ended && !session.done) };
     });
   }
 

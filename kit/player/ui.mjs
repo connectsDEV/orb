@@ -31,15 +31,21 @@ function render(state) {
   show('observation', projection.private);
   show('authority', { scope, seatId, controller: active ? 'player agent' : isHuman ? 'human' : draining ? 'draining' : 'vacant',
     ...(active ? { agentId: active.agentId, expires: time(active.expiresAtMs), authority: active.authority } : { authority: projection.authority }) });
-  if (!state.pendingConsent) displayedCode = null;
-  if (status.dataset.offline) {
-    delete status.dataset.offline;
-    status.textContent = state.pendingConsent ? 'Pairing still pending. Stop to withdraw the code.' : 'Connection restored.';
+  if (displayedCode?.agentId !== state.pendingAgentId) displayedCode = null;
+  if (state.pendingAgentId && !displayedCode) {
+    status.dataset.pending = 'true';
+    status.textContent = 'Pairing still pending. Stop to withdraw the code.';
+  } else if (status.dataset.pending && !state.pendingAgentId) {
+    delete status.dataset.pending;
+    status.textContent = active ? 'Player agent paired.' : 'Pairing code no longer valid.';
+  } else if (status.dataset.offline) {
+    status.textContent = 'Connection restored.';
   }
+  delete status.dataset.offline;
   code.hidden = !displayedCode;
   code.textContent = displayedCode ? `Agent: ${displayedCode.agentId}\nCode expires: ${time(displayedCode.expiresAtMs)}\nSet BAGLE_PLAYER_PAIR_CODE privately for this launch:\n${displayedCode.pairCode}\nRun: bagle-kit player-mcp ${location.origin}` : '';
   pair.disabled = busy || !isHuman || draining || !!active;
-  stop.disabled = !active && !state.pendingConsent && !draining;
+  stop.disabled = !active && !state.pendingAgentId && !draining;
   const signature = JSON.stringify([projection.revision, projection.authority, projection.choices]);
   if (signature !== current) {
     current = signature;
@@ -76,9 +82,11 @@ async function perform(path, input) {
     const result = await request(path, input);
     if (path === 'pair') {
       displayedCode = result;
+      status.dataset.pending = 'true';
       status.textContent = 'One-time pairing code issued. The human retains the seat until it is used.';
     } else if (path === 'revoke') {
       displayedCode = null;
+      delete status.dataset.pending;
       status.textContent = result.status === 'left' ? 'Consent withdrawn. Check the controller above.' : 'Consent withdrawn. Handback is draining; the result is not yet known.';
     } else status.textContent = `Game action: ${result.status}.`;
   } catch (error) { status.textContent = `Refused or unavailable: ${error.message}. Do not retry an unknown action.`; }
