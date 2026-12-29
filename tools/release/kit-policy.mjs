@@ -30,7 +30,7 @@ export const kitPaths = new Set([
   ...`
 kit/LICENSE kit/README.md kit/package.json kit/package-lock.json
 kit/author.mjs kit/cli.mjs kit/cli-check.mjs kit/cli.test.mjs kit/mcp.mjs kit/mcp.test.mjs
-kit/project.mjs kit/release-policy.mjs
+kit/project.mjs kit/preview.mjs kit/release-policy.mjs
 kit/client.d.ts kit/client.mjs kit/server.d.ts kit/server.mjs kit/room.test.mjs
 kit/checkout.d.ts kit/checkout.mjs kit/checkout.test.mjs kit/ledger.mjs kit/ledger.test.mjs kit/ledger-fixture.mjs
 kit/operator.d.ts kit/operator.mjs kit/orders.mjs kit/products.mjs
@@ -70,6 +70,7 @@ export const kitPublicUrls = new Set([
 // source spellings only in files that construct these loopback addresses.
 export const kitLoopbackTemplates = new Map([
   ['kit/demo.mjs', 'http://${host'], ['kit/server.mjs', 'http://${host'],
+  ['kit/preview.mjs', 'http://${host'],
   ['kit/cli-check.mjs', 'http://127.0.0.1:${server.address('],
   ['kit/player/index.mjs', 'http://${authorityHost'],
   ['kit/demo.test.mjs', 'http://127.0.0.1:${server.address('],

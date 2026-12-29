@@ -39,7 +39,17 @@ For a coding assistant, run `npx --no-install bagle-kit install-skill codex` (or
 
 Run `bagle-kit import <game-directory>` on a trusted local directory. This proposes a `bagle.json` for `index.html` and `server.mjs` or inspects the descriptor you supplied. [Review the proposal](skills/bagle-game-kit/SKILL.md), set the project IDs, list the prebuilt files and save it yourself. Keep secrets out of the build. The kit hashes the listed bytes without running the game or discovering its imports.
 
-`bagle-kit release-plan <game-directory> --target self` compares the build to `base` (a previous reviewed `snapshot`, or `null`). Use `cloudflare` or `managed` for a separate target. The result is unsigned, not a preview, deployment or rollback. `bagle-kit mcp --project <game-directory>` adds `kit_project` and `kit_release_plan` to the four default tools. Restart after changing the descriptor or replacing the directory.
+`bagle-kit release-plan <game-directory> --target self` compares the build to `base` (a previous reviewed `snapshot`, or `null`). Use `cloudflare` or `managed` for a separate target. The result is unsigned, not a preview, deployment or rollback.
+
+### Preview your own trusted build
+
+1. With the reviewed `bagle.json` saved, run `npx --no-install bagle-kit preview <game-directory>` (from source: `node kit/cli.mjs preview <game-directory>`). Use a stable local build directory with no links. The command captures the listed bytes and shows the project scope, preview page, file hashes, visibility and review ID. Nothing listens yet.
+2. Review every public file, including scripts the browser will run. If you approve, **type `preview ` followed by that review ID** in the same terminal. Any other line cancels. Keep the terminal open and visit the printed URL in a clean browser profile. Press Enter to stop. A later edit needs a fresh preview and approval.
+3. Expect only the exact listed public paths on a dedicated ephemeral IPv4 loopback port. Other local processes can read those files. The preview serves static files, not the server entry, a build command or a room. Use same-origin script and style files, not inline code, remote resources, workers, query strings or API calls. This is not a sandbox for untrusted apps or evidence of multiplayer integration.
+
+For `Invalid project file list`, check that the actual JS entry is `server`, the preview HTML is `public`, and required assets exist as unique listed paths (lowercase, no links, at most 128 entries and 8 MiB including manifest). Correct the build or descriptor, then rerun `import`. For `Unsupported room protocol`, stop: only use `bagle/room/v2` with an actually compatible integration. Never relabel an unsupported game to pass inspection.
+
+`bagle-kit mcp --project <game-directory>` adds `kit_project`, `kit_preview_status` and `kit_release_plan` to the four default tools. Use the same local directory and account. Restart MCP after changing the descriptor or replacing the directory. `kit_preview_status({})` rehashes listed files and reads one digest over local IPC, not HTTP. It returns only `unconfigured` (proposal), `stopped`, `running` (matching snapshot), `stale` (different snapshot) or `unavailable` (cannot confirm). This is a trusted local indicator, not proof the page rendered. The coding agent cannot approve, control or open the preview through MCP. A player's seat and an operator's spending or deployment rights are separate from author access.
 
 ## Attach one decision
 

@@ -1,6 +1,6 @@
 ---
 name: bagle-game-kit
-description: Inspect an existing game and compare unsigned Bagle releases, or integrate a seven-seat guest ballot, verify a private tally or prepare a verdict certificate with Bagle Game Kit v1.
+description: Inspect an existing game, guide a developer through static preview, compare unsigned Bagle releases, integrate a seven-seat guest ballot, verify a private tally or prepare a verdict certificate with Bagle Game Kit v1.
 ---
 
 # Inspect a trusted project
@@ -22,8 +22,10 @@ description: Inspect an existing game and compare unsigned Bagle releases, or in
    ```
 
 2. **Wait for the developer to apply it.** Ask them to set `scope` to their `tenantId` and `gameId`, correct the entry paths, include every required prebuilt asset with its visibility, and explicitly save the reviewed descriptor. If the conventional files are absent, use the actual paths rather than creating stubs. Keep secrets outside the list. Inspection neither ports the game nor proves its imports are complete.
-3. **Compare builds.** Run `npx --no-install bagle-kit release-plan <game-directory> --target self` (or `cloudflare` or `managed`). For the next comparison the developer can put the previous reviewed `snapshot` for that same target and project in `base`. Show added, changed and removed files, review ID and rollback reference. The plan is unsigned: a previous artifact ID is not evidence of deployment or rollback. Isolation is unavailable; preview, execution and publication require separate approval.
-4. **For read-only MCP**, launch `bagle-kit mcp --project <game-directory>` after review. Call `kit_project({})` and `kit_release_plan({"target":"self"})`. Restart after applying or changing the descriptor. File contents are rehashed on each request; tools take no paths.
+3. **Check the applied descriptor.** Repeat `import`. For a file-list error, compare the actual build with the listed paths: one server JS entry, public preview HTML and each required asset listed once. Show a correction and wait for the developer to apply it. For an unsupported protocol, stop until there is a compatible `bagle/room/v2` integration; changing a version string is not a port.
+4. **Hand preview to the developer.** Have them run `npx --no-install bagle-kit preview <game-directory>` on the trusted build. They review scope, visibility and hashes, then personally enter the displayed approval line or cancel. Never supply approval for them. Ask them to open the printed URL locally and press Enter in the terminal to stop. This serves their captured public files, not the starter or server entry. For missing assets, check exact listed URLs without query strings. Use same-origin script and style files; inline code, workers and API calls are blocked. A static page is not a multiplayer test.
+5. **Compare builds.** Run `npx --no-install bagle-kit release-plan <game-directory> --target self` (or `cloudflare` or `managed`). For the next comparison the developer can put the previous reviewed `snapshot` for that same target and project in `base`. Show added, changed and removed files, review ID and rollback reference. The plan is unsigned: a previous artifact ID is not evidence of deployment or rollback. Author access grants neither a player seat nor authority to run a service, spend, sign or publish.
+6. **For read-only MCP**, launch `bagle-kit mcp --project <game-directory>` after review. Call `kit_project({})`, `kit_preview_status({})` and `kit_release_plan({"target":"self"})`. Restart after applying or changing the descriptor. Tools rehash listed files and take no paths. Report `running` only as a matching preview, not a successful render. For `stale` ask the developer to stop and review the changed build; `unconfigured`, `stopped` and `unavailable` do not establish an active preview.
 
 # Integrate one decision (v1 ballot only)
 

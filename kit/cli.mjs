@@ -11,6 +11,7 @@ const help = `Usage: bagle-kit <command>
   verify <receipt.json> --sha256 <digest> [--context <hex>] [--rpc <https-url>]
   install-skill <codex|claude>        Install the skill in this project only
   import <game-directory>            Inspect a trusted project or propose bagle.json without writing it
+  preview <game-directory>           Review and manually approve a trusted static build on loopback
   release-plan <game-directory> --target <${releaseTargets.join('|')}>
                                      Compare an unsigned release with a reviewed baseline
   mcp [--project <game-directory>]    Serve read-only author tools over stdio, optionally bound to one trusted project
@@ -106,6 +107,9 @@ export async function main([command, ...args]) {
       console.log(`Installed project skill: ${await installSkill(args[0])}`);
     } else if (command === 'import' && args.length === 1 && projectPath(args[0])) {
       console.log(JSON.stringify(await inspectProject(args[0])));
+    } else if (command === 'preview' && args.length === 1 && projectPath(args[0])) {
+      const { preview } = await import('./preview.mjs');
+      await preview(args[0]);
     } else if (command === 'release-plan' && args.length === 3 && projectPath(args[0]) &&
       args[1] === '--target' && releaseTargets.includes(args[2])) {
       console.log(JSON.stringify(await planRelease(args[0], args[2])));
@@ -137,7 +141,7 @@ export async function main([command, ...args]) {
     }
     return 0;
   } catch (error) {
-    const projectCommand = command === 'import' || command === 'release-plan' ||
+    const projectCommand = command === 'import' || command === 'preview' || command === 'release-plan' ||
       (command === 'mcp' && args[0] === '--project');
     const message = projectCommand && !(error instanceof ProjectError) ? 'Project operation failed.' : error.message;
     console.error(`bagle-kit ${command}: ${message}`);

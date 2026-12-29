@@ -237,10 +237,33 @@ test('unsigned plans retain each exact target and compare only the bytes changed
   }
 });
 
+test('preview needs a saved compatible descriptor and a separate approval for the reviewed bytes', async t => {
+  const p = await project(t);
+  const request = () => p.run(['preview', 'my game']);
+  projectRefusal(await request(), /Review and save bagle\.json before preview/i, p.dir);
+  await p.save({ ...descriptor, protocol: 'bagle/room/v99' });
+  projectRefusal(await request(), /Unsupported room protocol; expected bagle\/room\/v2\./, p.dir);
+  await p.save({ ...descriptor, files: files.map(file => ({ ...file, visibility: 'public' })) });
+  projectRefusal(await request(), /server entry.*public.*html/i, p.dir);
+  await p.save(descriptor);
+  const denied = await new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, [cli, 'preview', p.dir], { timeout: 5000 }, (error, stdout, stderr) => {
+      if (error?.killed) reject(error);
+      else resolve({ code: error?.code, stdout, stderr });
+    });
+    child.stdin.end('yes\n');
+  });
+  assert.equal(denied.code, 1);
+  assert.match(denied.stderr, /cancelled/i);
+  assert.doesNotMatch(denied.stderr + denied.stdout, /127\.0\.0\.1|private-project-marker|do-not-load-marker/);
+  assert.deepEqual(JSON.parse(denied.stdout).files, projectJson(await p.inspect()).files);
+});
+
 test('project commands distinguish malformed usage and refuse invalid descriptors without echoing their input', async t => {
   const p = await project(t);
   for (const args of [
     ['import'], ['import', 'my game', marker],
+    ['preview'], ['preview', 'my game', '--yes'],
     ['release-plan', 'my game'], ['release-plan', 'my game', '--target', 'preview'],
     ['release-plan', 'my game', '--target', 'self', marker],
     ['mcp', '--project'], ['mcp', '--project', 'my game', marker],

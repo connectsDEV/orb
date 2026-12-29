@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { get } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -129,14 +131,16 @@ test('project-bound stdio tools match CLI proposals and unsigned comparisons wit
   const proposed = await p.connect();
   const { tools } = await proposed.client.listTools();
   assert.deepEqual(tools.map(tool => tool.name).sort(), [
-    'kit_check_view', 'kit_doctor', 'kit_project', 'kit_release_plan', 'kit_template', 'kit_verify_example',
+    'kit_check_view', 'kit_doctor', 'kit_preview_status', 'kit_project', 'kit_release_plan', 'kit_template', 'kit_verify_example',
   ]);
-  for (const tool of tools.filter(({ name }) => name === 'kit_project' || name === 'kit_release_plan')) {
+  for (const tool of tools.filter(({ name }) => ['kit_project', 'kit_preview_status', 'kit_release_plan'].includes(name))) {
     assert.equal(tool.annotations.readOnlyHint, true);
     assert.equal(tool.annotations.openWorldHint, false);
     assert.equal(tool.outputSchema.type, 'object');
   }
   await rejected(proposed.call('kit_project', { path: '../' }), /invalid|unrecognized/i);
+  await rejected(proposed.call('kit_preview_status', { path: '../', start: true }), /invalid|unrecognized/i);
+  assert.deepEqual(output(await proposed.call('kit_preview_status')), { status: 'unconfigured' });
   await rejected(proposed.call('kit_release_plan', { target: 'self', path: '../' }), /invalid|unrecognized/i);
   await rejected(proposed.call('kit_release_plan', { target: 'preview' }), /invalid|target/i);
   await rejected(proposed.call('kit_release_plan', { target: 'self' }), /Review and save bagle\.json before planning\./);
@@ -146,6 +150,7 @@ test('project-bound stdio tools match CLI proposals and unsigned comparisons wit
   const applied = { ...proposal.descriptor, scope: { tenantId: 'studio', gameId: 'lane' } };
   await p.save(applied);
   await rejected(proposed.call('kit_project'), /restart MCP/i);
+  await rejected(proposed.call('kit_preview_status'), /restart MCP/i);
   assert.deepEqual(proposed.errors, []);
   await proposed.close();
 
@@ -172,11 +177,79 @@ test('project-bound stdio tools match CLI proposals and unsigned comparisons wit
   await rejected(reviewed.call('kit_release_plan', { target: 'self' }), /restart MCP/i);
 });
 
+test('developer approval serves only captured public bytes; MCP observes the bound snapshot without a URL', { timeout: 12_000 }, async t => {
+  const p = await projectWorkspace(t);
+  const { descriptor } = await p.cliJson('import');
+  const html = '<!doctype html><title>Lane</title><script type="module" src="./lane.mjs"></script>';
+  const script = "document.title += ' ready';";
+  await mkdir(join(p.directory, 'web'));
+  await writeFile(join(p.directory, 'web', 'lane.html'), html);
+  await writeFile(join(p.directory, 'web', 'lane.mjs'), script);
+  await p.save({
+    ...descriptor, scope: { tenantId: 'studio', gameId: 'lane' }, preview: 'web/lane.html',
+    files: [
+      { path: 'server.mjs', visibility: 'server' },
+      { path: 'web/lane.html', visibility: 'public' },
+      { path: 'web/lane.mjs', visibility: 'public' },
+    ],
+  });
+  const bound = await p.connect();
+  const status = async expected => assert.deepEqual(output(await bound.call('kit_preview_status')), { status: expected });
+  const child = spawn(process.execPath, [cli, 'preview', p.directory]);
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
+  let errors = '';
+  child.stderr.setEncoding('utf8').on('data', text => { errors += text; });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const review = JSON.parse((await lines.next()).value);
+  assert.deepEqual(review.files, output(await bound.call('kit_project')).files);
+  assert.match(review.reviewId, /^[0-9a-f]{64}$/);
+  await status('stopped');
+  child.stdin.write(`preview ${review.reviewId}\n`);
+  const ready = JSON.parse((await lines.next()).value);
+  const url = new URL(ready.url);
+  assert.equal(url.hostname, '127.0.0.1');
+  assert.equal(url.pathname, '/web/lane.html');
+  assert.equal(ready.reviewId, review.reviewId);
+  await status('running');
+
+  const foreignHost = await new Promise((resolve, reject) => {
+    get(url, { headers: { Host: 'other.example' } }, response => {
+      response.resume();
+      resolve(response.statusCode);
+    }).on('error', reject);
+  });
+  assert.equal(foreignHost, 403);
+  const page = await fetch(url);
+  assert.equal(await page.text(), html);
+  assert.match(page.headers.get('content-security-policy'), /connect-src 'none'/);
+  assert.equal(page.headers.get('cache-control'), 'no-store');
+  const module = new URL('./lane.mjs', url);
+  await writeFile(join(p.directory, 'web', 'lane.mjs'), 'private-project-marker');
+  const captured = await fetch(module);
+  assert.match(captured.headers.get('content-type'), /javascript/);
+  assert.equal(await captured.text(), script);
+  await status('stale');
+  for (const path of ['/server.mjs', '/bagle.json', '/index.html', '/.env', '/web/%6cane.mjs', '/web/lane.mjs?x']) {
+    assert.equal((await fetch(new URL(path, url))).status, 404, path);
+  }
+  assert.equal((await fetch(url, { method: 'POST' })).status, 405);
+  assert.equal((await fetch(url, { headers: { Origin: 'https://other.example' } })).status, 403);
+  await writeFile(join(p.directory, 'web', 'lane.mjs'), script);
+  await status('running');
+  const closed = once(child, 'close');
+  child.stdin.end();
+  assert.deepEqual(await closed, [0, null], errors);
+  await status('stopped');
+  assert.doesNotMatch(errors, /never-execute-marker|private-project-marker/);
+  await assert.rejects(fetch(url), /fetch failed/);
+});
+
 test('bound tools sanitize descriptor refusals and reject a substituted project directory', { timeout: 12_000 }, async t => {
   const p = await projectWorkspace(t);
   const { descriptor } = await p.cliJson('import');
   await p.save({ ...descriptor, scope: { tenantId: 'studio', gameId: 'lane' }, protocol: 'private-project-marker' });
   const bad = await p.connect();
+  await rejected(bad.call('kit_preview_status'), /Unsupported room protocol/);
   const refusal = await bad.call('kit_project');
   assert.equal(refusal.isError, true);
   const detail = refusal.content.map(part => part.text).join(' ');
@@ -208,21 +281,24 @@ test('aborting the public planner rejects without a partial plan and leaves the 
   assert.deepEqual(await planRelease(p.directory, 'self'), await p.cliJson('release-plan', '--target', 'self'));
 });
 
-test('a cancelled stdio release plan returns no partial plan and the next request succeeds', { timeout: 12_000 }, async t => {
+test('cancelled stdio planning and preview inspection leave the bound session usable', { timeout: 12_000 }, async t => {
   const p = await projectWorkspace(t);
   const { descriptor } = await p.cliJson('import');
   await p.save({ ...descriptor, scope: { tenantId: 'studio', gameId: 'lane' } });
   const { call, transport } = await p.connect();
-  const controller = new AbortController();
   const send = transport.send.bind(transport);
-  transport.send = async (message, options) => {
-    const sending = send(message, options);
-    if (message.method === 'tools/call' && message.params.name === 'kit_release_plan') {
-      transport.send = send;
-      controller.abort(new Error('Cancel release plan'));
-    }
-    return sending;
-  };
-  await assert.rejects(call('kit_release_plan', { target: 'self' }, { signal: controller.signal }), /cancel|abort/i);
+  for (const [name, input] of [['kit_release_plan', { target: 'self' }], ['kit_preview_status', {}]]) {
+    const controller = new AbortController();
+    transport.send = async (message, options) => {
+      const sending = send(message, options);
+      if (message.method === 'tools/call' && message.params.name === name) {
+        transport.send = send;
+        controller.abort(new Error('Cancel inspection'));
+      }
+      return sending;
+    };
+    await assert.rejects(call(name, input, { signal: controller.signal }), /cancel|abort/i);
+  }
+  assert.deepEqual(output(await call('kit_preview_status')), { status: 'stopped' });
   assert.deepEqual(output(await call('kit_release_plan', { target: 'self' })), await p.cliJson('release-plan', '--target', 'self'));
 });

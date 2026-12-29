@@ -23,7 +23,7 @@ const device = /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9¹²³]) *(?
 const readFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 const invalidRoot = 'Use a trusted local project directory without links, UNC, device, or parent components.';
 const invalidDescriptor = 'Invalid bagle.json; use a UTF-8 JSON descriptor of at most 64 KiB with unique, supported fields.';
-const invalidFiles = 'Invalid project file list.';
+const invalidFiles = 'Invalid project file list. Check the server entry, public preview HTML, unique paths, visibility and size of the listed build files.';
 const invalidBase = 'Invalid release baseline.';
 const boundChanged = 'Project directory or bagle.json changed; restart MCP.';
 const projectChanged = 'Project directory or bagle.json changed; review it and try again.';
@@ -264,7 +264,7 @@ async function assetLocation(root, path, directories, recheck = false) {
   return join(parent, name);
 }
 
-async function assetRecords(project, descriptor, definition, signal, changed) {
+async function assetRecords(project, descriptor, definition, signal, changed, capture) {
   const directories = new Map();
   const inspected = [];
   let budget = releaseDefaults.artifactBytes;
@@ -281,29 +281,38 @@ async function assetRecords(project, descriptor, definition, signal, changed) {
   // and let candidateManifest reject path conflicts and invalid entry/preview
   // visibility before reading even the first asset.
   validate(invalidFiles, () => candidateManifest({ version: placeholderDigest, dependencies: [], files }, definition, releaseDefaults));
-  const chunk = Buffer.allocUnsafe(releaseDefaults.readBytes);
+  let chunk;
   for (const { info, file } of inspected) {
     cancel(signal);
     await checkRoot(project, changed);
     const path = await assetLocation(project.root, file.path, directories, true);
-    const hash = createHash('sha256');
-    await readChecked(path, info, chunk, signal, invalidFiles, length => hash.update(chunk.subarray(0, length)));
-    file.sha256 = hash.digest('hex');
+    if (capture && (!capture.publicOnly || file.visibility === 'public')) {
+      const bytes = Buffer.allocUnsafe(file.bytes);
+      await readChecked(path, info, bytes, signal, invalidFiles);
+      file.sha256 = sha256(bytes);
+      capture.files[file.path] = bytes;
+    } else {
+      chunk ??= Buffer.allocUnsafe(releaseDefaults.readBytes);
+      const hash = createHash('sha256');
+      await readChecked(path, info, chunk, signal, invalidFiles, length => hash.update(chunk.subarray(0, length)));
+      file.sha256 = hash.digest('hex');
+    }
   }
   return orderedFiles(files);
 }
 
-async function inspect(project, pinned, target, signal) {
+async function inspect(project, pinned, target, signal, capture) {
   cancel(signal);
   const changed = pinned ? boundChanged : projectChanged;
   await checkRoot(project, changed);
   const { info, bytes } = await captureDescriptor(project, signal, pinned);
   requireProject(bytes || target === undefined, 'Review and save bagle.json before planning.');
+  requireProject(bytes || !capture, 'Review and save bagle.json before previewing.');
   const descriptor = bytes ? readDescriptor(bytes) : await proposedDescriptor(project, signal);
   const definition = definitionFor(target ?? 'self', descriptor.entry, descriptor.preview);
   const base = descriptor.base;
   requireProject(!base || target === undefined || base.target === target, invalidBase);
-  const files = await assetRecords(project, descriptor, definition, signal, changed);
+  const files = await assetRecords(project, descriptor, definition, signal, changed, capture);
   await checkRoot(project, changed);
   requireProject(sameFile(info, await inspectPath(project.descriptor, changed, true)), changed);
   cancel(signal);
@@ -339,6 +348,30 @@ export async function planRelease(directory, target, { signal } = {}) {
   return inspect(await openRoot(directory), null, target, signal);
 }
 
+// A reviewed bundle must contain the exact bytes hashed for its plan.
+export async function captureProject(directory, target, { signal } = {}) {
+  cancel(signal);
+  requireTarget(target);
+  const inputs = { files: {}, dependencies: {} };
+  const plan = await inspect(await openRoot(directory), null, target, signal, inputs);
+  return { plan, inputs };
+}
+
+function previewIdentity(project, { descriptor, files }) {
+  const { dev, ino, birthtimeNs } = project.directories.get(project.root);
+  const channel = sha256(JSON.stringify([project.root, String(dev), String(ino), String(birthtimeNs), descriptor.scope]));
+  const reviewId = sha256(JSON.stringify(['bagle/static-preview/v1', channel, descriptor, files]));
+  return { channel, reviewId };
+}
+
+export async function capturePreview(directory) {
+  const project = await openRoot(directory);
+  const assets = {};
+  const inspected = await inspect(project, null, undefined, undefined, { files: assets, publicOnly: true });
+  const { scope, preview } = inspected.descriptor;
+  return { ...previewIdentity(project, inspected), scope, preview, files: inspected.files, assets };
+}
+
 export async function bindProject(directory) {
   const project = await openRoot(directory);
   const pinned = await captureDescriptor(project);
@@ -357,6 +390,10 @@ export async function bindProject(directory) {
   }
   return {
     inspect: ({ signal } = {}) => request(undefined, signal),
+    async previewIdentity({ signal } = {}) {
+      const result = await request(undefined, signal);
+      return result.status === 'proposed' ? null : previewIdentity(project, result);
+    },
     async plan(target, { signal } = {}) {
       cancel(signal);
       requireTarget(target);

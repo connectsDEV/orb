@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { validateView } from '@bagle/game-kit/client';
 import { doctor, template, verifyExample } from './author.mjs';
 import { bindProject, ProjectError, releaseTargets } from './project.mjs';
+import { previewStatus } from './preview.mjs';
 
 const empty = z.strictObject({});
 const view = z.strictObject({
@@ -92,6 +93,10 @@ function createServer(project) {
     registerProject('kit_project',
       'Inspect the bound trusted project without running or writing files. For a proposal, set tenantId and gameId, list other required built assets, and explicitly save the reviewed descriptor as bagle.json.',
       empty, projectOutput, (_, options) => project.inspect(options));
+    registerProject('kit_preview_status',
+      'Observe the developer’s local static preview against the current project bytes. Does not start, stop, open or approve a preview.',
+      empty, z.strictObject({ status: z.enum(['unconfigured', 'stopped', 'running', 'stale', 'unavailable']) }),
+      (_, options) => previewStatus(project, options));
     registerProject('kit_release_plan',
       'Compare an unsigned release for the bound project. Does not build, preview or deploy. Rollback identifies a prior reviewed snapshot only.',
       z.strictObject({ target }), planOutput, ({ target }, options) => project.plan(target, options));

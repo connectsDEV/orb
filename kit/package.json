@@ -20,7 +20,7 @@
      "proof.mjs", "verify.mjs", "examples/council/index.html", "examples/council/council.css",
      "examples/council/game.mjs", "examples/council/client.mjs", "evidence/local.json",
      "cli.mjs", "cli-check.mjs", "author.mjs", "mcp.mjs", "skills/bagle-game-kit/SKILL.md",
-     "project.mjs", "release-policy.mjs",
+     "project.mjs", "preview.mjs", "release-policy.mjs",
      "sign.html", "sign.css", "sign.mjs", "wallet.mjs", "ledger.mjs", "receipt.mjs", "checkout.mjs",
     "checkout.d.ts", "operator.mjs", "operator.d.ts", "orders.mjs", "products.mjs", "LICENSE", "README.md",
     "player/index.mjs", "player/mcp.mjs", "player/wire.mjs", "player/ui.html", "player/ui.mjs", "player/ui.css",
