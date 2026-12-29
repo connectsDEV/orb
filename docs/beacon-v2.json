@@ -55,7 +55,21 @@
   ],
   "effects": [["l1", "Ada:1"], ["r1", "Bo:1"], ["r2", "Cy:2"], ["r3", "Cy:2"], ["r4", "Cy:2"], ["r5", "Cy:2"]],
   "variants": [
-    { "case": "reverse-first-turn", "position": 4, "effects": [["r1", "Bo:1"], ["l1", "Ada:1"]] },
+    {
+      "case": "reverse-first-turn",
+      "steps": [
+        [100, "action", "Bo:1", "r1", "push", "proposed"],
+        [110, "acknowledge", "r1", "applied"],
+        [120, "inspect", "Bo", "r1", "push", "applied"],
+        [120, "inspect", "Ada", null, null, null],
+        [120, "inspect", "Dee", null, null, null],
+        [200, "action", "Ada:1", "l1", "push", "proposed"],
+        [210, "acknowledge", "l1", "applied"],
+        [3000, "resolve", 1, 4, "Ada:1", "Bo:1", null]
+      ],
+      "position": 4,
+      "effects": [["r1", "Bo:1"], ["l1", "Ada:1"]]
+    },
     { "case": "committed-before-revoke", "position": 5, "effects": [["old", "Bo:1"]], "replacementAction": "already_acted" },
     { "case": "drain-across-deadline", "position": 4, "effects": [], "authorityR": "draining" },
     { "case": "at-deadline", "atMs": 3000, "error": "expired", "position": 4, "effects": [] },
