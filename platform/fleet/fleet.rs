@@ -222,15 +222,6 @@ fn one_tag_switch_and_rollback_preserve_inventory_and_controls() {
     assert_eq!(client.try_review(&id, &v1), Err(Ok(FleetError::InvalidRelease)));
     authorize(&env, &[reviewer], &factory, "review", (id, &v2));
     client.review(&id, &v2);
-    authorize(&env, &[&cre_a], &factory, "activate", (id, &v2));
-    assert!(client.try_activate(&id, &v2).is_err());
-    assert_eq!(tag(&env, &factory), v1);
-    assert_eq!(client.active().epoch, 0);
-    for address in [&a, &b, &pinned] {
-        show(address, 1, &classic, if address == &pinned { &direct } else { &reference }, &v1);
-        assert_eq!(BadgeClient::new(&env, address).equipped(&player), Some(old_badge.clone()));
-    }
-    control.assert_unchanged(&env);
     for _ in 0..2 {
         authorize(&env, &[&cre_b], &factory, "set_project_open", (&proj_b, false));
         client.set_project_open(&proj_b, &false);
@@ -243,6 +234,17 @@ fn one_tag_switch_and_rollback_preserve_inventory_and_controls() {
     show(&b, 1, &classic, &reference, &v1);
     authorize(&env, &[&cre_b], &factory, "set_project_open", (&proj_b, true));
     client.set_project_open(&proj_b, &true);
+
+    // The release is eligible; only the wrong principal should prevent it.
+    authorize(&env, &[&cre_a], &factory, "activate", (id, &v2));
+    assert!(client.try_activate(&id, &v2).is_err());
+    assert_eq!(tag(&env, &factory), v1);
+    assert_eq!(client.active().epoch, 0);
+    for address in [&a, &b, &pinned] {
+        show(address, 1, &classic, if address == &pinned { &direct } else { &reference }, &v1);
+        assert_eq!(BadgeClient::new(&env, address).equipped(&player), Some(old_badge.clone()));
+    }
+    control.assert_unchanged(&env);
 
     authorize(&env, &[operator], &factory, "set_stopped", (operator, true));
     client.set_stopped(operator, &true);
