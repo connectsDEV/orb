@@ -174,7 +174,7 @@ function openSpendingPolicy(store, { policy: terms, approvedDigest }, principals
     return transact(() => {
       const row = lookup.get(approvedDigest, observation.obligation);
       requireCondition(row?.binding === observation.binding && row.phase === 'unknown' &&
-        !db.prepare('SELECT 1 FROM obligation WHERE policy = ? AND observation = ?').get(approvedDigest, observation.evidence),
+        !db.prepare('SELECT 1 FROM obligation WHERE observation = ?').get(observation.evidence),
       'Observation is unbound, reused or already reconciled.');
       db.prepare('UPDATE obligation SET phase = ?, observation = ? WHERE policy = ? AND id = ?').run(
         observation.outcome, observation.evidence, approvedDigest, observation.obligation);

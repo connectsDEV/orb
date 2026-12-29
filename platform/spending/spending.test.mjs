@@ -21,6 +21,21 @@ function reconcile(book, actor, plan, outcome = 'applied', proof = evidence) {
   return book.reconcile(actor, { obligation: plan.intent.obligation, binding: plan.binding, outcome, evidence: proof });
 }
 
+async function raceReservations(path, contenders) {
+  const barrier = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+  const workers = contenders.map(({ approval, intent }) => new Worker(new URL('./fixture.mjs', import.meta.url),
+    { workerData: { kind: 'spending-reservation', barrier: barrier.buffer, path, approval, intent } }));
+  try {
+    assert.deepEqual(await Promise.all(workers.map(worker => once(worker, 'message'))), [['ready'], ['ready']]);
+    const outcomes = Promise.all(workers.map(worker => once(worker, 'message')));
+    Atomics.store(barrier, 0, 1);
+    Atomics.notify(barrier, 0);
+    return (await outcomes).flat();
+  } finally {
+    await Promise.all(workers.map(worker => worker.terminate()));
+  }
+}
+
 test('passkey consent, bounded fees, policy authorization and ordinary transaction signing are separate', t => {
   const { book, actors: a, request, policy, approvals } = setup(t);
   const intent = request('1');
@@ -109,71 +124,81 @@ test('different adapters competing for last credit share a durable claim and rec
   } finally { restarted.close(); }
 });
 
-test('one obligation claim spans different sponsors and survives restart without fencing another project', t => {
+test('only one concurrent sponsor can claim an obligation, even after restart', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'bagle-shared-spending-'));
   const path = join(dir, 'registry.sqlite');
-  const f = offlineFixture(), otherSponsor = offlineFixture({ account: contractAddress(9) });
+  const sponsors = [offlineFixture(), offlineFixture({ account: contractAddress(9) })];
   const unrelated = offlineFixture({ account: contractAddress(10), projectId: 'different-project' });
   let registry = openSpendingRegistry(path);
   t.after(() => { registry.close(); rmSync(dir, { force: true, recursive: true }); });
-  const firstApproval = f.approval(registry), otherApproval = otherSponsor.approval(registry);
-  const one = registry.openPolicy(firstApproval, f.actors, f.clock);
-  const two = registry.openPolicy(otherApproval, otherSponsor.actors, otherSponsor.clock);
-  const first = f.intent(one, { nonce: '1' }), duplicate = otherSponsor.intent(two, { nonce: '1' });
-  assert.notEqual(first.invocation.from, duplicate.invocation.from);
-  f.approvals(one, first);
-  otherSponsor.approvals(two, duplicate);
-  one.reserve(f.actors.operator, first);
-  assert.throws(() => two.reserve(otherSponsor.actors.operator, duplicate), /Obligation already claimed/);
-  const firstPlan = one.authorize(f.actors.signer, first);
+  const contenders = sponsors.map(f => {
+    const approval = f.approval(registry);
+    const book = registry.openPolicy(approval, f.actors, f.clock);
+    const intent = f.intent(book, { nonce: '1', obligation: 'same-sponsored-decision' });
+    f.approvals(book, intent);
+    return { f, approval, book, intent };
+  });
+  assert.notEqual(contenders[0].intent.invocation.from, contenders[1].intent.invocation.from);
+  const outcomes = await raceReservations(path, contenders);
+  assert.deepEqual([...outcomes].sort(), ['Obligation already claimed.', 'reserved']);
+  const winner = contenders[outcomes.indexOf('reserved')];
+  const loser = contenders[outcomes.indexOf('Obligation already claimed.')];
+  const exposure = (book, actor) => {
+    const { reserved, issued, fees, unknown } = book.snapshot(actor);
+    return { reserved, issued, fees, unknown };
+  };
+  assert.deepEqual(exposure(winner.book, winner.f.actors.auditor), { reserved: '20', issued: '0', fees: '6', unknown: 0 });
+  const noExposure = { reserved: '0', issued: '0', fees: '0', unknown: 0 };
+  assert.deepEqual(exposure(loser.book, loser.f.actors.auditor), noExposure);
+  assert.throws(() => loser.book.authorize(loser.f.actors.signer, loser.intent), /No matching spend reservation/);
+  const firstPlan = winner.book.authorize(winner.f.actors.signer, winner.intent);
   registry.close();
 
   const alternate = openSpendingRegistry(join(dir, 'unrelated.sqlite'));
   try {
-    assert.throws(() => alternate.openPolicy(otherApproval, otherSponsor.actors, otherSponsor.clock), /Exact offline policy approval/);
+    assert.throws(() => alternate.openPolicy(loser.approval, loser.f.actors, loser.f.clock), /Exact offline policy approval/);
   } finally { alternate.close(); }
   const copy = join(dir, 'copied.sqlite');
   copyFileSync(path, copy);
   assert.throws(() => openSpendingRegistry(copy), /Registry belongs to a different path/);
 
   registry = openSpendingRegistry(path);
-  const retained = registry.openPolicy(firstApproval, f.actors, f.clock);
-  const competing = registry.openPolicy(otherApproval, otherSponsor.actors, otherSponsor.clock);
-  assert.equal(retained.snapshot(f.actors.auditor).unknown, 1);
-  assert.throws(() => competing.reserve(otherSponsor.actors.operator, duplicate), /Obligation already claimed/);
+  const retained = registry.openPolicy(winner.approval, winner.f.actors, winner.f.clock);
+  const competing = registry.openPolicy(loser.approval, loser.f.actors, loser.f.clock);
+  assert.deepEqual(exposure(retained, winner.f.actors.auditor), { reserved: '0', issued: '20', fees: '6', unknown: 1 });
+  assert.throws(() => competing.reserve(loser.f.actors.operator, loser.intent), /Obligation already claimed/);
+  assert.throws(() => competing.authorize(loser.f.actors.signer, loser.intent), /No matching spend reservation/);
 
   const separate = registry.openPolicy(unrelated.approval(registry), unrelated.actors, unrelated.clock);
-  const sameLabel = unrelated.intent(separate, { nonce: '1' });
+  const sameLabel = unrelated.intent(separate, { nonce: '1', obligation: winner.intent.obligation });
   unrelated.approvals(separate, sameLabel);
   separate.reserve(unrelated.actors.operator, sameLabel);
   const separatePlan = separate.authorize(unrelated.actors.signer, sameLabel);
   assert.notEqual(separatePlan.permit.obligation, firstPlan.permit.obligation);
 
-  reconcile(retained, f.actors.auditor, firstPlan, 'not-applied');
-  assert.throws(() => competing.reserve(otherSponsor.actors.operator, duplicate), /Obligation already claimed/);
-  assert.equal(competing.snapshot(otherSponsor.actors.auditor).issued, '0');
+  reconcile(retained, winner.f.actors.auditor, firstPlan, 'not-applied');
+  assert.throws(() => reconcile(separate, unrelated.actors.auditor, separatePlan, 'applied'), /reconciled|unbound/);
+  assert.equal(separate.snapshot(unrelated.actors.auditor).unknown, 1);
+  assert.equal(reconcile(separate, unrelated.actors.auditor, separatePlan, 'applied', 'cd'.repeat(32)), 'applied');
+  assert.throws(() => competing.reserve(loser.f.actors.operator, loser.intent), /Obligation already claimed/);
+  assert.deepEqual(exposure(competing, loser.f.actors.auditor), noExposure);
 });
 
 test('concurrent operator connections cannot both reserve the last daily credit', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'bagle-spending-race-'));
   const path = join(dir, 'operator.sqlite');
   const f = offlineFixture();
-  const book = f.open(path);
-  const barrier = new Int32Array(new SharedArrayBuffer(4));
-  const contenders = ['1', '2'].map(nonce => f.intent(book, { nonce, amount: '30' }));
-  for (const intent of contenders) f.approvals(book, intent);
-  const workers = contenders.map(intent => new Worker(new URL('./fixture.mjs', import.meta.url),
-    { workerData: { kind: 'spending-reservation', barrier: barrier.buffer, path, intent } }));
-  t.after(async () => {
-    await Promise.all(workers.map(worker => worker.terminate()));
-    book.close();
-    rmSync(dir, { force: true, recursive: true });
+  const registry = openSpendingRegistry(path);
+  t.after(() => { registry.close(); rmSync(dir, { force: true, recursive: true }); });
+  const approval = f.approval(registry);
+  const book = registry.openPolicy(approval, f.actors, f.clock);
+  const contenders = ['1', '2'].map(nonce => {
+    const intent = f.intent(book, { nonce, amount: '30' });
+    f.approvals(book, intent);
+    return { approval, intent };
   });
-  assert.deepEqual(await Promise.all(workers.map(worker => once(worker, 'message'))), [['ready'], ['ready']]);
-  const outcomes = Promise.all(workers.map(worker => once(worker, 'message')));
-  Atomics.store(barrier, 0, 1);
-  Atomics.notify(barrier, 0);
-  assert.deepEqual((await outcomes).flat().sort(), ['Spending budget exceeded.', 'reserved']);
+  const outcomes = await raceReservations(path, contenders);
+  assert.deepEqual(outcomes.sort(), ['Spending budget exceeded.', 'reserved']);
   assert.equal(book.snapshot(f.actors.auditor).reserved, '30');
 });
 

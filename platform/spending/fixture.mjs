@@ -55,19 +55,23 @@ export function offlineFixture(terms = {}) {
   return { policy, actors, now, clock, approval, open, intent, approvals };
 }
 
-// A separate trusted process-local operator `DatabaseSync` connection for the contention test.
+// Each contender opens the same registry on its own SQLite connection.
 if (!isMainThread && workerData?.kind === 'spending-reservation') {
-  const f = offlineFixture();
-  const book = f.open(workerData.path);
+  const { path, approval, barrier, intent } = workerData;
+  const f = offlineFixture(approval.policy);
+  const registry = openSpendingRegistry(path);
   try {
+    const book = registry.openPolicy(approval, f.actors, f.clock);
     parentPort.postMessage('ready');
-    Atomics.wait(new Int32Array(workerData.barrier), 0, 0, 10_000);
+    if (Atomics.wait(new Int32Array(barrier), 0, 0, 10_000) === 'timed-out') {
+      throw new Error('Reservation race did not start.');
+    }
     try {
-      parentPort.postMessage(book.reserve(f.actors.operator, workerData.intent).phase);
+      parentPort.postMessage(book.reserve(f.actors.operator, intent).phase);
     } catch (error) {
       parentPort.postMessage(error.message);
     }
-  } finally { book.close(); }
+  } finally { registry.close(); }
 }
 
 if (!isMainThread && workerData?.kind === 'spending-expiry') {

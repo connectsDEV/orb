@@ -39,7 +39,7 @@ export function openSpendingStore(path) {
           amount TEXT NOT NULL, fees TEXT NOT NULL, expires_at INTEGER NOT NULL, expires_ledger INTEGER NOT NULL,
           passkey INTEGER NOT NULL DEFAULT 0, fee INTEGER NOT NULL DEFAULT 0, ordinary INTEGER NOT NULL DEFAULT 0,
           phase TEXT NOT NULL DEFAULT 'proposed', issued_at INTEGER, observation TEXT,
-          PRIMARY KEY (policy, id), UNIQUE (policy, nonce), UNIQUE (policy, observation)
+          PRIMARY KEY (policy, id), UNIQUE (policy, nonce), UNIQUE (observation)
         ) STRICT;
         CREATE INDEX IF NOT EXISTS exposure ON obligation (policy)
           WHERE phase IN ('reserved','unknown','applied','not-applied');
