@@ -1,5 +1,11 @@
 use super::*;
 use soroban_sdk::{Error, xdr::{HostFunction, InvokeContractArgs, ScErrorCode, ScErrorType}};
+use std::{
+    fmt::Write as _,
+    io::{self, BufRead, BufReader, Write as _},
+    process::{Child, ChildStdin, ChildStdout, Stdio},
+    string::String,
+};
 
 #[contract]
 struct FipsVerifier;
@@ -26,13 +32,60 @@ fn published_fips204_verification_vectors() {
     }
 }
 
-fn operator_fixture(h: &Harness) -> Value {
+fn operator_command(h: &Harness) -> Command {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../platform/spending/hybrid-contract-fixture.mjs");
-    let output = Command::new("node").arg(script).args([
+    let mut command = Command::new("node");
+    command.arg(script).args([
         &h.account, &h.policy.asset, &h.policy.merchant, &h.policy.administrator, &h.policy.co_approver, &h.policy.signer,
-    ].map(|address| address.to_string().to_string())).output().expect("Node 26 hybrid operator acceptance fixture");
-    assert!(output.status.success(), "{}", std::string::String::from_utf8_lossy(&output.stderr));
-    serde_json::from_slice(&output.stdout).unwrap()
+    ].map(|address| address.to_string().to_string()));
+    command
+}
+
+struct OperatorFixture {
+    child: Child,
+    input: Option<ChildStdin>,
+    output: BufReader<ChildStdout>,
+}
+
+impl OperatorFixture {
+    fn start(h: &Harness) -> Self {
+        let mut child = operator_command(h).stdin(Stdio::piped()).stdout(Stdio::piped())
+            .spawn().expect("Node 26 hybrid operator acceptance fixture");
+        let input = child.stdin.take();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        Self { child, input, output }
+    }
+
+    fn receive(&mut self, phase: &str) -> Value {
+        let mut line = String::new();
+        assert_ne!(self.output.read_line(&mut line).unwrap(), 0, "operator ended before {phase}");
+        let result: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(result["phase"], phase);
+        result
+    }
+
+    fn confirm(&mut self, observation: Value) {
+        let input = self.input.as_mut().unwrap();
+        serde_json::to_writer(&mut *input, &observation).unwrap();
+        input.write_all(b"\n").unwrap();
+    }
+
+    fn finish(mut self) {
+        drop(self.input.take());
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
+impl Drop for OperatorFixture {
+    fn drop(&mut self) {
+        // On assertion failure, release the fixture's wait for an observation
+        // and let its finally block remove the registry before the test exits.
+        if let Some(input) = self.input.take() {
+            drop(input);
+            let _ = io::copy(&mut self.output, &mut io::sink());
+            let _ = self.child.wait();
+        }
+    }
 }
 
 struct Approved {
@@ -72,26 +125,41 @@ impl Approved {
     }
 }
 
-fn execute_plan(h: &Harness, plan: &Value, expected_balance: i128) {
-    let permit = &plan["permit"];
-    let permit = Permit {
-        scope: bytes_from_json(&h.env, &permit["scope"]), obligation: bytes_from_json(&h.env, &permit["obligation"]),
-        payload: bytes_from_json(&h.env, &permit["payload"]), nonce: permit["nonce"].as_str().unwrap().parse().unwrap(),
-        amount: permit["amount"].as_str().unwrap().parse().unwrap(), expires_at: permit["expiresAt"].as_u64().unwrap(),
-        expires_ledger: permit["expiresLedger"].as_u64().unwrap() as u32, revision: permit["revision"].as_u64().unwrap() as u32,
-    };
+fn execute_plan(h: &Harness, plan: &Value, expected_balance: i128) -> Value {
+    let permit = permit_from_plan(&h.env, plan);
     h.approve(&permit, Ok(()));
     let token = TokenClient::new(&h.env, &h.policy.asset);
+    let source_before = token.balance(&h.account);
+    let merchant_before = token.balance(&h.policy.merchant);
     let entry = SorobanAuthorizationEntry::from_xdr_base64(plan["authorizationXdr"].as_str().unwrap(), Limits::none()).unwrap();
     token.set_auths(&[entry]).transfer(&h.account, &MuxedAddress::from(&h.policy.merchant), &permit.amount);
-    assert_eq!(token.balance(&h.policy.merchant), expected_balance);
-    assert_eq!(h.client().spending().total, expected_balance);
+    let source_after = token.balance(&h.account);
+    let merchant_after = token.balance(&h.policy.merchant);
+    let spent = h.client().spending().total;
+    assert_eq!(source_before - source_after, permit.amount);
+    assert_eq!(merchant_after - merchant_before, permit.amount);
+    assert_eq!(merchant_after, expected_balance);
+    assert_eq!(spent, expected_balance);
+
+    let binding = plan["binding"].as_str().unwrap();
+    let obligation = plan["intent"]["obligation"].as_str().unwrap();
+    let observed = serde_json::to_vec(&(
+        "bagle/spending/sac-observation/test/v1", binding, obligation, h.env.ledger().network_id().to_array(),
+        h.account.to_string().to_string(), h.policy.asset.to_string().to_string(), h.policy.merchant.to_string().to_string(),
+        h.env.ledger().sequence(), permit.payload.to_array(),
+        source_before.to_string(), source_after.to_string(), merchant_before.to_string(), merchant_after.to_string(), spent.to_string(),
+    )).unwrap();
+    let hash = h.env.crypto().sha256(&Bytes::from_slice(&h.env, &observed)).to_array();
+    let mut evidence = String::with_capacity(64);
+    for byte in hash { write!(evidence, "{byte:02x}").unwrap(); }
+    serde_json::json!({ "obligation": obligation, "binding": binding, "outcome": "applied", "evidence": evidence })
 }
 
 #[test]
 fn public_hybrid_operator_and_account_enforce_the_same_budget_and_key() {
     let mut h = Harness::new();
-    let out = operator_fixture(&h);
+    let mut operator = OperatorFixture::start(&h);
+    let out = operator.receive("first-spend");
     let first = Approved::read(&h.env, &out["first"]);
     h.policy.scope = first.change.scope.clone();
     h.policy.hybrid_key = Some(bytes_from_json(&h.env, &out["hybridPublicKey"]));
@@ -159,8 +227,9 @@ fn public_hybrid_operator_and_account_enforce_the_same_budget_and_key() {
     admin.mock_auths(&[MockAuth { address: &h.asset_admin, invoke: &MockAuthInvoke {
         contract: &h.policy.asset, fn_name: "mint", args: (&h.account, 100_i128).into_val(&h.env), sub_invokes: &[],
     }}]).mint(&h.account, &100);
-    execute_plan(&h, &out["firstPlan"], 60);
+    operator.confirm(execute_plan(&h, &out["firstPlan"], 60));
 
+    let out = operator.receive("second-spend");
     let rotation = Approved::read(&h.env, &out["rotation"]);
     rotation.auth(&h, &h.policy.administrator);
     assert_eq!(h.client().try_apply_hybrid(&rotation.change, &rotation.signature, &None), Err(Ok(Denial::CoApproval)));
@@ -177,7 +246,9 @@ fn public_hybrid_operator_and_account_enforce_the_same_budget_and_key() {
     assert!(h.client().try_apply_hybrid(&second.change, &bytes_from_json(&h.env, &out["retired"]), &None).is_err());
     assert_eq!(second.try_apply(&h), Ok(Ok(())));
     h.approve(&Permit { revision: 4, ..h.permit(10, 11) }, Err(Denial::Budget));
-    execute_plan(&h, &out["secondPlan"], 70);
+    operator.confirm(execute_plan(&h, &out["secondPlan"], 70));
+    let out = operator.receive("stopped");
+    operator.finish();
 
     let upgrade_args: Vec<Val> = (h.bytes(1),).into_val(&h.env);
     h.mock(&h.policy.administrator, "upgrade", upgrade_args.clone());
@@ -195,7 +266,10 @@ fn public_hybrid_operator_and_account_enforce_the_same_budget_and_key() {
 #[test]
 fn insufficient_resources_leave_the_prior_budget_effective() {
     let mut h = Harness::new();
-    let out = operator_fixture(&h);
+    let output = operator_command(&h).arg("--proposal-only").output().expect("Node 26 hybrid budget proposal fixture");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let out: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(out["phase"], "proposal");
     let first = Approved::read(&h.env, &out["first"]);
     h.policy.scope = first.change.scope.clone();
     h.policy.hybrid_key = Some(bytes_from_json(&h.env, &out["hybridPublicKey"]));

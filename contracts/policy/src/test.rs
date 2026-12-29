@@ -187,6 +187,16 @@ fn hex(value: &Value) -> std::vec::Vec<u8> {
     bytes.chunks_exact(2).map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()).collect()
 }
 
+fn permit_from_plan(env: &Env, plan: &Value) -> Permit {
+    let permit = &plan["permit"];
+    Permit {
+        scope: bytes_from_json(env, &permit["scope"]), obligation: bytes_from_json(env, &permit["obligation"]),
+        payload: bytes_from_json(env, &permit["payload"]), nonce: permit["nonce"].as_str().unwrap().parse().unwrap(),
+        amount: permit["amount"].as_str().unwrap().parse().unwrap(), expires_at: permit["expiresAt"].as_u64().unwrap(),
+        expires_ledger: permit["expiresLedger"].as_u64().unwrap() as u32, revision: permit["revision"].as_u64().unwrap() as u32,
+    }
+}
+
 #[path = "test_hybrid.rs"]
 mod hybrid_acceptance;
 
@@ -201,17 +211,13 @@ fn public_operator_coapproval_changes_the_real_sac_spending_decision() {
     let output: Value = serde_json::from_slice(&output.stdout).unwrap();
     let proposal = &output["proposal"];
     let plan = &output["plan"];
-    let permit = &plan["permit"];
-    h.policy.scope = bytes_from_json(&h.env, &permit["scope"]);
+    let authorized = permit_from_plan(&h.env, plan);
+    h.policy.scope = authorized.scope.clone();
     assert_eq!(h.policy.network, bytes_from_json(&h.env, &proposal["networkId"]));
     h.register();
     let proposal = BudgetChange { network: h.policy.network.clone(), account: h.account.clone(), scope: h.policy.scope.clone(),
         total: proposal["total"].as_str().unwrap().parse().unwrap(), daily: proposal["daily"].as_str().unwrap().parse().unwrap(),
         expires_at: proposal["expiresAt"].as_u64().unwrap(), revision: proposal["revision"].as_u64().unwrap() as u32 };
-    let authorized = Permit { scope: h.policy.scope.clone(), obligation: bytes_from_json(&h.env, &permit["obligation"]),
-        payload: bytes_from_json(&h.env, &permit["payload"]), nonce: permit["nonce"].as_str().unwrap().parse().unwrap(),
-        amount: permit["amount"].as_str().unwrap().parse().unwrap(), expires_at: permit["expiresAt"].as_u64().unwrap(),
-        expires_ledger: permit["expiresLedger"].as_u64().unwrap() as u32, revision: permit["revision"].as_u64().unwrap() as u32 };
     let previous = h.permit(10, 20);
     h.approve(&previous, Ok(()));
     let excessive = BudgetChange { total: 151, ..proposal.clone() };

@@ -4,13 +4,16 @@ import { generateKeyPairSync, sign } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { contractAddress, offlineFixture } from './fixture.mjs';
 import { openSpendingRegistry } from './index.mjs';
 
-function run() {
-  const [account, asset, merchant, administratorAccount, coApproverAccount, policySignerAccount] = process.argv.slice(2);
+const emit = (phase, fields) => process.stdout.write(`${JSON.stringify({ phase, ...fields })}\n`);
+
+async function run() {
+  const [account, asset, merchant, administratorAccount, coApproverAccount, policySignerAccount, mode] = process.argv.slice(2);
+  assert.ok(mode === undefined || mode === '--proposal-only');
   const initial = generateKeyPairSync('ml-dsa-65');
-  const replacement = generateKeyPairSync('ml-dsa-65');
   const raw = key => key.publicKey.export({ format: 'raw-public' }).toString('hex');
   const hybridPublicKey = raw(initial);
   const f = offlineFixture({ account, asset, merchant, administratorAccount, coApproverAccount, policySignerAccount, hybridPublicKey });
@@ -37,13 +40,29 @@ function run() {
     assert.throws(() => book.approveFee(a.feePayer, { ...request, resourceFee: '5' }), /Fee limit/);
     f.approvals(book, request);
     book.reserve(a.operator, request);
-    const plan = book.authorize(a.signer, request);
-    book.reconcile(a.auditor, { obligation: request.obligation, binding: plan.binding, outcome: 'applied', evidence: nonce.padStart(64, '0') });
-    return plan;
+    return book.authorize(a.signer, request);
   };
 
+  let input;
   try {
     book = f.open(path);
+    if (mode === '--proposal-only') {
+      emit('proposal', { hybridPublicKey, first: signedBudget('120', '80', initial) });
+      return;
+    }
+    input = createInterface({ input: process.stdin, crlfDelay: Infinity, terminal: false });
+    const observations = input[Symbol.asyncIterator]();
+    const confirm = async plan => {
+      assert.equal(book.snapshot(a.auditor).unknown, 1);
+      const { value, done } = await observations.next();
+      assert.ok(!done, 'Missing independent SAC observation.');
+      const observation = JSON.parse(value);
+      assert.equal(observation.obligation, plan.intent.obligation);
+      assert.equal(observation.binding, plan.binding);
+      assert.equal(observation.outcome, 'applied');
+      assert.equal(book.reconcile(a.auditor, observation), 'applied');
+      assert.equal(book.snapshot(a.auditor).unknown, 0);
+    };
     const start = book.snapshot(a.auditor);
     assert.notEqual(start.registryPolicyDigest, start.policyDigest);
     const expiredTime = signedBudget('120', '80', initial, f.now.at + 1);
@@ -75,8 +94,8 @@ function run() {
     assert.equal(apply(first).revision, 2);
     assert.throws(() => apply(first), /Stale/);
     deniedSpend('2', '81');
-    const firstPlan = spend('3', '60');
 
+    const replacement = generateKeyPairSync('ml-dsa-65');
     const rotationProposal = book.proposeHybridChange(a.administrator, { action: { kind: 'rotate', publicKey: raw(replacement) },
       expiresAt: f.now.at + 100, expiresLedger: f.now.ledger + 50 });
     const rotation = { proposal: rotationProposal, signature: signProposal(rotationProposal, initial),
@@ -84,16 +103,24 @@ function run() {
     assert.throws(() => apply(rotation), /Missing/);
     assert.throws(() => apply(rotation, { signature: rotation.possession, possession: rotation.possession }), /Invalid active/);
     assert.throws(() => apply(rotation, { signature: rotation.signature, possession: rotation.signature }), /Invalid replacement/);
-    assert.equal(apply(rotation, { signature: rotation.signature, possession: rotation.possession }).revision, 3);
+    const proofs = { signature: rotation.signature, possession: rotation.possession };
+    const firstPlan = spend('3', '60');
+    assert.throws(() => apply(rotation, proofs), /Unknown exposure requires independent reconciliation/);
+    assert.equal(book.snapshot(a.auditor).revision, 2);
+    emit('first-spend', { hybridPublicKey, expiredTime, expiredLedger, first, wrongContext, firstPlan });
+    await confirm(firstPlan);
+    assert.equal(apply(rotation, proofs).revision, 3);
     book.close();
     book = f.open(path);
-    assert.throws(() => apply(rotation, { signature: rotation.signature, possession: rotation.possession }), /Stale/);
+    assert.throws(() => apply(rotation, proofs), /Stale/);
     const second = signedBudget('120', '70', replacement);
     const retired = signProposal(second.proposal, initial);
     assert.throws(() => apply(second, { signature: retired }), /Invalid active/);
     assert.equal(apply(second).revision, 4);
     deniedSpend('4', '11');
     const secondPlan = spend('5', '10');
+    emit('second-spend', { rotation, second, retired, secondPlan });
+    await confirm(secondPlan);
     assert.equal(book.snapshot(a.auditor).issued, '70');
     assert.equal(book.snapshot(a.auditor).registryPolicyDigest, start.registryPolicyDigest);
 
@@ -111,11 +138,12 @@ function run() {
     assert.equal(book.snapshot(a.auditor).limits.daily, '70');
     assert.equal(book.snapshot(a.auditor).issued, '70');
 
-    return { hybridPublicKey, expiredTime, expiredLedger, first, wrongContext, firstPlan, rotation, second, retired, secondPlan, afterStop };
+    emit('stopped', { afterStop });
   } finally {
+    input?.close();
     book?.close();
     rmSync(directory, { recursive: true, force: true });
   }
 }
 
-process.stdout.write(JSON.stringify(run()));
+await run();
