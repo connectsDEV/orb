@@ -225,6 +225,31 @@ export function openSponsorRoutes({ path, approval, approvedDigest }, { creator,
       const row = requireIssued(routeId, false);
       return { ...scopeOf(route), routeId, retired: row.retired === 1, ...totals(row) };
     },
+    auditCut(actor) {
+      operating(actor);
+      return atomic(() => {
+        const snapshot = new Map();
+        for (const row of sql('SELECT * FROM w_route_v2 WHERE epoch = ? ORDER BY tag').iterate(epoch)) {
+          const route = byTag.get(row.tag);
+          snapshot.set(row.tag, { ...scopeOf(route), routeId: row.tag, sponsorId: route.sponsorId, source: route.source,
+            treasury: route.treasury, treasuryRouteId: route.treasuryRouteId, retired: row.retired === 1,
+            ...totals(row), deposits: [], releases: [] });
+        }
+        for (const row of sql(`SELECT owner, event_id AS eventId, tx_hash AS transactionHash, evidence_digest AS digest
+          FROM w_event_v2 WHERE epoch = ? AND kind = 'deposit' ORDER BY event_id`).iterate(epoch)) {
+          const { owner, ...deposit } = row;
+          snapshot.get(owner).deposits.push(deposit);
+        }
+        for (const row of sql(`SELECT r.tag, r.id AS releaseId, r.amount AS amountStroops,
+            r.event_id AS eventId, e.tx_hash AS transactionHash, e.evidence_digest AS digest
+          FROM w_release_v2 r LEFT JOIN w_event_v2 e ON e.epoch = r.epoch AND e.event_id = r.event_id
+          WHERE r.epoch = ? ORDER BY r.id`).iterate(epoch)) {
+          const { tag, ...release } = row;
+          snapshot.get(tag).releases.push(release);
+        }
+        return [...snapshot.values()];
+      });
+    },
     reserveRelease(actor, request) {
       operating(actor);
       insist(exact(request, releaseKeys), 'Invalid release reservation');

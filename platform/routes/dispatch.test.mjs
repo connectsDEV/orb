@@ -18,7 +18,7 @@ const action = (id, adapterId, costs = amount('6', '3', '4'), sponsorId = sponso
   account: 'fixture:release-authority', feeAccount: 'fixture:fee-account', recipient: 'fixture:campaign-treasury', adapterId, costs,
 });
 
-function fixture(t, ceilings = amount('10', '5', '6')) {
+function fixture(t, ceilings = amount('10', '5', '6'), clock) {
   const folder = mkdtempSync(join(tmpdir(), 'bagle-route-dispatch-'));
   t.after(() => rmSync(folder, { recursive: true, force: true }));
   const path = join(folder, 'dispatch.sqlite');
@@ -27,7 +27,7 @@ function fixture(t, ceilings = amount('10', '5', '6')) {
   const policyDigest = routeDigest(policy);
   const config = adapterId => ({ path, policy, policyDigest, adapterId });
   const actors = principals();
-  const open = adapterId => openSponsorRouteDispatch(config(adapterId), actors);
+  const open = adapterId => openSponsorRouteDispatch(config(adapterId), actors, clock);
   const grant = (grantId, actions, overrides = {}) => ({ version, policyDigest, grantId, ownerDecision: 'fixture:local-review',
     issuedAt: 1, expiresAt: Number.MAX_SAFE_INTEGER, revision: 'candidate-a', executableHash: 'a1'.repeat(32),
     parameterHash: 'ab'.repeat(32), actions, ...overrides });
@@ -180,6 +180,27 @@ if (!isMainThread) {
     const attestation = restarted.attest(actors.auditor, { obligation: unknown.obligation, dispatchId: unknown.dispatchId,
       outcome: 'confirmed', evidenceDigest: 'f3'.repeat(32), actual: amount('6', '1', '1') });
     assert.equal(restarted.reconcile(actors.operator, attestation).phase, 'confirmed');
+  });
+
+  test('operator recovery makes observed expiry survive restart and clock rollback without granting the auditor writes', t => {
+    let now = 100;
+    const { open, actors, grant, register, consent } = fixture(t, undefined, () => now);
+    let request;
+    {
+      using sdk = open('first');
+      [request] = register(sdk, grant('expiring', [action('2a', 'first')], { issuedAt: 90, expiresAt: 110 }));
+      sdk.reserve(actors.operator, consent(sdk, request));
+      now = 110;
+      assert.equal(sdk.read(actors.auditor, request.action.obligation).phase, 'expired');
+      now = 105;
+      assert.equal(sdk.read(actors.operator, request.action.obligation).phase, 'reserved');
+      now = 110;
+      assert.equal(sdk.read(actors.operator, request.action.obligation).phase, 'expired');
+    }
+    now = 105;
+    using recovered = open('first');
+    assert.throws(() => recovered.dispatch(actors.operator, request), /approval is not current/);
+    assert.equal(recovered.read(actors.auditor, request.action.obligation).phase, 'expired');
   });
 
   test('exact approval, separate consent and default single use reject substitutions before dispatch', t => {

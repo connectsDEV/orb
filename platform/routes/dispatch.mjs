@@ -35,8 +35,8 @@ function actionValid(action, policy) {
     policy.adapters.includes(action.adapterId) && costs(action.costs) && action.costs.assetStroops !== '0';
 }
 
-/** One authoritative absolute SQLite path for every adapter and grant in the offline W routing fixture. */
-export function openSponsorRouteDispatch({ path, policy: terms, policyDigest, adapterId }, principals) {
+/** One authoritative absolute SQLite path for offline dispatch; clock is trusted host time in milliseconds. */
+export function openSponsorRouteDispatch({ path, policy: terms, policyDigest, adapterId }, principals, clock = Date.now) {
   const { decoded: policy } = checked(terms, policyDigest);
   requireDispatch(isAbsolute(path) && exact(policy, ['version', 'source', 'exercise', 'network', 'projectId', 'poolId', 'epochId',
     'asset', 'adapters', 'ceilings']) && policy.version === ROUTE_DISPATCH_VERSION && policy.source === 'synthetic-offline' &&
@@ -44,6 +44,7 @@ export function openSponsorRouteDispatch({ path, policy: terms, policyDigest, ad
     ['projectId', 'poolId', 'epochId'].every(key => fixture(policy[key])) && policy.asset === 'fixture:native-sac' && costs(policy.ceilings) &&
     Array.isArray(policy.adapters) && policy.adapters.every(token) && new Set(policy.adapters).size === policy.adapters.length &&
     policy.adapters.includes(adapterId), 'invalid offline dispatch policy or adapter');
+  requireDispatch(typeof clock === 'function', 'trusted fixture clock required');
   requireDispatch(exact(principals, [...roles, 'sponsors']) && principals.sponsors instanceof Map &&
     principals.sponsors.size > 0 && [...principals.sponsors.keys()].every(fixture), 'separate trusted host principals required');
   const actors = { ...principals, sponsors: new Map(principals.sponsors) };
@@ -53,11 +54,16 @@ export function openSponsorRouteDispatch({ path, policy: terms, policyDigest, ad
 
   const db = new DatabaseSync(path);
   const sql = statement => db.prepare(statement);
+  function wallTime() {
+    const now = clock();
+    requireDispatch(time(now), 'invalid fixture clock');
+    return now;
+  }
   function atomic(run) {
     db.exec('BEGIN IMMEDIATE');
     try {
       // Persist the time floor even when a request is denied, so expiry is not rewound on restart.
-      const { now } = sql('UPDATE w_dispatch_policy SET seen_at = max(seen_at, ?) RETURNING seen_at AS now').get(Date.now());
+      const { now } = sql('UPDATE w_dispatch_policy SET seen_at = max(seen_at, ?) RETURNING seen_at AS now').get(wallTime());
       db.exec('SAVEPOINT request');
       let result, denied;
       try { result = run(now); }
@@ -145,6 +151,11 @@ export function openSponsorRouteDispatch({ path, policy: terms, policyDigest, ad
   function status(row) {
     return { obligation: row.obligation, dispatchId: row.dispatch_id, grantDigest: row.grant_digest, phase: row.phase,
       costs: { assetStroops: row.asset, feeStroops: row.fee, usdMicros: row.usd }, evidenceDigest: row.evidence };
+  }
+
+  function recoveryStatus(row, now) {
+    if (!row) return null;
+    return status(row.phase === 'reserved' && row.expires_at <= now ? { ...row, phase: 'expired' } : row);
   }
 
   function close() { db.close(); }
@@ -263,10 +274,10 @@ export function openSponsorRouteDispatch({ path, policy: terms, policyDigest, ad
     },
     read(actor, obligation) {
       authorize(actor, 'operator', 'auditor');
+      if (actor === actors.operator) return atomic(now => recoveryStatus(claimRow(obligation), now));
       const row = sql(`SELECT claim.*, max(policy.seen_at, ?) AS observed_at FROM w_dispatch_claim claim
-        CROSS JOIN w_dispatch_policy policy WHERE claim.obligation = ?`).get(Date.now(), obligation);
-      if (!row) return null;
-      return status(row.phase === 'reserved' && row.expires_at <= row.observed_at ? { ...row, phase: 'expired' } : row);
+        CROSS JOIN w_dispatch_policy policy WHERE claim.obligation = ?`).get(wallTime(), obligation);
+      return recoveryStatus(row, row?.observed_at);
     },
     close,
     [Symbol.dispose]: close,
