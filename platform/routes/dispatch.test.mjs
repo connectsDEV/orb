@@ -104,12 +104,19 @@ if (!isMainThread) {
     const winningRequest = contenders.find(request => request.grantDigest === unknown.grantDigest);
     using winningAdapter = open(winningRequest.action.adapterId);
     assert.throws(() => winningAdapter.dispatch(actors.operator, winningRequest), /reservation or replay/);
-    const result = restarted.reconcile(actors.auditor, { obligation: unknown.obligation, dispatchId: unknown.dispatchId,
-      outcome: 'not-applied', evidenceDigest: '7b'.repeat(32), actual: amount('0', '2', '3') });
+    const observation = { obligation: unknown.obligation, dispatchId: unknown.dispatchId, outcome: 'not-applied',
+      evidenceDigest: '7b'.repeat(32), actual: amount('0', '2', '3') };
+    assert.throws(() => restarted.attest(actors.operator, observation), /principal/);
+    const attestation = restarted.attest(actors.auditor, observation);
+    assert.throws(() => restarted.reconcile(actors.auditor, attestation), /principal/);
+    assert.throws(() => restarted.reconcile(actors.operator, observation), /independent attestation/);
+    assert.equal(restarted.read(actors.auditor, unknown.obligation).phase, 'unknown');
+    const [tooSoon] = register(restarted, grant('after-reconciliation', [action('15', 'second', amount('6', '1', '1'), sponsorB)]));
+    consent(restarted, tooSoon);
+    assert.throws(() => restarted.reserve(actors.operator, tooSoon), /aggregate/);
+    const result = restarted.reconcile(actors.operator, attestation);
     assert.deepEqual(result.costs, amount('0', '2', '3'));
-    const [next] = register(restarted, grant('after-reconciliation', [action('15', 'second', amount('6', '1', '1'), sponsorB)]));
-    consent(restarted, next);
-    assert.equal(restarted.reserve(actors.operator, next).phase, 'reserved');
+    assert.equal(restarted.reserve(actors.operator, tooSoon).phase, 'reserved');
     assert.throws(() => winningAdapter.dispatch(actors.operator, winningRequest), /reservation or replay/);
   });
 
@@ -147,10 +154,32 @@ if (!isMainThread) {
     assert.equal(restarted.dispatch(actors.operator, independent).phase, 'unknown');
     const observation = { obligation: unknown.obligation, dispatchId: unknown.dispatchId, outcome: 'confirmed',
       evidenceDigest: '8b'.repeat(32), actual: amount('6', '1', '0') };
-    assert.throws(() => restarted.reconcile(actors.operator, observation), /principal/);
-    assert.throws(() => restarted.reconcile(actors.auditor, { ...observation, obligation: pending.action.obligation }), /unknown dispatch/);
-    assert.equal(restarted.reconcile(actors.auditor, observation).phase, 'confirmed');
-    assert.throws(() => first.reconcile(actors.auditor, observation), /unknown dispatch/);
+    const wrongObligation = restarted.attest(actors.auditor, { ...observation, obligation: pending.action.obligation });
+    assert.throws(() => restarted.reconcile(actors.operator, wrongObligation), /unknown dispatch/);
+    const attestation = restarted.attest(actors.auditor, observation);
+    assert.throws(() => first.reconcile(actors.operator, attestation), /independent attestation/);
+    assert.equal(restarted.reconcile(actors.operator, attestation).phase, 'confirmed');
+    assert.throws(() => restarted.reconcile(actors.operator, attestation), /unknown dispatch/);
+  });
+
+  test('fee payer Stop prevents an unsent reservation across adapters, but preserves earlier unknowns', t => {
+    const { open, actors, grant, register, consent } = fixture(t, amount('40', '20', '20'));
+    using first = open('first');
+    using second = open('second');
+    const [sent, pending] = register(first, grant('fee-payer-stop', [action('28', 'first'),
+      action('29', 'second', undefined, sponsorB)], { runCount: 2 }));
+    first.reserve(actors.operator, consent(first, sent));
+    const earlier = first.dispatch(actors.operator, sent);
+    second.reserve(actors.operator, consent(second, pending));
+    second.stop(actors.feePayer);
+    using restarted = open('second');
+    assert.throws(() => restarted.dispatch(actors.operator, pending), /stopped/);
+    assert.equal(restarted.read(actors.auditor, pending.action.obligation).phase, 'stopped');
+    const unknown = restarted.read(actors.auditor, sent.action.obligation);
+    assert.deepEqual(unknown, earlier);
+    const attestation = restarted.attest(actors.auditor, { obligation: unknown.obligation, dispatchId: unknown.dispatchId,
+      outcome: 'confirmed', evidenceDigest: 'f3'.repeat(32), actual: amount('6', '1', '1') });
+    assert.equal(restarted.reconcile(actors.operator, attestation).phase, 'confirmed');
   });
 
   test('exact approval, separate consent and default single use reject substitutions before dispatch', t => {

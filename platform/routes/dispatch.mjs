@@ -106,6 +106,7 @@ export function openSponsorRouteDispatch({ path, policy: terms, policyDigest, ad
   const authorize = (actor, ...allowed) => requireDispatch(allowed.some(role => actor === actors[role]), 'wrong principal');
   const grantRow = digest => sql('SELECT approved, used, revoked FROM w_dispatch_grant WHERE digest = ?').get(digest);
   const claimRow = obligation => sql('SELECT * FROM w_dispatch_claim WHERE obligation = ?').get(obligation);
+  const attestations = new WeakMap();
 
   function active(now, grant, action) {
     requireDispatch(now >= grant.issuedAt && now < grant.expiresAt, 'approval is not current');
@@ -220,7 +221,8 @@ export function openSponsorRouteDispatch({ path, policy: terms, policyDigest, ad
     },
     stop(actor) {
       const sponsor = [...actors.sponsors].find(([, identity]) => identity === actor)?.[0];
-      if (!sponsor) authorize(actor, 'owner', 'creator', 'operator');
+      // All actions in this fixture require the one fee payer's consent.
+      if (!sponsor) authorize(actor, 'owner', 'creator', 'operator', 'feePayer');
       atomic(() => {
         if (sponsor) {
           sql('INSERT OR IGNORE INTO w_dispatch_stopped_sponsor VALUES (?)').run(sponsor);
@@ -231,12 +233,21 @@ export function openSponsorRouteDispatch({ path, policy: terms, policyDigest, ad
         }
       });
     },
-    reconcile(actor, observation) {
+    attest(actor, report) {
       authorize(actor, 'auditor');
+      const observation = JSON.parse(JSON.stringify(report ?? null));
       requireDispatch(exact(observation, ['obligation', 'dispatchId', 'outcome', 'evidenceDigest', 'actual']) &&
         (isHash(observation.obligation) || releaseId(observation.obligation)) &&
         isHash(observation.dispatchId) && isHash(observation.evidenceDigest) && ['confirmed', 'not-applied'].includes(observation.outcome) &&
         costs(observation.actual), 'exact independent observation required');
+      const attestation = Object.freeze({});
+      attestations.set(attestation, observation);
+      return attestation;
+    },
+    reconcile(actor, attestation) {
+      authorize(actor, 'operator');
+      const observation = attestations.get(attestation);
+      requireDispatch(observation, 'exact independent attestation required on this handle');
       return atomic(() => {
         const row = claimRow(observation.obligation);
         requireDispatch(row?.phase === 'unknown' && row.dispatch_id === observation.dispatchId &&
@@ -252,11 +263,10 @@ export function openSponsorRouteDispatch({ path, policy: terms, policyDigest, ad
     },
     read(actor, obligation) {
       authorize(actor, 'operator', 'auditor');
-      return atomic(now => {
-        const row = claimRow(obligation);
-        if (!row) return null;
-        return status(row.phase === 'reserved' && row.expires_at <= now ? { ...row, phase: 'expired' } : row);
-      });
+      const row = sql(`SELECT claim.*, max(policy.seen_at, ?) AS observed_at FROM w_dispatch_claim claim
+        CROSS JOIN w_dispatch_policy policy WHERE claim.obligation = ?`).get(Date.now(), obligation);
+      if (!row) return null;
+      return status(row.phase === 'reserved' && row.expires_at <= row.observed_at ? { ...row, phase: 'expired' } : row);
     },
     close,
     [Symbol.dispose]: close,
