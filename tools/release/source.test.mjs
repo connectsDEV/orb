@@ -91,6 +91,9 @@ test('named revisions pack byte-identically despite dirty files and changed mtim
   await put('docs/room-v2.md', 'Platform contract, not part of the Ship archive\n');
   await put('docs/beacon-v2.json', '{"fixture":"platform-only"}\n');
   await put('platform/identity/store.mjs', 'Private platform source, not part of Ship\n');
+  for (const name of ['policy', 'fleet', 'market', 'metering-host']) {
+    await put(`contracts/${name}/Cargo.toml`, 'Private platform contract, not part of Ship\n');
+  }
   await put('artifacts/live.json', '{"capture":"not for export"}\n');
   const revision = commit();
   git('tag', 'pinned');

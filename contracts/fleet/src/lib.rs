@@ -64,4 +64,10 @@ pub trait BadgeContract {
     fn equipped(env: Env, player: Address) -> Option<Symbol>;
 }
 
+#[cfg(any(not(target_family = "wasm"), feature = "badge-v1", feature = "badge-v2"))]
+#[contractclient(name = "IssuanceClient")]
+pub trait IssuancePolicy {
+    fn issuance_open(env: Env, project: BytesN<32>) -> bool;
+}
+
 const INVENTORY_SCHEMA: u32 = 1;

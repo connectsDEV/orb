@@ -1,10 +1,11 @@
 use soroban_sdk::{Address, Env, Symbol, contracttype};
 
-use crate::{BadgeIssuer, FleetError};
+use crate::{BadgeIssuer, FleetError, IssuanceClient};
 
 #[contracttype]
 enum Key {
     Issuer,
+    Factory,
     Badge(Address, Symbol),
     Equipped(Address),
 }
@@ -24,8 +25,12 @@ macro_rules! badge_executable {
 
         #[contractimpl]
         impl $contract {
-            pub fn __constructor(env: Env, issuer: BadgeIssuer) {
-                env.storage().instance().set(&Key::Issuer, &issuer);
+            pub fn __constructor(env: Env, issuer: BadgeIssuer, factory: Option<Address>) {
+                let state = env.storage().instance();
+                state.set(&Key::Issuer, &issuer);
+                if let Some(factory) = factory {
+                    state.set(&Key::Factory, &factory);
+                }
             }
 
             pub fn issuer(env: Env) -> BadgeIssuer {
@@ -61,7 +66,13 @@ macro_rules! badge_executable {
 }
 
 fn award(env: &Env, player: Address, badge: Symbol) -> Result<(), FleetError> {
-    issuer(env).creator.require_auth();
+    let issuer = issuer(env);
+    issuer.creator.require_auth();
+    if let Some(factory) = env.storage().instance().get::<_, Address>(&Key::Factory) {
+        if !IssuanceClient::new(env, &factory).issuance_open(&issuer.project) {
+            return Err(FleetError::Stopped);
+        }
+    }
     let storage = env.storage().persistent();
     let key = Key::Badge(player, badge);
     if storage.has(&key) {

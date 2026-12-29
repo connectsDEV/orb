@@ -57,6 +57,7 @@ struct Rollback {
 struct Project {
     creator: Address,
     open: bool,
+    enrolled: bool,
 }
 
 #[contracttype]
@@ -65,6 +66,7 @@ enum Key {
     Baseline,
     Active,
     Stopped,
+    StoppedEnrolled,
     LastId,
     Review,
     Rollback,
@@ -117,7 +119,7 @@ impl BadgeFactory {
         if storage.has(&key) {
             return Err(FleetError::ProjectExists);
         }
-        storage.set(&key, &Project { creator, open: true });
+        storage.set(&key, &Project { creator, open: true, enrolled: false });
         Ok(())
     }
 
@@ -126,9 +128,22 @@ impl BadgeFactory {
         let storage = env.storage().persistent();
         let mut entry: Project = storage.get(&key).ok_or(FleetError::UnknownProject)?;
         entry.creator.require_auth();
-        entry.open = open;
-        storage.set(&key, &entry);
+        if entry.open != open {
+            if entry.enrolled {
+                let state = env.storage().instance();
+                let stopped = stopped_enrolled(&env);
+                state.set(&Key::StoppedEnrolled, &if open { stopped - 1 } else { stopped + 1 });
+            }
+            entry.open = open;
+            storage.set(&key, &entry);
+        }
         Ok(())
+    }
+
+    /// Read-only dispatch check for both pinned and enrolled issuers.
+    pub fn issuance_open(env: Env, project: BytesN<32>) -> bool {
+        !is_stopped(&env) && env.storage().persistent().get::<_, Project>(&Key::Project(project))
+            .is_some_and(|entry| entry.open)
     }
 
     /// Explicit opt-in at the current release epoch, not at whatever release is live on dispatch.
@@ -147,9 +162,14 @@ impl BadgeFactory {
         create_badge(&env, project, salt, ContractExecutable::Wasm(baseline.hash), baseline.version)
     }
 
-    pub fn set_stopped(env: Env, stopped: bool) {
-        roles(&env).issuer.require_auth();
+    pub fn set_stopped(env: Env, actor: Address, stopped: bool) -> Result<(), FleetError> {
+        let roles = roles(&env);
+        if actor != roles.issuer && !(stopped && actor == roles.operator) {
+            return Err(FleetError::InvalidRoles);
+        }
+        actor.require_auth();
         env.storage().instance().set(&Key::Stopped, &stopped);
+        Ok(())
     }
 
     /// Start a rehearsal on a disposable issuer. No live instance is changed.
@@ -175,9 +195,11 @@ impl BadgeFactory {
         let owner = env.current_contract_address();
         let tag = rehearsal_tag(&env);
         env.executable_refs().set(&tag, &active.release.hash);
+        // The factory owns the probe inventory. The probe never calls back into the
+        // factory's live issuance policy during rehearsal.
         let probe = env.deployer().with_current_contract(salt).deploy_contract(
             external_ref(&env, tag.clone()),
-            (BadgeIssuer { project: BytesN::from_array(&env, &[0; 32]), creator: owner.clone() },),
+            (BadgeIssuer { project: BytesN::from_array(&env, &[0; 32]), creator: owner.clone() }, None::<Address>),
         );
         let badge = BadgeClient::new(&env, &probe);
         check_version(&badge, active.release.version)?;
@@ -244,6 +266,9 @@ impl BadgeFactory {
     pub fn activate(env: Env, id: u32, hash: BytesN<32>) -> Result<(), FleetError> {
         roles(&env).operator.require_auth();
         ensure_running(&env)?;
+        if stopped_enrolled(&env) != 0 {
+            return Err(FleetError::Stopped);
+        }
         let review = require_phase(&env, id, ReleasePhase::Reviewed)?;
         if review.candidate.hash != hash {
             return Err(FleetError::InvalidRelease);
@@ -291,15 +316,20 @@ fn create_badge(env: &Env, project: BytesN<32>, salt: BytesN<32>, executable: Co
     -> Result<Address, FleetError>
 {
     ensure_running(env)?;
-    let entry: Project = env.storage().persistent().get(&Key::Project(project.clone()))
-        .ok_or(FleetError::UnknownProject)?;
+    let key = Key::Project(project.clone());
+    let storage = env.storage().persistent();
+    let mut entry: Project = storage.get(&key).ok_or(FleetError::UnknownProject)?;
     entry.creator.require_auth();
     if !entry.open {
         return Err(FleetError::Stopped);
     }
+    if !entry.enrolled && matches!(&executable, ContractExecutable::ExternalRef(_)) {
+        entry.enrolled = true;
+        storage.set(&key, &entry);
+    }
     let salt = env.crypto().sha256(&(symbol_short!("issuer"), &project, salt).to_xdr(env)).to_bytes();
     let address = env.deployer().with_current_contract(salt).deploy_contract(
-        executable, (BadgeIssuer { project, creator: entry.creator },),
+        executable, (BadgeIssuer { project, creator: entry.creator }, Some(env.current_contract_address())),
     );
     check_version(&BadgeClient::new(env, &address), version)?;
     Ok(address)
@@ -340,8 +370,16 @@ fn roles(env: &Env) -> FleetRoles {
     env.storage().instance().get(&Key::Roles).unwrap()
 }
 
+fn stopped_enrolled(env: &Env) -> u32 {
+    env.storage().instance().get(&Key::StoppedEnrolled).unwrap_or(0)
+}
+
+fn is_stopped(env: &Env) -> bool {
+    env.storage().instance().get(&Key::Stopped).unwrap_or(false)
+}
+
 fn ensure_running(env: &Env) -> Result<(), FleetError> {
-    if env.storage().instance().get(&Key::Stopped).unwrap_or(false) {
+    if is_stopped(env) {
         return Err(FleetError::Stopped);
     }
     Ok(())

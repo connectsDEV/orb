@@ -75,7 +75,8 @@ export function select(path, kit) {
         path === 'docs/adr/0001-public-harness-interface.md' ||
         path === 'docs/room-v2.md' || path === 'docs/beacon-v2.json' ||
         path.startsWith('platform/') ||
-        path.startsWith('contracts/policy/') ||
+        path.startsWith('contracts/policy/') || path.startsWith('contracts/fleet/') ||
+        path.startsWith('contracts/market/') || path.startsWith('contracts/metering-host/') ||
         path === 'tools/stellar/routes-v2.mjs' || path === 'tools/stellar/routes-v2-fixture.mjs' ||
         kitRoots.some(root => path.startsWith(`${root}/`))) return false;
   }

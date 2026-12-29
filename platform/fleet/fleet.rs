@@ -61,6 +61,13 @@ fn award(env: &Env, address: &Address, creator: &Address, player: &Address, badg
     BadgeClient::new(env, address).award(player, badge);
 }
 
+fn assert_award_stopped(env: &Env, address: &Address, creator: &Address, player: &Address, badge: &Symbol) {
+    authorize(env, &[creator], address, "award", (player, badge));
+    let client = BadgeClient::new(env, address);
+    assert_eq!(client.try_award(player, badge), Err(Ok(FleetError::Stopped)));
+    assert!(!client.owns(player, badge));
+}
+
 fn equip(env: &Env, address: &Address, player: &Address, badge: &Symbol) {
     authorize(env, &[player], address, "equip", (player, badge));
     let issuer = BadgeClient::new(env, address);
@@ -76,14 +83,14 @@ fn issuer_only_awards_its_own_nontransferable_inventory() {
     let other = Address::generate(&env);
     let issuer = BadgeIssuer { project: bytes(&env, 1), creator: creator.clone() };
     let classic = if std::env::var_os("BAGLE_BADGE_V1_TEST_WASM").is_some() {
-        env.register(artifact("BAGLE_BADGE_V1_TEST_WASM").as_slice(), (issuer.clone(),))
+        env.register(artifact("BAGLE_BADGE_V1_TEST_WASM").as_slice(), (issuer.clone(), None::<Address>))
     } else {
-        env.register(ClassicBadge, (issuer.clone(),))
+        env.register(ClassicBadge, (issuer.clone(), None::<Address>))
     };
     let foil = if std::env::var_os("BAGLE_BADGE_V2_TEST_WASM").is_some() {
-        env.register(artifact("BAGLE_BADGE_V2_TEST_WASM").as_slice(), (issuer,))
+        env.register(artifact("BAGLE_BADGE_V2_TEST_WASM").as_slice(), (issuer, None::<Address>))
     } else {
-        env.register(FoilBadge, (issuer,))
+        env.register(FoilBadge, (issuer, None::<Address>))
     };
     let crest = symbol_short!("crest");
     for (address, finish) in [(classic, symbol_short!("classic")), (foil, symbol_short!("foil"))] {
@@ -167,6 +174,7 @@ fn one_tag_switch_and_rollback_preserve_inventory_and_controls() {
     let foil = symbol_short!("foil");
     let old_badge = symbol_short!("spring");
     let new_badge = symbol_short!("summer");
+    let stopped_badge = symbol_short!("stopped");
     let show = |address: &Address, version: u32, finish: &Symbol, raw: &ContractExecutable, hash: &BytesN<32>| {
         let badge = BadgeClient::new(&env, address).presentation();
         assert_eq!((badge.version, &badge.finish), (version, finish));
@@ -198,6 +206,12 @@ fn one_tag_switch_and_rollback_preserve_inventory_and_controls() {
     let id = client.propose(&0, &candidate, &110);
     authorize(&env, &[operator], &factory, "activate", (id, &v2));
     assert_eq!(client.try_activate(&id, &v2), Err(Ok(FleetError::WrongPhase)));
+    authorize(&env, &[&cre_a], &factory, "set_project_open", (&proj_a, false));
+    client.set_project_open(&proj_a, &false);
+    assert_award_stopped(&env, &a, &cre_a, &player, &stopped_badge);
+    assert_award_stopped(&env, &pinned, &cre_a, &player, &stopped_badge);
+    let independent = symbol_short!("other");
+    award(&env, &b, &cre_b, &player, &independent);
     authorize(&env, &[operator], &factory, "rehearse_forward", (id,));
     client.rehearse_forward(&id);
     authorize(&env, &[operator], &factory, "rehearse_backward", (id,));
@@ -217,19 +231,43 @@ fn one_tag_switch_and_rollback_preserve_inventory_and_controls() {
         assert_eq!(BadgeClient::new(&env, address).equipped(&player), Some(old_badge.clone()));
     }
     control.assert_unchanged(&env);
-    authorize(&env, &[issuer], &factory, "set_stopped", (true,));
-    client.set_stopped(&true);
+    for _ in 0..2 {
+        authorize(&env, &[&cre_b], &factory, "set_project_open", (&proj_b, false));
+        client.set_project_open(&proj_b, &false);
+    }
+    authorize(&env, &[&cre_a], &factory, "set_project_open", (&proj_a, true));
+    client.set_project_open(&proj_a, &true);
     authorize(&env, &[operator], &factory, "activate", (id, &v2));
     assert_eq!(client.try_activate(&id, &v2), Err(Ok(FleetError::Stopped)));
-    authorize(&env, &[issuer], &factory, "set_stopped", (false,));
-    client.set_stopped(&false);
+    assert_eq!(tag(&env, &factory), v1);
+    show(&b, 1, &classic, &reference, &v1);
+    authorize(&env, &[&cre_b], &factory, "set_project_open", (&proj_b, true));
+    client.set_project_open(&proj_b, &true);
+
+    authorize(&env, &[operator], &factory, "set_stopped", (operator, true));
+    client.set_stopped(operator, &true);
+    for (address, creator) in [(&a, &cre_a), (&b, &cre_b), (&pinned, &cre_a)] {
+        assert_award_stopped(&env, address, creator, &player, &stopped_badge);
+        equip(&env, address, &player, &old_badge);
+    }
+    let late_salt = bytes(&env, 44);
+    authorize(&env, &[&cre_b], &factory, "create_enrolled", (&proj_b, &late_salt, 0_u32));
+    assert_eq!(client.try_create_enrolled(&proj_b, &late_salt, &0), Err(Ok(FleetError::Stopped)));
+    authorize(&env, &[operator], &factory, "activate", (id, &v2));
+    assert_eq!(client.try_activate(&id, &v2), Err(Ok(FleetError::Stopped)));
+    authorize(&env, &[operator], &factory, "set_stopped", (operator, false));
+    assert_eq!(client.try_set_stopped(operator, &false), Err(Ok(FleetError::InvalidRoles)));
+    authorize(&env, &[operator], &factory, "set_stopped", (issuer, false));
+    assert!(client.try_set_stopped(issuer, &false).is_err());
+    assert_award_stopped(&env, &pinned, &cre_a, &player, &stopped_badge);
+    authorize(&env, &[issuer], &factory, "set_stopped", (issuer, false));
+    client.set_stopped(issuer, &false);
 
     authorize(&env, &[operator], &factory, "activate", (id, &v2));
     client.activate(&id, &v2);
     assert_eq!(tag(&env, &factory), v2);
     assert_eq!(client.active().release, candidate);
     assert_eq!(client.active().epoch, 1);
-    let late_salt = bytes(&env, 44);
     authorize(&env, &[&cre_b], &factory, "create_enrolled", (&proj_b, &late_salt, 0_u32));
     assert_eq!(client.try_create_enrolled(&proj_b, &late_salt, &0), Err(Ok(FleetError::InvalidRelease)));
     authorize(&env, &[&cre_b], &factory, "set_project_open", (&proj_b, false));
@@ -262,6 +300,10 @@ fn one_tag_switch_and_rollback_preserve_inventory_and_controls() {
     authorize(&env, &[issuer], &factory, "cancel", (bad_id,));
     client.cancel(&bad_id);
 
+    authorize(&env, &[issuer], &factory, "set_stopped", (issuer, true));
+    client.set_stopped(issuer, &true);
+    assert_award_stopped(&env, &late, &cre_b, &player, &stopped_badge);
+    assert_award_stopped(&env, &pinned, &cre_a, &player, &stopped_badge);
     authorize(&env, &[operator], &factory, "rollback", (id, &v2));
     assert!(client.try_rollback(&id, &v2).is_err());
     assert_eq!(tag(&env, &factory), v2);
