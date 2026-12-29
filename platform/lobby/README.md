@@ -53,15 +53,19 @@ A player opts in by selecting public matching or creating a public room. Matchin
 
 A connected human player is the lobby host, not the game authority or creator/operator. On host disconnect or leave, the oldest connected player becomes host; if none are connected, there is no host until a human player connects. The old host's return does not undo succession. Disconnect reserves a member and seat for 15 seconds; Resume uses the same bearer and public room cursor. Reload continues the existing bearer in that tab and does not ask for a new admission. Inactivity (60 seconds without a lobby request) also enters grace. Kicked, departed or expired members cannot resume. Spectators see historical public samples, including delayed phase and finish (2 seconds by default), with no private projection, choice, submission or authoritative live board in the payload. The public room roster and moderation remain current, independent of that game projection.
 
+A refused seat claim leaves the lobby waiting, revokes any seats granted by that Start, and removes bots added by that Start. If an action remains proposed, the lobby checks the original submission until it has a terminal outcome instead of sending the action again. A draining seat cannot be taken while that outcome is pending. Unaccepted spectator offers disappear with the delayed finish, not the live finish.
+
 ### Same-origin HTTP interface
 
 Use the exact printed origin. JSON POST requests require `Content-Type: application/json`; authenticated requests set `Authorization: Bearer <session>`. `GET /api/state` returns `{ state }`, or `{ state: { room: null, you: null } }` without a bearer. The room contains `members`, `seats`, `phase`, `hostId` and `game`; when present, `game.public` is the safe projection and `game.private` belongs only to the requesting seat. Spectators receive `game: null` until delayed play is available. `you` includes `canStart`, `canAct`, `promotion`, `graceUntil` and the caller's current `generation` or `null`.
 
+Before sending `create`, `match` or `join`, generate an `attempt` from 32 cryptographically random bytes encoded as unpadded base64url (43 characters), and save it with the request in the issuing tab. If the first reply is lost, retry the same command and normalized fields with the same attempt. The lobby returns the original session and current state, even if a join code has since been used or expired; it does not match or admit again. Names are trimmed and codes are trimmed and uppercased. Changed inputs return `409 conflict`; an expired or revoked member returns `401 expired` or `401 revoked`, not another membership. Once the response is saved, discard the attempt from the tab and use the normal bearer and Resume. The attempt is session recovery material, not an invitation. Never put it in links or logs or share it with another participant. Recovery exists only for the life of the running local lobby.
+
 | POST path under `/api/` | Body | Meaning |
 | --- | --- | --- |
-| `create` | `{name, visibility}` | Create a `private` or `public` waiting room; return `{state, session}`. |
-| `match` | `{name, optIn: true}` | Find or create a public waiting room; return `{state, session}`. |
-| `join` | `{name, code}` | Exchange the code for admission; return `{state, session}`. |
+| `create` | `{name, visibility, attempt}` | Create a `private` or `public` waiting room; return `{state, session}`. |
+| `match` | `{name, optIn: true, attempt}` | Find or create a public waiting room; return `{state, session}`. |
+| `join` | `{name, code, attempt}` | Exchange the code for admission; return `{state, session}`. |
 | `invite` | `{role}` | Host issues a `player` or `spectator` invite; return `{state, invite: {code, link, expiresAt, role}}`. |
 | `ready` | `{ready}` | Set own ready flag (`true` or `false`) in the waiting room. |
 | `start` | `{}` | Ready check and bot fill, then start the game. |

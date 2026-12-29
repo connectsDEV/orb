@@ -4,6 +4,7 @@ const markup = `
   <section class="bagle-panel bagle-stack" data-ref="recovering" hidden>
     <h2>Checking your session</h2>
     <p class="bagle-sub">Looking for your existing seat or spectator place.</p>
+    <button type="button" data-ref="retry" data-action="retry" hidden>Recover admission</button>
   </section>
   <form class="bagle-panel bagle-stack" data-ref="entry" hidden>
     <div class="bagle-entry-title">
@@ -186,6 +187,9 @@ export function mountLobby(container, { mountGame, teamLabel = team => `Team ${t
   const time = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
   const lifetime = new AbortController();
   let session = window.sessionStorage.getItem(sessionKey);
+  const pendingKey = `${sessionKey}:admission`;
+  let pending = !session && JSON.parse(window.sessionStorage.getItem(pendingKey));
+  if (session) window.sessionStorage.removeItem(pendingKey);
   let room = null;
   let you = null;
   let invite = null;
@@ -202,6 +206,17 @@ export function mountLobby(container, { mountGame, teamLabel = team => `Team ${t
     session = next;
     if (next) window.sessionStorage.setItem(sessionKey, next);
     else window.sessionStorage.removeItem(sessionKey);
+  }
+
+  function clearAttempt() {
+    pending = null;
+    window.sessionStorage.removeItem(pendingKey);
+  }
+
+  async function recoverAdmission() {
+    if (!pending || busy || lifetime.signal.aborted) return;
+    const { action, data } = pending;
+    await run(action, data);
   }
 
   async function request(action, data, signal) {
@@ -278,10 +293,19 @@ export function mountLobby(container, { mountGame, teamLabel = team => `Team ${t
     busy = true;
     setText(el.notice, '');
     render();
+    const admission = ['join', 'create', 'match'].includes(action);
     try {
-      const reply = await request(action, data, lifetime.signal);
+      if (admission && !pending) {
+        const bytes = window.crypto.getRandomValues(new Uint8Array(32));
+        const attempt = window.btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
+        const record = { action, data: { ...data, attempt } };
+        window.sessionStorage.setItem(pendingKey, JSON.stringify(record));
+        pending = record;
+      }
+      const reply = await request(action, admission ? pending.data : data, lifetime.signal);
       if (lifetime.signal.aborted) return;
       if (reply.session) storeSession(reply.session);
+      if (admission) clearAttempt();
       if (action === 'leave') storeSession(null);
       if (action === 'join') el.code.value = '';
       updateState(reply.state);
@@ -292,7 +316,10 @@ export function mountLobby(container, { mountGame, teamLabel = team => `Team ${t
       else if (reply.action?.status === 'rejected') setText(el.notice, `Turn ${data.turn} intent rejected.`);
       else if (reply.action?.status === 'proposed') setText(el.notice, `Turn ${data.turn} intent is awaiting confirmation.`);
     } catch (failure) {
-      if (!lifetime.signal.aborted) reportFailure(failure, action);
+      if (!lifetime.signal.aborted) {
+        if (admission && failure.status >= 400 && failure.status < 500) clearAttempt();
+        reportFailure(failure, action);
+      }
     } finally {
       busy = false;
       if (!lifetime.signal.aborted) {
@@ -338,7 +365,8 @@ export function mountLobby(container, { mountGame, teamLabel = team => `Team ${t
   }
 
   function render() {
-    const currentRegion = region(room, session);
+    const currentRegion = region(room, session || pending);
+    el.retry.hidden = !pending || busy;
     el.entry.hidden = currentRegion !== 'entry';
     el.recovering.hidden = currentRegion !== 'recovering';
     el.room.hidden = currentRegion !== 'room';
@@ -432,6 +460,7 @@ export function mountLobby(container, { mountGame, teamLabel = team => `Team ${t
     if (!button || isDisabled(button) || busy) return;
     const { action, member } = button.dataset;
     switch (action) {
+      case 'retry': void recoverAdmission(); break;
       case 'create':
       case 'match': {
         if (session) break;
@@ -467,6 +496,7 @@ export function mountLobby(container, { mountGame, teamLabel = team => `Team ${t
   });
   render();
   if (session) void poll();
+  else if (pending) void recoverAdmission();
   else if (inviteFromLink) setText(el.notice, 'Invite code filled in. Enter your display name to join.');
 
   return () => {

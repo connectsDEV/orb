@@ -9,12 +9,12 @@ const paths = new Map([
 ]);
 
 export async function openBeaconLobby({ createRoomClient, createRoomHost, listenLoopback,
-  beaconDefinition, createBeaconGame, openBeaconGameStore }, options = {}) {
+  beaconDefinition, createBeaconGame, openBeaconGameStore }, { wrapExchange, ...options } = {}) {
   const assets = new Map(await Promise.all([...paths].map(async ([path, [file, type]]) => [path, {
     type: `${type}; charset=utf-8`, body: await readFile(file),
   }])));
   const games = new Map();
-  const definition = beaconDefinition(({ scope, clock, startedAt }) => {
+  const definition = beaconDefinition(({ scope, clock, startedAt, memberLabel }) => {
     const base = clock();
     // The room may admit members while the game is waiting. Translate its time
     // so the original Beacon rules get their full first turn only after Start.
@@ -25,10 +25,10 @@ export async function openBeaconLobby({ createRoomClient, createRoomHost, listen
     const wallTime = at => at + (startedAt() ?? clock()) - base;
     const store = openBeaconGameStore(':memory:');
     let game;
-    try { game = createBeaconGame({ scope, startMs: base, clock: () => gameTime(clock()), label: id => id, store }); }
+    try { game = createBeaconGame({ scope, startMs: base, clock: () => gameTime(clock()), label: memberLabel, store }); }
     catch (error) { store.close(); throw error; }
     games.set(scope.roomId, game);
-    return request => {
+    const exchange = request => {
       let { data } = request;
       if (request.op === 'advance' || request.op === 'project') data = { ...data, serverTimeMs: gameTime(data.serverTimeMs) };
       else if (request.op === 'submit') data = { ...data, deadlineMs: gameTime(data.deadlineMs) };
@@ -43,6 +43,7 @@ export async function openBeaconLobby({ createRoomClient, createRoomHost, listen
       }
       return reply;
     };
+    return wrapExchange ? wrapExchange(exchange) : exchange;
   });
   try {
     const lobby = await listenLobby({ ...options, assets, definition,

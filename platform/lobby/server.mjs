@@ -1,9 +1,9 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { hash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 
 const payloads = new Map([
-  ['create', ['name', 'visibility']], ['match', ['name', 'optIn']], ['join', ['name', 'code']],
+  ['create', ['name', 'visibility', 'attempt']], ['match', ['name', 'optIn', 'attempt']], ['join', ['name', 'code', 'attempt']],
   ['invite', ['role']], ['ready', ['ready']], ['start', []], ['action', ['choice', 'turn']],
   ['disconnect', []], ['resume', []], ['leave', []], ['kick', ['memberId']], ['promote', ['memberId']],
 ]);
@@ -13,6 +13,7 @@ const invitePattern = /^[A-Z2-7]{12}$/;
 const codeAlphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 const makeCode = () => Array.from(randomBytes(12), byte => codeAlphabet[byte & 31]).join('');
 const bearerPattern = /^Bearer ([A-Za-z0-9_-]{43})$/;
+const attemptPattern = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 const errors = new Map([
   ['unauthenticated', 401], ['revoked', 401], ['expired', 401], ['forbidden', 403], ['opt_in_required', 403],
   ['invite_invalid', 404], ['invite_expired', 410], ['invite_used', 409], ['full', 409], ['not_ready', 409],
@@ -64,6 +65,7 @@ export async function listenLobby({
 }) {
   const rooms = new Map();
   const sessions = new Map();
+  const attempts = new Map();
   const invites = new Map();
   const starts = new Map();
   const seatDefinitions = seats.map(({ id, team }) => ({ id, team }));
@@ -74,6 +76,7 @@ export async function listenLobby({
     clock, tickMs: 0, graceMs, idleMs: Number.MAX_SAFE_INTEGER,
     games: [{ ...definition, exchange: context => definition.exchange({
       ...context, startedAt: () => starts.get(context.scope.roomId) ?? null,
+      memberLabel: id => rooms.get(context.scope.roomId).members.get(id).name,
     }) }],
   });
   let carrier, server, timer, origin, closing;
@@ -107,7 +110,7 @@ export async function listenLobby({
     try {
       const { scope } = await operator.request('create', selection);
       const room = { scope, operator, visibility, phase: 'lobby', seats: seatDefinitions.map(seat => ({ ...seat, memberId: null })),
-        members: new Map(), hostId: null, history: [], lastSample: null };
+        members: new Map(), hostId: null, history: [], lastSample: null, pending: new Map() };
       rooms.set(scope.roomId, room);
       return room;
     } catch (error) {
@@ -155,11 +158,25 @@ export async function listenLobby({
     assign(seat, member);
   }
 
+  async function revoke(room, member) {
+    if (!member.authority) return;
+    await room.operator.request('revoke', member.authority);
+    member.authority = null;
+  }
+
   async function remove(room, member, reason) {
-    if (member.authority) await room.operator.request('revoke', member.authority);
+    await revoke(room, member);
     if (member.seatId !== null) room.seats.find(seat => seat.id === member.seatId).memberId = null;
     room.members.delete(member.id);
-    if (member.token) sessions.set(member.token, { error: reason, until: clock() + inviteTtlMs });
+    if (member.token) {
+      // An admission attempt and its bearer share this record. A retired attempt
+      // must never return the bearer or dispatch a second admission.
+      const record = sessions.get(member.token);
+      record.error = reason;
+      record.until = clock() + inviteTtlMs;
+      delete record.room;
+      delete record.member;
+    }
     electHost(room);
     if (connected(member)) {
       try { await member.client.request('leave', {}); }
@@ -197,10 +214,23 @@ export async function listenLobby({
     return result;
   }
 
+  async function reconcile(room, seatId, submissionId) {
+    let result;
+    try { result = await sdkHost.reconcile(room.scope, submissionId); }
+    catch (error) {
+      if (error.code === 'unavailable') return; // Delivery is unknown; keep the reservation, never resubmit it.
+      throw error;
+    }
+    if (result.status !== 'proposed') room.pending.delete(seatId);
+    return result;
+  }
+
   async function play(room, member, projection, choice) {
     const proposal = await submit(member, projection, choice);
-    const result = proposal.status === 'proposed' ? await sdkHost.reconcile(room.scope, proposal.submissionId) : proposal;
-    return result;
+    if (proposal.status !== 'proposed') return proposal;
+    const { seatId } = projection.authority;
+    room.pending.set(seatId, proposal.submissionId);
+    return await reconcile(room, seatId, proposal.submissionId) ?? proposal;
   }
 
   async function sample(room) {
@@ -250,10 +280,16 @@ export async function listenLobby({
       if (connected(member) && at >= member.lastSeen + idleMs) await disconnect(room, member, member.lastSeen + idleMs);
       if (!connected(member) && at >= member.graceUntil) await remove(room, member, 'expired');
     }
+    if (room.pending.size !== 0) {
+      try { await sdkHost.advance(room.scope); }
+      catch (error) { if (error.code !== 'unavailable') throw error; }
+      for (const [seatId, submissionId] of room.pending) await reconcile(room, seatId, submissionId);
+    }
     for (const member of room.members.values()) if (member.role !== 'bot') {
       await sample(room);
       return;
     }
+    if (room.pending.size !== 0) return;
     await room.operator.request('close', {});
     for (const member of room.members.values()) await member.client.disconnect();
     await room.operator.disconnect();
@@ -283,6 +319,7 @@ export async function listenLobby({
         (result.deadlineMs === null || serverTimeMs < result.deadlineMs);
     }
     const isHost = member.id === room.hostId;
+    if (phase === 'finished') member.promotion = null;
     const promotion = nominee(room, member, at);
     return {
       room: { id: room.scope.roomId, visibility: room.visibility, phase, hostId: room.hostId,
@@ -296,12 +333,28 @@ export async function listenLobby({
   }
 
   async function admitFrom(route, data) {
-    const name = nameOf(data.name);
+    requireLobby(typeof data.attempt === 'string' && attemptPattern.test(data.attempt));
+    const name = typeof data.name === 'string' ? data.name.trim() : data.name;
+    const code = typeof data.code === 'string' ? data.code.trim().toUpperCase() : data.code;
+    const key = hash('sha256', data.attempt);
+    const fingerprint = hash('sha256', JSON.stringify([data.attempt, route, name,
+      route === 'join' ? code : route === 'match' ? data.optIn : data.visibility]));
+    const attempt = attempts.get(key);
+    if (attempt) {
+      requireLobby(attempt.fingerprint === fingerprint, 'conflict');
+      const record = attempt.session;
+      requireLobby(!record.error, record.error);
+      const { room, member } = record;
+      await maintain(room, clock());
+      requireLobby(!record.error, record.error);
+      member.lastSeen = clock();
+      return { state: await state(room, member), session: member.token };
+    }
+    nameOf(name);
     const at = clock();
     let room, role = 'player', seat, invite;
     if (route === 'join') {
-      requireLobby(typeof data.code === 'string', 'invite_invalid');
-      const code = data.code.trim().toUpperCase();
+      requireLobby(typeof code === 'string', 'invite_invalid');
       invite = invitePattern.test(code) && invites.get(code);
       requireLobby(invite, 'invite_invalid');
       requireLobby(invite.expiresAt > at, 'invite_expired');
@@ -309,7 +362,7 @@ export async function listenLobby({
       room = rooms.get(invite.roomId);
       requireLobby(room, 'invite_invalid');
       await maintain(room, at);
-      requireLobby(rooms.has(invite.roomId) && invites.has(data.code), 'invite_invalid');
+      requireLobby(rooms.has(invite.roomId) && invites.get(code) === invite, 'invite_invalid');
       role = invite.role;
       if (role === 'player') {
         requireLobby(room.phase === 'lobby', 'wrong_phase');
@@ -336,6 +389,7 @@ export async function listenLobby({
     }
     const member = await join(room, role, name, invite?.expiresAt ?? clock() + inviteTtlMs,
       role === 'player' ? seat ?? standbySeat(room) : null);
+    attempts.set(key, { fingerprint, session: sessions.get(member.token) });
     return { state: await state(room, member), session: member.token };
   }
 
@@ -352,10 +406,24 @@ export async function listenLobby({
   async function start(room) {
     requireLobby(room.phase === 'lobby', 'wrong_phase');
     requireLobby(playersReady(room), 'not_ready');
-    for (const seat of room.seats) {
-      const member = seat.memberId ? room.members.get(seat.memberId) :
-        await join(room, 'bot', `Bot ${seat.team}`, clock() + inviteTtlMs, seat);
-      if (!member.authority) await claim(room, member, seat);
+    const bots = [];
+    const claimed = [];
+    try {
+      for (const seat of room.seats) {
+        let member = room.members.get(seat.memberId);
+        if (!member) {
+          member = await join(room, 'bot', `Bot ${seat.team}`, clock() + inviteTtlMs, seat);
+          bots.push(member);
+        }
+        await claim(room, member, seat);
+        if (member.role === 'player') claimed.push(member);
+      }
+    } catch (error) {
+      // Fences must go through the room before these seats may be assigned again.
+      const cleanup = await Promise.allSettled([
+        ...claimed.map(member => revoke(room, member)), ...bots.map(member => remove(room, member, 'revoked')),
+      ]);
+      throw cleanup.find(result => result.status === 'rejected')?.reason ?? error;
     }
     starts.set(room.scope.roomId, clock());
     room.phase = 'playing';
@@ -368,6 +436,7 @@ export async function listenLobby({
       const promotion = nominee(room, actor, clock());
       requireLobby(promotion && room.phase !== 'finished', 'no_promotion');
       const seat = room.seats.find(seat => seat.id === promotion.seatId);
+      requireLobby(!room.pending.has(seat.id), 'pending_effect');
       if (seat.memberId !== null) await remove(room, room.members.get(seat.memberId), 'revoked');
       if (room.phase === 'playing') await claim(room, actor, seat);
       else assign(seat, actor);

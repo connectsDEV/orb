@@ -8,6 +8,7 @@ function mountBeacon(container, submit) {
     <div><p class="bagle-eyebrow">The nine-cell lane</p><h3>Beacon board</h3></div>
     <p class="bagle-sub" data-board></p>
     <p class="bagle-sub" data-status role="status" aria-atomic="true"></p>
+    <p class="bagle-sub" data-controllers hidden></p>
     <div class="bagle-stack" data-lane hidden>
       <ol class="beacon-lane" aria-label="Beacon lane"></ol>
       <div class="beacon-lane-key bagle-sub" aria-hidden="true"><span>← Left home</span><span>Right home →</span></div>
@@ -22,6 +23,7 @@ function mountBeacon(container, submit) {
   const doc = container.ownerDocument;
   const board = container.querySelector('[data-board]');
   const status = container.querySelector('[data-status]');
+  const controllers = container.querySelector('[data-controllers]');
   const lane = container.querySelector('[data-lane]');
   const list = lane.querySelector('ol');
   const input = container.querySelector('[data-input]');
@@ -53,6 +55,8 @@ function mountBeacon(container, submit) {
     const delay = view ? (view.spectatorDelayMs / 1000).toLocaleString() : '';
     activeTurn = playing ? snapshot?.turn : undefined;
     lane.hidden = !snapshot;
+    controllers.hidden = !snapshot;
+    setText(controllers, snapshot ? `Left: ${snapshot.L} · Right: ${snapshot.R}` : '');
     input.hidden = !yours;
     setText(intent, !yours ? '' : yours.intent ? `Your intent: ${yours.intent.choice}. Recorded for this turn.` : 'Choose once per turn. No input counts as Hold.');
     for (const button of buttons) {
