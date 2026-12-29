@@ -123,7 +123,9 @@ test('registration consent is not a seat claim', async () => {
 });
 
 for (const [action, index] of [['revoke', 0], ['dispute', 1]]) {
-  test(`${action} interrupts another pending pair without waiting for consent or timeout`, { timeout: 3000 }, async () => {
+  test(`${action} interrupts another pending pair without waiting for consent or timeout`, { timeout: 3000 }, async t => {
+    // Hold the decision clock still: only the withdrawal may end this pending pair.
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const pending = Promise.withResolvers();
     const { cup, entries, entrants } = await enter([accept, grant => {
       if (grant.kind !== 'pair') return grant.id;
