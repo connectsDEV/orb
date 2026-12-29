@@ -126,7 +126,7 @@ export function openStudio() {
   async function command(line) {
     const [tenant, op, value, extra] = line.trim().split(/\s+/);
     const project = projects.get(tenant);
-    requireThat(project && !extra && (value !== undefined) === ['plan', 'build', 'preview', 'admit'].includes(op));
+    requireThat(project && !extra && (value !== undefined) === ['plan', 'build', 'select', 'preview', 'admit'].includes(op));
     const { scope, creator, reviewer, operator, player, pending, artifact } = project;
     const status = () => releases.status(operator, scope);
     switch (op) {
@@ -144,6 +144,12 @@ export function openStudio() {
         project.artifact = result.artifact;
         project.pending = null;
         return result;
+      }
+      case 'select': {
+        const current = status();
+        requireThat(current.artifacts.some(item => item.id === value), 'unavailable');
+        project.artifact = value;
+        return { ...current, selected: value };
       }
       case 'preview': case 'admit': {
         const pairing = sha256(`code=${value}`);

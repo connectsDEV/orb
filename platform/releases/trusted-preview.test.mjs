@@ -80,6 +80,11 @@ test('rollback admits the old revision while the pinned room can finish; failed 
   const second = await promote('alpha', '1.0.1', 'R');
   assert.equal(second.base, first.id);
   assert.deepEqual(second.changes.files.map(item => item.after.path), ['revision.json']);
+  await assert.rejects(run(`alpha select ${control.artifact}`), { code: 'unavailable' });
+  const selected = await run(`alpha select ${first.id}`);
+  assert.equal(selected.selected, first.id);
+  assert.equal(selected.active, second.id);
+  await run(`alpha select ${second.id}`);
   const pinned = await launch(run, 'alpha admit');
   await enter(pinned, '1.0.1', 'R');
   await run('alpha rollback');
