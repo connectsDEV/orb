@@ -27,6 +27,28 @@ test('refuses an executable substitution, native-as-Wasm, and a Wasm file withou
   assert.throws(() => verifyCapacityCapture(wasmCapture), /requires the exact executable/);
 });
 
+test('refuses scope or journal substitution and impossible ledger or service fields', () => {
+  for (const [capture, options] of [[native, {}], [wasmCapture, { wasm }]]) {
+    for (const [mutate, reason] of [
+      [x => { x.scope = 'aa'.repeat(32); }, /project scope differs/],
+      [x => { x.journal = x.contract; }, /project journal differs/],
+      [x => { x.ledgers.dispatch = x.policy.endsLedger; }, /expired ledger authority/],
+      [x => { x.ledgers.clear = x.ledgers.bid - 1; }, /ledger chronology/],
+      [x => { x.policy.service.rate = x.direct.terms.rate = 2 ** 32; }, /Service rate outside u32/],
+      [x => { x.direct.units = 2 ** 32; }, /Direct capacity outside u32/],
+      [x => { x.requests[0].units = 2 ** 32; }, /Request capacity outside u32/],
+      [x => { x.offers[0].units = 2 ** 32; }, /Inventory capacity outside u32/],
+      [x => { x.meterReports[0].log[0].units = x.supplierLog[0].units = 2 ** 32; }, /Sample quantity outside u32/],
+      [x => { x.states.interrupted.orders[0].claim.market = x.journal; }, /interrupted state/],
+      [x => { x.states.recovered.projectExposure.held -= 246; }, /recovered state/]
+    ]) {
+      const evidence = structuredClone(capture);
+      mutate(evidence);
+      assert.throws(() => verifyCapacityCapture(evidence, options), reason);
+    }
+  }
+});
+
 test('refuses altered identity, quotation, overbooking, and unmatched direct terms', () => {
   for (const [mutate, reason] of [
     [x => { x.observations[2].source = x.observations[1].source; }, /overlap/],

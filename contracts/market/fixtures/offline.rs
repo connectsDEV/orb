@@ -26,31 +26,46 @@ impl Fixture {
         e.ledger().set_network_id(OFFLINE_NETWORK);
         let address = Address::generate(&e);
         let p = Policy {
-            scope: BytesN::from_array(&e, &[21; 32]), network: BytesN::from_array(&e, &OFFLINE_NETWORK),
+            scope: BytesN::from_array(&e, &OFFLINE_SCOPE), network: BytesN::from_array(&e, &OFFLINE_NETWORK),
             owner: Address::generate(&e), operator: Address::generate(&e), meter: Address::generate(&e),
             oracles: Vec::from_array(&e, core::array::from_fn::<_, 3, _>(|_| Address::generate(&e))),
             service: Service { model: BytesN::from_array(&e, &[31; 32]), region: BytesN::from_array(&e, &[32; 32]), from: 120, until: 140, rate: 4 },
             opens: 100, closes: 110, max_age: 8, tolerance_bps: 500, market_cap: cap, ends_ledger: 600,
         };
-        let wasm = if let Some(path) = env::var_os("BAGLE_MARKET_TEST_WASM") {
-            let bytes = fs::read(path).expect("read BAGLE_MARKET_TEST_WASM");
-            let hash = e.crypto().sha256(&Bytes::from_slice(&e, &bytes)).to_bytes();
-            e.register_at(&address, bytes.as_slice(), (p.clone(),));
-            Some(hex(&hash))
-        } else {
-            e.register_at(&address, CapacityMarket, (p.clone(),));
-            None
-        };
+        let root = project_journal(&e);
+        register(&e, &root, &p);
+        let wasm = register(&e, &address, &p);
         let f = Self { sellers: core::array::from_fn(|_| Address::generate(&e)), buyers: core::array::from_fn(|_| Address::generate(&e)),
             direct: Address::generate(&e), env: e, address, policy: p, wasm };
-        for (i, actor) in f.sellers.iter().enumerate() {
-            f.enroll(actor, Role::Seller, 41 + i as u8, 0);
-        }
-        for (i, actor) in f.buyers.iter().enumerate() {
-            f.enroll(actor, Role::Buyer, 51 + i as u8, 300);
-        }
-        f.enroll(&f.direct, Role::Direct, 61, 0);
+        f.enroll_market();
         f
+    }
+
+    pub fn peer(&self) -> Self {
+        let e = &self.env;
+        let address = Address::generate(e);
+        let wasm = register(e, &address, &self.policy);
+        let peer = Self { sellers: core::array::from_fn(|_| Address::generate(e)), buyers: self.buyers.clone(),
+            direct: Address::generate(e), env: e.clone(), address, policy: self.policy.clone(), wasm };
+        peer.enroll_market();
+        peer
+    }
+
+    fn enroll_market(&self) {
+        let root = project_journal(&self.env);
+        exact(&self.env, &root, &self.policy.owner, "project_approve", (&self.address,).into_val(&self.env));
+        self.journal().project_approve(&self.address);
+        for (i, actor) in self.sellers.iter().enumerate() {
+            self.enroll(actor, Role::Seller, 41 + i as u8, 0);
+        }
+        for (i, actor) in self.buyers.iter().enumerate() {
+            self.enroll(actor, Role::Buyer, 51 + i as u8, 300);
+        }
+        self.enroll(&self.direct, Role::Direct, 61, 0);
+    }
+
+    pub fn journal(&self) -> CapacityMarketClient<'_> {
+        CapacityMarketClient::new(&self.env, &project_journal(&self.env))
     }
     pub fn client(&self) -> CapacityMarketClient<'_> { CapacityMarketClient::new(&self.env, &self.address) }
     pub fn at(&self, now: u64) { self.env.ledger().set_timestamp(now); }
@@ -64,9 +79,13 @@ impl Fixture {
         self.client().enroll(actor, &participant);
     }
     pub fn setup_supply(&self) {
+        self.setup_supply_from(71);
+    }
+
+    pub fn setup_supply_from(&self, first_right: u8) {
         for (i, (id, units, ask)) in [(10u64, 4u32, 39u64), (20, 6, 41)].into_iter().enumerate() {
             let seller = &self.sellers[i];
-            let rights = self.bytes(71 + i as u8);
+            let rights = self.bytes(first_right + i as u8);
             self.auth(&self.policy.owner, "register_inventory", (id, seller, &rights, units).into_val(&self.env));
             self.client().register_inventory(&id, seller, &rights, &units);
             let terms = Offer { ask, expires: 135 };
@@ -78,8 +97,12 @@ impl Fixture {
         self.client().direct(&1, &terms);
     }
     pub fn work(&self, id: u64, buyer: usize, bundle: bool) {
+        self.work_intent(id, buyer, bundle, id as u8);
+    }
+
+    pub fn work_intent(&self, id: u64, buyer: usize, bundle: bool, intent: u8) {
         let work = Work { buyer: self.buyers[buyer].clone(), units: 6,
-            bundled_in: bundle.then(|| self.bytes(95)), intent: self.bytes(id as u8) };
+            bundled_in: bundle.then(|| self.bytes(95)), intent: self.bytes(intent) };
         self.auth(&self.policy.owner, "register_work", (id, &work).into_val(&self.env));
         self.client().register_work(&id, &work);
     }
@@ -121,8 +144,12 @@ impl Fixture {
         let client = self.client();
         let orders = [44u64, 33, 22].map(|id| {
             let o = client.order(&id);
+            let claim = match self.journal().dispatch_claim(&client.registered_work(&id).intent) {
+                ClaimStatus::Unclaimed => None,
+                ClaimStatus::Dispatched(claim) => Some(json!({ "market": claim.market.to_string().to_string(), "order": claim.order })),
+            };
             json!({ "id": id, "status": format!("{:?}", o.status), "quote": quote(&o.quote),
-                "allocation": o.allocation().map(quote), "dispatched": o.dispatched,
+                "allocation": o.allocation().map(quote), "dispatched": o.dispatched, "claim": claim,
                 "interrupted": o.interrupted, "receipt": o.receipt().map(receipt) })
         });
         let inventories = [10u64, 20].map(|id| {
@@ -131,8 +158,21 @@ impl Fixture {
                 "units": i.units, "available": i.available, "held": i.held, "used": i.used })
         });
         json!({ "orders": orders, "inventories": inventories, "exposure": account(client.exposure()),
+            "projectExposure": account(self.journal().project_exposure()),
             "buyers": self.buyers.each_ref().map(|a| account(client.account(a))),
             "sellers": self.sellers.each_ref().map(|a| account(client.account(a))) })
+    }
+}
+
+pub fn register(e: &Env, address: &Address, p: &Policy) -> Option<String> {
+    if let Some(path) = env::var_os("BAGLE_MARKET_TEST_WASM") {
+        let bytes = fs::read(path).expect("read BAGLE_MARKET_TEST_WASM");
+        let hash = e.crypto().sha256(&Bytes::from_slice(e, &bytes)).to_bytes();
+        e.register_at(address, bytes.as_slice(), (p.clone(),));
+        Some(hex(&hash))
+    } else {
+        e.register_at(address, CapacityMarket, (p.clone(),));
+        None
     }
 }
 
@@ -168,15 +208,21 @@ pub fn exercise() -> Value {
     f.at(102);
     f.feeds(102);
     f.at(108);
+    f.env.ledger().set_sequence_number(108);
+    let bid_ledger = f.env.ledger().sequence();
     f.bid(44, 0, 46, 133);
     f.bid(33, 1, 45, 133);
     f.bid(22, 2, 45, 133);
     let bids = f.snapshot();
     f.at(110);
+    f.env.ledger().set_sequence_number(110);
+    let clear_ledger = f.env.ledger().sequence();
     let awards = f.clear().iter().collect::<std::vec::Vec<_>>();
     assert_eq!(awards, [44, 22]);
     let reserved = f.snapshot();
     f.at(120);
+    f.env.ledger().set_sequence_number(120);
+    let dispatch_ledger = f.env.ledger().sequence();
     f.dispatch(44);
     f.dispatch(22);
     f.at(124);
@@ -224,7 +270,9 @@ pub fn exercise() -> Value {
     };
     json!({ "schema": "bagle-capacity-fixture/v1", "mode": if f.wasm.is_some() { "wasm" } else { "native" },
         "protocol": 30, "network": hex(&p.network), "scope": hex(&p.scope), "wasmSha256": f.wasm,
-        "contract": f.address.to_string().to_string(), "policy": { "opens": p.opens, "closes": p.closes,
+        "contract": f.address.to_string().to_string(), "journal": project_journal(&f.env).to_string().to_string(),
+        "policy": { "opens": p.opens, "closes": p.closes, "endsLedger": p.ends_ledger,
+            "projectCap": f.journal().policy().market_cap,
             "maxAge": p.max_age, "toleranceBps": p.tolerance_bps, "cap": p.market_cap, "owner": p.owner.to_string().to_string(),
             "operator": p.operator.to_string().to_string(), "meter": p.meter.to_string().to_string(), "service": service(&p.service) },
         "actors": { "buyers": f.buyers.each_ref().map(identity), "sellers": f.sellers.each_ref().map(identity),
@@ -234,6 +282,7 @@ pub fn exercise() -> Value {
             "expires": direct.expires, "units": direct.units, "price": direct.price },
         "requests": requests,
         "times": { "bid": 108, "clear": 110, "dispatch": 120, "interrupt": 124, "reconcile": 141 },
+        "ledgers": { "bid": bid_ledger, "clear": clear_ledger, "dispatch": dispatch_ledger },
         "awards": awards, "states": { "bids": bids, "reserved": reserved, "interrupted": interrupted,
             "recovered": recovered, "final": f.snapshot() },
         "supplierLog": log(&c.service_log(&44).expect("host service log")),

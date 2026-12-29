@@ -192,7 +192,7 @@ fn service_evidence_is_independent_exact_and_single_use_in_recovery() {
     assert_eq!(c.try_report(&44, &late), Err(Ok(Denial::Evidence)));
     assert_eq!(f.report(44, 0, &measured), 3);
     f.auth(&f.sellers[1], "report", (22u64, &measured).into_val(&f.env));
-    assert_eq!(c.try_report(&22, &measured), Err(Ok(Denial::Duplicate)));
+    assert_eq!(c.try_report(&22, &measured), Err(Ok(Denial::Timing)));
     f.auth(&f.sellers[0], "reconcile", (44u64, &confirmation, &interrupted, &measured).into_val(&f.env));
     assert!(c.try_reconcile(&44, &confirmation, &interrupted, &measured).is_err());
     let mismatch = Vec::from_array(&f.env, [Sample { units: 2, ..one }]);
@@ -203,6 +203,8 @@ fn service_evidence_is_independent_exact_and_single_use_in_recovery() {
     f.auth(&f.policy.meter, "reconcile", (44u64, &confirmation, &interrupted, &measured).into_val(&f.env));
     assert_eq!(c.try_reconcile(&44, &confirmation, &interrupted, &measured), Err(Ok(Denial::Phase)));
     f.at(140);
+    f.auth(&f.sellers[1], "report", (22u64, &measured).into_val(&f.env));
+    assert_eq!(c.try_report(&22, &measured), Err(Ok(Denial::Duplicate)));
     f.auth(&f.policy.meter, "reconcile", (22u64, &confirmation, &unavailable, &empty).into_val(&f.env));
     assert_eq!(c.try_reconcile(&22, &confirmation, &unavailable, &empty), Err(Ok(Denial::Duplicate)));
     assert_eq!(c.exposure().held, 246);
@@ -263,4 +265,94 @@ fn aggregate_ceiling_blocks_independent_buyer_and_full_metering_charges_only_win
     assert_eq!((receipt.measured, receipt.charged, receipt.returned, receipt.direct_cost), (4, 156, 0, 200));
     assert_eq!(c.account(&f.sellers[0]).earned, 156);
     assert_eq!(c.exposure(), Account { held: 0, paid: 156, earned: 156 });
+}
+
+#[test]
+fn independent_market_grants_share_project_exposure_and_only_one_can_dispatch_the_obligation() {
+    let first = Fixture::with_cap(300);
+    let second = first.peer();
+    first.setup_supply();
+    let c = second.client();
+    let rights = first.bytes(71);
+    second.auth(&second.policy.owner, "register_inventory", (10u64, &second.sellers[0], &rights, 4u32).into_val(&second.env));
+    assert_eq!(c.try_register_inventory(&10, &second.sellers[0], &rights, &4), Err(Ok(Denial::Duplicate)));
+    second.setup_supply_from(73);
+
+    first.work(44, 0, false);
+    let changed = Work { buyer: second.buyers[0].clone(), units: 6, bundled_in: Some(second.bytes(95)), intent: second.bytes(77) };
+    first.work(77, 0, false);
+    second.auth(&second.policy.owner, "register_work", (77u64, &changed).into_val(&second.env));
+    assert_eq!(c.try_register_work(&77, &changed), Err(Ok(Denial::Terms)));
+    second.work_intent(45, 0, false, 44);
+
+    first.at(102);
+    first.feeds(102);
+    second.feeds(102);
+    first.bid(44, 0, 46, 133);
+    second.bid(45, 0, 46, 133);
+    first.at(110);
+    first.clear();
+    second.clear();
+    assert_eq!(c.order(&45).allocation().unwrap().units, 3);
+    assert_eq!(first.journal().project_exposure().held, 273);
+    first.at(120);
+
+    // Registry enrollment is not a bearer credential. Only the calling market may claim for itself.
+    let registry = project_journal(&first.env);
+    let intent = first.bytes(44);
+    first.env.mock_auths(&[soroban_sdk::testutils::MockAuth {
+        address: &first.policy.operator,
+        invoke: &soroban_sdk::testutils::MockAuthInvoke { contract: &registry, fn_name: "project_claim",
+            args: (&first.address, &intent, 44u64).into_val(&first.env), sub_invokes: &[] },
+    }]);
+    assert!(first.journal().try_project_claim(&first.address, &intent, &44).is_err());
+    assert_eq!(first.journal().dispatch_claim(&intent), ClaimStatus::Unclaimed);
+    first.dispatch(44);
+    first.at(121);
+    first.auth(&first.policy.operator, "interrupt", (44u64,).into_val(&first.env));
+    first.client().interrupt(&44);
+    second.auth(&second.policy.operator, "dispatch", (45u64,).into_val(&second.env));
+    assert_eq!(c.try_dispatch(&45), Err(Ok(Denial::Duplicate)));
+    assert_eq!(c.order(&45).status, Status::Reserved);
+    assert_eq!(c.order(&45).dispatched, None);
+    assert_eq!(first.journal().project_exposure().held, 273);
+
+    second.auth(&second.buyers[0], "cancel", (45u64,).into_val(&second.env));
+    assert_eq!(c.cancel(&45).receipt().unwrap().returned, 117);
+    assert_eq!(first.journal().project_exposure().held, 156);
+    assert_eq!(first.settle(44, 91, Outcome::Unavailable, &Vec::new(&first.env)).returned, 156);
+    assert_eq!(first.journal().project_exposure().held, 0);
+    assert_eq!(first.journal().dispatch_claim(&first.bytes(44)),
+        ClaimStatus::Dispatched(DispatchClaim { market: first.address.clone(), order: 44 }));
+}
+
+#[test]
+fn partial_supplier_report_waits_for_cutoff_then_reconciles_all_independent_rows() {
+    let f = Fixture::new();
+    let c = f.client();
+    f.setup_supply();
+    f.work(44, 0, false);
+    f.at(102);
+    f.feeds(102);
+    f.bid(44, 0, 46, 133);
+    f.at(110);
+    f.clear();
+    f.at(120);
+    f.dispatch(44);
+
+    f.at(122);
+    let premature = Vec::from_array(&f.env, [f.sample(81, 121, 1)]);
+    f.auth(&f.sellers[0], "report", (44u64, &premature).into_val(&f.env));
+    assert_eq!(c.try_report(&44, &premature), Err(Ok(Denial::Timing)));
+    assert_eq!(c.exposure().held, 156);
+
+    f.at(124);
+    f.auth(&f.policy.operator, "interrupt", (44u64,).into_val(&f.env));
+    c.interrupt(&44);
+    let supplier = Vec::from_array(&f.env, [f.sample(81, 121, 1), f.sample(82, 123, 1)]);
+    assert_eq!(f.report(44, 0, &supplier), 2);
+    let independent = Vec::from_array(&f.env, [f.sample(81, 121, 1), f.sample(82, 123, 1)]);
+    let receipt = f.settle(44, 91, Outcome::Interrupted, &independent);
+    assert_eq!((receipt.measured, receipt.released, receipt.charged, receipt.returned), (2, 2, 78, 78));
+    assert_eq!(f.journal().project_exposure(), Account { held: 0, paid: 78, earned: 78 });
 }

@@ -3,9 +3,17 @@ import { createHash } from 'node:crypto';
 
 const scale = 10_000n;
 const network = Buffer.from('Bagle capacity local fixture v01').toString('hex');
+const scope = '15'.repeat(32);
+const journal = 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4';
+const maxU64 = (1n << 64n) - 1n;
 
 function integer(value, min = 1) {
   assert(Number.isSafeInteger(value) && value >= min, 'Expected a bounded integer');
+  return value;
+}
+
+function u32(value, name, min = 1) {
+  assert(Number.isInteger(value) && value >= min && value <= 0xffff_ffff, `${name} outside u32 range`);
   return value;
 }
 
@@ -44,7 +52,7 @@ function convertedOffers(offers, median, at) {
 
 function matchedQuote(p, market, request, supply, median) {
   const budget = Math.min(p.actors.buyers[request.buyer].cap - market.buyers[request.buyer].held,
-    p.policy.cap - market.exposure.held);
+    p.policy.cap - market.exposure.held, p.policy.projectCap - market.projectExposure.held);
   for (const offer of supply) {
     if (offer.price > request.max) break;
     const units = Math.min(request.units, market.inventories.find(i => i.id === offer.id).available,
@@ -60,17 +68,25 @@ function confirmState(actual, replayed, stage) {
 }
 
 function terms(input) {
-  const { policy: p, actors, direct, observations, requests, offers, times: t } = input;
+  const { policy: p, actors, direct, observations, requests, offers, times: t, ledgers } = input;
   const s = p.service;
   hex32(s.model);
   hex32(s.region);
-  for (const x of [p.opens, p.closes, s.from, s.until, s.rate, p.cap, p.maxAge, ...Object.values(t)]) integer(x);
-  assert(integer(p.toleranceBps, 0) <= Number(scale), 'Invalid tolerance');
+  for (const x of [p.opens, p.closes, s.from, s.until, p.cap, p.projectCap, p.maxAge, ...Object.values(t)]) integer(x);
+  assert(p.cap <= p.projectCap, 'Market cap exceeds project authority');
+  u32(s.rate, 'Service rate');
+  assert(u32(p.toleranceBps, 'Tolerance', 0) <= Number(scale), 'Invalid tolerance');
+  const endsLedger = u32(p.endsLedger, 'Ledger expiry');
+  const bidLedger = u32(ledgers.bid, 'Bid ledger');
+  const clearLedger = u32(ledgers.clear, 'Clear ledger');
+  const dispatchLedger = u32(ledgers.dispatch, 'Dispatch ledger');
+  assert(bidLedger <= clearLedger && clearLedger <= dispatchLedger && dispatchLedger < endsLedger,
+    'Invalid ledger chronology or expired ledger authority');
   assert(p.opens <= t.bid && t.bid < p.closes && p.closes <= t.clear && t.clear < s.from && s.from <= t.dispatch &&
     t.dispatch < t.interrupt && t.interrupt < s.until && s.until <= t.reconcile, 'Invalid service chronology');
   assert.equal(observations.length, 3, 'Three independent observations required');
   const parties = [...actors.buyers, ...actors.sellers, actors.direct];
-  unique([input.contract, p.owner, p.operator, p.meter, ...parties.map(a => a.address), ...observations.map(o => o.source)].map(address),
+  unique([input.contract, input.journal, p.owner, p.operator, p.meter, ...parties.map(a => a.address), ...observations.map(o => o.source)].map(address),
     'Contract roles or oracle sources overlap');
   unique(parties.map(a => hex32(a.origin)), 'Relabeled participant');
   for (const o of observations) integer(o.at, 0);
@@ -85,12 +101,13 @@ function terms(input) {
   assert.equal(direct.provider, actors.direct.address, 'Direct supplier substituted');
   integer(direct.id);
   integer(direct.price);
-  integer(direct.units);
+  u32(direct.units, 'Direct capacity');
+  assert(BigInt(direct.price) * BigInt(direct.units) <= maxU64, 'Direct liability exceeds u64 range');
   assert(integer(direct.expires) > s.from && direct.expires <= s.until, 'Invalid direct terms');
   assert(offers.length >= 2 && offers.length <= 12 && offers.length === actors.sellers.length, 'Missing independent supply');
   unique(offers.map(o => integer(o.id)), 'Relabeled inventory');
   for (const o of offers) {
-    integer(o.units);
+    u32(o.units, 'Inventory capacity');
     integer(o.ask);
     assert(integer(o.expires) > s.from && o.expires <= s.until, 'Invalid listing expiry');
   }
@@ -100,8 +117,8 @@ function terms(input) {
   for (const r of requests) {
     assert(integer(r.buyer, 0) < actors.buyers.length, 'Unknown buyer');
     assert.equal(r.bundledIn, null, 'Bundled compute cannot be bought');
+    assert(u32(r.units, 'Request capacity') <= Math.min(s.until - s.from, 32) * s.rate, 'Invalid requested capacity');
     assert.equal(r.units, direct.units, 'Direct usage ceiling not matched');
-    assert(integer(r.units) <= Math.min(s.until - s.from, 32) * s.rate, 'Invalid requested capacity');
     integer(r.max);
     assert(integer(r.expires) > s.from && r.expires <= s.until, 'Invalid bid expiry');
   }
@@ -113,14 +130,14 @@ function opening(input) {
   const rights = states.bids.inventories.map(i => hex32(i.rights));
   unique(rights, 'Quota relabeled across sellers');
   const book = { inventories: offers.map((o, i) => ({ id: o.id, seller: actors.sellers[i].address, rights: rights[i],
-    units: o.units, available: o.units, held: 0, used: 0 })), exposure: zero(), buyers: actors.buyers.map(zero),
+    units: o.units, available: o.units, held: 0, used: 0 })), exposure: zero(), projectExposure: zero(), buyers: actors.buyers.map(zero),
     sellers: actors.sellers.map(zero), orders: [] };
   const median = reference(observations, policy, times.bid);
   const supply = convertedOffers(offers, median, times.bid);
   book.orders = requests.map(r => {
     const quote = matchedQuote(input, book, r, supply, median);
     assert(quote, 'Accepted order had no guarded quote');
-    return { id: r.id, status: 'Pending', quote, allocation: null, dispatched: null, interrupted: null, receipt: null };
+    return { id: r.id, status: 'Pending', quote, allocation: null, dispatched: null, claim: null, interrupted: null, receipt: null };
   });
   confirmState(states.bids, book, 'quoted');
   return book;
@@ -141,6 +158,7 @@ function allocation(input, book) {
     const liability = q.units * q.price;
     book.buyers[r.buyer].held += liability;
     book.exposure.held += liability;
+    book.projectExposure.held += liability;
     o.allocation = q;
     o.status = 'Reserved';
     wins.push(r.id);
@@ -157,6 +175,7 @@ function delivery(input, book, [partial, unavailable]) {
   for (const order of [partial, unavailable]) {
     assert(times.dispatch < order.allocation.expires, 'Dispatch used an expired allocation');
     order.dispatched = times.dispatch;
+    order.claim = { market: input.contract, order: order.id };
     order.status = 'Dispatched';
   }
   partial.status = 'Unknown';
@@ -180,7 +199,7 @@ function delivery(input, book, [partial, unavailable]) {
       assert.equal(row.model, service.model, 'Substituted model');
       assert.equal(row.region, service.region, 'Substituted region');
       assert(integer(row.at) > last && row.at < order.interrupted, 'Service outside confirmed interval');
-      assert(integer(row.units) <= service.rate, 'Throughput exceeded');
+      assert(u32(row.units, 'Sample quantity') <= service.rate, 'Throughput exceeded');
       measured += row.units;
       last = row.at;
     }
@@ -198,9 +217,11 @@ function delivery(input, book, [partial, unavailable]) {
     buyer.held -= charged + returned;
     buyer.paid += charged;
     book.sellers[sellerIndex].earned += charged;
-    book.exposure.held -= charged + returned;
-    book.exposure.paid += charged;
-    book.exposure.earned += charged;
+    for (const exposure of [book.exposure, book.projectExposure]) {
+      exposure.held -= charged + returned;
+      exposure.paid += charged;
+      exposure.earned += charged;
+    }
     order.status = 'Settled';
     order.receipt = { confirmation: attestation.confirmation, outcome, measured, released, charged, returned,
       directCost: integer(measured * direct.price, 0), at: times.reconcile };
@@ -213,7 +234,8 @@ export function verifyCapacityCapture(capture, { wasm } = {}) {
   assert.equal(capture.schema, 'bagle-capacity-fixture/v1');
   assert.equal(capture.protocol, 30);
   assert.equal(capture.network, network, 'Not the fictional local market network');
-  hex32(capture.scope);
+  assert.equal(hex32(capture.scope), scope, 'Capture project scope differs');
+  assert.equal(capture.journal, journal, 'Capture project journal differs');
   if (wasm === undefined) {
     assert.equal(capture.mode, 'native', 'Wasm capture requires the exact executable');
     assert.equal(capture.wasmSha256, null, 'Native capture cannot claim Wasm');

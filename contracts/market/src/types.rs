@@ -2,6 +2,7 @@ use soroban_sdk::{contracterror, contracttype, Address, BytesN, Vec};
 
 pub const PRICE_SCALE: u64 = 10_000;
 pub const OFFLINE_NETWORK: [u8; 32] = *b"Bagle capacity local fixture v01";
+pub const OFFLINE_SCOPE: [u8; 32] = [21; 32];
 pub(crate) const LIMIT: u32 = 12;
 // Bounds each fixture transaction independently of its duration or requested quantity.
 pub(crate) const MAX_LOG: u32 = 32;
@@ -229,9 +230,27 @@ pub enum Denial {
 }
 
 #[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DispatchClaim {
+    pub market: Address,
+    pub order: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ClaimStatus {
+    Unclaimed,
+    Dispatched(DispatchClaim),
+}
+
+#[contracttype]
 #[derive(Clone)]
 pub(crate) enum Key {
     Policy,
+    ProjectMarket(Address),
+    ProjectWork(BytesN<32>),
+    ProjectRights(BytesN<32>),
+    ProjectClaim(BytesN<32>),
     Clock,
     Entry(Address),
     Origin(BytesN<32>),
@@ -241,7 +260,6 @@ pub(crate) enum Key {
     GlobalStop,
     InventoryIds,
     Inventory(u64),
-    Rights(BytesN<32>),
     SellerInventory(Address),
     Offer(u64),
     Direct(u64),

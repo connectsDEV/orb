@@ -3,8 +3,10 @@
 
 pub mod clearing;
 mod delivery;
+mod project;
 mod types;
 
+pub use project::{journal as project_journal, PROJECT_JOURNAL};
 pub use types::*;
 use types::{Key, LIMIT};
 use soroban_sdk::{contract, contractimpl, contracttype, Address, BytesN, Env, TryFromVal, Val, Vec};
@@ -19,7 +21,7 @@ impl CapacityMarket {
         let now = ledger.timestamp();
         let lifetime = p.ends_ledger.checked_sub(ledger.sequence()).ok_or(Denial::Policy)?;
         if p.network.to_array() != OFFLINE_NETWORK || p.network != ledger.network_id() ||
-            p.opens < now || p.opens >= p.closes ||
+            p.scope.to_array() != OFFLINE_SCOPE || p.opens < now || p.opens >= p.closes ||
             p.closes >= p.service.from || p.service.from >= p.service.until || p.service.rate == 0 ||
             p.max_age == 0 || p.tolerance_bps > PRICE_SCALE as u32 || p.market_cap == 0 ||
             p.oracles.len() != 3 || lifetime == 0 || lifetime > env.storage().max_ttl()
@@ -38,6 +40,12 @@ impl CapacityMarket {
             }
         }
         p.owner.require_auth();
+        if !project::is_journal(&env) {
+            let root = project::client(&env).policy();
+            if p.owner != root.owner || p.ends_ledger > root.ends_ledger || p.market_cap > root.market_cap {
+                return Err(Denial::Policy);
+            }
+        }
         env.storage().instance().set(&Key::Policy, &p);
         let max = env.storage().max_ttl();
         env.storage().instance().extend_ttl(max, max);
@@ -46,6 +54,48 @@ impl CapacityMarket {
 
     pub fn policy(env: Env) -> Policy {
         policy(&env)
+    }
+
+    pub fn project_approve(env: Env, market: Address) -> Result<(), Denial> {
+        project::approve(&env, market)
+    }
+
+    pub fn project_bind_work(env: Env, market: Address, work: Work, service: Service) -> Result<(), Denial> {
+        project::bind_work(&env, &market, &work, &service)
+    }
+
+    pub fn project_bind_inventory(env: Env, market: Address, rights: BytesN<32>) -> Result<(), Denial> {
+        project::bind_inventory(&env, &market, &rights)
+    }
+
+    pub fn project_reserve(env: Env, market: Address, amount: u64) -> Result<(), Denial> {
+        project::reserve(&env, &market, amount)
+    }
+
+    pub fn project_claim(env: Env, market: Address, intent: BytesN<32>, id: u64) -> Result<(), Denial> {
+        project::claim(&env, &market, intent, id)
+    }
+
+    pub fn project_close(env: Env, market: Address, liability: u64, charge: u64) -> Result<(), Denial> {
+        project::close(&env, &market, liability, charge)
+    }
+
+    pub fn project_exposure(env: Env) -> Result<Account, Denial> {
+        project::root(&env)?;
+        Ok(account(&env, &Key::Totals))
+    }
+
+    pub fn project_budget(env: Env) -> Result<u64, Denial> {
+        let p = project::root(&env)?;
+        Ok(headroom(&account(&env, &Key::Totals), p.market_cap))
+    }
+
+    pub fn dispatch_claim(env: Env, intent: BytesN<32>) -> Result<ClaimStatus, Denial> {
+        project::root(&env)?;
+        Ok(match get(&env, &Key::ProjectClaim(intent)) {
+            Some(claim) => ClaimStatus::Dispatched(claim),
+            None => ClaimStatus::Unclaimed,
+        })
     }
 
     pub fn enroll(env: Env, actor: Address, participant: Participant) -> Result<(), Denial> {
@@ -76,14 +126,12 @@ impl CapacityMarket {
             return Err(Denial::Terms);
         }
         let root = Key::Inventory(id);
-        let canonical = Key::Rights(rights.clone());
         let seller_root = Key::SellerInventory(seller.clone());
         vacant(&env, &root)?;
-        vacant(&env, &canonical)?;
         vacant(&env, &seller_root)?;
         append(&env, Key::InventoryIds, id)?;
+        project::result(project::client(&env).try_project_bind_inventory(&env.current_contract_address(), &rights))?;
         put(&env, &root, &Inventory { seller, rights, units, available: units, held: 0, used: 0 });
-        put(&env, &canonical, &true);
         put(&env, &seller_root, &true);
         Ok(())
     }
@@ -134,6 +182,7 @@ impl CapacityMarket {
         let canonical = Key::Intent(work.intent.clone());
         vacant(&env, &key)?;
         vacant(&env, &canonical)?;
+        project::result(project::client(&env).try_project_bind_work(&env.current_contract_address(), &work, &p.service))?;
         put(&env, &key, &work);
         put(&env, &canonical, &true);
         Ok(())
@@ -243,6 +292,7 @@ impl CapacityMarket {
             return Err(Denial::Timing);
         }
         comparison(&env, q.direct, &w, now)?;
+        project::result(project::client(&env).try_project_claim(&env.current_contract_address(), &w.intent, &id))?;
         o.status = Status::Dispatched;
         o.dispatched = Some(now);
         put(&env, &Key::Order(id), &o);
@@ -439,7 +489,11 @@ fn time(env: &Env) -> Result<u64, Denial> {
 
 fn before_close(env: &Env, p: &Policy) -> Result<u64, Denial> {
     let now = time(env)?;
-    if now >= p.closes || env.ledger().sequence() >= p.ends_ledger { Err(Denial::Timing) } else { Ok(now) }
+    if now >= p.closes || env.ledger().sequence() >= p.ends_ledger || project::is_journal(env) {
+        Err(Denial::Timing)
+    } else {
+        Ok(now)
+    }
 }
 
 fn global_stop(env: &Env) -> Option<u64> { get(env, &Key::GlobalStop) }
@@ -522,7 +576,8 @@ fn headroom(a: &Account, cap: u64) -> u64 { cap - a.held - a.paid }
 fn best(env: &Env, p: &Policy, w: &Work, supply: &Vec<Priced>, direct_id: u64, max_price: u64, expires: u64, median: u64) -> Result<Option<Quote>, Denial> {
     let actor_cap = role(env, &w.buyer, Role::Buyer)?.cap;
     let budget = headroom(&account(env, &Key::Totals), p.market_cap)
-        .min(headroom(&account(env, &Key::Account(w.buyer.clone())), actor_cap));
+        .min(headroom(&account(env, &Key::Account(w.buyer.clone())), actor_cap))
+        .min(project::client(env).project_budget());
     let direct: Direct = required(env, &Key::Direct(direct_id))?;
     let mut best: Option<Quote> = None;
     for offer in supply.iter() {
@@ -542,6 +597,7 @@ fn best(env: &Env, p: &Policy, w: &Work, supply: &Vec<Priced>, direct_id: u64, m
 fn reserve(env: &Env, w: &Work, q: &Quote) -> Result<(), Denial> {
     let mut inv = inventory(env, q.inventory)?;
     let liability = u64::from(q.units) * q.unit_price;
+    project::result(project::client(env).try_project_reserve(&env.current_contract_address(), &liability))?;
     inv.available -= q.units;
     inv.held += q.units;
     put(env, &Key::Inventory(q.inventory), &inv);

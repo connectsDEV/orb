@@ -25,6 +25,9 @@ pub(super) fn report(env: &Env, id: u64, log: &Vec<Sample>) -> Result<u32, Denia
     if measured == 0 {
         return Err(Denial::Evidence);
     }
+    if measured < o.allocation().ok_or(Denial::Phase)?.units && now < cutoff(env, &p, &w, &o)? {
+        return Err(Denial::Timing);
+    }
     for sample in log.iter() {
         let sample = Key::Sample(sample.event);
         vacant(env, &sample)?;
@@ -102,6 +105,7 @@ fn balances(env: &Env, w: &Work, q: &Quote, measured: u32, now: u64, completion:
     let mut inv = inventory(env, q.inventory)?;
     let comparator: Direct = required(env, &Key::Direct(q.direct))?;
     let (released, charged, returned) = clearing::close(q.units, measured, q.unit_price)?;
+    project::result(project::client(env).try_project_close(&env.current_contract_address(), &(charged + returned), &charged))?;
     inv.held -= q.units;
     inv.used += measured;
     inv.available += released;
