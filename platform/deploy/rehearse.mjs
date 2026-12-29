@@ -1,10 +1,12 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { MessageChannel } from 'node:worker_threads';
 import { requireThat, sha256 } from '../../kit/release-policy.mjs';
 import { beaconPins } from '../releases/beacon-pins.mjs';
 import { beacon, beaconDefinition } from '../room/beacon/index.mjs';
 import { createRoomHost, connectLocal } from '../room/node.mjs';
 import { captureBundle, openDeployment } from './index.mjs';
+import { openParticipant } from './participant.mjs';
 import { openSimulation } from './simulation.mjs';
 import { withPinnedTrial } from './tls.mjs';
 
@@ -31,16 +33,18 @@ async function denied(work, code = 'unavailable') {
   throw new Error('Unexpected authority acceptance');
 }
 
-async function exercise(directory, bundle, admission, tls, WebSocketServer) {
+async function exercise(directory, bundle, admission, tls, WebSocketServer, onView) {
   const { tenantId, gameId } = bundle.plan.snapshot.scope;
   const build = { projectId: `${tenantId}/${gameId}`, buildId: admission.artifact };
   const report = { artifact: admission.artifact, epochs: [], phases: [], verifiedUpgrades: 0,
-    submissions: 0, client: { status: 'starting', board: null } };
+    submissions: 0 };
+  const { port1: notices, port2: inbox } = new MessageChannel();
+  const player = openParticipant(inbox, onView);
   const startMs = 1700000000000;
-  let now = startMs, simulation, host, player;
+  let now = startMs, simulation, host, connection;
   const clock = () => now;
   const game = { ...beaconDefinition(async ({ scope }) => {
-    simulation ??= await openSimulation({ directory, scope, startMs, clock, tls, WebSocketServer, report });
+    simulation ??= await openSimulation({ directory, scope, startMs, clock, tls, WebSocketServer, report, notices });
     return simulation.exchange;
   }), ...build };
   const open = () => createRoomHost({ filename: join(directory, 'room.sqlite'), games: [game], clock, exchangeTimeoutMs: 10000 });
@@ -48,16 +52,14 @@ async function exercise(directory, bundle, admission, tls, WebSocketServer) {
     return connectLocal(host, { ...build, role: 'participant', principal: 'Ada' });
   }
   async function recover(options) {
-    const { memberId, cursor } = player;
+    await player.observe('frozen');
     await host.shutdown();
     await simulation.attach(options);
     host = open();
     await host.restore(report.scope);
     simulation.confirmRecovery();
-    player = connect();
-    const resumed = await player.request('resume', { ...beacon, memberId, after: cursor }, report.scope);
-    report.client = { status: 'resumed', board: resumed.result.projection.public };
-    return resumed;
+    connection = connect();
+    return player.resume(connection);
   }
   try {
     host = open();
@@ -66,9 +68,9 @@ async function exercise(directory, bundle, admission, tls, WebSocketServer) {
     report.scope = scope;
     simulation.confirm(await host.checkpoint(scope));
     await host.advance(scope);
-    player = connect();
+    connection = connect();
     const ticket = host.admit(scope, 'Ada', now + 1000);
-    await player.request('join', { ...beacon, admission: ticket }, scope);
+    await player.join(connection, ticket, scope);
     const { result: { offerId } } = await operator.request('offer', { seatId: 'R', memberId: player.memberId, expiresAtMs: now + 1000 });
     const { result: lease } = await player.request('claim', { offerId });
     const { result: view } = await player.request('snapshot', {});
@@ -88,11 +90,10 @@ async function exercise(directory, bundle, admission, tls, WebSocketServer) {
     const resumed = await recover({ staleEpoch: 1 });
     await player.request('input', { ...lease, epoch: resumed.epoch, sampleTick: resumed.tick, frame: 0, value: null });
     report.staleAdvance = await denied(() => host.advance(scope));
-    report.stalePoll = await denied(() => player.poll());
-    requireThat(report.client.status === 'frozen', 'fence_missing');
+    report.stalePoll = await denied(() => connection.poll());
     now += 3000;
     await recover();
-    report.snapshot = report.client.board;
+    report.snapshot = player.view.board;
     report.duplicateSubmit = await denied(() => simulation.attemptSubmit(true), 'pending_effect');
     const { result: receipt } = await player.request('action', action);
     requireThat(receipt.submissionId === submissionId && receipt.status === 'applied', 'receipt_changed');
@@ -102,15 +103,19 @@ async function exercise(directory, bundle, admission, tls, WebSocketServer) {
     await simulation.drop();
     report.restoreFailure = await denied(() => recover({ missingCut: true }));
     report.terminalSubmit = await denied(() => simulation.attemptSubmit(false));
-    requireThat(report.client.status === 'interrupted', 'interruption_missing');
+    report.client = await player.observe('interrupted');
+    report.terminalAction = await denied(() => player.request('action', { ...action, key: 'after-loss' }));
     return report;
   } finally {
     try { await host?.shutdown(); }
-    finally { await simulation?.close(); }
+    finally {
+      try { await simulation?.close(); }
+      finally { notices.close(); player.close(); }
+    }
   }
 }
 
-export async function rehearseBeacon() {
+export async function rehearseBeacon({ onView } = {}) {
   return withPinnedTrial(async (directory, WebSocketServer, issueTLS) => {
     const bundle = await fixture(directory);
     const deployment = openDeployment(bundle);
@@ -118,10 +123,13 @@ export async function rehearseBeacon() {
       deployment.build(bundle, bundle.digest);
       deployment.activate(bundle, bundle.digest);
       const admission = deployment.admit();
-      try { return await exercise(directory, bundle, admission, await issueTLS(), WebSocketServer); }
+      try { return await exercise(directory, bundle, admission, await issueTLS(), WebSocketServer, onView); }
       finally { admission.end(); }
     } finally { await deployment.close(); }
   });
 }
 
-if (import.meta.main) console.log(JSON.stringify(await rehearseBeacon()));
+if (import.meta.main) {
+  const result = await rehearseBeacon({ onView: view => console.error(JSON.stringify({ participant: view })) });
+  console.log(JSON.stringify(result));
+}

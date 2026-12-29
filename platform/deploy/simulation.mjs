@@ -7,12 +7,12 @@ import { requestValid, requireThat, RoomError } from '../godot/wire.mjs';
 import { beacon, createBeaconGame, openBeaconGameStore } from '../room/beacon/index.mjs';
 
 /** One disposable room. Broker-to-fork assignment; the engine receives room requests only. */
-export async function openSimulation({ directory, scope, startMs, clock, tls, WebSocketServer, report }) {
+export async function openSimulation({ directory, scope, startMs, clock, tls, WebSocketServer, report, notices }) {
   const losses = new EventEmitter();
   const authority = openAuthorityBroker({ filename: join(directory, 'authority.sqlite'), scope, profile: beacon,
     callMs: 3000, onInterruption(status) {
       report.phases.push(status);
-      report.client = { status, board: null };
+      notices.postMessage(status);
       losses.emit('loss');
     } });
   const checkpoint = openBeaconGameStore(join(directory, 'cut.sqlite'));

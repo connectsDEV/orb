@@ -95,7 +95,7 @@ export function readBundle(text, approval, previous) {
 
 function packageRelease(plan, inputs, previous) {
   const { snapshot } = plan;
-  const { scope, id, definition, manifest } = snapshot;
+  const { scope, id, definition, manifest, target } = snapshot;
   checkReleaseImports(manifest, inputs);
   if (previous !== undefined) {
     requireThat(captures.has(previous), 'base_changed');

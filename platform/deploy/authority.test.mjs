@@ -5,7 +5,8 @@ import { rehearseBeacon } from './rehearse.mjs';
 test('packaged Beacon: drop, fence, rehydrate, resnapshot and interrupt on a lost cut', {
   skip: process.env.BAGLE_DEPLOY_TLS_TEST !== '1', timeout: 45000,
 }, async t => {
-  const result = await rehearseBeacon();
+  const views = [];
+  const result = await rehearseBeacon({ onView: view => views.push(view) });
   t.diagnostic(JSON.stringify(result));
   assert.equal(result.artifact, result.scope.buildId);
   assert.equal(result.scope.projectId, 'studio/beacon');
@@ -23,6 +24,12 @@ test('packaged Beacon: drop, fence, rehydrate, resnapshot and interrupt on a los
   assert.equal(result.stalePoll, 'unavailable');
   assert.equal(result.snapshot.position, 5);
   assert.equal(result.snapshot.resolvedTurn, 1);
-  assert.deepEqual(result.client, { status: 'interrupted', board: null });
+  assert.deepEqual(views.map(({ status, board }) => [status, board?.position ?? null]), [
+    ['joined', 4], ['frozen', null], ['resumed', 4], ['frozen', null],
+    ['resumed', 5], ['frozen', null], ['interrupted', null],
+  ]);
+  assert.deepEqual(views.at(-1), { status: 'interrupted', board: null });
+  assert.deepEqual(result.client, views.at(-1));
+  assert.equal(result.terminalAction, 'unavailable');
   assert.equal(result.terminalSubmit, 'unavailable');
 });
