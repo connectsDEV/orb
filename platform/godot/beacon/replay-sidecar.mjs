@@ -14,10 +14,32 @@ import { ROOM_VERSION, requireThat } from '../wire.mjs';
 import { localEngine, memoryWebSocket } from '../test-carriers.mjs';
 import { nativeBeaconFactory } from './native.mjs';
 
-export function originalGame(options) {
+function originalGame(options) {
   const store = openBeaconGameStore(join(options.directory, `original-${encodeURIComponent(options.scope.roomId)}.sqlite`));
-  try { return createBeaconGame({ ...options, store }); }
-  catch (error) { store.close(); throw error; }
+  try {
+    const game = createBeaconGame({ ...options, store });
+    return {
+      ...game,
+      exchange(request, settings) {
+        settings.signal.throwIfAborted();
+        return settings.authority.persist(() => {
+          const reply = game.exchange(request, settings);
+          if (!settings.reportedOnly && request.op === 'submit' && reply.result?.status === 'proposed') {
+            game.commit(request.data.submissionId);
+          }
+          return reply;
+        });
+      },
+      commit(submissionId, signal, authority) {
+        signal.throwIfAborted();
+        return authority.persist(() => game.commit(submissionId));
+      },
+      report(submissionId, signal, authority) {
+        signal.throwIfAborted();
+        return authority.persist(() => game.report(submissionId));
+      },
+    };
+  } catch (error) { store.close(); throw error; }
 }
 
 function sdkSocketPeer({ url, token, onEvent }, scope, available, gateways) {
@@ -75,8 +97,9 @@ export async function openSidecarBeacon(options, gameFactory = originalGame) {
       const assignment = authority.issueGrant();
       game = await gameFactory({ ...context, epoch: assignment.epoch });
       const engineLifetime = new AbortController();
-      const pipe = localEngine(request => game.exchange(request,
-        { reportedOnly: options.withholdOutcomeResponses, signal: engineLifetime.signal }));
+      const pipe = localEngine(request => authority.withSession((signal, lease) => game.exchange(request, {
+        reportedOnly: options.withholdOutcomeResponses, signal: AbortSignal.any([signal, engineLifetime.signal]), authority: lease,
+      })));
       const engine = { request: pipe.request, close() { engineLifetime.abort(); pipe.close(); } };
       remote = connectSidecar({ url: 'wss://authority.invalid/game', assignment, engine, WebSocket: memoryWebSocket(authority.accept) });
       await remote.ready;
@@ -84,16 +107,16 @@ export async function openSidecarBeacon(options, gameFactory = originalGame) {
         exchange(request, { signal } = {}) { return authority.exchange(request, signal); },
         confirmCheckpoint(cut) { authority.confirmCheckpoint(cut); return game.confirmCheckpoint?.(cut); },
         commit(submissionId) {
-          return authority.withReady((signal, asserted) => game.commit(submissionId, signal, asserted));
+          return authority.withReady((signal, lease) => game.commit(submissionId, signal, lease));
         },
         report(submissionId) {
           if (options.withholdOutcomeResponses) {
-            return authority.withReady((signal, asserted) => game.report(submissionId, signal, asserted));
+            return authority.withReady((signal, lease) => game.report(submissionId, signal, lease));
           }
-          return authority.withReady(async (signal, asserted) => {
+          return authority.withReady(async (signal, lease) => {
             const reply = await game.exchange({ version: ROOM_VERSION, scope: context.scope, messageId: randomUUID(),
-              op: 'lookup', data: { submissionId } }, { signal });
-            asserted();
+              op: 'lookup', data: { submissionId } }, { signal, authority: lease });
+            lease.assertCurrent();
             const status = reply.result?.status;
             requireThat(status === 'applied' || status === 'rejected', 'pending_effect');
             return status;

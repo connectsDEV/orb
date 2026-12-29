@@ -19,7 +19,7 @@ export function openAuthorityBroker({ filename, scope, profile, clock = Date.now
   scope = Object.freeze({ ...scope });
   profile = Object.freeze({ ...profile });
   const db = new DatabaseSync(filename, { timeout: 1000 });
-  let active, closed = false;
+  let active, ownedEpoch = null, closed = false;
   const connections = new Set();
   try {
     db.exec(`
@@ -76,17 +76,40 @@ export function openAuthorityBroker({ filename, scope, profile, clock = Date.now
     if (active === connection) active = undefined;
     try { connection.socket.close(4000, reason); } catch { /* Socket already lost. */ }
   }
-  function fence(connection, terminal = false) {
-    if (connection?.closed || closed) return;
+  function fence(connection = active, terminal = false) {
+    if (connection?.closed || closed || ownedEpoch === null) return false;
+    const epoch = connection?.epoch ?? ownedEpoch;
     const row = read.get();
-    const epoch = connection?.epoch ?? row.epoch;
-    const phase = terminal || (!row.cut && row.session) ? 'interrupted' : 'frozen';
-    const changed = (epoch || terminal) && freezeEpoch.run(phase, epoch, phase).changes;
-    dispose(connection ?? active, phase);
-    if (changed || (connection && epoch !== row.epoch)) onInterruption(phase);
+    const ownsCurrent = epoch === ownedEpoch && epoch === row.epoch;
+    const phase = ownsCurrent && (terminal || (!row.cut && row.session)) ? 'interrupted' : 'frozen';
+    const changed = ownsCurrent && freezeEpoch.run(phase, epoch, phase).changes === 1;
+    dispose(connection, phase);
+    if (changed || (connection && !ownsCurrent)) onInterruption(phase);
+    return changed;
   }
   function send(connection, op, data = {}) {
     connection.socket.send(encode({ version: AUTHORITY_VERSION, epoch: connection.epoch, session: connection.session, op, ...data }));
+  }
+  function withAuthority(work, readyOnly) {
+    const connection = active;
+    function assertCurrent() {
+      requireThat(!closed, 'unavailable');
+      const row = current(connection);
+      if (readyOnly) requireThat(row.phase === 'ready' && row.cut !== null, 'unavailable');
+    }
+    function persist(write) {
+      requireThat(!closed, 'unavailable');
+      // Serialize synchronous game-journal commits against takeOver's write to this journal.
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        assertCurrent();
+        const result = write();
+        db.exec('COMMIT');
+        return result;
+      } catch (error) { db.exec('ROLLBACK'); throw error; }
+    }
+    assertCurrent();
+    return work(connection.lifetime.signal, { assertCurrent, persist });
   }
 
   return Object.freeze({
@@ -95,21 +118,23 @@ export function openAuthorityBroker({ filename, scope, profile, clock = Date.now
     get ready() {
       if (closed || !active) return false;
       const row = read.get();
-      return row.session === active.session && row.phase === 'ready' && row.cut !== null;
+      return row.epoch === ownedEpoch && row.session === active.session && row.phase === 'ready' && row.cut !== null;
     },
     issueGrant() {
       requireThat(!closed, 'closed');
       const row = read.get();
+      requireThat(ownedEpoch === null || ownedEpoch === row.epoch, 'stale');
       const issuedAtMs = now();
       requireThat(['new', 'frozen'].includes(row.phase) || (row.phase === 'offered' && row.expires <= issuedAtMs), 'unavailable');
       const grant = randomBytes(32).toString('base64url');
       const expiresAtMs = issuedAtMs + grantMs;
       requireThat(int(row.epoch + 1, 1) && mint.run(digest(grant), expiresAtMs, row.epoch, issuedAtMs).changes === 1, 'conflict');
-      return Object.freeze({ grant, scope, profile, epoch: row.epoch + 1, expiresAtMs });
+      ownedEpoch = row.epoch + 1;
+      return Object.freeze({ grant, scope, profile, epoch: ownedEpoch, expiresAtMs });
     },
     recoverOwner(previousEpoch) {
       requireThat(!closed, 'closed');
-      requireThat(int(previousEpoch, 1) && int(previousEpoch + 1, 1) && !active, 'conflict');
+      requireThat(int(previousEpoch, 1) && int(previousEpoch + 1, 1) && ownedEpoch === null, 'conflict');
       const row = read.get();
       requireThat(row.epoch === previousEpoch && ['ready', 'await_restore', 'recovering'].includes(row.phase), 'conflict');
       if (row.cut === null) {
@@ -121,7 +146,8 @@ export function openAuthorityBroker({ filename, scope, profile, clock = Date.now
       const grant = randomBytes(32).toString('base64url');
       const expiresAtMs = now() + grantMs;
       requireThat(takeOver.run(digest(grant), expiresAtMs, previousEpoch).changes === 1, 'conflict');
-      return Object.freeze({ grant, scope, profile, epoch: previousEpoch + 1, expiresAtMs });
+      ownedEpoch = previousEpoch + 1;
+      return Object.freeze({ grant, scope, profile, epoch: ownedEpoch, expiresAtMs });
     },
     accept(socket) {
       requireThat(!closed && socket.readyState === 1, 'unavailable');
@@ -137,7 +163,7 @@ export function openAuthorityBroker({ filename, scope, profile, clock = Date.now
               requireThat(fields(message, 'version', 'op', 'grant', 'scope', 'profile', 'epoch') &&
                 message.version === AUTHORITY_VERSION && message.op === 'attach' && int(message.epoch, 1) &&
                 grantValid(message.grant) && matches(message.scope, scopeValid, scope) && matches(message.profile, profileValid, profile) &&
-                row.epoch === message.epoch && !active, 'forbidden');
+                row.epoch === message.epoch && message.epoch === ownedEpoch && !active, 'forbidden');
               const session = randomUUID();
               const cut = cutOf(row);
               requireThat(claim.run(session, cut ? 'await_restore' : 'ready', message.epoch, digest(message.grant), now()).changes === 1, 'forbidden');
@@ -222,16 +248,8 @@ export function openAuthorityBroker({ filename, scope, profile, clock = Date.now
         try { send(connection, 'request', { request }); } catch { cancel(); }
       });
     },
-    withReady(work) {
-      const connection = active;
-      function assertReady() {
-        requireThat(!closed, 'unavailable');
-        const row = current(connection);
-        requireThat(row.phase === 'ready' && row.cut !== null, 'unavailable');
-      }
-      assertReady();
-      return work(connection.lifetime.signal, assertReady);
-    },
+    withSession(work) { return withAuthority(work, false); },
+    withReady(work) { return withAuthority(work, true); },
     confirmCheckpoint(cut) {
       requireThat(!closed, 'closed');
       const row = current(active);
@@ -245,11 +263,11 @@ export function openAuthorityBroker({ filename, scope, profile, clock = Date.now
       const row = current(active);
       requireThat(move.run('ready', row.epoch, row.session, 'recovering').changes === 1, 'unavailable');
     },
-    freeze() { fence(); },
-    interrupt() { fence(undefined, true); },
+    freeze() { return fence(); },
+    interrupt() { return fence(active, true); },
     close() {
       if (closed) return;
-      try { if (active) fence(active); }
+      try { fence(); }
       finally {
         closed = true;
         for (const connection of connections) dispose(connection, 'authority disconnected');

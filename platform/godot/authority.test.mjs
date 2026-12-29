@@ -56,6 +56,7 @@ test('the authority grant is single use, strict-expiry, and bound to project, bu
   assert.throws(() => connectSidecar({ url: `${url}?grant=inert`, assignment: grant }), code('forbidden'));
   assert.throws(() => connectSidecar({ url: url.replace('wss:', 'ws:'), assignment: grant }), code('forbidden'));
   const otherRoomProcess = open();
+  await assert.rejects(attach(otherRoomProcess, grant, never).ready, code('unavailable'));
   const remote = attach(broker, grant, req => reply(req, cut));
   const race = attach(otherRoomProcess, grant, never);
   await remote.ready;
@@ -127,35 +128,40 @@ test('loss fences stale epoch replies, preserves unknown submissions and resumes
   second.close();
 });
 
-test('a replacement broker can explicitly fence a persisted unclean owner without admitting another takeover', async t => {
-  const open = await offlineTest(t);
-  const first = open();
-  const initial = first.issueGrant();
-  const oldSidecar = attach(first, initial, req => reply(req, cut));
-  await oldSidecar.ready;
-  await first.exchange(command('checkpoint', { tick: 4 }));
-  first.confirmCheckpoint(cut);
+for (const operation of ['freeze', 'interrupt']) {
+  test(`an unclean owner cannot ${operation} its replacement before or after its socket closes`, async t => {
+    const open = await offlineTest(t);
+    const first = open();
+    const initial = first.issueGrant();
+    const oldSidecar = attach(first, initial, req => reply(req, cut));
+    await oldSidecar.ready;
+    await first.exchange(command('checkpoint', { tick: 4 }));
+    first.confirmCheckpoint(cut);
 
-  // Keep the original handle and socket around: it is a stronger stale-owner case than exit alone.
-  const replacement = open();
-  assert.throws(() => replacement.issueGrant(), code('unavailable'));
-  const next = replacement.recoverOwner(initial.epoch);
-  assert.equal(next.epoch, initial.epoch + 1);
-  const contender = open();
-  assert.throws(() => contender.recoverOwner(initial.epoch), code('conflict'));
-  assert.throws(() => contender.issueGrant(), code('unavailable'));
-  assert(!first.ready);
-  assert.throws(() => first.exchange(command('checkpoint', { tick: 4 })), code('unavailable'));
+    const replacement = open();
+    assert.throws(() => replacement.issueGrant(), code('unavailable'));
+    const next = replacement.recoverOwner(initial.epoch);
+    assert.equal(next.epoch, initial.epoch + 1);
+    const contender = open();
+    assert.throws(() => contender.recoverOwner(initial.epoch), code('conflict'));
+    assert.throws(() => contender.issueGrant(), code('unavailable'));
+    assert(!first.ready);
+    assert.throws(() => first.issueGrant(), code('stale'));
+    assert.throws(() => first.exchange(command('checkpoint', { tick: 4 })), code('unavailable'));
 
-  const nextSidecar = attach(replacement, next, req => reply(req, { restored: true }));
-  await nextSidecar.ready;
-  await replacement.exchange(command('restore', cut));
-  replacement.confirmRecovery();
-  first.close();
-  await oldSidecar.done;
-  assert(replacement.ready, 'old owner fenced the replacement while shutting down');
-  nextSidecar.close();
-});
+    const nextSidecar = attach(replacement, next, req => reply(req, { restored: true }));
+    await nextSidecar.ready;
+    await replacement.exchange(command('restore', cut));
+    replacement.confirmRecovery();
+    assert.equal(first[operation](), false);
+    await oldSidecar.done;
+    assert.equal(first[operation](), false);
+    assert.equal(contender[operation](), false);
+    first.close();
+    assert(replacement.ready, 'old owner fenced the replacement');
+    nextSidecar.close();
+  });
+}
 
 test('an old session cannot deliver a directed event or a frame acknowledgment', async t => {
   const open = await offlineTest(t);

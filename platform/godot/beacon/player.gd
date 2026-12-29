@@ -20,6 +20,8 @@ var hold_button: Button
 var revoke_button: Button
 var offer := ""
 var displayed_authority: Variant = null
+var previous_authority: Variant = null
+var resumed_outcome := ""
 var poll_after := 0
 
 func _ready() -> void:
@@ -77,6 +79,10 @@ func _connect() -> void:
 
 func _phase(phase: String) -> void:
 	status.text = "Room: " + phase
+	if phase in ["disconnected", "suspended", "interrupted"]:
+		if displayed_authority != null:
+			previous_authority = displayed_authority
+		resumed_outcome = ""
 	if phase == "suspended":
 		status.text = "Suspended: focus the game and reconnect. No choice will be resent."
 	elif phase == "interrupted":
@@ -131,16 +137,29 @@ func _sent(command: String, sent: bool) -> bool:
 
 func _reply(operation: String, envelope: Dictionary) -> void:
 	match operation:
-		"join", "resume": room.observe()
+		"join", "resume":
+			# Catch-up can deliver a private outcome before the new projection.
+			# Show it only after verifying that resume retained the same binding.
+			if operation == "resume" and displayed_authority != null and displayed_authority == previous_authority and not resumed_outcome.is_empty():
+				receipt.text = "Your action: " + resumed_outcome
+			previous_authority = null
+			resumed_outcome = ""
+			room.observe()
 		"claim": room.snapshot()
 		"action": receipt.text = "Your action: " + envelope.result.status
 
 func _event(event_name: String, value: Variant) -> void:
-	if event_name == "outcome":
+	if event_name != "outcome":
+		return
+	if room.phase() == "authenticated":
+		resumed_outcome = value.status
+	elif displayed_authority != null:
 		receipt.text = "Your action: " + value.status
 
 func _failed(operation: String, code: String) -> void:
 	if operation in ["join", "resume"] and code in ["forbidden", "expired", "closed"]:
+		previous_authority = null
+		resumed_outcome = ""
 		room.forget_membership()
 		room.disconnect_room(true)
 	if operation == "action":

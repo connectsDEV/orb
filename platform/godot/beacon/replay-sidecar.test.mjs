@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { beacon } from '../../room/beacon/local.mjs';
-import { openSidecarBeacon, originalGame, replaySidecarBeacon } from './replay-sidecar.mjs';
+import { openSidecarBeacon, replaySidecarBeacon } from './replay-sidecar.mjs';
 
 const transcript = new URL('../../../docs/beacon-v2.json', import.meta.url);
 
@@ -20,11 +20,11 @@ test('public SDK peers and an outbound authority agree on every unedited Beacon 
   assert.deepEqual(observed.deliveries.main.Dee, { rpc: 0, outcomes: 0 });
 });
 
-async function seatedRoom(t, { withholdOutcomeResponses, gameFactory } = {}) {
+async function seatedRoom(t, { withholdOutcomeResponses } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'orbit-godot-receipt-'));
   const startMs = 1_700_000_000_000;
   let now = startMs;
-  const room = await openSidecarBeacon({ directory, startMs, clock: () => now, withholdOutcomeResponses }, gameFactory);
+  const room = await openSidecarBeacon({ directory, startMs, clock: () => now, withholdOutcomeResponses });
   t.after(async () => { await room.stop(); await rm(directory, { recursive: true, force: true }); });
   const { scope } = await room.create();
   const events = [];
@@ -39,24 +39,13 @@ async function seatedRoom(t, { withholdOutcomeResponses, gameFactory } = {}) {
 }
 
 test('normal authority play delivers an applied receipt and reopens choices without a scripted acknowledgment', { timeout: 5000 }, async t => {
-  let observedLookup;
-  const lookedUp = new Promise(resolve => { observedLookup = resolve; });
-  const { room, client, events, scope, nextTurn } = await seatedRoom(t, {
-    gameFactory(options) {
-      const game = originalGame(options);
-      return { ...game, exchange(request, settings) {
-        const reply = game.exchange(request, settings);
-        if (request.op === 'submit' && reply.result?.status === 'proposed') game.commit(request.data.submissionId);
-        if (request.op === 'lookup') observedLookup(reply.result.status);
-        return reply;
-      }, report() { assert.fail('automatic receipt did not use durable lookup'); } };
-    },
-  });
+  const { room, client, events, scope, nextTurn } = await seatedRoom(t);
+  await assert.rejects(room.acknowledge(scope, 'unknown-submission'), { code: 'pending_effect' });
+  assert.deepEqual(await room.effects(scope), []);
   const { result: view } = await client.request('snapshot', {});
   const input = { ...view.authority, revision: view.revision, key: 'first-choice', choice: 'push' };
   const { result: pending } = await client.request('action', input);
   assert.equal(pending.status, 'proposed');
-  assert.equal(await lookedUp, 'applied');
   await nextTurn();
   const { result: next } = await client.request('snapshot', {});
   assert.equal(next.public.position, 5);

@@ -3,7 +3,9 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { localEngine } from '../test-carriers.mjs';
+import { openAuthorityBroker } from '../authority.mjs';
+import { connectSidecar } from '../sidecar.mjs';
+import { localEngine, memoryWebSocket } from '../test-carriers.mjs';
 import { ROOM_VERSION } from '../wire.mjs';
 import { openBeaconSimulation } from './native.mjs';
 
@@ -89,6 +91,50 @@ test('interrupting the local authority before a reply prevents persistence even 
   const second = open(2, inertSimulation());
   assert.equal((await second.exchange(command('lookup', 'reconcile', { submissionId: 'interrupted' }))).result.status, 'unknown');
   assert.deepEqual(await second.effects(), []);
+});
+
+test('taking over the broker fences an in-flight native submit before mounting its game journal', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'orbit-authority-takeover-'));
+  const clock = () => 100;
+  const filename = join(directory, 'broker.sqlite');
+  const profile = { gameId: 'beacon', definitionVersion: '2.1' };
+  const firstBroker = openAuthorityBroker({ filename, scope, profile, clock });
+  const assignment = firstBroker.issueGrant();
+  let entered, release;
+  const reached = new Promise(resolve => { entered = resolve; });
+  const hold = new Promise(resolve => { release = resolve; });
+  const options = { directory, scope, clock, epoch: assignment.epoch, startMs: 100 };
+  const first = openBeaconSimulation({ ...options, requireAuthority: true }, inertSimulation(async () => { entered(); await hold; }));
+  let replacement, successor, sidecar;
+  t.after(async () => {
+    firstBroker.close();
+    sidecar?.close();
+    replacement?.close();
+    await first.stop();
+    await successor?.stop();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const cut = { checkpointId: 'cut:4', tick: 4 };
+  const engine = localEngine(request => {
+    if (request.op === 'checkpoint') return { version: ROOM_VERSION, scope, messageId: request.messageId, result: cut };
+    return firstBroker.withSession((signal, authority) => first.exchange(request, { signal, authority }));
+  });
+  sidecar = connectSidecar({ url: 'wss://authority.invalid/takeover', assignment, engine, WebSocket: memoryWebSocket(firstBroker.accept) });
+  await sidecar.ready;
+  await firstBroker.exchange(command('checkpoint', 'cut', { tick: 4 }));
+  firstBroker.confirmCheckpoint(cut);
+
+  const pending = assert.rejects(firstBroker.exchange(submit('superseded', 105)), { code: 'unavailable' });
+  await reached;
+  replacement = openAuthorityBroker({ filename, scope, profile, clock });
+  const next = replacement.recoverOwner(assignment.epoch);
+  release();
+  await pending;
+  await first.stop();
+
+  successor = openBeaconSimulation({ ...options, epoch: next.epoch }, inertSimulation());
+  assert.equal((await successor.exchange(command('lookup', 'reconcile', { submissionId: 'superseded' }))).result.status, 'unknown');
+  assert.deepEqual(await successor.effects(), []);
 });
 
 test('an old native epoch cannot publish a result computed before the replacement mounted its journal', async t => {
