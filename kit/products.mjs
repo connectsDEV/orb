@@ -2,16 +2,18 @@ import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Readable } from 'node:stream';
+import { createEmbeddedCheckout } from './checkout.mjs';
 import {
-  checkDeployment, checkOrderEnvelope, checkSplitResult, contextFor, createCheckout, manifestDigest,
+  checkDeployment, checkOrderEnvelope, checkSplitResult, contextFor, manifestDigest,
   networkPassphrase, prepareSplit, recipients, rules, validateRelease, validateSplitRecipients, verifyProof, verifyReceipt,
-} from '../../kit/operator.mjs';
+} from './operator.mjs';
 
 export const verdictProfile = Object.freeze({id:rules, version:1, manifestDigest});
 export const verdictEventSchema = 'bagle/ballot-commitments/7/v1';
 const fixtureOnly = 'unaudited-offline-fixture';
 const digest = value => createHash('sha256').update(value).digest('hex');
 const identify = value => digest(JSON.stringify(value));
+const encodeReceipt = receipt => Buffer.from(JSON.stringify(receipt, null, 2) + '\n');
 const hash = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const id = value => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(value);
 const count = value => Number.isSafeInteger(value) && value > 0;
@@ -101,9 +103,11 @@ export function openCheckout({directory, principals, fixtureRead, clock = () => 
     CREATE TABLE IF NOT EXISTS consents (pin TEXT, payee TEXT, PRIMARY KEY(pin, payee)) STRICT;
     CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, project TEXT NOT NULL, pin TEXT NOT NULL, context TEXT NOT NULL,
       operation TEXT NOT NULL, principal TEXT NOT NULL, payer TEXT NOT NULL, state TEXT NOT NULL,
-      fee INTEGER NOT NULL, sequence TEXT, quote TEXT, legacy_id TEXT, resume_hash TEXT, reason TEXT, evidence TEXT,
+      fee INTEGER NOT NULL, sequence TEXT NOT NULL, expires_at INTEGER NOT NULL, quote TEXT NOT NULL, legacy_id TEXT,
+      resume_hash TEXT, reason TEXT, evidence TEXT,
       UNIQUE(context, operation), UNIQUE(payer, sequence)) STRICT;
     CREATE UNIQUE INDEX IF NOT EXISTS checkout_receipt_once ON orders(evidence) WHERE evidence IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS checkout_project_orders ON orders(project, state, expires_at);
   `);
   const projectRow = db.prepare('SELECT * FROM projects WHERE id = ?');
   const releaseRow = db.prepare('SELECT spec FROM releases WHERE project = ? AND build = ?');
@@ -112,6 +116,10 @@ export function openCheckout({directory, principals, fixtureRead, clock = () => 
   const matchedOrder = db.prepare('SELECT * FROM orders WHERE context = ? AND operation = ?');
   const consentRow = db.prepare('SELECT 1 FROM consents WHERE pin = ? AND payee = ?');
   const mark = db.prepare('UPDATE orders SET state = ?, reason = ?, evidence = ? WHERE id = ? AND state = ?');
+  const expire = db.prepare(`UPDATE orders SET state = 'expired', reason = 'unclaimed-expiry', fee = 0
+    WHERE project = ? AND state IN ('prepared', 'approved') AND expires_at <= ?`);
+  const releaseFee = db.prepare(`UPDATE orders SET state = 'cancelled', reason = ?, fee = 0 WHERE id = ?
+    AND state IN ('prepared', 'approved')`);
 
   function atomic(fn) {
     db.exec('BEGIN IMMEDIATE');
@@ -223,13 +231,33 @@ export function openCheckout({directory, principals, fixtureRead, clock = () => 
     return productFor(selector);
   }
 
-  function acceptSplit(credential, key, pin) {
+  function recipientTerms(credential, key, pin) {
     const selector = selection(key);
     const {address} = actor(credential, selector.projectId, 'payee');
     const terms = productFor(selector);
-    active(terms);
     requireThat(pin === terms.pin && terms.recipients.some(payee => payee.address === address), 'Wrong recipient terms.');
-    db.prepare('INSERT OR IGNORE INTO consents VALUES (?, ?)').run(pin, address);
+    return {terms, address};
+  }
+
+  function acceptSplit(credential, key, pin) {
+    const {terms, address} = recipientTerms(credential, key, pin);
+    atomic(() => {
+      active(terms);
+      db.prepare('INSERT OR IGNORE INTO consents VALUES (?, ?)').run(pin, address);
+    });
+  }
+
+  function withdrawSplit(credential, key, pin) {
+    const {address} = recipientTerms(credential, key, pin);
+    atomic(() => {
+      db.prepare('DELETE FROM consents WHERE pin = ? AND payee = ?').run(pin, address);
+      db.prepare(`UPDATE orders SET state = 'cancelled', reason = 'payee-withdrew', fee = 0
+        WHERE pin = ? AND state IN ('prepared', 'approved')`).run(pin);
+    });
+  }
+
+  function requireConsents(terms) {
+    requireThat(terms.recipients.every(payee => consentRow.get(terms.pin, payee.address)), 'All recipients must accept the pinned split.');
   }
 
   function meetingFor(terms, input) {
@@ -268,7 +296,7 @@ export function openCheckout({directory, principals, fixtureRead, clock = () => 
     const key = identify([terms.projectId, terms.buildId]);
     let kit = legacy.get(key);
     if (!kit) {
-      kit = createCheckout({storePath:join(directory, `verdict-${key}.sqlite`), pins:terms.release,
+      kit = createEmbeddedCheckout({database:db, namespace:key, pins:terms.release,
         request:(method, params) => read(terms, method, params), clock:when,
         maxFeeStroops:terms.maxFeeStroops, expiresAt:terms.expiresAt});
       legacy.set(key, kit);
@@ -288,7 +316,7 @@ export function openCheckout({directory, principals, fixtureRead, clock = () => 
     requireThat(operation === 'seal' ? payer === terms.release.host : payer !== terms.release.host &&
       !terms.recipients.some(entry => entry.address === payer), 'Payer cannot act as verdict host or split recipient.');
     active(terms);
-    requireThat(terms.recipients.every(payee => consentRow.get(terms.pin, payee.address)), 'All recipients must accept the pinned split.');
+    requireConsents(terms);
     if (operation === 'purchase') {
       exact(input, ['sequence', 'feeStroops']);
       input = {sequence:input.sequence, feeStroops:input.feeStroops};
@@ -301,63 +329,52 @@ export function openCheckout({directory, principals, fixtureRead, clock = () => 
       requireThat(input.context === context && matchedOrder.get(context, 'seal')?.state === 'confirmed', 'A matching confirmed seal and proof context are required.');
       input = structuredClone(input);
     }
-    const feeReserve = operation === 'purchase' ? input.feeStroops : terms.maxFeeStroops;
-    requireThat(count(feeReserve) && feeReserve <= terms.maxFeeStroops, 'Fee exceeds the per-order bound.');
+    const feeCap = operation === 'purchase' ? input.feeStroops : terms.maxFeeStroops;
+    requireThat(count(feeCap) && feeCap <= terms.maxFeeStroops, 'Fee exceeds the per-order bound.');
+    requireThat(!matchedOrder.get(context, operation), 'This operation and context already have an order.');
     const orderId = randomUUID();
-    atomic(() => {
-      requireThat(!matchedOrder.get(context, operation), 'This operation and context already have an order.');
-      const prior = db.prepare('SELECT COALESCE(SUM(fee), 0) AS fee FROM orders WHERE project = ?').get(terms.projectId).fee;
-      requireThat(prior + feeReserve <= terms.aggregateFeeStroops, 'Project aggregate fee bound exceeded.');
-      db.prepare(`INSERT INTO orders (id, project, pin, context, operation, principal, payer, state, fee)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'reserving', ?)`).run(orderId, terms.projectId, terms.pin, context, operation, principalId, payer, feeReserve);
-    });
-    let prepared, capability, legacyId, archiveLedger, exposedAt;
-    try {
-      if (operation === 'purchase') {
-        const deployed = await checkDeployment((method, params) => read(terms, method, params), terms.release);
-        requireThat(deployed, 'Reviewed testnet deployment is unavailable.');
-        const anchor = await read(terms, 'getLatestLedger');
-        requireThat(count(anchor?.sequence) && anchor.sequence >= deployed.ledger && hash(anchor.id) &&
-          count(Number(anchor.closeTime)) && Number(anchor.closeTime) <= when(), 'No fixture exposure anchor.');
-        archiveLedger = anchor.sequence;
-        exposedAt = Number(anchor.closeTime);
-        prepared = prepareSplit({payer, sequence:input.sequence, recipients:terms.recipients,
-          feeStroops:feeReserve, expiresAt:Math.min(when() + 180, terms.expiresAt), context});
-      } else {
-        const kit = checkout(terms);
-        const url = operation === 'seal' ? (await kit.offerSeal({...meeting, commitments:input.commitments})).signerUrl :
-          (await kit.offerCertificate({...meeting, proof:input.proof, publicSignals:input.publicSignals})).supporterUrl;
-        capability = url.split('=').at(-1);
-        const order = await kitRequest(kit, 'POST', 'quote', capability, {address:payer});
-        requireThat(order.status === 'prepared' && order.unsignedXdr && order.address === payer, 'The legacy quote is not signable.');
-        legacyId = order.orderId;
-        prepared = {hash:order.hash, unsignedXdr:order.unsignedXdr, sequence:order.sequence,
-          feeStroops:order.maxFeeStroops, expiresAt:order.expiresAt};
-      }
-    } catch (error) {
-      db.prepare("DELETE FROM orders WHERE id = ? AND state = 'reserving'").run(orderId);
-      throw error;
-    }
-    const quote = {orderId, ...selector, pin:terms.pin, context, operation, payer, networkPassphrase,
-      recipients:operation === 'seal' ? [] : terms.recipients, priceStroops:operation === 'seal' ? '0' : terms.priceStroops,
-      ...prepared, ...(archiveLedger === undefined ? {} : {archiveLedger, exposedAt}), evidence:fixtureOnly};
-    const quoted = {...quote, digest:identify(quote)};
-    const fee = Number(prepared.feeStroops);
-    requireThat(count(fee) && fee <= feeReserve, 'Prepared fee exceeds its reservation.');
-    const finalized = atomic(() => {
+    // Both callers publish under the writer transaction. The embedded checkout's original
+    // XDR and the exposed quote/fee reservation either both commit or neither commits.
+    function publish(prepared, legacyId, capability) {
+      const quote = {orderId, ...selector, pin:terms.pin, context, operation, payer, networkPassphrase,
+        recipients:operation === 'seal' ? [] : terms.recipients, priceStroops:operation === 'seal' ? '0' : terms.priceStroops,
+        ...prepared, evidence:fixtureOnly};
+      const quoted = {...quote, digest:identify(quote)};
+      const fee = Number(prepared.feeStroops);
+      requireThat(count(fee) && fee <= feeCap, 'Prepared fee exceeds its bound.');
       active(terms);
-      requireThat(when() < quoted.expiresAt, 'Checkout order is expired.');
-      const used = db.prepare('SELECT 1 FROM orders WHERE payer = ? AND sequence = ?').get(payer, prepared.sequence);
-      if (used) {
-        db.prepare("DELETE FROM orders WHERE id = ? AND state = 'reserving'").run(orderId);
-        return false;
-      }
-      db.prepare(`UPDATE orders SET state = 'prepared', fee = ?, sequence = ?, quote = ?, legacy_id = ?, resume_hash = ? WHERE id = ?`)
-        .run(fee, prepared.sequence, JSON.stringify(quoted), legacyId ?? null, capability ? digest(capability) : null, orderId);
-      return true;
-    });
-    requireThat(finalized, 'Payer sequence is already exposed by another order.');
-    return {quote:quoted, resume:capability ?? null};
+      requireConsents(terms);
+      const now = when();
+      requireThat(now < quoted.expiresAt, 'Checkout order is expired.');
+      requireThat(!matchedOrder.get(context, operation), 'This operation and context already have an order.');
+      requireThat(!db.prepare('SELECT 1 FROM orders WHERE payer = ? AND sequence = ?').get(payer, prepared.sequence),
+        'Payer sequence is already exposed by another order.');
+      expire.run(terms.projectId, now);
+      const prior = db.prepare('SELECT COALESCE(SUM(fee), 0) AS fee FROM orders WHERE project = ?').get(terms.projectId).fee;
+      requireThat(prior + fee <= terms.aggregateFeeStroops, 'Project aggregate fee bound exceeded.');
+      db.prepare(`INSERT INTO orders (id, project, pin, context, operation, principal, payer, state, fee, sequence, expires_at,
+        quote, legacy_id, resume_hash) VALUES (?, ?, ?, ?, ?, ?, ?, 'prepared', ?, ?, ?, ?, ?, ?)`)
+        .run(orderId, terms.projectId, terms.pin, context, operation, principalId, payer, fee, prepared.sequence, quoted.expiresAt,
+          JSON.stringify(quoted), legacyId, capability === null ? null : digest(capability));
+      return {quote:quoted, resume:capability};
+    }
+
+    if (operation !== 'purchase') {
+      return checkout(terms).prepareUnpublished({operation, meeting:{...meeting, ...input}, address:payer}, (order, capability) => {
+        requireThat(order.status === 'prepared' && order.unsignedXdr && order.address === payer, 'The legacy quote is not signable.');
+        return publish({hash:order.hash, unsignedXdr:order.unsignedXdr, sequence:order.sequence,
+          feeStroops:order.maxFeeStroops, expiresAt:order.expiresAt}, order.orderId, capability);
+      });
+    }
+    const deployed = await checkDeployment((method, params) => read(terms, method, params), terms.release);
+    requireThat(deployed, 'Reviewed testnet deployment is unavailable.');
+    const anchor = await read(terms, 'getLatestLedger');
+    const exposedAt = Number(anchor?.closeTime);
+    requireThat(count(anchor?.sequence) && anchor.sequence >= deployed.ledger && hash(anchor.id) &&
+      count(exposedAt) && exposedAt <= when(), 'No fixture exposure anchor.');
+    const prepared = prepareSplit({payer, sequence:input.sequence, recipients:terms.recipients,
+      feeStroops:feeCap, expiresAt:Math.min(when() + 180, terms.expiresAt), context});
+    return atomic(() => publish({...prepared, archiveLedger:anchor.sequence, exposedAt}, null, null));
   }
 
   function accessible(credential, key, orderId, ...allowed) {
@@ -374,11 +391,24 @@ export function openCheckout({directory, principals, fixtureRead, clock = () => 
   }
 
   function approve(credential, key, orderId, quoteDigest) {
-    const {terms, order, quote} = accessible(credential, key, orderId, 'buyer', 'signer');
-    active(terms);
-    requireThat(when() < quote.expiresAt, 'Checkout order is expired.');
-    requireThat(quoteDigest === quote.digest && mark.run('approved', null, null, orderId, 'prepared').changes === 1,
-      'Buyer or signer approval must match one unused exact quote.');
+    const {terms, quote} = accessible(credential, key, orderId, 'buyer', 'signer');
+    atomic(() => {
+      active(terms);
+      requireConsents(terms);
+      requireThat(when() < quote.expiresAt, 'Checkout order is expired.');
+      requireThat(quoteDigest === quote.digest && mark.run('approved', null, null, orderId, 'prepared').changes === 1,
+        'Buyer or signer approval must match one unused exact quote.');
+    });
+  }
+
+  function cancel(credential, key, orderId) {
+    const {terms} = accessible(credential, key, orderId, 'buyer', 'signer');
+    const cancelled = atomic(() => {
+      expire.run(terms.projectId, when());
+      return releaseFee.run('payer-cancelled', orderId).changes === 1;
+    });
+    requireThat(cancelled, 'Checkout order is already claimed or not cancellable.');
+    return visible(orderId);
   }
 
   function checkedResume(order, value) {
@@ -408,7 +438,7 @@ export function openCheckout({directory, principals, fixtureRead, clock = () => 
         try {
           requireThat(observation.receipt?.certify?.hash === quote.hash &&
             observation.receipt.transfers.every(transfer => transfer.from === order.payer), 'Receipt does not bind the approved payer and order.');
-          const bytes = Buffer.from(JSON.stringify(observation.receipt, null, 2) + '\n');
+          const bytes = encodeReceipt(observation.receipt);
           await verifyReceipt(bytes, {digest:receipt, context:order.context, pins:terms.release});
         } catch {
           mark.run('conflict', 'inconsistent-receipt', null, order.id, 'unconfirmed');
@@ -431,18 +461,26 @@ export function openCheckout({directory, principals, fixtureRead, clock = () => 
     }
     requireThat((await read(terms, 'getNetwork'))?.passphrase === networkPassphrase, 'Fixture network differs from the quote.');
     const result = await read(terms, 'getTransaction', {hash:quote.hash});
-    if (!result || result.status === 'NOT_FOUND') return visible(order.id);
+    if (!result) return visible(order.id);
+    const {status, txHash, feeBump, ledger, createdAt, envelopeXdr, resultXdr} = result;
+    const conflict = {status:'conflict', failureReason:'inconsistent-archive'};
+    if ((txHash != null && txHash !== quote.hash) || (feeBump != null && feeBump !== false))
+      return settle(terms, order, quote, conflict);
+    if (status === 'NOT_FOUND') return visible(order.id);
+    let checked;
     try {
-      requireThat(result.txHash === quote.hash && result.feeBump === false && count(result.ledger) &&
-        result.ledger > quote.archiveLedger && count(Number(result.createdAt)) &&
-        Number(result.createdAt) >= quote.exposedAt && Number(result.createdAt) <= quote.expiresAt,
-        'Fixture record differs from the ordinary order.');
-      checkOrderEnvelope(quote.unsignedXdr, result.envelopeXdr);
-      const status = checkSplitResult(result.resultXdr, quote.feeStroops, result.status);
-      return settle(terms, order, quote, {status});
+      requireThat((status == null || status === 'SUCCESS' || status === 'FAILED') &&
+        (ledger == null || (count(ledger) && ledger > quote.archiveLedger)) &&
+        (createdAt == null || (count(Number(createdAt)) && Number(createdAt) >= quote.exposedAt &&
+          Number(createdAt) <= quote.expiresAt)), 'Fixture record differs from the ordinary order.');
+      if (envelopeXdr != null) checkOrderEnvelope(quote.unsignedXdr, envelopeXdr);
+      if (status != null && resultXdr != null) checked = checkSplitResult(resultXdr, quote.feeStroops, status);
     } catch {
-      return settle(terms, order, quote, {status:'conflict', failureReason:'inconsistent-archive'});
+      return settle(terms, order, quote, conflict);
     }
+    if (txHash == null || feeBump == null || ledger == null || createdAt == null || envelopeXdr == null || checked == null)
+      return visible(order.id);
+    return settle(terms, order, quote, {status:checked});
   }
 
   async function execute(credential, key, orderId, request) {
@@ -455,9 +493,12 @@ export function openCheckout({directory, principals, fixtureRead, clock = () => 
     checkOrderEnvelope(quote.unsignedXdr, signedXdr);
     requireThat(await checkDeployment((method, params) => read(terms, method, params), terms.release),
       'Reviewed testnet deployment is unavailable.');
-    active(terms);
-    requireThat(when() < quote.expiresAt && mark.run('unconfirmed', null, null, orderId, 'approved').changes === 1,
-      'Operator requires an unused, live approved order.');
+    atomic(() => {
+      active(terms);
+      requireConsents(terms);
+      requireThat(when() < quote.expiresAt && mark.run('unconfirmed', null, null, orderId, 'approved').changes === 1,
+        'Operator requires an unused, live approved order.');
+    });
     if (order.legacy_id) {
       const observation = await kitRequest(checkout(terms), 'POST', 'submit', resume, {orderId:order.legacy_id, signedXdr});
       return settle(terms, order, quote, observation);
@@ -468,12 +509,21 @@ export function openCheckout({directory, principals, fixtureRead, clock = () => 
   function reconcile(credential, key, orderId, resume) {
     const {terms, order, quote} = accessible(credential, key, orderId, 'operator');
     checkedResume(order, resume);
-    return order.state === 'unconfirmed' ? observe(terms, order, quote, resume) : visible(orderId);
+    if (order.state === 'unconfirmed') return observe(terms, order, quote, resume);
+    return readStatus(terms, order);
   }
 
   function status(credential, key, orderId) {
-    accessible(credential, key, orderId, 'buyer', 'signer', 'operator', 'auditor');
-    return visible(orderId);
+    const {terms, order} = accessible(credential, key, orderId, 'buyer', 'signer', 'operator', 'auditor');
+    return readStatus(terms, order);
+  }
+
+  function readStatus(terms, order) {
+    if (order.state === 'prepared' || order.state === 'approved') {
+      const now = when();
+      if (order.expires_at <= now) expire.run(terms.projectId, now);
+    }
+    return visible(order.id);
   }
 
   async function receipt(credential, key, orderId, resume) {
@@ -482,12 +532,16 @@ export function openCheckout({directory, principals, fixtureRead, clock = () => 
     checkedResume(order, resume);
     const observed = await kitRequest(checkout(terms), 'GET', `orders/${order.legacy_id}`, resume);
     requireThat(observed.receipt && observed.receiptSha256 === order.evidence, 'Archived verdict receipt changed.');
-    return {bytes:Buffer.from(JSON.stringify(observed.receipt, null, 2) + '\n'), digest:order.evidence, context:order.context};
+    return {bytes:encodeReceipt(observed.receipt), digest:order.evidence, context:order.context};
   }
 
   function stop(credential, projectId) {
     actor(credential, projectId, 'owner', 'creator', 'operator');
-    requireThat(db.prepare('UPDATE projects SET stopped = 1 WHERE id = ?').run(projectId).changes === 1, 'Unknown checkout project.');
+    atomic(() => {
+      requireThat(db.prepare('UPDATE projects SET stopped = 1 WHERE id = ?').run(projectId).changes === 1, 'Unknown checkout project.');
+      db.prepare(`UPDATE orders SET state = 'cancelled', reason = 'project-stopped', fee = 0
+        WHERE project = ? AND state IN ('prepared', 'approved')`).run(projectId);
+    });
   }
 
   function operation(fn) {
@@ -500,7 +554,7 @@ export function openCheckout({directory, principals, fixtureRead, clock = () => 
     };
   }
 
-  return {pinRelease, pinProduct, inspect, acceptSplit, context, approve, status, stop,
+  return {pinRelease, pinProduct, inspect, acceptSplit, withdrawSplit, context, approve, cancel, status, stop,
     verifyVerdict:operation(verifyVerdict), prepare:operation(prepare), execute:operation(execute),
     reconcile:operation(reconcile), receipt:operation(receipt),
     close() {

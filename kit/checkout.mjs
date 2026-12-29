@@ -92,17 +92,35 @@ function nowWindow(order, result) {
 }
 
 /** Open one durable testnet checkout. The HTTP adapter operates behind createKit's origin check. */
-export function createCheckout({ storePath, pins: suppliedPins, rpcUrl = endpoint, maxFeeStroops, expiresAt,
-  request = rpcClient(rpcUrl), clock = unixSeconds } = {}) {
+export function createCheckout(options) {
+  return openCheckout(options);
+}
+
+/** Trusted operator-only embedding: publish the caller's quote in the same SQLite transaction. */
+export function createEmbeddedCheckout({ database, namespace, ...options }) {
+  if (!(database instanceof DatabaseSync) || typeof namespace !== 'string' || !hex.test(namespace) ||
+      typeof options.request !== 'function') {
+    throw new Error('Embedded checkout requires a shared SQLite database, a SHA-256 namespace and an explicit transport.');
+  }
+  return openCheckout(options, {database, namespace});
+}
+
+function openCheckout({ storePath, pins: suppliedPins, rpcUrl = endpoint, maxFeeStroops, expiresAt,
+  request = rpcClient(rpcUrl), clock = unixSeconds } = {}, embedded = null) {
    const pins = validateRelease(suppliedPins);
   const feeCap = unsignedFee(maxFeeStroops);
-  if (typeof storePath !== 'string' || !storePath || feeCap === null || !seconds(expiresAt)) {
+  if ((!embedded && (typeof storePath !== 'string' || !storePath)) || feeCap === null || !seconds(expiresAt)) {
     throw new Error('Checkout requires a SQLite path, a maximum fee in stroops, and an authority expiry (Unix seconds).');
   }
   const { contractId, host } = pins;
    const recipients = payouts(pins).map(([address, amount]) => ({ address, stroops: amount.toString() }));
    const payees = recipients.map(item => item.address);
-  const db = new DatabaseSync(storePath);
+  const db = embedded?.database ?? new DatabaseSync(storePath);
+  const suffix = embedded ? `_${embedded.namespace}` : '';
+  const releaseTable = `checkout_release${suffix}`;
+  const offers = `checkout_offers${suffix}`;
+  const orders = `checkout_orders${suffix}`;
+  const openIndex = `checkout_open${suffix}`;
   const issued = new Map();
   const active = new Set();
   const reconciling = new Map();
@@ -125,53 +143,53 @@ export function createCheckout({ storePath, pins: suppliedPins, rpcUrl = endpoin
       PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = WAL;
       PRAGMA foreign_keys = ON;
-      CREATE TABLE IF NOT EXISTS checkout_release (
+      CREATE TABLE IF NOT EXISTS ${releaseTable} (
         id INTEGER PRIMARY KEY CHECK (id = 1), pins TEXT NOT NULL
       ) STRICT;
-      CREATE TABLE IF NOT EXISTS checkout_offers (
+      CREATE TABLE IF NOT EXISTS ${offers} (
         context TEXT NOT NULL, operation TEXT NOT NULL CHECK (operation IN ('seal', 'certify')),
         token_hash TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, abandoned INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (context, operation)
       ) STRICT;
-      CREATE TABLE IF NOT EXISTS checkout_orders (
+      CREATE TABLE IF NOT EXISTS ${orders} (
         id TEXT PRIMARY KEY, context TEXT NOT NULL, operation TEXT NOT NULL,
         hash TEXT NOT NULL UNIQUE, address TEXT NOT NULL, sequence TEXT NOT NULL,
         status TEXT NOT NULL CHECK (status IN ('prepared', 'unconfirmed', 'confirmed', 'failed', 'conflict')),
         unsigned_xdr TEXT NOT NULL, fee TEXT NOT NULL, expires_at INTEGER NOT NULL,
         exposure_ledger INTEGER NOT NULL, exposure_hash TEXT NOT NULL,
         deployment TEXT NOT NULL, evidence TEXT, receipt TEXT, failure_reason TEXT, scan_cursor TEXT,
-        FOREIGN KEY (context, operation) REFERENCES checkout_offers (context, operation)
+        FOREIGN KEY (context, operation) REFERENCES ${offers} (context, operation)
       ) STRICT;
-      CREATE UNIQUE INDEX IF NOT EXISTS checkout_open ON checkout_orders (context, operation) WHERE status <> 'failed';
+      CREATE UNIQUE INDEX IF NOT EXISTS ${openIndex} ON ${orders} (context, operation) WHERE status <> 'failed';
     `);
     atomic(() => {
       const identity = JSON.stringify([networkPassphrase, pins]);
-      db.prepare('INSERT OR IGNORE INTO checkout_release VALUES (1, ?)').run(identity);
-      if (db.prepare('SELECT pins FROM checkout_release WHERE id = 1').get().pins !== identity) {
+      db.prepare(`INSERT OR IGNORE INTO ${releaseTable} VALUES (1, ?)`).run(identity);
+      if (db.prepare(`SELECT pins FROM ${releaseTable} WHERE id = 1`).get().pins !== identity) {
         throw new Error('Checkout store belongs to a different verdict deployment.');
       }
     });
   } catch (error) {
-    db.close();
+    if (!embedded) db.close();
     throw error;
   }
 
-  const byCapability = db.prepare('SELECT * FROM checkout_offers WHERE token_hash = ?');
-  const byContext = db.prepare('SELECT * FROM checkout_offers WHERE context = ? AND operation = ?');
-  const insertOffer = db.prepare('INSERT INTO checkout_offers (context, operation, token_hash, payload) VALUES (?, ?, ?, ?)');
-  const latestOrder = db.prepare('SELECT * FROM checkout_orders WHERE context = ? AND operation = ? ORDER BY rowid DESC LIMIT 1');
-  const getOrder = db.prepare('SELECT * FROM checkout_orders WHERE id = ?');
-  const addOrder = db.prepare(`INSERT INTO checkout_orders
+  const byCapability = db.prepare(`SELECT * FROM ${offers} WHERE token_hash = ?`);
+  const byContext = db.prepare(`SELECT * FROM ${offers} WHERE context = ? AND operation = ?`);
+  const insertOffer = db.prepare(`INSERT INTO ${offers} (context, operation, token_hash, payload) VALUES (?, ?, ?, ?)`);
+  const latestOrder = db.prepare(`SELECT * FROM ${orders} WHERE context = ? AND operation = ? ORDER BY rowid DESC LIMIT 1`);
+  const getOrder = db.prepare(`SELECT * FROM ${orders} WHERE id = ?`);
+  const addOrder = db.prepare(`INSERT INTO ${orders}
     (id, context, operation, hash, address, sequence, status, unsigned_xdr, fee, expires_at, exposure_ledger, exposure_hash, deployment)
     VALUES (?, ?, ?, ?, ?, ?, 'prepared', ?, ?, ?, ?, ?, ?)`);
-  const claim = db.prepare(`UPDATE checkout_orders SET status = 'unconfirmed' WHERE id = ? AND status = 'prepared'
-    AND EXISTS (SELECT 1 FROM checkout_offers AS offer WHERE offer.context = checkout_orders.context
-      AND offer.operation = checkout_orders.operation AND offer.abandoned = 0)`);
-  const progress = db.prepare(`UPDATE checkout_orders SET scan_cursor = ? WHERE id = ? AND scan_cursor IS ?
+  const claim = db.prepare(`UPDATE ${orders} SET status = 'unconfirmed' WHERE id = ? AND status = 'prepared'
+    AND EXISTS (SELECT 1 FROM ${offers} AS offer WHERE offer.context = ${orders}.context
+      AND offer.operation = ${orders}.operation AND offer.abandoned = 0)`);
+  const progress = db.prepare(`UPDATE ${orders} SET scan_cursor = ? WHERE id = ? AND scan_cursor IS ?
     AND status IN ('prepared', 'unconfirmed')`);
-  const finish = db.prepare(`UPDATE checkout_orders SET status = ?, evidence = ?, receipt = ?, failure_reason = ?, scan_cursor = NULL
+  const finish = db.prepare(`UPDATE ${orders} SET status = ?, evidence = ?, receipt = ?, failure_reason = ?, scan_cursor = NULL
     WHERE id = ? AND status IN ('prepared', 'unconfirmed')`);
-  const abandon = db.prepare("UPDATE checkout_offers SET abandoned = 1 WHERE context = ? AND operation = 'seal'");
+  const abandon = db.prepare(`UPDATE ${offers} SET abandoned = 1 WHERE context = ? AND operation = 'seal'`);
 
   function run(action) {
     requireThat(!closing, 409, 'Checkout has closed.');
@@ -190,6 +208,19 @@ export function createCheckout({ storePath, pins: suppliedPins, rpcUrl = endpoin
 
   function openOffer(operation, context, payload) {
     const fingerprint = JSON.stringify(payload);
+    if (embedded) return atomic(() => {
+      const previous = byContext.get(context, operation);
+      const capability = token();
+      if (previous) {
+        // An embedded order and its caller's publication always commit together.
+        // Only an offer with no order at all has a capability that was never published.
+        requireThat(!previous.abandoned && previous.payload === fingerprint && !latestOrder.get(context, operation),
+          409, 'An offer already exists for this meeting.');
+        db.prepare(`UPDATE ${offers} SET token_hash = ? WHERE context = ? AND operation = ?`)
+          .run(sha256(capability), context, operation);
+      } else insertOffer.run(context, operation, sha256(capability), fingerprint);
+      return capability;
+    });
     const key = `${operation}:${context}`;
     const previous = byContext.get(context, operation);
     if (previous) {
@@ -260,14 +291,14 @@ export function createCheckout({ storePath, pins: suppliedPins, rpcUrl = endpoin
     return record;
   }
 
-  async function prepare(offer, address) {
+  async function prepare(offer, address, publish) {
     requireThat(signable(offer), 409, 'The operator signing authority is no longer active.');
     requireThat(typeof address === 'string' && StrKey.isValidEd25519PublicKey(address), 400, 'Enter a valid Stellar G address.');
     requireThat(offer.operation === 'seal' ? address === host : !payees.includes(address), 403,
       offer.operation === 'seal' ? 'Only the configured host can seal.' : 'A certificate recipient cannot pay for it.');
     const previous = latestOrder.get(offer.context, offer.operation);
     if (previous && previous.status !== 'failed') {
-      requireThat(previous.address === address, 409, 'This operation already has an order for another signer.');
+      requireThat(!publish && previous.address === address, 409, 'This operation already has an order for another signer.');
       return showOrder(previous, offer);
     }
     const installed = await deployment();
@@ -309,14 +340,21 @@ export function createCheckout({ storePath, pins: suppliedPins, rpcUrl = endpoin
     return atomic(() => {
       requireThat(signable(offer) && clock() < maxTime, 409, 'The operator signing authority is no longer active.');
       const live = latestOrder.get(offer.context, offer.operation);
-      if (live && live.status !== 'failed') {
+      if (publish) {
+        requireThat(!live && byContext.get(offer.context, offer.operation).token_hash === offer.token_hash,
+          409, 'The unpublished offer was superseded.');
+      } else if (live && live.status !== 'failed') {
         requireThat(live.address === address, 409, 'This operation already has an order for another signer.');
         return showOrder(live, offer);
       }
       const id = orderId();
       addOrder.run(id, offer.context, offer.operation, Buffer.from(tx.hash()).toString('hex'), address, tx.sequence,
         unsignedXdr, tx.fee, maxTime, exposure.sequence, exposure.id, JSON.stringify(installed));
-      return showOrder(getOrder.get(id), offer);
+      const order = showOrder(getOrder.get(id), offer);
+      if (!publish) return order;
+      const result = publish(order);
+      requireThat(typeof result?.then !== 'function', 500, 'Quote publication must be synchronous.');
+      return result;
     });
   }
 
@@ -474,6 +512,7 @@ export function createCheckout({ storePath, pins: suppliedPins, rpcUrl = endpoin
         const identity = JSON.parse(offer.payload);
         requireThat((!Object.hasOwn(body, 'roomId') || body.roomId === identity.roomId) &&
           (!Object.hasOwn(body, 'meetingId') || body.meetingId === identity.meetingId), 403, 'Wrong signer session meeting.');
+        requireThat(!embedded || !Object.hasOwn(body, 'address'), 403, 'Embedded quotes require atomic publication.');
         value = Object.hasOwn(body, 'address') ? await prepare(offer, body.address) : showOffer(offer);
       }
     } catch (error) {
@@ -496,48 +535,64 @@ export function createCheckout({ storePath, pins: suppliedPins, rpcUrl = endpoin
     });
   }
 
-  return {
-    contractId, networkPassphrase,
-    handle(req, res) {
-      const url = URL.parse(req.url, 'http://127.0.0.1');
-      const route = url?.pathname;
-      const match = orderRoute.exec(route ?? '');
-      if (!match && route !== '/bagle/v1/quote' && route !== '/bagle/v1/submit') return false;
-      return run(() => dispatch(req, res, route, match));
-    },
-    offerSeal(meeting) {
-      return run(() => {
-        const identity = scopedIdentity(meeting);
-        requireThat(clock() < expiresAt && Array.isArray(meeting.commitments) && meeting.commitments.length === 6,
-          409, 'The seal cannot be offered.');
-        for (const value of meeting.commitments) commitment(value);
-        const signerUrl = openOffer('seal', meeting.context, { ...identity, commitments: meeting.commitments });
-        return { signerUrl };
-      });
-    },
-    sealHash,
-    abandonSeal({ context }) { return run(() => { abandon.run(context); }); },
-    offerCertificate(meeting) {
+  function openSeal(meeting) {
+    const identity = scopedIdentity(meeting);
+    requireThat(clock() < expiresAt && Array.isArray(meeting.commitments) && meeting.commitments.length === 6,
+      409, 'The seal cannot be offered.');
+    for (const value of meeting.commitments) commitment(value);
+    return openOffer('seal', meeting.context, { ...identity, commitments: meeting.commitments });
+  }
+
+  async function openCertificate(meeting) {
+    const identity = scopedIdentity(meeting);
+    const seal = latestOrder.get(meeting.context, 'seal');
+    requireThat(clock() < expiresAt && seal?.status === 'confirmed', 409, 'A confirmed seal is required.');
+    const { commitments } = JSON.parse(byContext.get(meeting.context, 'seal').payload);
+    const statement = { ...identity, contractId, networkPassphrase, format: 'bagle/verdict/v1', rules,
+      proof: structuredClone(meeting.proof), publicSignals: structuredClone(meeting.publicSignals) };
+    await verifyProof(statement, meeting.context);
+    commitment(statement.publicSignals[5]);
+    requireThat(sealSignals.every((signal, index) => statement.publicSignals[signal] === commitments[index]),
+      409, 'The proof does not use the confirmed commitments.');
+    requireThat(!closing && clock() < expiresAt, 409, 'The operator signing authority is no longer active.');
+    return openOffer('certify', meeting.context, { ...identity, commitments, proof: statement.proof,
+      publicSignals: statement.publicSignals });
+  }
+
+  function handle(req, res) {
+    const url = URL.parse(req.url, 'http://127.0.0.1');
+    const route = url?.pathname;
+    const match = orderRoute.exec(route ?? '');
+    if (!match && route !== '/bagle/v1/quote' && route !== '/bagle/v1/submit') return false;
+    return run(() => dispatch(req, res, route, match));
+  }
+
+  function close() {
+    closing ??= Promise.allSettled([...active]).then(() => {
+      issued.clear();
+      if (!embedded) db.close();
+    });
+    return closing;
+  }
+
+  if (embedded) return {
+    handle, close,
+    prepareUnpublished({ operation, meeting, address }, publish) {
       return run(async () => {
-        const identity = scopedIdentity(meeting);
-        const seal = latestOrder.get(meeting.context, 'seal');
-        requireThat(clock() < expiresAt && seal?.status === 'confirmed', 409, 'A confirmed seal is required.');
-        const { commitments } = JSON.parse(byContext.get(meeting.context, 'seal').payload);
-        const statement = { ...identity, contractId, networkPassphrase, format: 'bagle/verdict/v1', rules,
-          proof: structuredClone(meeting.proof), publicSignals: structuredClone(meeting.publicSignals) };
-        await verifyProof(statement, meeting.context);
-        commitment(statement.publicSignals[5]);
-        requireThat(sealSignals.every((signal, index) => statement.publicSignals[signal] === commitments[index]),
-          409, 'The proof does not use the confirmed commitments.');
-        requireThat(!closing && clock() < expiresAt, 409, 'The operator signing authority is no longer active.');
-        const supporterUrl = openOffer('certify', meeting.context, { ...identity, commitments, proof: statement.proof,
-          publicSignals: statement.publicSignals });
-        return { supporterUrl };
+        requireThat(typeof publish === 'function' && (operation === 'seal' || operation === 'certify'),
+          400, 'Embedded orders require an operation and publication callback.');
+        const capability = operation === 'seal' ? openSeal(meeting) : await openCertificate(meeting);
+        const offer = byCapability.get(sha256(capability));
+        requireThat(offer, 409, 'The unpublished offer was superseded.');
+        return prepare(offer, address, order => publish(order, capability));
       });
     },
-    close() {
-      closing ??= Promise.allSettled([...active]).then(() => { issued.clear(); db.close(); });
-      return closing;
-    },
+  };
+
+  return {
+    contractId, networkPassphrase, handle, close, sealHash,
+    offerSeal(meeting) { return run(() => ({ signerUrl: openSeal(meeting) })); },
+    abandonSeal({ context }) { return run(() => { abandon.run(context); }); },
+    offerCertificate(meeting) { return run(async () => ({ supporterUrl: await openCertificate(meeting) })); },
   };
 }

@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { verifyReceipt } from '../../kit/operator.mjs';
 import { prove, seal } from '../../kit/proof.mjs';
-import { verdictProfile } from './index.mjs';
+import { verdictProfile } from '../../kit/products.mjs';
 import { firstEvent, fixture, otherEvent, room, selector, signed } from './fixture.mjs';
 
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');

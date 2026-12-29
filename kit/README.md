@@ -82,6 +82,22 @@ Use the checked-in demo parameters. Only to make a different verifier, run `arti
  
  Expected: “Proof valid; ledger inclusion not checked”. Get a real receipt’s digest and context from an independent source. Use `verify <file> --sha256 <digest> --context <64-hex-context>`; add `--rpc <credential-free-https-url>` for testnet corroboration. A conflict exits 1. Missing RPC history is unavailable (2), not proof of payment. There is no live receipt in this rehearsal.
  
+## Configure a private product
+
+Use the Node-only `@bagle/game-kit/products` entry point in a trusted offline host. `openCheckout({directory, principals, fixtureRead})` uses a private directory, a map of host-issued capability objects to `{principalId, projectId, role, address}` and a controlled synthetic evidence reader. Keep those capabilities out of game scripts. Owner and creator records use `address: null`. A project owner first calls `pinRelease(owner, policy)` with the build ID and digest, independently validated release pins, price and fee ceilings in stroops, expiry in Unix seconds, and reviewed event IDs, versions and schemas.
+
+```js
+import { verdictProfile } from '@bagle/game-kit/products';
+
+const key = {projectId, buildId, productId: 'season-certificate', version: 1};
+const terms = checkout.pinProduct(creator, key, {
+  kind: 'proven', recipients, event: {id: 'season-vote', version: 2}, profile: verdictProfile
+});
+const reviewed = checkout.inspect(creator, key);
+```
+
+The event must be listed under `verdictEventSchema` in the release. Use two `{address, stroops}` entries with decimal strings: the proof profile requires the pinned author and artist, in that order, at `"80000"` and `"20000"`. For a proof-free product use a different key and `{kind: 'ordinary', recipients}` with its own reviewed amounts. To change terms, publish a new product version in the private host. Each payee must separately accept `terms.pin`; buyer approval is not operator authority. `close()` the checkout when done. A fixture entitlement is not payment, proof of a live order or a real inventory grant.
+
 ## Server-side checkout verification
 
 Use `@bagle/game-kit/operator` only in a trusted Node process, never in a game client or coding agent. Give `verifyReceipt(bytes, {digest, context, pins})` an independently supplied file digest, expected context and validated release pins for the chosen project. A local proof is not a paid receipt. `valid` alone does not establish ledger inclusion. A missing or conflicting result never permits resubmission.

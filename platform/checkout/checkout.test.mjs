@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { prepareSplit } from '../../kit/operator.mjs';
-import { Networks, TransactionBuilder, ordinaryRecord, fixture, room, selector, signed } from './fixture.mjs';
+import { Networks, TransactionBuilder, ordinaryRecord, fixture, otherEvent, room, selector, signed } from './fixture.mjs';
 
 const ordinary = selector('extras');
 const inputs = (sequence = '10') => ({sequence, feeStroops:200});
@@ -108,7 +108,14 @@ test('a failed second leg grants nothing; restart reconciles only the original h
   const secondEnvelope = signed(second, payer);
   approve(f, second, ordinary, next);
   observations.set(second.hash, ordinaryRecord(second, secondEnvelope));
-  const success = await execute(f, second, secondEnvelope, next);
+  const complete = observations.get(second.hash);
+  observations.set(second.hash, {...complete, resultXdr:undefined});
+  const partial = await execute(f, second, secondEnvelope, next);
+  assert.equal(partial.status, 'unconfirmed');
+  noEntitlement(partial);
+  assert.throws(() => next.cancel(actors.buyer, ordinary, second.orderId), /already claimed/);
+  observations.set(second.hash, complete);
+  const success = await next.reconcile(actors.operator, ordinary, second.orderId, null);
   assert.equal(success.status, 'confirmed');
   assert.equal(success.entitlement.productPin, second.pin);
   assert.equal(success.entitlement.ledgerInclusion, 'not checked');
@@ -119,7 +126,7 @@ test('a failed second leg grants nothing; restart reconciles only the original h
 
   const {quote:third} = await prepare(f, room('3'), inputs('12'), ordinary, next);
   approve(f, third, ordinary, next);
-  observations.set(third.hash, ordinaryRecord(second, secondEnvelope, {txHash:third.hash}));
+  observations.set(third.hash, ordinaryRecord(second, secondEnvelope, {txHash:third.hash, resultXdr:undefined}));
   const replay = await execute(f, third, signed(third, payer), next);
   assert.equal(replay.status, 'conflict');
   noEntitlement(replay);
@@ -138,7 +145,8 @@ test('concurrent grants cannot exceed the aggregate cap; unknown exposure surviv
   const {quote} = eligible.value;
   approve(f, quote);
   const envelope = signed(quote, f.parties.payer);
-  const attempts = await Promise.allSettled([execute(f, quote, envelope), execute(f, quote, envelope)]);
+  const competing = f.open();
+  const attempts = await Promise.allSettled([execute(f, quote, envelope), execute(f, quote, envelope, competing)]);
   assert.equal(attempts.filter(result => result.status === 'fulfilled' && result.value.status === 'unconfirmed').length, 1);
   await f.close(f.checkout);
   const next = f.open();
@@ -147,21 +155,124 @@ test('concurrent grants cannot exceed the aggregate cap; unknown exposure surviv
 });
 
 test('exact expiry and Stop after reservation but before the operator claim prevent effects', async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, {aggregateFeeStroops:200, maxFeeStroops:200});
   f.configure(ordinary);
   const {checkout, actors, state, parties:{payer}} = f;
+  const separate = f.open();
   const {quote:expired} = await prepare(f);
   approve(f, expired);
   state.now = expired.expiresAt;
   await assert.rejects(execute(f, expired, signed(expired, payer)), /live|expired/);
-  noEntitlement(checkout.status(actors.buyer, ordinary, expired.orderId));
+  const stale = checkout.status(actors.buyer, ordinary, expired.orderId);
+  assert.equal(stale.status, 'expired');
+  noEntitlement(stale);
 
   const {quote} = await prepare(f, room('2'), inputs('11'));
   approve(f, quote);
   const envelope = signed(quote, payer);
   f.observations.set(quote.hash, ordinaryRecord(quote, envelope, {createdAt:state.now + 1}));
-  state.beforeDeployment = () => checkout.stop(actors.creator, 'project');
+  state.beforeDeployment = () => separate.stop(actors.creator, 'project');
   await assert.rejects(execute(f, quote, envelope), /stopped/);
   noEntitlement(await checkout.reconcile(actors.operator, ordinary, quote.orderId, null));
-  assert.equal(checkout.status(actors.buyer, ordinary, quote.orderId).status, 'approved');
+  assert.equal(checkout.status(actors.buyer, ordinary, quote.orderId).status, 'cancelled');
+});
+
+test('only the order buyer can cancel an unused approval across store handles, freeing its fee but not its sequence', async t => {
+  const f = await fixture(t, {aggregateFeeStroops:200, maxFeeStroops:200});
+  f.configure(ordinary);
+  const otherStore = f.open();
+  const {checkout, actors, state, parties:{payer}} = f;
+  const {quote} = await prepare(f);
+  approve(f, quote);
+  for (const credential of [actors.otherBuyer, actors.sponsor, actors.operator]) {
+    assert.throws(() => otherStore.cancel(credential, ordinary, quote.orderId), /Forbidden|Wrong checkout order/);
+  }
+  const envelope = signed(quote, payer);
+  f.observations.set(quote.hash, ordinaryRecord(quote, envelope));
+  state.beforeDeployment = () => otherStore.cancel(actors.buyer, ordinary, quote.orderId);
+  await assert.rejects(execute(f, quote, envelope), /unused/);
+  state.beforeDeployment = null;
+  const result = await checkout.reconcile(actors.operator, ordinary, quote.orderId, null);
+  assert.equal(result.status, 'cancelled');
+  noEntitlement(result);
+  await assert.rejects(prepare(f, room('2')), /sequence is already exposed/);
+  await assert.rejects(prepare(f, room(), inputs('11')), /already have an order/);
+  const {quote:replacement} = await prepare(f, room('2'), inputs('11'));
+  assert.notEqual(replacement.hash, quote.hash);
+});
+
+test('payee withdrawal is scoped to the split and fences unclaimed orders without undoing claimed ones', async t => {
+  const f = await fixture(t, {aggregateFeeStroops:200, maxFeeStroops:200});
+  const pin = f.configure(ordinary).pin;
+  const {checkout, actors, others, state, parties:{payer}} = f;
+  const otherStore = f.open();
+  const {quote:withdrawn} = await prepare(f);
+  approve(f, withdrawn);
+  assert.throws(() => otherStore.withdrawSplit(actors.buyer, ordinary, pin), /Forbidden/);
+  assert.throws(() => otherStore.withdrawSplit(others.artist, ordinary, pin), /Forbidden/);
+  assert.throws(() => otherStore.withdrawSplit(actors.artist, ordinary, 'a'.repeat(64)), /Wrong recipient terms/);
+  const signedWithdrawn = signed(withdrawn, payer);
+  f.observations.set(withdrawn.hash, ordinaryRecord(withdrawn, signedWithdrawn));
+  state.beforeDeployment = () => otherStore.withdrawSplit(actors.artist, ordinary, pin);
+  await assert.rejects(execute(f, withdrawn, signedWithdrawn), /All recipients/);
+  state.beforeDeployment = null;
+  const denied = await checkout.reconcile(actors.operator, ordinary, withdrawn.orderId, null);
+  assert.equal(denied.status, 'cancelled');
+  noEntitlement(denied);
+  await assert.rejects(prepare(f, room('2'), inputs('11')), /All recipients/);
+
+  checkout.acceptSplit(actors.artist, ordinary, pin);
+  const {quote:claimed} = await prepare(f, room('2'), inputs('11'));
+  approve(f, claimed);
+  const signedClaimed = signed(claimed, payer);
+  assert.equal((await execute(f, claimed, signedClaimed)).status, 'unconfirmed');
+  otherStore.withdrawSplit(actors.artist, ordinary, pin);
+  f.observations.set(claimed.hash, ordinaryRecord(claimed, signedClaimed));
+  const reconciled = await checkout.reconcile(actors.operator, ordinary, claimed.orderId, null);
+  assert.equal(reconciled.entitlement.productPin, pin);
+});
+
+test('a denied seal does not strand a legacy order; after restart only the original exposure keeps its sequence', async t => {
+  const f = await fixture(t);
+  const product = selector('verdict');
+  f.configure(product, 'proven');
+  const {checkout, actors, parties:{host}, state} = f;
+  const commitments = ['1', '2', '3', '4', '5', '6'];
+  const firstRoom = room('1', otherEvent);
+  const secondRoom = room('2', otherEvent);
+  const first = await checkout.prepare(actors.signer, product, firstRoom, 'seal', {commitments});
+  checkout.approve(actors.signer, product, first.quote.orderId, first.quote.digest);
+  const envelope = signed(first.quote, host);
+  const request = {resume:first.resume, signedXdr:envelope};
+  assert.equal((await checkout.execute(actors.operator, product, first.quote.orderId, request)).status, 'unconfirmed');
+  await assert.rejects(checkout.prepare(actors.signer, product, secondRoom, 'seal', {commitments}), /sequence is already exposed/);
+  await f.close(checkout);
+
+  const next = f.open();
+  await assert.rejects(next.prepare(actors.signer, product, secondRoom, 'seal', {commitments}), /sequence is already exposed/);
+  await assert.rejects(next.execute(actors.operator, product, first.quote.orderId, request), /unused/);
+  f.archiveContract(first.quote, envelope, {context:first.quote.context, firstSix:commitments.map(value => value.padStart(64, '0'))});
+  assert.equal((await next.reconcile(actors.operator, product, first.quote.orderId, first.resume)).status, 'confirmed');
+  state.ledger++;
+  state.sourceSequence++;
+  const second = await next.prepare(actors.signer, product, secondRoom, 'seal', {commitments});
+  assert.equal(second.quote.sequence, '3');
+  assert.notEqual(second.quote.hash, first.quote.hash);
+  assert.equal(next.status(actors.signer, product, second.quote.orderId).status, 'prepared');
+});
+
+test('preparation denied by expiry before exposure does not leave a fee hold across builds and restart', async t => {
+  const f = await fixture(t, {aggregateFeeStroops:200, maxFeeStroops:200});
+  f.configure(ordinary);
+  const {checkout, actors, state} = f;
+  const nextKey = {...ordinary, buildId:'later-release'};
+  checkout.pinRelease(actors.owner, {projectId:'project', ...f.bounds, buildId:nextKey.buildId, expiresAt:2_000});
+  f.configure(nextKey);
+  state.beforeDeployment = () => { state.now = f.bounds.expiresAt; };
+  await assert.rejects(prepare(f), /stopped or expired/);
+  state.beforeDeployment = null;
+  await f.close(checkout);
+  const next = f.open();
+  const {quote} = await prepare(f, room(), inputs(), nextKey, next);
+  assert.equal(quote.feeStroops, '200');
 });

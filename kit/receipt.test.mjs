@@ -5,6 +5,7 @@ import { contextFor, exampleDigest, sha256 } from './proof.mjs';
 import { networkPassphrase } from './ledger.mjs';
 import { deployment, evidence, meeting, participants, transaction } from './ledger-fixture.mjs';
 import { buildReceipt, verifyReceipt } from './receipt.mjs';
+import { verifyProof } from './operator.mjs';
 
 const local = readFileSync(new URL('./evidence/local.json', import.meta.url));
 const fixture = () => JSON.parse(local);
@@ -15,6 +16,16 @@ test('local certificate verifies but cannot be corroborated through any RPC', as
   assert.deepEqual(await verifyReceipt(local, {digest:exampleDigest, context}), {status:'valid', context});
   const result = await verifyReceipt(local, {digest:exampleDigest, context, rpc:'not-an-RPC-endpoint'});
   assert.deepEqual(result, {status:'unavailable', context});
+});
+
+test('queued operator verification cannot substitute a valid proof for another context', async () => {
+  const input = fixture();
+  input.meetingId = input.meetingId === '1' ? '2' : '1';
+  const other = contextFor(input);
+  input.publicSignals.splice(0, 2, ...[other.slice(0, 32), other.slice(32)].map(n => BigInt('0x' + n).toString()));
+  const pending = verifyProof(input, other);
+  Object.assign(input, fixture());
+  await assert.rejects(pending, /Invalid verdict proof/);
 });
 
 test('explicit paid pins are validated instead of falling back to process configuration', async () => {

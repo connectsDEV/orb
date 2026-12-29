@@ -10,7 +10,8 @@
     "./client": { "types": "./client.d.ts", "import": "./client.mjs" },
      "./server": { "types": "./server.d.ts", "import": "./server.mjs" },
     "./checkout": { "types": "./checkout.d.ts", "import": "./checkout.mjs" },
-    "./operator": { "types": "./operator.d.ts", "import": "./operator.mjs" }
+    "./operator": { "types": "./operator.d.ts", "import": "./operator.mjs" },
+    "./products": { "node": "./products.mjs" }
   },
    "bin": { "bagle-kit": "./cli.mjs" },
   "files": [
@@ -19,7 +20,7 @@
      "examples/council/game.mjs", "examples/council/client.mjs", "evidence/local.json",
      "cli.mjs", "cli-check.mjs", "author.mjs", "mcp.mjs", "skills/bagle-game-kit/SKILL.md",
      "sign.html", "sign.css", "sign.mjs", "wallet.mjs", "ledger.mjs", "receipt.mjs", "checkout.mjs",
-    "checkout.d.ts", "operator.mjs", "operator.d.ts", "orders.mjs", "LICENSE", "README.md",
+    "checkout.d.ts", "operator.mjs", "operator.d.ts", "orders.mjs", "products.mjs", "LICENSE", "README.md",
     "parameters/plurality-7-v1/manifest.json", "parameters/plurality-7-v1/verification_key.json",
     "parameters/plurality-7-v1/vk-contract.json"
   ],

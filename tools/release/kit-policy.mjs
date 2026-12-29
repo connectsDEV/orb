@@ -32,7 +32,7 @@ kit/LICENSE kit/README.md kit/package.json kit/package-lock.json
 kit/author.mjs kit/cli.mjs kit/cli-check.mjs kit/cli.test.mjs kit/mcp.mjs kit/mcp.test.mjs
 kit/client.d.ts kit/client.mjs kit/server.d.ts kit/server.mjs kit/room.test.mjs
 kit/checkout.d.ts kit/checkout.mjs kit/checkout.test.mjs kit/ledger.mjs kit/ledger.test.mjs kit/ledger-fixture.mjs
-kit/operator.d.ts kit/operator.mjs kit/orders.mjs
+kit/operator.d.ts kit/operator.mjs kit/orders.mjs kit/products.mjs
 kit/receipt.mjs kit/receipt.test.mjs
 kit/sign.html kit/sign.css kit/sign.mjs kit/wallet.mjs
 kit/index.html kit/index.css kit/browser-fixture.mjs kit/demo.mjs kit/demo.test.mjs kit/council.test.mjs kit/meeting.test.mjs

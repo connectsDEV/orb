@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deployment, evidence, meeting, participants, rpcTransaction } from '../../kit/ledger-fixture.mjs';
 import { xlmSac } from '../../kit/ledger.mjs';
-import { openCheckout, verdictEventSchema, verdictProfile } from './index.mjs';
+import { openCheckout, verdictEventSchema, verdictProfile } from '../../kit/products.mjs';
 
 export const {Account, Address, Keypair, Networks, nativeToScVal, SorobanDataBuilder, StrKey, TransactionBuilder, xdr} =
   createRequire(new URL('../../kit/package.json', import.meta.url))('@stellar/stellar-sdk');
@@ -52,14 +52,16 @@ export async function fixture(t, {aggregateFeeStroops = 6_000, maxFeeStroops = 1
   const {pins, host, payer} = parties;
   const observations = new Map();
   const calls = [];
-  const state = {now:1_000, ledger:15, fee:'1000', wrongCode:false, dropSecondAuth:false, beforeDeployment:null};
+  const state = {now:1_000, ledger:15, sourceSequence:1n, fee:'1000', wrongCode:false, dropSecondAuth:false, beforeDeployment:null};
   const members = {signer:host.publicKey(), buyer:payer.publicKey(), author:pins.author, artist:pins.artist,
+    otherBuyer:StrKey.encodeEd25519PublicKey(Buffer.alloc(32, 93)),
     sponsor:StrKey.encodeEd25519PublicKey(Buffer.alloc(32, 91)), owner:null, creator:null, auditor:null, operator:null};
   const keys = new Map();
   function identities(projectId) {
     return Object.fromEntries(Object.entries(members).map(([principalId, wallet]) => {
       const credential = {};
-      const role = principalId === 'author' || principalId === 'artist' ? 'payee' : principalId;
+      const role = principalId === 'author' || principalId === 'artist' ? 'payee' :
+        principalId === 'otherBuyer' ? 'buyer' : principalId;
       keys.set(credential, {principalId, projectId, role, address:wallet});
       return [principalId, credential];
     }));
@@ -86,7 +88,7 @@ export async function fixture(t, {aggregateFeeStroops = 6_000, maxFeeStroops = 1
         const [key] = params.keys;
         const {accountId} = xdr.LedgerKey.fromXDR(key, 'base64').value;
         assert.ok([host, payer].some(signer => signer.xdrPublicKey().toXDR('base64') === accountId.toXDR('base64')));
-        const entry = new xdr.AccountEntry({accountId, balance:10000000n, seqNum:1n, numSubEntries:0,
+        const entry = new xdr.AccountEntry({accountId, balance:10000000n, seqNum:state.sourceSequence, numSubEntries:0,
           inflationDest:null, flags:0, homeDomain:'', thresholds:Uint8Array.of(1, 1, 1, 1), signers:[], ext:xdr.AccountEntryExt.v0()});
         return {latestLedger:state.ledger, entries:[{key, xdr:xdr.LedgerEntryData.account(entry).toXDR('base64')}]};
       }
