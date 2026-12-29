@@ -154,6 +154,7 @@ for (const [lane, expected] of Object.entries({ cctp: ['1000000', '10000000'],
     const covered = { cctp: '20000000', oft: '2000000000000000000', its: '20000000' };
     assert.deepEqual(propose(f, lane, 'covered', { targetAvailable: covered[lane] }),
       { status: 'abstain', reason: 'reserve-covered' });
+    f.now++;
     const plan = propose(f, lane, 'approved');
     const envelope = dispatch(f, plan, 'grant-a');
     const observation = settlement(envelope);
@@ -257,6 +258,7 @@ test('trusted structured route evidence and all independent people are required'
     { status: 'abstain', reason: 'missing-execution-fees' });
   assert.deepEqual(propose(f, 'oft', 'dust', { targetAvailable: '999999999999999999' }),
     { status: 'abstain', reason: 'not-an-exact-one-unit-shortfall' });
+  f.now++;
   const plan = propose(f, 'oft', 'authorized');
   const terms = { id: 'grant', project: PROJECT, artifact: ARTIFACT, exercise: EXERCISE, planId: plan.planId,
     issuedAt: f.now, expiresAt: f.now + 1_000, fixtureEndsAt: f.now + 900_000 };
@@ -332,6 +334,57 @@ test('a different need reporting the same lane covered fences prior review and r
   });
 });
 
+test('equal-time covered and deficit observations block the whole lane in either arrival order', async t => {
+  for (const direction of ['forward', 'reverse']) {
+    for (const deficitFirst of [false, true]) await t.test(`${direction}, ${deficitFirst ? 'deficit' : 'covered'} first`, sub => {
+      const f = fixture(sub);
+      const p = f.principals;
+      if (direction === 'reverse') {
+        const initial = propose(f, 'its', 'need');
+        reconcile(f, initial, settlement(dispatch(f, initial, 'initial')));
+        f.now += DAY;
+      }
+      const deficit = evidence(f, 'its', 'need', { direction });
+      const covered = evidence(f, 'its', 'lane-status', direction === 'reverse' ?
+        { sourceAvailable: '20000000', targetAvailable: '30000000' } : { targetAvailable: '20000000' });
+      const request = { lane: 'its', obligation: deficit.obligation, direction };
+      const coveredRequest = { lane: 'its', obligation: covered.obligation, direction: covered.direction };
+      let reserved;
+      if (deficitFirst) {
+        f.host.observe(p.observer, deficit);
+        reserved = f.host.propose(p.proposer, request);
+        approve(f, reserved, 'grant');
+        f.host.reserve(p.operator, reserved.planId, 'grant');
+        f.host.observe(p.observer, covered);
+      } else {
+        f.host.observe(p.observer, covered);
+        f.host.observe(p.observer, deficit);
+      }
+      // A repeat at the same timestamp cannot decide an established conflict.
+      f.host.observe(p.observer, deficit);
+      f.host.close();
+      f.host = f.open();
+      if (reserved) {
+        assert.throws(() => f.host.dispatch(p.operator, reserved.planId, 'grant'), /no longer matches fresh treasury evidence/);
+        assert.match(cli(f, reserved, {}).stderr, /No durable synthetic dispatch/);
+      } else {
+        const ambiguous = { status: 'abstain', reason: 'ambiguous-lane-evidence' };
+        assert.deepEqual(f.host.propose(p.proposer, request), ambiguous);
+        assert.deepEqual(f.host.propose(p.proposer, coveredRequest), ambiguous);
+      }
+
+      f.now++;
+      f.host.observe(p.observer, { ...deficit, at: f.now });
+      if (reserved) {
+        assert.equal(f.host.dispatch(p.operator, reserved.planId, 'grant').plan.direction, direction);
+      } else {
+        const fresh = f.host.propose(p.proposer, request);
+        assert.equal(dispatch(f, fresh, 'grant').plan.direction, direction);
+      }
+    });
+  }
+});
+
 test('Stop, recipient withdrawal, grant expiry and revalidation fence a reserved but undispatched leg', async t => {
   for (const condition of ['stop', 'withdrawn', 'expired', 'stale', 'covered']) await t.test(condition, sub => {
     const f = fixture(sub);
@@ -370,6 +423,7 @@ test('CCTP checks both raw forwarder fields, hook and per-transaction gas even u
     { status: 'abstain', reason: 'source-floor-after-fees' });
   assert.throws(() => propose(f, 'cctp', 'native-gas', { fees: { ...snapshot.fees,
     'arc-approval': '11000000000000000' } }), /Per-action fee cap/);
+  f.now++;
   const plan = propose(f, 'cctp', 'native-gas', { fees: { ...snapshot.fees,
     'arc-approval': '10000000000000000', 'arc-execution': '10000000000000000' } });
   const envelope = dispatch(f, plan, 'grant-cctp');
@@ -411,6 +465,7 @@ test('rebalancing and a verified obligation are bounded; reverse needs fresh sur
   const p = f.principals;
   assert.deepEqual(propose(f, 'its', 'smaller-reserve', { purpose: 'rebalance', sourceAvailable: '29999999' }),
     { status: 'abstain', reason: 'source-floor-after-fees' });
+  f.now++;
   const plan = propose(f, 'its', 'returnable', { purpose: 'verified-obligation',
     targetAvailable: '20000000', uncovered: '10000000' });
   const original = dispatch(f, plan, 'initial');

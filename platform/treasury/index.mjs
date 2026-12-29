@@ -1,5 +1,5 @@
 import { ARTIFACT, BATCH, DAY, EXERCISE, GRANT_WINDOW, PROJECT, amount, digest, id, insist, keys,
-  laneFor, proposalFor, readSnapshot, routes, time } from './policy.mjs';
+  laneFor, proposalFor, readSnapshot, routes, same, time } from './policy.mjs';
 import { dispatchEnvelope, evidenceContinuity, inspectSettlement } from './settlement.mjs';
 import { dispatchFrom, openJournal } from './store.mjs';
 
@@ -17,6 +17,15 @@ const EXPOSURE_REFUSALS = Object.freeze({
 
 function bindPlan(proposal, operation) {
   return { ...proposal, operation, project: PROJECT, exercise: EXERCISE, artifact: ARTIFACT };
+}
+
+function laneStateConflicts(current, incoming) {
+  const aligned = current.direction === incoming.direction;
+  return current.sourceAvailable !== (aligned ? incoming.sourceAvailable : incoming.targetAvailable) ||
+    current.targetAvailable !== (aligned ? incoming.targetAvailable : incoming.sourceAvailable) ||
+    Object.entries(current.feeBalances).some(([purse, balance]) =>
+      Object.hasOwn(incoming.feeBalances, purse) && incoming.feeBalances[purse] !== balance) ||
+    (aligned && (current.ready !== incoming.ready || !same(current.fees, incoming.fees)));
 }
 
 function approvalsFor(plan) {
@@ -37,7 +46,7 @@ export function openTreasury({ path, principals, clock }) {
   const legFor = db.prepare('SELECT * FROM leg WHERE root = ? AND leg = ?');
   const byPlan = db.prepare('SELECT * FROM leg WHERE plan_id = ?');
   const evidenceFor = db.prepare('SELECT * FROM snapshot WHERE root = ? AND leg = ?');
-  const laneObservation = db.prepare(`SELECT root, leg, observed_at FROM lane_observation
+  const laneObservation = db.prepare(`SELECT root, leg, observed_at, evidence, ambiguous FROM lane_observation
     JOIN snapshot USING(root, leg) WHERE lane = ?`);
   const grantFor = db.prepare('SELECT * FROM permission WHERE id = ?');
   const pending = db.prepare("SELECT 1 FROM leg WHERE status IN ('reserved', 'unknown', 'held') LIMIT 1");
@@ -77,25 +86,34 @@ export function openTreasury({ path, principals, clock }) {
       if (evidence.direction === 'reverse') insist(legFor.get(root, 'forward')?.status === 'credited',
         'Only a reconciled original credit can support a return.');
       if (!old) db.prepare('INSERT INTO need VALUES (?, ?, ?)').run(evidence.obligation, root, evidence.lane);
-      const previous = evidenceFor.get(root, evidence.direction);
       const latest = laneObservation.get(evidence.lane);
-      insist((!previous || previous.observed_at < evidence.at) && (!latest || latest.observed_at <= evidence.at),
-        'Treasury evidence must advance.');
+      insist(!latest || latest.observed_at <= evidence.at, 'Treasury evidence must advance.');
+      let ambiguous = false;
+      if (latest?.observed_at === evidence.at) {
+        ambiguous = !!latest.ambiguous || laneStateConflicts(JSON.parse(latest.evidence), evidence);
+        if (!ambiguous) {
+          const previous = evidenceFor.get(root, evidence.direction);
+          ambiguous = previous?.observed_at === evidence.at && !same(JSON.parse(previous.evidence), evidence);
+        }
+      }
       db.prepare(`INSERT INTO snapshot VALUES (?, ?, ?, ?) ON CONFLICT(root, leg)
         DO UPDATE SET observed_at = excluded.observed_at, evidence = excluded.evidence`)
         .run(root, evidence.direction, evidence.at, JSON.stringify(evidence));
-      db.prepare(`INSERT INTO lane_observation VALUES (?, ?, ?) ON CONFLICT(lane)
-        DO UPDATE SET root = excluded.root, leg = excluded.leg`).run(evidence.lane, root, evidence.direction);
+      db.prepare(`INSERT INTO lane_observation VALUES (?, ?, ?, ?) ON CONFLICT(lane)
+        DO UPDATE SET root = excluded.root, leg = excluded.leg, ambiguous = excluded.ambiguous`)
+        .run(evidence.lane, root, evidence.direction, Number(ambiguous));
       return root;
     });
   }
 
   function assess(root, direction, lane, now) {
-    const row = evidenceFor.get(root, direction);
-    insist(row, 'No independent evidence for this direction.');
     const latest = laneObservation.get(lane);
-    if (latest.root !== root || latest.leg !== direction) return { status: 'abstain', reason: 'superseded-lane-evidence' };
-    return proposalFor(JSON.parse(row.evidence), now);
+    if (latest.ambiguous) return { status: 'abstain', reason: 'ambiguous-lane-evidence' };
+    if (latest.root !== root || latest.leg !== direction) {
+      insist(evidenceFor.get(root, direction), 'No independent evidence for this direction.');
+      return { status: 'abstain', reason: 'superseded-lane-evidence' };
+    }
+    return proposalFor(JSON.parse(latest.evidence), now);
   }
 
   function propose(actor, request) {

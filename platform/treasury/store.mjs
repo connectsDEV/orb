@@ -33,7 +33,7 @@ export function openJournal(path, readOnly = false) {
         evidence TEXT NOT NULL, PRIMARY KEY(root, leg)
       ) STRICT;
       CREATE TABLE IF NOT EXISTS lane_observation (
-        lane TEXT PRIMARY KEY, root TEXT NOT NULL, leg TEXT NOT NULL,
+        lane TEXT PRIMARY KEY, root TEXT NOT NULL, leg TEXT NOT NULL, ambiguous INTEGER NOT NULL,
         FOREIGN KEY(root, leg) REFERENCES snapshot(root, leg)
       ) STRICT;
       CREATE TABLE IF NOT EXISTS leg (
