@@ -86,6 +86,7 @@ test('named revisions pack byte-identically despite dirty files and changed mtim
   const { root, cwd, put, commit, git } = await workspace(t);
   await put('README.md', 'Committed rehearsal notes\n');
   await put(fixture, fixtureBytes);
+  await put('AGENTS.md', 'Private contributor index, not for export\n');
   await put('.agents/private.md', 'Not for export\n');
   await put('artifacts/live.json', '{"capture":"not for export"}\n');
   const revision = commit();

@@ -71,7 +71,7 @@ export function select(path, kit) {
     if (path === liveReceipt) throw new Error(`${path}: no independently reviewed live receipt is pinned`);
   } else {
     if (paths.has(path) || synthetic.has(path)) return true;
-    if (path.startsWith('.agents/') || path.startsWith('artifacts/') ||
+    if (path === 'AGENTS.md' || path.startsWith('.agents/') || path.startsWith('artifacts/') ||
         path === 'docs/adr/0001-public-harness-interface.md' ||
         kitRoots.some(root => path.startsWith(`${root}/`))) return false;
   }
