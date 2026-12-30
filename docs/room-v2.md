@@ -20,7 +20,7 @@ The installer packs private `@bagle/room` and `@bagle/lobby` 0.2.0, then install
 
 ## Try the private browser bindings
 
-These are **candidate packages**, not qualified framework support. The first trial changes the renderer of Last Light, not its rules or its membership. The second requires a separate existing application for each framework. Neither trial qualifies a device, external game, hosted room or independent creator.
+The Last Light trial below changes the renderer, not the rules or membership. The React binding was also exercised in a separate application, Afterglow Lock, with two Chromium tabs on Windows x64. Remounting the board twice preserved a single action and its receipt. Phaser and Three.js remain candidates. These local trials do not establish hosted or device support.
 
 On Windows x64 with Node 26.13.1, bundled npm and Chromium, no editor required, use a fresh directory and a separately approved install. This trial uses the seven integrity-pinned registry dependencies in `platform/renderers/package-lock.json` including Windows esbuild 0.25.12. The five private packages come from offline tarballs, not source links. Lifecycle scripts are disabled.
 
