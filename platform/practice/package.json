@@ -1,10 +1,10 @@
 {
   "name": "@bagle/practice",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "engines": { "node": ">=26.13.1" },
-  "exports": { ".": { "node": "./index.mjs" } },
-  "files": ["index.mjs", "match.mjs", "player.mjs", "sponsored.mjs"],
+  "exports": { ".": { "node": "./index.mjs" }, "./game": { "node": "./game.mjs" } },
+  "files": ["index.mjs", "game.mjs", "match.mjs", "player.mjs", "sponsored.mjs"],
   "scripts": { "test": "node --test practice.test.mjs" }
 }

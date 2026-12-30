@@ -1,15 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { openMatch, snapshot } from './match.mjs';
+import { openMatch, refused, snapshot, transfer } from './match.mjs';
 import { playerTurns } from './player.mjs';
 import { sponsoredTurns } from './sponsored.mjs';
 
 const pin = '@bagle/practice-policy@0.1.0';
-
-async function refused(work, code) {
-  try { await work; }
-  catch (error) { if (error.code === code) return code; throw error; }
-  throw new Error(`Expected refusal: ${code}`);
-}
 
 /** Trusted local host only. The installed policy is fixed; a reference never loads code. */
 export async function runPractice(kit, { policyRef, consent, synthetic = false, selfReportedTokens = null }) {
@@ -20,7 +14,7 @@ export async function runPractice(kit, { policyRef, consent, synthetic = false, 
   }
   const started = performance.now();
   const match = await openMatch(kit);
-  const { host, human, scope, clock } = match;
+  const { host, human, scope } = match;
   const report = { policyRef, limitation: kit.policy.limitation, buildId: scope.buildId, roomId: scope.roomId,
     entryMs: performance.now() - started, handoffs: [], effects: [], refused: {}, sponsorship: null };
 
@@ -43,11 +37,7 @@ export async function runPractice(kit, { policyRef, consent, synthetic = false, 
     const { authority } = await snapshot(from.client);
     await approve(to.controller, authority);
     const start = performance.now();
-    const locator = { ...authority, surrenderId: randomUUID() };
-    const recipient = { memberId: to.client.memberId, expiresAtMs: clock() + 5000 };
-    await host.surrenderSeat(scope, { ...locator, principal: from.principal, memberId: from.client.memberId, recipient });
-    const { offerId } = await host.offerAfterSurrender(scope, { ...locator, ...recipient });
-    await to.client.request('claim', { offerId });
+    await transfer(match, from, to, authority);
     return record(from, to, (await snapshot(from.client)).private !== null, start, reason);
   }
   async function confirm(controller, generation, submissionId) {

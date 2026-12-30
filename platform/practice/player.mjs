@@ -1,17 +1,13 @@
 import { post, snapshot } from './match.mjs';
 
-// Two separately paired leases: Stop after a confirmed action, then let a new
-// lease expire without acting. Only an unplayed decision may use the fallback.
-export async function playerTurns({ kit, match, local, approve, record, swap, playLocal, confirm }) {
-  const { host, human, clock, scope, selection, operator, authorizeHuman } = match;
-  const controller = 'player-mcp';
-  const leaseTtlMs = 500;
+export async function openPairing(kit, match, leaseTtlMs) {
+  const { host, human, clock, scope, selection, operator, authorizeHuman, seatId } = match;
   let agent;
-  const pairing = await kit.listenPlayerPairing({ scope, selection, operator, human: human.client, seatId: 'L',
+  const pairing = await kit.listenPlayerPairing({ scope, selection, operator, human: human.client, seatId,
     participantId: human.principal, authorizeHuman, clock, leaseTtlMs, admit: host.admit,
     seatAuthority: host.seatAuthority, surrenderSeat: host.surrenderSeat, surrenderedSeat: host.surrenderedSeat,
     connectAgent(principal) {
-      agent = match.connect(principal, controller);
+      agent = match.connect(principal, 'player-mcp');
       return agent.client;
     },
     async reconnectHuman({ participantId, memberId, cursor }) {
@@ -23,7 +19,18 @@ export async function playerTurns({ kit, match, local, approve, record, swap, pl
     },
   });
   const { origin, hash } = new URL(pairing.uiUrl);
-  const ui = route => post(`${origin}/ui/${route}`, hash.slice(1), {});
+  return { origin, ui: route => post(`${origin}/ui/${route}`, hash.slice(1), {}), close: pairing.close,
+    get agent() { return agent; } };
+}
+
+// Two separately paired leases: Stop after a confirmed action, then let a new
+// lease expire without acting. Only an unplayed decision may use the fallback.
+export async function playerTurns({ kit, match, local, approve, record, swap, playLocal, confirm }) {
+  const { human } = match;
+  const controller = 'player-mcp';
+  const leaseTtlMs = 500;
+  const pairing = await openPairing(kit, match, leaseTtlMs);
+  const { origin, ui } = pairing;
   async function paired(timeout) {
     await approve(controller, (await snapshot(human.client)).authority, { leaseTtlMs });
     const start = performance.now();
@@ -31,7 +38,7 @@ export async function playerTurns({ kit, match, local, approve, record, swap, pl
     const { policy, close } = await kit.launchPolicy(origin, pairCode);
     try {
       const observed = await policy.observe();
-      const view = await record(human, agent, (await ui('state')).projection.private !== null, start, 'pair');
+      const view = await record(human, pairing.agent, (await ui('state')).projection.private !== null, start, 'pair');
       if (observed.status !== 'observed' || observed.agentId !== agentId || observed.generation !== view.authority.generation ||
           observed.choiceCount !== view.choices.length) throw new Error('Wrong player lease.');
       if (!timeout) {
@@ -47,7 +54,7 @@ export async function playerTurns({ kit, match, local, approve, record, swap, pl
       if (stale.status !== 'stopped' || stale.code !== (timeout ? 'expired' : 'revoked')) throw new Error('Stale player still active.');
       if (timeout) await ui('revoke');
       const after = await policy.observe();
-      await record(agent, human, after.status !== 'stopped', returning, timeout ? 'timeout' : 'stop');
+      await record(pairing.agent, human, after.status !== 'stopped', returning, timeout ? 'timeout' : 'stop');
       return stale.code;
     } finally { await close(); }
   }

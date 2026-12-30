@@ -2,6 +2,20 @@ import { randomBytes, randomUUID } from 'node:crypto';
 
 export const snapshot = async client => (await client.request('snapshot', {})).result;
 
+export async function refused(work, code) {
+  try { await work; }
+  catch (error) { if (error.code === code) return code; throw error; }
+  throw new Error(`Expected refusal: ${code}`);
+}
+
+export async function transfer({ host, scope, clock }, from, to, authority) {
+  const locator = { ...authority, surrenderId: randomUUID() };
+  const recipient = { memberId: to.client.memberId, expiresAtMs: clock() + 5000 };
+  await host.surrenderSeat(scope, { ...locator, principal: from.principal, memberId: from.client.memberId, recipient });
+  const { offerId } = await host.offerAfterSurrender(scope, { ...locator, ...recipient });
+  await to.client.request('claim', { offerId });
+}
+
 export async function post(url, token, data) {
   const headers = { 'Content-Type': 'application/json' };
   if (token) headers.Authorization = `Bearer ${token}`;
@@ -11,18 +25,16 @@ export async function post(url, token, data) {
   return result;
 }
 
-// One private loopback match. Retain the clients we create for the lobby so a
-// player can delegate their actual seat, not one in a second practice room.
-export async function openMatch({ listenLobby, createRoomClient, createRoomHost, listenLoopback,
-  beacon, beaconBuild, beaconDefinition, createBeaconGame, openBeaconGameStore }) {
-  let time = 10_000, host, carrier, operator, game, session, delayed = false;
-  const clock = () => time;
+// Retain the clients the lobby creates so a player can delegate their actual
+// seat without opening another game or giving the lobby bearer to an agent.
+function practiceRoom({ createRoomClient, createRoomHost, listenLoopback }) {
+  let host, carrier, operator;
   const participants = [];
   const credentials = new Map();
   const room = {
     createRoomHost(options) { return host = createRoomHost(options); },
-    async listenLoopback(host) {
-      carrier = await listenLoopback(host);
+    async listenLoopback(host, options) {
+      carrier = await listenLoopback(host, options);
       return { ...carrier, credential(context) {
         const token = carrier.credential(context);
         credentials.set(token, context);
@@ -38,10 +50,76 @@ export async function openMatch({ listenLobby, createRoomClient, createRoomHost,
       return client;
     },
   };
+  return { room, participants, get host() { return host; }, get operator() { return operator; },
+    connect(scope, principal, controller) {
+      const token = carrier.credential({ projectId: scope.projectId, buildId: scope.buildId, scope, principal, role: 'participant' });
+      const client = createRoomClient({ url: carrier.url, token });
+      const participant = { principal, controller, client };
+      participants.push(participant);
+      return participant;
+    },
+  };
+}
+
+async function privateLobby(listenLobby, transport, { definition, seats, chooseBot, isFinished, legacyTurns }, clock) {
+  const { room, participants } = transport;
+  const lobby = await listenLobby({ room, definition, seats, chooseBot, isFinished, legacyTurns, clock, tickMs: 0 });
+  let session;
+  const command = (route, data = {}) => post(`${lobby.url}/api/${route}`, session, data);
+  async function state() {
+    const response = await fetch(`${lobby.url}/api/state`, { headers: { Authorization: `Bearer ${session}` }, redirect: 'error' });
+    const { state } = await response.json();
+    return state;
+  }
+  try {
+    const entry = await command('create', { name: 'Player', visibility: 'private', attempt: randomBytes(32).toString('base64url') });
+    session = entry.session;
+    const human = participants.find(p => p.client.memberId === entry.state.you.id);
+    human.controller = 'human';
+    await command('ready', { ready: true });
+    const { state: started } = await command('start');
+    const { scope } = human.client;
+    const seatId = started.you.seatId;
+    if (scope.roomId !== started.room.id || seatId !== seats[0].id) throw new Error('Practice seat unavailable.');
+
+    const { host, operator } = transport;
+    const selection = { gameId: definition.gameId, definitionVersion: definition.definitionVersion };
+    const connect = (principal, controller) => transport.connect(scope, principal, controller);
+    async function join(controller) {
+      const participant = connect(randomUUID(), controller);
+      const admission = host.admit(scope, participant.principal, clock() + 5000);
+      await participant.client.request('join', { ...selection, admission }, scope);
+      return participant;
+    }
+    return { host, scope, human, operator, selection, seatId, clock, connect, join, command, state, close: lobby.close,
+      async authorizeHuman() {
+        const view = await state();
+        if (view?.room?.id === scope.roomId && view.you.id === human.client.memberId && view.you.connected) return human.principal;
+      },
+    };
+  } catch (error) {
+    await lobby.close();
+    throw error;
+  }
+}
+
+export async function openGameMatch(kit, { definition, seats, chooseBot, isFinished }) {
+  let time = 10_000;
+  const lobby = await privateLobby(kit.listenLobby, practiceRoom(kit), { definition, seats, chooseBot, isFinished }, () => time);
+  return { ...lobby, elapse(ms) { time += ms; } };
+}
+
+// Keep the existing Beacon and synthetic sponsorship transcript separate from the
+// author binding, including Beacon's deliberately delayed commit and reporting.
+export async function openMatch(kit) {
+  const { listenLobby, beaconDefinition, createBeaconGame, openBeaconGameStore } = kit;
+  let time = 10_000, game, delayed = false;
+  const clock = () => time;
+  const transport = practiceRoom(kit);
   const definition = beaconDefinition(({ scope, memberLabel }) => {
     if (game) throw new Error('One match per practice session.');
     game = createBeaconGame({ scope, clock, startMs: time, store: openBeaconGameStore(':memory:'),
-      label: id => participants.find(p => p.client.memberId === id)?.controller ?? memberLabel(id) });
+      label: id => transport.participants.find(p => p.client.memberId === id)?.controller ?? memberLabel(id) });
     return request => {
       const reply = game.exchange(request, { reportedOnly: delayed });
       if (request.op === 'submit' && reply.result?.status === 'proposed') {
@@ -52,53 +130,28 @@ export async function openMatch({ listenLobby, createRoomClient, createRoomHost,
       return reply;
     };
   });
-  const lobby = await listenLobby({ room, definition, legacyTurns: true, clock, tickMs: 0, seats: [{ id: 'L', team: 'L' }, { id: 'R', team: 'R' }],
-    chooseBot: () => 'push', isFinished: board => board.winner !== null });
-  const command = (route, data = {}) => post(`${lobby.url}/api/${route}`, session, data);
-  async function close() {
-    try { await lobby.close(); } finally { game?.stop(); }
-  }
+  let lobby;
   try {
-    const entry = await command('create', { name: 'Player', visibility: 'private', attempt: randomBytes(32).toString('base64url') });
-    session = entry.session;
-    const human = participants.find(p => p.client.memberId === entry.state.you.id);
-    human.controller = 'human';
-    await command('ready', { ready: true });
-    const { state } = await command('start');
-    const { scope } = human.client;
-    if (scope.roomId !== state.room.id || state.you.seatId !== 'L') throw new Error('Practice seat unavailable.');
-
-    function connect(principal, controller) {
-      const token = carrier.credential({ ...beaconBuild, scope, principal, role: 'participant' });
-      const client = createRoomClient({ url: carrier.url, token });
-      const participant = { principal, controller, client };
-      participants.push(participant);
-      return participant;
-    }
-    async function join(controller) {
-      const participant = connect(randomUUID(), controller);
-      const admission = host.admit(scope, participant.principal, time + 5000);
-      await participant.client.request('join', { ...beacon, admission }, scope);
-      return participant;
-    }
-    return { host, scope, human, operator, selection: beacon, clock, connect, join, command, close,
-      async authorizeHuman() {
-        const response = await fetch(`${lobby.url}/api/state`, { headers: { Authorization: `Bearer ${session}` }, redirect: 'error' });
-        const { state } = await response.json();
-        if (state?.room?.id === scope.roomId && state.you.id === human.client.memberId && state.you.connected) return human.principal;
-      },
-      elapse(ms) { time += ms; },
-      async nextTurn() {
-        time = game.nextWake();
-        await host.advance(scope);
-        if (await this.authorizeHuman() !== human.principal) throw new Error('Lobby session lost.');
-      },
-      delayReport() { delayed = true; },
-      report(submissionId) { delayed = false; game.report(submissionId); },
-      effects: () => game.effects(),
-    };
+    lobby = await privateLobby(listenLobby, transport, {
+      definition, legacyTurns: true, seats: [{ id: 'L', team: 'L' }, { id: 'R', team: 'R' }],
+      chooseBot: () => 'push', isFinished: board => board.winner !== null,
+    }, clock);
   } catch (error) {
-    await close();
+    game?.stop();
     throw error;
   }
+  const { host, scope } = lobby;
+  return { ...lobby, elapse(ms) { time += ms; },
+    async close() {
+      try { await lobby.close(); } finally { game.stop(); }
+    },
+    async nextTurn() {
+      time = game.nextWake();
+      await host.advance(scope);
+      if (await lobby.authorizeHuman() !== lobby.human.principal) throw new Error('Lobby session lost.');
+    },
+    delayReport() { delayed = true; },
+    report(submissionId) { delayed = false; game.report(submissionId); },
+    effects: () => game.effects(),
+  };
 }
