@@ -116,7 +116,7 @@ export function createMatch({ match, seatId, roomHost, games, season, clock, adv
         reconcile(charges, effects);
         const [row] = charges.attempts;
         const notSubmitted = row ? row.attemptId === result.attemptId && !row.dispatchClaimed &&
-          row.effectStatus === 'not-submitted' : ['denied', 'late'].includes(result.status);
+          row.effectStatus === 'not-submitted' : ['denied', 'late', 'stopped'].includes(result.status);
         if (!notSubmitted) break;
         adapter.stop(operator);
         stage = 'cancelled';
