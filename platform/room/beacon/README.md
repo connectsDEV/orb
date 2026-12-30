@@ -4,6 +4,49 @@ Beacon is an original, offline fixture for the public `@bagle/room` client and `
 
 Node hosts can import `beacon`, `beaconBuild`, `beaconDefinition`, `createBeaconGame` and `openBeaconGameStore` from `@bagle/room/beacon` without importing room internals. The [lobby example](../../lobby/demo.mjs) shows the original game running behind a ready check and a delayed spectator surface.
 
+## Bind your own networked entities
+
+`@bagle/room` **0.1.0** on Node **26.13.1 or later** exposes `@bagle/room/entities` with JS and TypeScript declarations. It uses existing `bagle/room/v2` projections; Beacon does not need to change. Here is the creator-side change for a switchyard whose game already stores its wagons in `Map<string, Wagon>` and decides which track changes are legal:
+
+```diff
++import { createEntityBinding } from '@bagle/room/entities';
++
++const entities = createEntityBinding({
++  controllerOf: wagon => wagon.controller,
++  publicState: wagon => ({ track: wagon.track }),
++  privateState: wagon => ({ routingCode: wagon.routingCode }),
++});
+
+ // In the game's `project` exchange, after checking the current seat and member:
+-const view = { public: { entities: listWagonTracks(wagons) }, private: null };
++const view = entities.project(wagons, viewer);
+ return { ...view, choices, deadlineMs, decisionId };
+
+ // When applying a move, after checking the current seat and member:
+-const wagon = wagons.get(choice.entityId);
++const wagon = entities.controlled(wagons, choice.entityId, authority);
+ if (!wagon || !legalTrack(wagon, choice.track)) return 'rejected';
+ wagon.track = choice.track;
+```
+
+Use `entities.controlled` when offering choices as well as at the point of application. For `viewer`, use the game's verified `project` authority, or `null` for a spectator. For `authority`, use the duly verified authority on the proposed action, not an authority sent inside the player's choice. Keep maps and grants scoped to one Room. The game assigns `wagon.controller` as `{ seatId, generation }` or `null`; a seat claim, including a new generation of the same seat, does not assign a wagon. Spawn with `wagons.set(stableId, wagon)`, update the game state, transfer by changing `wagon.controller`, and despawn with `wagons.delete(stableId)`. Use a new ID for a new object rather than recycling a deleted object's ID.
+
+Set `schemas.public` to the game-specific `{ entities: [{ id, state }] }` schema and `schemas.private` to the same shape with the private state schema. No private collection is sent if none of the visible entities belong to that viewer. Only pass entities safe to show to that recipient, and return only safe fields from `publicState`. At the client, replace both collections on join, resume, snapshot, and projection pushes rather than appending:
+
+```js
+const visible = new Map(projection.public.entities.map(({ id, state }) => [id, state]));
+const mine = new Map((projection.private?.entities ?? []).map(({ id, state }) => [id, state]));
+```
+
+The [switchyard scenario](../entities.test.mjs) uses real Room client calls over loopback. It asserts that an authorized switch settles `applied`, an out-of-range switch gets `illegal_choice`, and a proposal queued before transfer settles `rejected` if the game no longer grants control when it is applied. It also checks private projection removal, a disconnect/resume after despawn, and a late join with both IDs present once:
+
+```sh
+node --test platform/room/entities.test.mjs
+tsc --noEmit --strict --module nodenext platform/room/entities-consumer.mts
+```
+
+Those are local checks with no new runtime dependencies or paid services; the second command uses an existing TypeScript compiler. Creator changes are the binding, the game-specific projection schemas, the checks when offering and applying choices, and replacing the client view. The helper does not run a simulation, persist game state, provide network interpolation, or erase data a former controller already saw; it controls future projections from the game.
+
 ## Run from the repository root
 
 Use Node 26.13.1 or later:
