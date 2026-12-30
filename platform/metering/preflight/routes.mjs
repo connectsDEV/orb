@@ -11,8 +11,8 @@ const source = 'synthetic-offline';
 const sponsorA = 'fixture:sponsor-a', sponsorB = 'fixture:sponsor-b';
 const costs = (assetStroops, feeStroops, usdMicros) => ({ assetStroops, feeStroops, usdMicros });
 
-// Exercise the existing shared policy guard with inert reservations only. The
-// actual offline route workflow below reads fixture captures, not these claims.
+// This separate synthetic journal simulates a lost reply without sending anything.
+// Only the fixture captures below can establish the service's funding cut.
 function checkRouteRefusals(path, actors, pins, routeId) {
   const version = ROUTE_DISPATCH_VERSION;
   const policy = { version, source, exercise: 'w-routing', network: 'offline', projectId: 'fixture:beacon',
@@ -45,6 +45,11 @@ function checkRouteRefusals(path, actors, pins, routeId) {
   assert.throws(() => first.reserve(operator, { ...claim, action: { ...claim.action, recipient: 'fixture:wrong-recipient' } }), /reviewed adapter/);
   assert.throws(() => first.reserve(operator, { ...claim, revision: 'other-candidate' }), /candidate has changed/);
   first.reserve(operator, consent(first, claim));
+  first.dispatch(operator, claim); // Discard the simulated reply.
+  const unknown = second.read(actors.auditor, claim.action.obligation);
+  assert.equal(unknown.phase, 'unknown');
+  assert.deepEqual(unknown.costs, claim.action.costs);
+  assert.throws(() => first.dispatch(operator, claim), /reservation or replay/);
   const duplicate = consent(second, approve(second, 'second-grant', 'secondary', claim.action.costs, claim.action.obligation, { sponsorId: sponsorB }));
   assert.throws(() => second.reserve(operator, duplicate), /obligation already claimed/);
   const excess = [costs('5', '1', '1'), costs('1', '3', '1'), costs('1', '1', '3')];
@@ -56,8 +61,17 @@ function checkRouteRefusals(path, actors, pins, routeId) {
   assert.equal(second.reserve(operator, last).phase, 'reserved');
   first.stop(feePayer);
   assert.equal(second.read(actors.auditor, last.action.obligation).phase, 'stopped');
+  assert.equal(second.read(actors.auditor, unknown.obligation).phase, 'unknown');
+  const observation = { obligation: unknown.obligation, dispatchId: unknown.dispatchId, outcome: 'not-applied',
+    evidenceDigest: routeDigest({ fixture: 'lost-release', dispatchId: unknown.dispatchId }), actual: costs('0', '1', '0') };
+  assert.throws(() => second.reconcile(operator, observation), /independent attestation/);
+  const attestation = second.attest(actors.auditor, observation);
+  const settled = second.reconcile(operator, attestation);
+  assert.equal(settled.phase, 'not-applied');
+  assert.deepEqual(settled.costs, observation.actual);
+  assert.throws(() => second.reconcile(operator, attestation), /unknown dispatch/);
   return ['changed-candidate', 'wrong-recipient', 'missing-route-consent', 'expired-approval', 'duplicate-cross-adapter-obligation',
-    'aggregate-asset-fee-and-usd', 'fee-payer-stop'];
+    'aggregate-asset-fee-and-usd', 'fee-payer-stop', 'unknown-release-no-retry', 'unattested-release', 'duplicate-release-reconciliation'];
 }
 
 export function checkRoutes({ after }, { projectId, roomId }, plan, auditPins, roles) {
