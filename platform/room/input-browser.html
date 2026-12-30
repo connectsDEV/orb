@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Room input courier</title>
+  <style>
+    body { font: 1rem system-ui; max-width: 42rem; margin: 1rem auto; padding: 0 1rem; }
+    #surface { border: 2px solid #888; border-radius: .4rem; padding: 1rem; margin-block: 1rem; }
+    #surface:focus-within { border-color: #1655a5; }
+    .board { position: relative; height: 9rem; background: #e6edf6; border-radius: .4rem; margin-block: .75rem; }
+    #courier { position: absolute; width: 1rem; height: 1rem; transform: translate(-50%, -50%); border-radius: 50%; background: #1655a5; }
+    button { padding: .45rem .7rem; margin: .15rem; }
+    #touch button { touch-action: none; user-select: none; }
+    button[aria-pressed="true"] { background: #1655a5; color: white; }
+  </style>
+  <script type="importmap" nonce="PAGE_NONCE">{"imports":{"@bagle/room":"/client.mjs","@bagle/room/input":"/input.mjs"}}</script>
+  <script type="module" src="/game.mjs"></script>
+</head>
+<body>
+  <h1>Room input courier</h1>
+  <p id="connection" role="status">Connecting to the local Room…</p>
+  <button type="button" id="outside">Focus outside game</button>
+  <button type="button" id="unmount" disabled>Unmount controls</button>
+  <p>Focus the game: arrow keys or WASD to move, Space to collect. One crate per Room.</p>
+  <section id="surface" tabindex="0" aria-label="Courier controls">
+    <div>Controls: <output id="focus">unfocused</output></div>
+    <div>Last on-screen pointer: <output id="pointer-source">none</output></div>
+    <div class="board" aria-hidden="true"><div id="courier"></div></div>
+    <div>Movement: <output id="movement">0.00, 0.00</output></div>
+    <div>Room position: <output id="position">0.00, 0.00</output></div>
+    <div>Crates: <output id="crates">0</output></div>
+    <div>Interaction attempts: <output id="attempts">0</output></div>
+    <div>Last interaction: <output id="action">none</output></div>
+    <p id="touch">On-screen pointer controls (touch, mouse or pen):<br>
+      <button type="button" id="up">Up</button>
+      <button type="button" id="left">Left</button>
+      <button type="button" id="down">Down</button>
+      <button type="button" id="right">Right</button>
+      <button type="button" id="interact">Collect</button>
+    </p>
+    <p>Physical gamepad: a standard-mapped controller in slot 0, left stick and bottom face button.</p>
+    <fieldset>
+      <legend>Emulated gamepad (not physical)</legend>
+      <label><input type="checkbox" id="emulate"> Use emulated controller</label><br>
+      <button type="button" id="pad-right" aria-pressed="false">Hold stick right</button>
+      <button type="button" id="pad-up" aria-pressed="false">Hold stick up</button>
+      <button type="button" id="pad-button" aria-pressed="false">Hold bottom button</button>
+      <p>Click to toggle each hold. Release all emulated controls before testing focus recovery.</p>
+    </fieldset>
+  </section>
+  <p>Reload the page to mount a new game with a new crate.</p>
+</body>
+</html>

@@ -111,6 +111,65 @@ tsc --noEmit --strict --module nodenext "$work/motion-consumer.mts"
 
 Manual changes are the public position schema and discontinuity counter, routing steering to `input` and pickup to `action`, and wiring projection receipt and drawing to the view. There are no new runtime dependencies or service costs. The track holds only the last two distinct snapshot times, ignores old deliveries, and clamps to the latest confirmed state when updates stop. It does not extrapolate, predict, roll back, or replace collision or physics rules. The game owns the validity and persistence of the pickup. Local setup time depends on whether Node and a TypeScript compiler are already available; the checks do not install either.
 
+## Map keyboard, touch and gamepad in a browser game
+
+The private **`@bagle/room` 0.2.0** source package exposes browser-safe `@bagle/room/input` with JavaScript and TypeScript declarations. The Room loopback host uses **Node 26.13.1 or later**. The exercise targets an existing Chromium browser with Pointer Events, the Gamepad API and import maps; record the exact browser version and test modes used, rather than assuming mobile or controller coverage.
+
+For the courier from the motion example, replace the game's previous keyboard-only reader. In the existing page give the game surface `tabindex="0"`, put the five dedicated on-screen buttons inside it, and set `touch-action: none` on those buttons. Keep left/right and up/down as the game's `x` and `z`, and change the input schema to bounded numbers if it used integers:
+
+```diff
++import { mountInput } from '@bagle/room/input';
+ import { sendSteering, sendPickup } from './motion-consumer.mjs';
+
+-const controls = mountKeyboard(surface);
++const controls = mountInput(surface, { touch: { left, right, up, down, interact } });
+
+ // Once per send interval, with the current server anchor and projection:
+-const { x, z, pickupPressed } = controls.read();
++const { x, z, interactions } = controls.sample();
+ await sendSteering(peer, grant, anchor, nextFrame++, { x, z });
+-if (pickupPressed) await sendPickup(peer, grant, projection.revision, crypto.randomUUID(), { itemId: 'crate' });
++for (let edge = 0; edge < interactions; edge++) {
++  await sendPickup(peer, grant, projection.revision, crypto.randomUUID(), { itemId: 'crate' });
++}
+
+ // When tearing down the scene:
+-controls.stop();
++controls.dispose();
+```
+
+Use `schemas.input: object({ x: axis, z: axis })` with `axis = { type: 'number', minimum: -1, maximum: 1 }`. Continue validating the vector magnitude, live seat and movement rules in the game (allow floating-point roundoff in the magnitude). Send a neutral steering sample on release if possible; the old sample still expires if the page stops sending. On remount, create a new input mapping, but reset the frame number only on a new carrier. Interaction remains a game-owned, revision-bound action: give separate presses separate keys and, if retrying a request, reuse its exact payload and key. Do not charge for a movement sample or use the client edge as proof of authority.
+
+The mapping reads WASD or arrows plus Space, the on-screen pointer buttons, and standard gamepad slot 0 (left stick and bottom face button). Opposite digital directions cancel; simultaneous sources combine and the movement vector is capped at length one. The stick has a radial dead zone of 0.2. Space, the on-screen Collect button and the gamepad button are one logical interaction: overlapping holds do not produce another press, while separate taps between polls are counted individually. Leaving the game, hiding the document, or losing window focus drops movement and unconsumed presses. An already-held key cannot resume via key repeat; the gamepad must be observed neutral before it can resume. The mapping polls rather than installing a render loop, so a gamepad tap entirely between polls is not observable. Disposing removes listeners, releases pointer capture and makes future samples neutral. This is local device mapping, not physics, hardware qualification or reliable settlement.
+
+### Run the public consumer checks
+
+From the repository root, use the Node and TypeScript tools already available:
+
+```sh
+node --test platform/room/input.test.mjs
+tsc --noEmit --strict --module nodenext platform/room/input-consumer.mts
+node platform/room/input-browser-host.mjs
+```
+
+To exercise the packed package instead, use the offline unpack steps below through `tar`, then:
+
+```powershell
+Copy-Item platform/room/input.test.mjs,platform/room/input-consumer.mts,platform/room/input-browser-host.mjs,platform/room/input-browser.mjs,platform/room/input-browser.html $work
+node --test "$work/input.test.mjs"
+tsc --noEmit --strict --module nodenext "$work/input-consumer.mts"
+node "$work/input-browser-host.mjs"
+```
+
+Open the printed `http://127.0.0.1:…/` URL in the existing browser. The page resumes a private in-memory Room and shows authoritative courier position, crate count, interaction attempts and the most recent outcome. It does not contact an external service. Stop the host with Ctrl+C.
+
+1. **Physical keyboard:** focus the game border. Hold Right, then Right+Up: the movement readout should show `(1, 0)`, then approximately `(0.71, -0.71)` with length `1.000`. Release all keys: the vector should return to zero and the Room position should stop changing. Hold Space until `applied`: attempts and crates should both be `1` throughout the hold. Release and press again: attempts become `2`, the Room replies `refused: already_acted`, and crates stays at `1`.
+2. **Touch:** reload for a fresh crate. Use a physical touchscreen if available; otherwise enable Chromium DevTools' device/touch emulation. Hold the on-screen Right control, then Collect for longer than a repeat interval. Check movement, release, and one attempt plus one applied crate. Release and tap Collect to see the same refusal. `Last on-screen pointer` must say `touch` for either touchscreen or emulated touch; a normal desktop click is `mouse` and is not a touch result. Record which one was used.
+3. **Emulated gamepad:** reload, enable **Use emulated controller**, and leave all three toggles released for a poll. Click **Hold stick right**, then **Hold stick up**, to observe the same cardinal and diagonal lengths. Toggle each off to stop. Toggle **Hold bottom button** on and keep it on: expect one attempt and an applied crate. Toggle off, wait for a poll, then back on: expect the refusal and no second crate. This exercises real browser polling with a supplied state, not the native hardware connection. If testing physical hardware separately, leave emulation off, focus the game, let Chromium expose a standard-mapped pad in slot 0 and observe neutral before using the left stick and bottom button. Record the controller model separately.
+4. **Focus and teardown:** while moving away from a board edge, click **Focus outside game** or switch tabs. Verify neutral input and settled position. Return focus with the emulated stick or button still held: movement and attempts must not resume until all emulated controls return to neutral and are pressed again. Return to the game and verify a fresh keyboard press moves, not a held key's repeat. Click **Unmount controls**, focus the retained game surface, then try keyboard, on-screen controls and gamepad again. The mode stays `unmounted`, movement remains zero, and neither position nor attempts changes. Reload for a new mount.
+
+Manual changes are the public import, focusable surface and pointer controls, numeric movement schema, separate discrete action, and disposal. The check has no new runtime dependency, installation, paid service or wallet step. Record elapsed time from unpack to first move and the manual steps taken alongside the positive/refusal results. The courier is a playable local exercise of the packed helper, not independent game adoption or proof of physical device compatibility.
+
 ## Run from the repository root
 
 Use Node 26.13.1 or later:
