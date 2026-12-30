@@ -4,6 +4,14 @@ Ordinary rooms use `@bagle/room` and `@bagle/room/node` and never import this fo
 
 This adapter is for controlled synthetic tests only, with real network, USD, asset and fee exposure all zero. It cannot request a real authorization, return a signed voucher or prepare an executable chain operation. Its synthetic channel storage is distinguishable from, and cannot be reopened as, the historical operator's live channel store. Run the module from this repository with its locked `tools/stellar` dependencies. This is not a standalone distribution or a grant for external operation.
 
+## Compare hosted Otari charges offline
+
+`compareManaged({ charges, effects, quote, usage, statement }, { quotePin, statementPin })` from `@bagle/sponsor/managed` checks a **controlled, redacted fixture**, not an invoice or payment instruction. Use `read(operator)` and `readEffects(operator)` from the same adapter. Pin the approved quote and independently obtained statement with `digest` before comparison. The quote binds the scope, allocation, provider, model, total USD cap and separate fee per measured attempt. A bundled agent service is ineligible. The optional fee must match the previously declared Bagle fee.
+
+The [usage API](https://docs.otari.ai/reference/api-reference/usage) returns an array; group by request group, not timestamp. The adapter permits one hosted text attempt without fallback. Use a restricted projection with distinct opaque 32-hex IDs, the operator's request aliases, one-based attempt positions and exact decimal strings from original numeric tokens. Require four disjoint token meters and their per-million lines, including explicit zeroes. Do not include prompts, credentials, user data or raw gateway records. Missing, late, own-key, mixed-tool, multiple-route or unpriced usage cannot establish a matched amount.
+
+A separate fixture statement binds each usage row to its receipt and generation in attempt order. Only an operator-balance charge qualifies: [hosted credentials alone](https://docs.otari.ai/guides/organize/billing) do not distinguish a free turn or subscription from a balance debit. See the [controlled example](sponsor.test.mjs). Never add the gateway estimate or convert the published sponsor tariff into another USD charge. A match is not proof of an accepted action, live settlement, a complete provider log or authority to collect.
+
 ## Server setup
 
 ```js

@@ -13,6 +13,7 @@ import { SCHEMA, SOURCE } from './accounting.mjs';
 import { digest, openSponsorship } from '@bagle/sponsor';
 import { offerSponsoredHandback } from '@bagle/sponsor/handoff';
 import { reconcile } from '@bagle/sponsor/reconcile';
+import { compareManaged } from '@bagle/sponsor/managed';
 import { fixtureRoom } from './room-fixture.mjs';
 
 const provider = 'synthetic-model-fixture';
@@ -28,7 +29,7 @@ const reached = (gate, attempt, phase) => Promise.race([
 ]);
 
 async function setup(t, { settlement = 'separate', gateway, authorizeFixture = async intent => intent, wrapClient,
-  transformCaptures, durableRoom } = {}) {
+  transformCaptures, durableRoom, agentService = { quantity: '1', rate: '0.15' } } = {}) {
   const room = await fixtureRoom(t, { durable: durableRoom });
   let left = await room.seat('player-left', 'L');
   const right = await room.seat('player-right', 'R');
@@ -53,7 +54,7 @@ async function setup(t, { settlement = 'separate', gateway, authorizeFixture = a
       activity: 'choose-beacon-like-intent', otari: { port: 1, provider, servedModel: 'text-model', model: `${provider}:text-model`,
         maximumPromptTokens: 40, maximumOutputTokens: 3, framingTokens: 3, timeoutMs: 120_000 },
       catalog: { input: '0.000001', cacheRead: '0.0000005', cacheWrite: '0.000002', output: '0.000009', other: null },
-      services: { agentService: { quantity: '1', rate: '0.15' }, bagleFee: { quantity: '1', rate: '0.01' },
+      services: { agentService, bagleFee: { quantity: '1', rate: '0.01' },
         bundledCompute: null, conversion: null } };
     return { captures, approval, approvedDigest: digest(approval) };
   }
@@ -121,6 +122,40 @@ async function setup(t, { settlement = 'separate', gateway, authorizeFixture = a
     read: (actor = operator) => adapter.read(actor), effects: (actor = operator) => adapter.readEffects(actor),
   };
 }
+
+test('managed evidence compares only separately billed hosted costs, never the token tariff or estimated gateway total', async t => {
+  const f = await setup(t, { agentService: null, gateway: i => complete(i, '1', { gatewayCost: estimated, providerCost: reported }) });
+  f.activate();
+  await f.run(await f.reserve());
+  const charges = f.read(), effects = f.effects();
+  const [a] = charges.attempts;
+  const quote = { scope: charges.scope, allocationId: charges.allocationId, provider, model: charges.servedModel,
+    capUsd: '0.010239', feeUsd: '0.01' };
+  const row = { id: 'ab'.repeat(16), request_group_id: a.requestGroupId, attempt_count: 1, attempt_position: 1,
+    provider, model: charges.servedModel, deployment_paid: true, source: 'gateway', status: 'success',
+    billing_meters: { input: '4', cache_read: '2', cache_write: '1', output: '1' }, cost: '0.000239',
+    pricing_breakdown: [['input', '4', '10', '0.00004'], ['cache_read', '2', '2', '0.000004'],
+      ['cache_write', '1', '5', '0.000005'], ['output', '1', '190', '0.00019']]
+      .map(([meter, units, rate_per_million, cost]) => ({ meter, units, rate_per_million, cost })) };
+  const statement = { source: 'synthetic-operator-statement', currency: 'USD', allocationId: charges.allocationId,
+    rows: [{ receiptId: a.receiptId, generationId: a.requestGenerationId, payer: 'operator-balance', usageRow: structuredClone(row) }] };
+  const compare = (entry = row, terms = quote, bill = statement) => compareManaged(
+    { charges, effects, quote: terms, usage: [entry], statement: bill }, { quotePin: digest(terms), statementPin: digest(bill) });
+  const result = compare();
+  assert.equal(result.comparisonUsd, '0.010239');
+  assert.equal(result.collectibleUsd, null);
+  assert.equal(result.rows[0].tariffStroops, '12');
+  assert.equal(result.rows[0].effect, 'unknown');
+  assert.equal(compare(row, { ...quote, capUsd: '0.010238999999999999' }).reason, 'over-cap');
+  assert.equal(compare({ ...row, deployment_paid: false }).reason, 'not-hosted');
+  assert.equal(compare({ ...row, attempt_count: 2 }).reason, 'unsupported-group');
+  assert.equal(compare({ ...row, cost: null }).reason, 'unpriced-or-unsupported');
+  assert.equal(compare({ ...row, billing_meters: { ...row.billing_meters, tools: {} } }).reason, 'unpriced-or-unsupported');
+  assert.equal(compare(row, quote, { ...statement, rows: [{ ...statement.rows[0], payer: 'subscription' }] }).reason, 'not-paid-from-balance');
+  assert.throws(() => compare({ ...row, pricing_breakdown: [...row.pricing_breakdown, row.pricing_breakdown[0]] }), /Duplicate/);
+  assert.throws(() => compare(row, quote, { ...statement, rows: [{ ...statement.rows[0], receiptId: 'cd'.repeat(16) }] }), /Payer/);
+  assert.throws(() => compare(row, { ...quote, feeUsd: '0.009' }), /Separate fee/);
+});
 
 test('equal deposits credit their own campaigns once; roles and exact grants cannot be substituted', async t => {
   const scenario = await setup(t);
