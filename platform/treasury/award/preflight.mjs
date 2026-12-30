@@ -92,12 +92,15 @@ export function openSkillAwardPreflight({ treasury, tournament, observer, clock,
     independent(actor);
     // A refused new review must not leave an earlier positive review dispatchable through this preflight.
     reviewedOperation = undefined;
-    revalidate();
-    if (snapshot?.project !== PROJECT || snapshot.obligation !== obligation || snapshot.lane !== lane ||
-        snapshot.direction !== 'forward' || snapshot.purpose !== 'verified-obligation' ||
-        !same(snapshot.target, route.target) || snapshot.uncovered !== route.target.unit || !(snapshot.dueAt <= fixtureEndsAt)) {
+    try {
+      revalidate();
+      requireThat(snapshot?.project === PROJECT && snapshot.obligation === obligation && snapshot.lane === lane &&
+        snapshot.direction === 'forward' && snapshot.purpose === 'verified-obligation' &&
+        same(snapshot.target, route.target) && snapshot.uncovered === route.target.unit && snapshot.dueAt <= fixtureEndsAt,
+      'Award snapshot must match the fixed obligation, payee, test amount and fixture window.');
+    } catch (error) {
       treasury.refuseLane(actor, lane, snapshot?.at);
-      throw new Error('Award snapshot must match the fixed obligation, payee, test amount and fixture window.');
+      throw error;
     }
     const operation = treasury.observe(actor, snapshot, lane);
     if (snapshot.ready) reviewedOperation = operation;

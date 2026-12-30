@@ -101,6 +101,7 @@ test('only the exact predeclared eligible first place can produce one reserved a
   assert.throws(() => prepare(f), /unresolved or upheld/);
   assert.throws(() => award.resolveChallenge(p.operator, 'question', 'cleared'), /Independent award observer/);
   award.resolveChallenge(p.observer, 'question', 'cleared');
+  f.now++;
   const { planId, operation, credit } = prepare(f);
   assert.equal(credit, '10000000');
   assert.throws(() => treasury.observe(p.observer, snapshot(f, 'oft')), /already bound to a different adapter/);
@@ -117,7 +118,15 @@ test('only the exact predeclared eligible first place can produce one reserved a
     resultDueAt: CLOSE + 10, disputeEndsAt: CLOSE + 20 }), /before tournament play/);
   assert.throws(() => award.dispatch(p.operator, planId, 'approved'), /unresolved or upheld/);
   assert.deepEqual(treasury.status(p.auditor, operation).legs, [{ leg: 'forward', status: 'reserved' }]);
+  const prior = snapshot(f);
+  f.now++;
+  assert.throws(() => award.observe(p.observer, { ...snapshot(f), target: { ...prior.target, account: 'replaced' } }),
+    /unresolved or upheld/);
   award.resolveChallenge(p.observer, 'late-finding', 'cleared');
+  award.observe(p.observer, prior);
+  assert.throws(() => award.dispatch(p.operator, planId, 'approved'), /no longer matches fresh treasury evidence/);
+  f.now++;
+  award.observe(p.observer, snapshot(f));
   assert.throws(() => award.dispatch(p.operator, planId, 'duplicate'), /exact reservation/);
   assert.throws(() => award.dispatch(p.owner, planId, 'approved'), /role required/);
   const old = snapshot(f);
