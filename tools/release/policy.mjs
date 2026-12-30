@@ -50,6 +50,17 @@ tools/stellar/operator-controls.mjs tools/stellar/operator-controls.test.mjs
 games/ship/crew/artifacts/bd7fd15d624313e0347babad8cb7e6ccd7d9c6038029ce8fdd3775429e514956.bin
 `.trim().split(/\s+/));
 
+// Share the exact native toolchain and operator source inventory with the
+// private platform profile without adopting the Ship example or its receipts.
+const shipOnly = new Set([
+  'tools/rooms/room.test.mjs', 'tools/rooms/sponsored.test.mjs',
+  'tools/stellar/operator.mjs', 'tools/stellar/operator.test.mjs',
+  'tools/stellar/operator-controls.mjs', 'tools/stellar/operator-controls.test.mjs',
+]);
+export const platformNativePaths = [...paths].filter(path => !shipOnly.has(path) && (
+  /^(?:src|tests|tools\/(?:rooms|sponsor|stellar)|examples\/(?:crew|runtime))\//u.test(path) ||
+  ['.gitattributes', 'Bagle.slnx', 'Directory.Build.props', 'NuGet.Config', 'global.json'].includes(path)));
+
 // Opaque XDR and evidence are admitted only as specifically reviewed samples.
 const synthetic = new Map([
   ['evidence/synthetic.json', '35526b74ed733cf177038b678cef709eb9b0caa3e4a0bb4c2129f51b7839ede5'],
@@ -76,6 +87,8 @@ export function select(path, kit) {
         path === 'docs/buidl-draft.md' || path === 'docs/submission-checklist.md' ||
         path === 'tools/release/combined-policy.mjs' || path === 'tools/release/combined.test.mjs' ||
         path === 'tools/release/export-fixture.mjs' || path === 'tools/release/submission.test.mjs' ||
+        path === 'tools/release/platform-policy.mjs' || path === 'tools/release/platform-pack.mjs' ||
+        path === 'tools/release/platform.test.mjs' || path === 'tools/release/PLATFORM.md' ||
         path === 'docs/adr/0001-public-harness-interface.md' ||
         path === 'docs/room-v2.md' || path === 'docs/beacon-v2.json' ||
         path.startsWith('platform/') ||

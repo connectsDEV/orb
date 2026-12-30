@@ -18,11 +18,16 @@ const usage = `Private source rehearsal (Node 26, Git, from the source checkout)
   node tools/release/source.mjs stage-submission <revision> <new-output-directory>
   node tools/release/source.mjs verify-submission <revision> <output-directory>
   node tools/release/source.mjs verify-kit-pack <revision> <output-directory> <unpacked-directory> <private-pack-directory>
+  node tools/release/source.mjs stage-platform <revision> <new-output-directory>
+  node tools/release/source.mjs verify-platform <revision> <output-directory>
+  node tools/release/source.mjs verify-platform-pack <revision> <output-directory> <unpacked-directory> <package-root> <private-pack-directory>
 The private pack directory must contain exactly the tarball and its npm pack --json
 output (pack.json). Pack from the verified unpack with --offline and --ignore-scripts.
-Use the printed full commit ID to verify. Only committed blobs are archived. The kit
-and combined profiles require the checkout's exporter, policies, and ZIP code to match
-the named revision. The combined profile never includes live receipts.
+Use the printed full commit ID to verify. Only committed blobs are archived. The named
+profiles require the checkout's exporter, policies, and ZIP code to match the revision.
+The combined and platform profiles never include live receipts. The platform pack
+check requires the complete clean unpack and a package root listed as "pack-check"
+in the manifest. See tools/release/PLATFORM.md for the private workflow.
 Submission requires locked Kit dependencies for the offline proof and signed receipt check.
 Use a private output location outside the checkout.
 Creates bagle-source.zip, bagle-source.zip.sha256 and manifest.json.
@@ -103,8 +108,8 @@ function readRevision(ref, profile) {
     Object.assign(entry, { bytes, digest });
   }
   if (position !== blobs.length) throw new Error('Unexpected committed blob data');
-  profile?.checkSource?.(selected);
-  return { revision, selected, hasShip };
+  const packages = profile?.checkSource?.(selected);
+  return { revision, selected, hasShip, packages };
 }
 
 async function checkExporter({ revision, selected }, profile, live) {
@@ -140,7 +145,7 @@ async function checkLiveReceipt({ bytes, digest }, profile, selected) {
   await verifyReceipt(bytes, { digest, context: profile.context, pins });
 }
 
-function prepare({ revision, selected, hasShip }, scope, profile, live) {
+function prepare({ revision, selected, hasShip, packages }, scope, profile, live) {
   if (profile?.destination) {
     const outputs = new Set();
     selected = selected.flatMap(entry => {
@@ -159,6 +164,7 @@ function prepare({ revision, selected, hasShip }, scope, profile, live) {
     ...(profile ? { profile: profile.name, evidence: { local: localReceipt,
       live: live ? (profile.destination ? profile.destination(live.path) : live.path) : null,
       ...(profile.release ? { release: profile.destination(profile.release), context: profile.context } : {}) } } : {}),
+    ...(packages ? { packages: packages.map(({ record }) => record) } : {}),
     files: selected.map(({ path, source, object, executable, bytes, digest }) => ({
       path, source, blob: object, mode: executable ? '100755' : '100644', size: bytes.length, sha256: digest,
     })),
@@ -210,20 +216,22 @@ const kitProfile = {
 };
 
 const args = process.argv.slice(2);
-const [command, ref, directory, unpackedDirectory, packDirectory] = args;
-const checkingPack = command === 'verify-kit-pack';
+const [command, ref, directory, unpackedDirectory, packArg, platformPackDirectory] = args;
+const checkingKitPack = command === 'verify-kit-pack';
+const checkingPlatformPack = command === 'verify-platform-pack';
 if (args.length === 1 && ['--help', '-h'].includes(command)) {
   console.log(usage);
-} else if ((checkingPack ? args.length !== 5
-  : args.length !== 3 || !['stage', 'verify', 'stage-kit', 'verify-kit',
-    'stage-combined', 'verify-combined', 'stage-submission', 'verify-submission'].includes(command)) || args.some(arg => !arg)) {
+} else if ((checkingKitPack ? args.length !== 5 : checkingPlatformPack ? args.length !== 6
+  : args.length !== 3 || !['stage', 'verify', 'stage-kit', 'verify-kit', 'stage-combined', 'verify-combined',
+    'stage-submission', 'verify-submission', 'stage-platform', 'verify-platform'].includes(command)) || args.some(arg => !arg)) {
   console.error(usage);
   process.exitCode = 2;
 } else {
   try {
-    const profile = checkingPack || command.endsWith('-kit') ? kitProfile
+    const profile = checkingKitPack || command.endsWith('-kit') ? kitProfile
       : command.endsWith('-combined') ? (await import('./combined-policy.mjs')).combined
-      : command.endsWith('-submission') ? (await import('./combined-policy.mjs')).submission : undefined;
+      : command.endsWith('-submission') ? (await import('./combined-policy.mjs')).submission
+      : checkingPlatformPack || command.endsWith('-platform') ? (await import('./platform-policy.mjs')).platform : undefined;
     const source = readRevision(ref, profile);
     const receiptPath = profile === kitProfile ? liveReceipt : profile?.receipt;
     const live = receiptPath && source.selected.find(({ path }) => path === receiptPath);
@@ -236,8 +244,10 @@ if (args.length === 1 && ['--help', '-h'].includes(command)) {
     const files = prepare(source, description, profile, live);
     const writing = command.startsWith('stage');
     await (writing ? stage(directory, files) : verify(directory, files));
-    if (checkingPack) {
-      const { filename, sha256: digest } = await verifyKitPack(source.selected, unpackedDirectory, packDirectory);
+    if (checkingKitPack || checkingPlatformPack) {
+      const { filename, sha256: digest } = checkingKitPack
+        ? await verifyKitPack(source.selected, unpackedDirectory, packArg)
+        : await (await import('./platform-pack.mjs')).verifyPlatformPack(source, unpackedDirectory, packArg, platformPackDirectory);
       console.log(`Verified ${filename}: sha256 ${digest}; inventory and contents match the verified unpack.`);
     }
     console.log(`${writing ? 'Staged' : 'Verified'} ${source.revision}: ${description}.`);

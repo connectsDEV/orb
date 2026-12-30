@@ -93,6 +93,10 @@ export async function verifyKitPack(selected, unpackedDirectory, packDirectory) 
     const unpacked = await readRegular(join(unpackedDirectory, 'kit', path), bytes.length);
     if (!unpacked.equals(bytes)) throw new Error(`Unpacked file differs from verified source: ${path}`);
   }
+  return verifyNpmPack(manifest, expected, packDirectory);
+}
+
+export async function verifyNpmPack(manifest, expected, packDirectory) {
   if (!(await lstat(packDirectory)).isDirectory()) throw new Error('Pack output must be a real private directory');
   const reports = JSON.parse(utf8.decode(await readRegular(join(packDirectory, 'pack.json'), maxBytes)));
   const report = reports?.[manifest.name];
