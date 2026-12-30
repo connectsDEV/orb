@@ -2,10 +2,13 @@ import { hash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 
+const admissionRoutes = new Set(['create', 'match', 'join', 'party-create', 'party-join']);
 const payloads = new Map([
   ['create', ['name', 'visibility', 'attempt']], ['match', ['name', 'optIn', 'attempt']], ['join', ['name', 'code', 'attempt']],
   ['invite', ['role']], ['ready', ['ready']], ['start', []],
   ['disconnect', []], ['resume', []], ['leave', []], ['kick', ['memberId']], ['promote', ['memberId']],
+  ['party-create', ['name', 'attempt']], ['party-join', ['name', 'code', 'attempt']], ['party-invite', []],
+  ['party-transfer', ['memberId']], ['party-match', ['optIn']], ['party-rematch', []],
 ]);
 const anonymous = { room: null, you: null };
 const eventHistoryLimit = 128;
@@ -23,7 +26,7 @@ const errors = new Map([
   ['unauthenticated', 401], ['revoked', 401], ['expired', 401], ['forbidden', 403], ['opt_in_required', 403],
   ['invite_invalid', 404], ['invite_expired', 410], ['invite_used', 409], ['full', 409], ['not_ready', 409],
   ['wrong_phase', 409], ['no_seat', 409], ['no_promotion', 409], ['disconnected', 409], ['stale', 409],
-  ['conflict', 409], ['pending_effect', 409], ['already_acted', 409], ['illegal_choice', 422],
+  ['conflict', 409], ['pending_effect', 409], ['already_acted', 409], ['leader_transfer_required', 409], ['illegal_choice', 422],
   ['malformed', 400], ['not_found', 404], ['unavailable', 503],
 ]);
 
@@ -67,8 +70,11 @@ export async function listenLobby({
   room: { createRoomHost, listenLoopback, createRoomClient }, definition, seats, assets = new Map(),
   chooseBot, isFinished, onRoomClose, legacyTurns = false, privateEvent, clock = Date.now, tickMs = 100, inviteTtlMs = 120_000,
   graceMs = 15_000, idleMs = 60_000, spectatorDelayMs = 2000, spectatorCapacity = 8,
+  partyCapacity = Math.max(8, seats.length),
 }) {
+  if (!Number.isSafeInteger(partyCapacity) || partyCapacity < 1) throw new TypeError('Expected a positive partyCapacity');
   const rooms = new Map();
+  const parties = new Set();
   const sessions = new Map();
   const attempts = new Map();
   const invites = new Map();
@@ -150,12 +156,12 @@ export async function listenLobby({
     }
   }
 
-  async function join(room, role, name, expiresAt, seat) {
+  async function join(room, role, name, expiresAt, seat, partyMember) {
     const principal = randomUUID();
     const admission = sdkHost.admit(room.scope, principal, expiresAt);
-    const token = role === 'bot' ? null : credential();
+    const token = role === 'bot' || partyMember ? null : credential();
     const member = { role, name, principal, token, seatId: null, authority: null, ready: role === 'bot',
-      lastSeen: clock(), graceUntil: null, cursor: null, promotion: null };
+      lastSeen: clock(), graceUntil: null, cursor: null, promotion: null, partyMember };
     const client = roomClient('participant', principal, room.scope, member);
     let id;
     try { ({ memberId: id } = (await client.request('join', { ...selection, admission }, room.scope)).result); }
@@ -169,18 +175,36 @@ export async function listenLobby({
     return member;
   }
 
-  function electHost(room) {
-    const incumbent = room.members.get(room.hostId);
-    if (incumbent && connected(incumbent)) return;
+  function setHost(room, id) {
+    if (room.hostId === id) return;
     if (room.hostId !== null) {
-      for (const [code, invite] of invites) if (invite.roomId === room.scope.roomId && !invite.used) invites.delete(code);
+      for (const [code, invite] of invites) if (invite.room === room && !invite.used) invites.delete(code);
       for (const member of room.members.values()) member.promotion = null;
     }
-    room.hostId = null;
-    for (const member of room.members.values()) if (member.role === 'player' && connected(member)) {
-      room.hostId = member.id;
-      break;
+    room.hostId = id;
+  }
+
+  function electHost(room) {
+    const incumbent = room.members.get(room.hostId);
+    if (incumbent && (room.partyHost || connected(incumbent))) return;
+    let successor = null;
+    if (!room.partyHost) for (const member of room.members.values()) {
+      if (member.role === 'player' && !member.partyMember && connected(member)) {
+        successor = member.id;
+        break;
+      }
     }
+    setHost(room, successor);
+  }
+
+  function retireSession(record, reason) {
+    // An admission attempt and its bearer share this record. Retirement must
+    // prevent recovery from dispatching a second admission.
+    record.error = reason;
+    record.until = clock() + inviteTtlMs;
+    delete record.room;
+    delete record.member;
+    delete record.partyMember;
   }
 
   async function claim(room, member, seat) {
@@ -201,15 +225,9 @@ export async function listenLobby({
     await revoke(room, member);
     if (member.seatId !== null) room.seats.find(seat => seat.id === member.seatId).memberId = null;
     room.members.delete(member.id);
-    if (member.token) {
-      // An admission attempt and its bearer share this record. A retired attempt
-      // must never return the bearer or dispatch a second admission.
-      const record = sessions.get(member.token);
-      record.error = reason;
-      record.until = clock() + inviteTtlMs;
-      delete record.room;
-      delete record.member;
-    }
+    if (member.token) retireSession(sessions.get(member.token), reason);
+    const peer = member.partyMember;
+    if (peer?.placement?.member === member) removeFromParty(peer, reason);
     electHost(room);
     if (connected(member)) {
       try { await member.client.request('leave', {}); }
@@ -332,6 +350,10 @@ export async function listenLobby({
   async function maintain(room, at) {
     for (const member of room.members.values()) {
       if (member.role === 'bot') continue;
+      if (member.retired) {
+        await remove(room, member, 'revoked');
+        continue;
+      }
       if (connected(member) && at >= member.lastSeen + idleMs) await disconnect(room, member, member.lastSeen + idleMs);
       if (!connected(member) && at >= member.graceUntil) await remove(room, member, 'expired');
     }
@@ -411,18 +433,157 @@ export async function listenLobby({
     };
   }
 
+  function clearPartyInvites(party) {
+    for (const [code, invite] of invites) if (invite.party === party && !invite.used) invites.delete(code);
+  }
+
+  function removeFromParty(peer, reason) {
+    const { party } = peer;
+    party.members.delete(peer.id);
+    if (party.leaderId === peer.id) {
+      party.leaderId = null;
+      clearPartyInvites(party);
+    }
+    retireSession(sessions.get(peer.token), reason);
+    if (party.members.size === 0) parties.delete(party);
+  }
+
+  async function maintainParty(party, at) {
+    if (party.room) {
+      if (rooms.has(party.room.scope.roomId)) await maintain(party.room, at);
+      return;
+    }
+    for (const peer of party.members.values()) {
+      if (connected(peer) && at >= peer.lastSeen + idleMs) peer.graceUntil = peer.lastSeen + idleMs + graceMs;
+      if (!connected(peer) && at >= peer.graceUntil) removeFromParty(peer, 'expired');
+    }
+  }
+
+  async function partyState(peer) {
+    const { party, placement } = peer;
+    const view = placement ? await state(placement.room, placement.member) : anonymous;
+    return { ...view, party: {
+      id: party.id, leaderId: party.leaderId, youId: peer.id, capacity: partyCapacity,
+      connected: connected(placement?.member ?? peer),
+      members: [...party.members.values()].map(member => ({
+        id: member.id, name: member.name, connected: connected(member.placement?.member ?? member),
+      })),
+    } };
+  }
+
+  function findInvite(code, kind, at) {
+    requireLobby(typeof code === 'string', 'invite_invalid');
+    const invite = invitePattern.test(code) && invites.get(code);
+    requireLobby(invite?.[kind], 'invite_invalid');
+    requireLobby(invite.expiresAt > at, 'invite_expired');
+    requireLobby(!invite.used, 'invite_used');
+    return invite;
+  }
+
+  async function admitParty(route, name, code, at) {
+    let party, invite;
+    if (route === 'party-create') {
+      party = { id: randomUUID(), members: new Map(), leaderId: null, room: null };
+      parties.add(party);
+    } else {
+      invite = findInvite(code, 'party', at);
+      party = invite.party;
+      await maintainParty(party, at);
+      requireLobby(invites.get(code) === invite, 'invite_invalid');
+      requireLobby(party.members.size < partyCapacity, 'full');
+      requireLobby(clock() < invite.expiresAt, 'invite_expired');
+      invite.used = true;
+    }
+    const peer = { party, id: randomUUID(), name, token: credential(), lastSeen: clock(), graceUntil: null, placement: null };
+    party.members.set(peer.id, peer);
+    if (route === 'party-create') party.leaderId = peer.id;
+    sessions.set(peer.token, { partyMember: peer });
+    return peer;
+  }
+
+  function transferParty(peer, id) {
+    requireLobby(typeof id === 'string');
+    const { party, placement } = peer;
+    const successor = party.members.get(id);
+    requireLobby(successor && successor !== peer, 'forbidden');
+    requireLobby(connected(successor.placement?.member ?? successor), 'disconnected');
+    clearPartyInvites(party);
+    party.leaderId = id;
+    if (placement?.room.partyHost && placement.room.hostId === placement.member.id) {
+      setHost(placement.room, successor.placement.member.id);
+    }
+  }
+
+  async function publicRoomFor(count, at, party = false) {
+    for (const room of rooms.values()) {
+      if (room.visibility !== 'public' || room.phase !== 'lobby') continue;
+      await maintain(room, at);
+      if (!rooms.has(room.scope.roomId) || (room.hostId === null && (party || room.partyHost))) continue;
+      let free = 0;
+      for (const seat of room.seats) if (seat.memberId === null && ++free === count) return room;
+    }
+  }
+
+  async function allocateParty(peer, rematch) {
+    const { party } = peer;
+    const previous = party.room;
+    requireLobby(rematch ? previous?.phase === 'finished' : !previous, 'wrong_phase');
+    requireLobby(!previous?.pending.size, 'pending_effect');
+    for (const member of party.members.values()) {
+      requireLobby(connected(member.placement?.member ?? member), 'disconnected');
+    }
+    const count = party.members.size;
+    requireLobby(count <= seatDefinitions.length, 'full');
+    const available = rematch ? null : await publicRoomFor(count, clock(), true);
+    const room = available ?? await makeRoom('public');
+    const staged = new Map();
+    try {
+      for (const member of party.members.values()) {
+        const joined = await join(room, 'player', member.name, clock() + inviteTtlMs, standbySeat(room), member);
+        staged.set(member, joined);
+      }
+    } catch (error) {
+      const cleanup = await Promise.allSettled([...staged.values()].map(member => remove(room, member, 'revoked')));
+      if (!available) await maintain(room, clock());
+      throw cleanup.find(result => result.status === 'rejected')?.reason ?? error;
+    }
+    // Publish only after every admission succeeds. No clients can observe the
+    // staged roster: all lobby commands, polls and maintenance share the queue.
+    if (!available) {
+      room.partyHost = true;
+      setHost(room, staged.get(peer).id);
+    }
+    for (const [member, joined] of staged) {
+      if (member.placement) member.placement.member.retired = true;
+      member.placement = { room, member: joined };
+    }
+    party.room = room;
+    clearPartyInvites(party);
+    if (previous) {
+      void order(() => maintain(previous, clock())).catch(error =>
+        console.error('Lobby room retirement failed:', error.code ?? 'unavailable'));
+    }
+  }
+
   async function admitFrom(route, data) {
     requireLobby(typeof data.attempt === 'string' && attemptPattern.test(data.attempt));
     const name = typeof data.name === 'string' ? data.name.trim() : data.name;
     const code = typeof data.code === 'string' ? data.code.trim().toUpperCase() : data.code;
     const key = hash('sha256', data.attempt);
     const fingerprint = hash('sha256', JSON.stringify([data.attempt, route, name,
-      route === 'join' ? code : route === 'match' ? data.optIn : data.visibility]));
+      route === 'join' || route === 'party-join' ? code : route === 'match' ? data.optIn : data.visibility]));
     const attempt = attempts.get(key);
     if (attempt) {
       requireLobby(attempt.fingerprint === fingerprint, 'conflict');
       const record = attempt.session;
       requireLobby(!record.error, record.error);
+      if (record.partyMember) {
+        const peer = record.partyMember;
+        await maintainParty(peer.party, clock());
+        requireLobby(!record.error, record.error);
+        (peer.placement?.member ?? peer).lastSeen = clock();
+        return { state: await partyState(peer), session: peer.token };
+      }
       const { room, member } = record;
       await maintain(room, clock());
       requireLobby(!record.error, record.error);
@@ -431,17 +592,18 @@ export async function listenLobby({
     }
     nameOf(name);
     const at = clock();
+    if (route === 'party-create' || route === 'party-join') {
+      const peer = await admitParty(route, name, code, at);
+      attempts.set(key, { fingerprint, session: sessions.get(peer.token) });
+      return { state: await partyState(peer), session: peer.token };
+    }
     let room, role = 'player', seat, invite;
     if (route === 'join') {
-      requireLobby(typeof code === 'string', 'invite_invalid');
-      invite = invitePattern.test(code) && invites.get(code);
-      requireLobby(invite, 'invite_invalid');
-      requireLobby(invite.expiresAt > at, 'invite_expired');
-      requireLobby(!invite.used, 'invite_used');
-      room = rooms.get(invite.roomId);
-      requireLobby(room, 'invite_invalid');
+      invite = findInvite(code, 'room', at);
+      room = invite.room;
+      requireLobby(rooms.has(room.scope.roomId), 'invite_invalid');
       await maintain(room, at);
-      requireLobby(rooms.has(invite.roomId) && invites.get(code) === invite, 'invite_invalid');
+      requireLobby(rooms.has(room.scope.roomId) && invites.get(code) === invite, 'invite_invalid');
       role = invite.role;
       if (role === 'player') {
         requireLobby(room.phase === 'lobby', 'wrong_phase');
@@ -456,12 +618,7 @@ export async function listenLobby({
       invite.used = true;
     } else if (route === 'match') {
       requireLobby(data.optIn === true, 'opt_in_required');
-      for (const candidate of rooms.values()) {
-        if (candidate.visibility !== 'public' || candidate.phase !== 'lobby') continue;
-        await maintain(candidate, at);
-        if (rooms.has(candidate.scope.roomId) && (seat = standbySeat(candidate))) { room = candidate; break; }
-      }
-      room ??= await makeRoom('public');
+      room = await publicRoomFor(1, at) ?? await makeRoom('public');
     } else {
       requireLobby(data.visibility === 'private' || data.visibility === 'public');
       room = await makeRoom(data.visibility);
@@ -472,14 +629,13 @@ export async function listenLobby({
     return { state: await state(room, member), session: member.token };
   }
 
-  function issue(room, role) {
-    requireLobby(role === 'player' || role === 'spectator');
-    requireLobby(role !== 'player' || room.phase === 'lobby', 'wrong_phase');
+  function issue(target) {
     let code;
     do { code = makeCode(); } while (invites.has(code));
     const expiresAt = clock() + inviteTtlMs;
-    invites.set(code, { roomId: room.scope.roomId, role, expiresAt, used: false });
-    return { code, link: `${origin}/#invite=${code}`, expiresAt, role };
+    const link = `${origin}/#${target.party ? 'party' : 'invite'}=${code}`;
+    invites.set(code, { ...target, expiresAt, used: false });
+    return { code, link, expiresAt, ...(!target.party && { role: target.role }) };
   }
 
   async function start(room) {
@@ -540,15 +696,77 @@ export async function listenLobby({
     return record;
   }
 
-  async function dispatch(route, data, token) {
-    if (route === 'create' || route === 'join' || route === 'match') {
+  async function partyCommand(route, data, peer, roomId) {
+    const { party, placement } = peer;
+    const member = placement?.member ?? peer;
+    const active = connected(member);
+    switch (route) {
+      case 'state': break;
+      case 'disconnect':
+        requireLobby(active, 'disconnected');
+        if (placement) await disconnect(placement.room, member, clock());
+        else peer.graceUntil = clock() + graceMs;
+        break;
+      case 'resume':
+        if (!active) {
+          if (placement) await resume(placement.room, member);
+          else peer.graceUntil = null;
+        }
+        break;
+      case 'leave':
+        requireLobby(party.leaderId !== peer.id || party.members.size === 1, 'leader_transfer_required');
+        if (placement) {
+          await remove(placement.room, member, 'revoked');
+          await maintain(placement.room, clock());
+        } else removeFromParty(peer, 'revoked');
+        return { state: anonymous };
+      default: {
+        requireLobby(party.leaderId === peer.id, 'forbidden');
+        requireLobby(active, 'disconnected');
+        switch (route) {
+          case 'party-invite':
+            requireLobby(!party.room, 'wrong_phase');
+            requireLobby(party.members.size < partyCapacity, 'full');
+            member.lastSeen = clock();
+            return { state: await partyState(peer), invite: issue({ party }) };
+          case 'party-transfer': transferParty(peer, data.memberId); break;
+          case 'party-match':
+            requireLobby(data.optIn === true, 'opt_in_required');
+            await allocateParty(peer, false);
+            break;
+          case 'party-rematch':
+            requireLobby(placement && roomId === placement.room.scope.roomId, 'stale');
+            await allocateParty(peer, true);
+            break;
+        }
+      }
+    }
+    (peer.placement?.member ?? peer).lastSeen = clock();
+    return { state: await partyState(peer) };
+  }
+
+  async function dispatch(route, data, token, roomId) {
+    if (admissionRoutes.has(route)) {
       requireLobby(!token, 'conflict');
       return admitFrom(route, data);
     }
     if (!token && route === 'state') return { state: anonymous };
-    const { room, member } = session(token);
-    await maintain(room, clock());
-    session(token);
+    const record = session(token);
+    const peer = record.partyMember;
+    if (peer) {
+      await maintainParty(peer.party, clock());
+      session(token);
+      if (route.startsWith('party-') || route === 'state' || route === 'disconnect' || route === 'resume' || route === 'leave') {
+        return partyCommand(route, data, peer, roomId);
+      }
+      requireLobby(peer.placement, 'wrong_phase');
+      requireLobby(roomId === peer.placement.room.scope.roomId, 'stale');
+    } else {
+      requireLobby(!route.startsWith('party-'), 'forbidden');
+      await maintain(record.room, clock());
+      session(token);
+    }
+    const { room, member } = peer?.placement ?? record;
     const active = connected(member);
     if (route !== 'state' && route !== 'resume' && route !== 'leave') requireLobby(active, 'disconnected');
     let invite;
@@ -567,7 +785,9 @@ export async function listenLobby({
         break;
       case 'invite':
         requireLobby(member.id === room.hostId, 'forbidden');
-        invite = issue(room, data.role);
+        requireLobby(data.role === 'player' || data.role === 'spectator');
+        requireLobby(data.role !== 'player' || room.phase === 'lobby', 'wrong_phase');
+        invite = issue({ room, role: data.role });
         break;
       case 'action': {
         requireLobby(member.role === 'player', 'forbidden');
@@ -599,7 +819,7 @@ export async function listenLobby({
         return { state: anonymous };
     }
     member.lastSeen = clock();
-    return { state: await state(room, member), ...(invite && { invite }), ...(action && { action }) };
+    return { state: peer ? await partyState(peer) : await state(room, member), ...(invite && { invite }), ...(action && { action }) };
   }
 
   async function handle(request, response) {
@@ -627,7 +847,7 @@ export async function listenLobby({
       requireLobby(header === undefined || token, 'unauthenticated');
       const data = fields ? await body(request, fields, sdkHost.decodeJson) : null;
       await order(async () => {
-        const reply = await dispatch(route, data, token);
+        const reply = await dispatch(route, data, token, request.headers['x-bagle-room']);
         if (!response.destroyed) json(response, 200, reply);
       });
     } catch (error) {
@@ -652,6 +872,7 @@ export async function listenLobby({
             const at = clock();
             for (const [code, invite] of invites) if (at >= invite.expiresAt + inviteTtlMs) invites.delete(code);
             for (const [key, record] of sessions) if (record.error && at >= record.until) sessions.delete(key);
+            for (const party of parties) if (!party.room) await maintainParty(party, at);
             for (const room of rooms.values()) await maintain(room, at);
           });
         } catch (error) {
@@ -669,6 +890,11 @@ export async function listenLobby({
 
   return Object.freeze({
     url: origin,
+    inspectRoom(roomId) {
+      const room = rooms.get(roomId);
+      requireLobby(room, 'not_found');
+      return sdkHost.inspectRoom(room.scope);
+    },
     close() {
       closing ??= (async () => {
         clearInterval(timer);

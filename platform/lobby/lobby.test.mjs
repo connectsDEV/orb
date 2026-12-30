@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { test } from 'node:test';
 import { listenLobby } from '@bagle/lobby';
+import { createLobbyClient, partyInviteQr } from '@bagle/lobby/client';
 import { openLobbyDemo, room } from './local.mjs';
 
-const admissionRoutes = new Set(['create', 'match', 'join']);
+const admissionRoutes = new Set(['create', 'match', 'join', 'party-create', 'party-join']);
 const newAttempt = () => randomBytes(32).toString('base64url');
 
 async function open(t, options = {}, launch = openLobbyDemo) {
@@ -12,17 +13,18 @@ async function open(t, options = {}, launch = openLobbyDemo) {
   const lobby = await launch({ tickMs: 0, clock: () => at, inviteTtlMs: 10_000,
     graceMs: 4000, idleMs: 90_000, spectatorDelayMs: 2000, ...options });
   t.after(() => lobby.close());
-  async function request(route, data, session) {
+  async function request(route, data, session, roomId) {
     const headers = {};
     if (session) headers.Authorization = `Bearer ${session}`;
+    if (roomId) headers['X-Bagle-Room'] = roomId;
     if (data !== undefined) headers['Content-Type'] = 'application/json';
     const payload = admissionRoutes.has(route) && !Object.hasOwn(data, 'attempt') ? { ...data, attempt: newAttempt() } : data;
     return fetch(`${lobby.url}/api/${route}`, payload === undefined ? { headers } : {
       method: 'POST', headers, body: JSON.stringify(payload),
     });
   }
-  async function call(route, data, session, status = 200) {
-    const response = await request(route, data, session);
+  async function call(route, data, session, status = 200, roomId) {
+    const response = await request(route, data, session, roomId);
     const reply = await response.json();
     assert.equal(response.status, status, `${route}: ${reply.error ?? 'unexpected status'}`);
     return reply;
@@ -45,11 +47,11 @@ const text = { type: 'string', maxLength: 100 };
 const calibrate = { task: 'calibrate', setting: 4 };
 const verify = { task: 'verify', setting: 8 };
 
-function openConsole({ hidePrivateAt, notifications, ...options }) {
+function openConsole({ hidePrivateAt, notifications, seats = [{ id: 'north', team: 'N' }, { id: 'south', team: 'S' }], ...options }) {
   return listenLobby({
     ...options,
     room,
-    seats: [{ id: 'north', team: 'N' }, { id: 'south', team: 'S' }],
+    seats,
     chooseBot: () => undefined,
     isFinished: board => board.completed === 2,
     definition: {
@@ -113,6 +115,164 @@ function openConsole({ hidePrivateAt, notifications, ...options }) {
     },
   });
 }
+
+function readInviteQr(svg) {
+  assert.match(svg, /^<svg[^>]*viewBox="0 0 37 37"/);
+  const dark = new Set([...svg.matchAll(/M(\d+) (\d+)h1v1h-1z/g)].map(([, x, y]) => `${x - 4},${y - 4}`));
+  // Read the ISO version 3 layout, skipping the three format/finder areas,
+  // timing tracks and the alignment square. Decode byte mode with mask 0.
+  let bits = '';
+  let up = true;
+  for (const right of [28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 5, 3, 1]) {
+    for (let i = 0; i < 29; i++) {
+      const y = up ? 28 - i : i;
+      for (const x of [right, right - 1]) {
+        if (x === 6 || y === 6 || (x < 9 && (y < 9 || y >= 21)) || (x >= 21 && y < 9) ||
+            (x >= 20 && x <= 24 && y >= 20 && y <= 24)) continue;
+        bits += Number(dark.has(`${x},${y}`) !== ((x + y) % 2 === 0));
+      }
+    }
+    up = !up;
+  }
+  assert.equal(bits.slice(0, 4), '0100');
+  const length = parseInt(bits.slice(4, 12), 2);
+  return String.fromCharCode(...Array.from({ length }, (_, i) => parseInt(bits.slice(12 + 8 * i, 20 + 8 * i), 2)));
+}
+
+test('friends use a one-use invitation, explicitly transfer leadership and allocate only as a public party', async t => {
+  const { url, call, create, state } = await open(t);
+  const client = createLobbyClient({ url });
+  const privateHost = await create('Private');
+  const publicHost = await create('Solo', 'public');
+  const leader = await client.request('party-create', { name: 'Ada', attempt: newAttempt() });
+  const { invite } = await client.request('party-invite', {}, { session: leader.session });
+  assert.equal(invite.link, `${url}/#party=${invite.code}`);
+  const scanned = readInviteQr(partyInviteQr(invite.link));
+  assert.equal(scanned, invite.link);
+  assert.deepEqual(await call('join', { name: 'Wrong invite type', code: invite.code }, undefined, 404), { error: 'invite_invalid' });
+  const join = { name: 'Bo', code: new URL(scanned).hash.slice('#party='.length), attempt: newAttempt() };
+  const peer = await client.request('party-join', join);
+  assert.equal((await client.request('party-join', join)).session, peer.session);
+  assert.deepEqual(await call('party-join', { ...join, attempt: newAttempt() }, undefined, 409), { error: 'invite_used' });
+  assert.deepEqual(await call('party-match', { optIn: true }, peer.session, 403), { error: 'forbidden' });
+  assert.deepEqual(await call('party-match', { optIn: false }, leader.session, 403), { error: 'opt_in_required' });
+  assert.deepEqual(await call('leave', {}, leader.session, 409), { error: 'leader_transfer_required' });
+  await call('disconnect', {}, leader.session);
+  assert.equal((await state(peer.session)).party.leaderId, leader.state.party.youId);
+  assert.deepEqual(await call('party-match', { optIn: true }, peer.session, 403), { error: 'forbidden' });
+  await call('resume', {}, leader.session);
+  const unused = (await call('party-invite', {}, leader.session)).invite;
+  await call('party-transfer', { memberId: peer.state.party.youId }, leader.session);
+  assert.deepEqual(await call('party-join', { name: 'Wrong friend', code: unused.code }, undefined, 404), { error: 'invite_invalid' });
+  assert.deepEqual(await call('party-match', { optIn: true }, leader.session, 403), { error: 'forbidden' });
+  const allocation = (await call('party-match', { optIn: true }, peer.session)).state;
+  assert.equal(allocation.room.visibility, 'public');
+  assert.equal(allocation.room.hostId, allocation.you.id);
+  assert.equal(allocation.room.capacity, 2);
+  assert.equal((await state(leader.session)).room.id, allocation.room.id);
+  assert.deepEqual(allocation.room.members.map(member => member.name).sort(), ['Ada', 'Bo']);
+  assert.deepEqual((await state(publicHost.session)).room.members.map(member => member.name), ['Solo']);
+  assert.deepEqual((await state(privateHost.session)).room.members.map(member => member.name), ['Private']);
+});
+
+test('a party can fill an existing public room without assuming its host controls', async t => {
+  const { call, create, state } = await open(t, { seats: [
+    { id: 'north', team: 'N' }, { id: 'south', team: 'S' }, { id: 'west', team: 'W' },
+  ] }, openConsole);
+  const privateHost = await create('Private');
+  const host = await create('Solo', 'public');
+  const leader = await call('party-create', { name: 'Ada' });
+  const peer = await call('party-join', { name: 'Bo', code: (await call('party-invite', {}, leader.session)).invite.code });
+  const placed = (await call('party-match', { optIn: true }, leader.session)).state;
+  assert.equal(placed.room.id, host.state.room.id);
+  assert.equal(placed.room.hostId, host.state.you.id);
+  assert.equal(placed.you.isHost, false);
+  assert.equal((await state(peer.session)).room.id, placed.room.id);
+  assert.deepEqual((await state(host.session)).room.members.map(member => member.name), ['Solo', 'Ada', 'Bo']);
+  assert.deepEqual((await state(privateHost.session)).room.members.map(member => member.name), ['Private']);
+  await call('party-transfer', { memberId: peer.state.party.youId }, leader.session);
+  assert.equal((await state(peer.session)).room.hostId, host.state.you.id);
+});
+
+test('an oversized party stays intact and can retry after a member explicitly leaves', async t => {
+  const { call, create, state } = await open(t);
+  const bystander = await create('Private');
+  const leader = await call('party-create', { name: 'Ada' });
+  const add = async name => call('party-join', { name, code: (await call('party-invite', {}, leader.session)).invite.code });
+  const second = await add('Bo');
+  const third = await add('Cy');
+  assert.deepEqual(await call('party-match', { optIn: true }, leader.session, 409), { error: 'full' });
+  for (const { session } of [leader, second, third]) {
+    const waiting = await state(session);
+    assert.equal(waiting.room, null);
+    assert.deepEqual(waiting.party.members.map(member => member.name), ['Ada', 'Bo', 'Cy']);
+  }
+  assert.deepEqual((await state(bystander.session)).room.members.map(member => member.name), ['Private']);
+  await call('leave', {}, third.session);
+  const allocated = (await call('party-match', { optIn: true }, leader.session)).state;
+  assert.deepEqual(allocated.room.members.map(member => member.name), ['Ada', 'Bo']);
+  assert.equal((await state(second.session)).room.id, allocated.room.id);
+});
+
+test('game refusal of a second admission rolls back the entire allocation', async t => {
+  let joins = 0;
+  const { call, state } = await open(t, {
+    wrapExchange: exchange => (request, signal) => {
+      if (request.op === 'membership' && request.data.change === 'join' && ++joins === 2) {
+        const { version, scope, messageId } = request;
+        return { version, scope, messageId, result: { accepted: false } };
+      }
+      return exchange(request, signal);
+    },
+  });
+  const leader = await call('party-create', { name: 'Ada' });
+  const peer = await call('party-join', { name: 'Bo', code: (await call('party-invite', {}, leader.session)).invite.code });
+  assert.deepEqual(await call('party-match', { optIn: true }, leader.session, 503), { error: 'unavailable' });
+  for (const { session } of [leader, peer]) {
+    const waiting = await state(session);
+    assert.equal(waiting.room, null);
+    assert.deepEqual(waiting.party.members.map(member => member.name), ['Ada', 'Bo']);
+  }
+  const retried = (await call('party-match', { optIn: true }, leader.session)).state;
+  assert.equal((await state(peer.session)).room.id, retried.room.id);
+  assert.deepEqual(retried.room.members.map(member => member.name), ['Ada', 'Bo']);
+});
+
+test('a finished party rematches into a fresh waiting room without inheriting seat authority', async t => {
+  const { call, state, tick } = await open(t, {}, openConsole);
+  const leader = await call('party-create', { name: 'Ada' });
+  const peer = await call('party-join', { name: 'Bo', code: (await call('party-invite', {}, leader.session)).invite.code });
+  const initial = (await call('party-match', { optIn: true }, leader.session)).state.room.id;
+  assert.deepEqual(await call('party-rematch', {}, leader.session, 409, initial), { error: 'wrong_phase' });
+  await call('ready', { ready: true }, leader.session, 200, initial);
+  await call('ready', { ready: true }, peer.session, 200, initial);
+  await call('start', {}, leader.session, 200, initial);
+  await call('action', { revision: 1, choice: calibrate }, leader.session, 200, initial);
+  await call('action', { revision: 2, choice: verify }, peer.session, 200, initial);
+  tick(1);
+  assert.equal((await state(leader.session)).room.phase, 'finished');
+  assert.deepEqual(await call('party-rematch', {}, peer.session, 403, initial), { error: 'forbidden' });
+  const fresh = (await call('party-rematch', {}, leader.session, 200, initial)).state;
+  const other = await state(peer.session);
+  assert.notEqual(fresh.room.id, initial);
+  assert.equal(fresh.room.id, other.room.id);
+  assert.equal(fresh.party.leaderId, leader.state.party.youId);
+  assert.equal(fresh.you.isHost, true);
+  assert.equal(fresh.room.phase, 'lobby');
+  assert.equal(fresh.room.game, null);
+  for (const { you } of [fresh, other]) {
+    assert.equal(you.ready, false);
+    assert.equal(you.generation, null);
+    assert.equal(you.receipt, null);
+  }
+  assert.deepEqual(await call('action', { revision: 1, choice: calibrate }, leader.session, 409, initial), { error: 'stale' });
+  assert.deepEqual(await call('party-rematch', {}, leader.session, 409, initial), { error: 'stale' });
+  assert.deepEqual(await call('start', {}, leader.session, 409, fresh.room.id), { error: 'not_ready' });
+  await call('ready', { ready: true }, leader.session, 200, fresh.room.id);
+  await call('ready', { ready: true }, peer.session, 200, fresh.room.id);
+  const started = (await call('start', {}, leader.session, 200, fresh.room.id)).state;
+  assert.deepEqual(started.room.game.public, { completed: 0 });
+});
 
 test('headless lobby plays a structured choice once and exposes ordered events only to its current seat authority', async t => {
   const { call, create, invite, enter, ready, state, tick } = await open(t, {}, openConsole);

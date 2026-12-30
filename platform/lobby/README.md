@@ -129,6 +129,47 @@ A connected human player is the lobby host, not the game authority or creator/op
 
 A refused seat claim leaves the lobby waiting, revokes any seats granted by that Start, and removes bots added by that Start. If an action remains proposed, the lobby checks the original submission until it has a terminal outcome instead of sending the action again. A draining seat cannot be taken while that outcome is pending. Unaccepted spectator offers disappear with the delayed finish, not the live finish.
 
+### Play as a party and rematch
+
+Use private `@bagle/lobby@0.2.0` and `@bagle/room@0.2.0` from the candidate source, Node 26.13.1 or later, and a browser with modules, `fetch`, `sessionStorage` and Web Crypto on the loopback origin. The built-in `mountLobby` in the integration above already shows party controls. No game or page edits are required when upgrading that integration. For a four-person social group with your own DOM UI, the exact optional creator edits to the example above are:
+
+```diff
+--- server.mjs
++++ server.mjs
+@@
+   definition, assets,
+   seats: [{ id: 'north', team: 'N' }, { id: 'south', team: 'S' }],
++  partyCapacity: 4,
+   chooseBot: projection => projection.choices[0],
+```
+
+`partyCapacity` limits the pre-match group, not the game room. It defaults to the larger of 8 and the number of configured game seats. Here four people can gather, but three or more cannot enter the two-seat game. For a custom/headless client, this exact additional code uses the same server and leaves the game binding unchanged:
+
+```js
+import { createLobbyClient, partyInviteQr } from '/lobby.mjs';
+
+const { request } = createLobbyClient();
+// Use the same 32-byte attempt and recovery rules as ordinary admissions.
+const { session, state } = await request('party-create', { name, attempt });
+const { invite } = await request('party-invite', {}, { session });
+const svg = partyInviteQr(invite.link); // render locally; no network request
+// Give your friend only invite.link, invite.code or the SVG, never session.
+// The friend calls party-join with their own name and attempt.
+const allocation = await request('party-match', { optIn: true }, { session });
+// Use allocation.state.room.id as roomId on room commands.
+// A friend observes allocation by polling GET state with their own session.
+```
+
+Joining a party is consent to group for public play, not consent to start a game. Before allocating, the leader must opt in to a public match; all party members must be connected. The lobby uses the oldest public waiting room with enough empty seats, or creates a new public waiting room. It never tries a private room. If the group exceeds room capacity or the game refuses a member, no part of the party is allocated, and the leader may retry once the cause is resolved. There is no background queue, fill timer or automatic retry. A successful allocation seals party invitations; room invites still have their own policy. Room members outside the party do not join it and are not carried into a rematch.
+
+The party leader and the room host are separate. Initial party creation names its creator as leader. Only that connected leader can explicitly transfer to another connected party member; transfer cancels unused party invites. A party-created room starts with the party leader as host and follows explicit party transfer. Joining an existing public room does not take over its host. Disconnect or expiry never elects a party leader or successor for a party-created room. The leader must transfer before leaving a party with other members; if the leader expires, remaining members can leave and form a new party. Ordinary room succession outside party-controlled rooms still applies to non-party players. Removal from the room also ends that member's party session.
+
+Only the leader can request rematch, after the current game has finished and settled its previous actions. Rematch creates a new room and new game membership for the connected party, but carries no readiness, action history, private state, bot, spectator or seat authority. It does not change the party leader. Players must mark ready again and the host starts explicitly. Room commands with a party bearer must include `X-Bagle-Room: <roomId>` (including `party-rematch`), so a command for the old room cannot cross into the new one; `createLobbyClient` takes `{ session, roomId }` for these commands. `mountGame` receives `roomId` in the rendered view so a custom renderer can clear its local selections when the room changes.
+
+**Loopback trial.** Start `node platform/lobby/local.mjs`. In two isolated browser contexts on the same device, enter Ada and choose **Create party**, then **Invite friend**. Show the local QR and copy or open its one-time fragment link in the second context. Alternatively type the code and check **This is a party invite**. Join as Bo, transfer leadership to Bo, opt in from Bo's context, and choose **Find public match together**. Both contexts should show the same public room. Ready both, start from Bo's context, and play Beacon (choose **Push** each turn on one side and **Hold** on the other until the match completes). Bo requests **Rematch as party**; both contexts should see a fresh waiting room with neither ready. Try reusing the invitation in a fresh context: expect `409 invite_used`. For the capacity refusal, create a new party with three connected members; expect `409 full` and all three still in the party with no room. The deterministic public HTTP tests additionally cover refusal by the game during the second staged admission.
+
+**Evidence limits.** The creator diff above is configuration only; the built-in UI path adds no manual source changes and no dependencies. No paid service is used (cost $0). Record actual setup and trial durations, the exact candidate and browser version, the one-room/fresh-room observations and refusal codes when running the recipe; the scripted recipe does not claim a measured human setup time. Links and QR codes embed `127.0.0.1` and are not a cross-device or hosted invitation. A local QR reader may decode the image, but a phone that opens it would reach its own loopback, not this game. The in-memory party and room state vanish on shutdown.
+
 ### Same-origin HTTP interface
 
 Use the exact printed origin. JSON POST requests require `Content-Type: application/json`; authenticated requests set `Authorization: Bearer <session>`. `GET /api/state` returns `{ state }`, or `{ state: { room: null, you: null } }` without a bearer. The room contains `members`, `seats`, `phase`, `hostId` and `game`; when present, `game.public` is the safe projection and `game.private` belongs only to the requesting seat. Spectators receive `game: null` until delayed play is available. `you` includes `canStart`, `canAct`, `promotion`, `graceUntil` and the caller's current `generation` or `null`.
@@ -139,7 +180,13 @@ Before sending `create`, `match` or `join`, generate an `attempt` from 32 crypto
 | --- | --- | --- |
 | `create` | `{name, visibility, attempt}` | Create a `private` or `public` waiting room; return `{state, session}`. |
 | `match` | `{name, optIn: true, attempt}` | Find or create a public waiting room; return `{state, session}`. |
-| `join` | `{name, code, attempt}` | Exchange the code for admission; return `{state, session}`. |
+| `join` | `{name, code, attempt}` | Exchange the room code for admission; return `{state, session}`. |
+| `party-create` | `{name, attempt}` | Form a party before entering a room; return `{state, session}`. |
+| `party-join` | `{name, code, attempt}` | Consume a party invitation; return `{state, session}`. |
+| `party-invite` | `{}` | Leader issues an invite before allocation; return `{state, invite: {code, link, expiresAt}}`. The link uses `#party=…`; `partyInviteQr(link)` renders it without a service. |
+| `party-transfer` | `{memberId}` | Leader transfers to a connected party member identified by `state.party.members[].id`. |
+| `party-match` | `{optIn: true}` | Allocate all connected party members together in one public waiting room or refuse the entire allocation. |
+| `party-rematch` | `{}` | Leader starts a fresh public waiting room after the party's current game has finished. Requires `X-Bagle-Room` for the finished room. |
 | `invite` | `{role}` | Host issues a `player` or `spectator` invite; return `{state, invite: {code, link, expiresAt, role}}`. |
 | `ready` | `{ready}` | Set own ready flag (`true` or `false`) in the waiting room. |
 | `start` | `{}` | Ready check and bot fill, then start the game. |
@@ -148,7 +195,9 @@ Before sending `create`, `match` or `join`, generate an `attempt` from 32 crypto
 | `kick` | `{memberId}` | Host removes another human member and fences any authority. |
 | `promote` | `{memberId}` | Host nominates a spectator; the same spectator calls with their own ID to accept. |
 
-Other successful calls return `{state}`. POST bodies are limited to 4096 bytes, including the action envelope. Errors return `{error}` with a stable code, e.g. `full`, `invite_used`, `invite_expired`, `not_ready`, `stale`, `revoked` or `expired`. Invalidating a session is an HTTP 401; a stale decision or full seat is not a sign-out. Never log or copy a bearer into invite material, transcripts, or URLs.
+Other successful calls return `{state}`. A party session uses the same bearer across allocation and rematch and adds `state.party` (`id`, `leaderId`, `youId`, `capacity`, `connected`, `members`). Before allocation, `state.room` and `state.you` are `null`. Party member IDs stay stable when room member IDs change. `party-create` and `party-join` use the same admission-attempt recovery rules as ordinary admission. `state`, `disconnect`, `resume` and `leave` apply to the party session both before and after placement without a room header.
+
+POST bodies are limited to 4096 bytes, including the action envelope. Errors return `{error}` with a stable code, e.g. `full`, `invite_used`, `invite_expired`, `leader_transfer_required`, `not_ready`, `stale`, `revoked` or `expired`. Invalidating a session is an HTTP 401; a stale decision or full seat is not a sign-out. Never log or copy a bearer into invite material, transcripts, or URLs.
 
 ## Consented private trial
 

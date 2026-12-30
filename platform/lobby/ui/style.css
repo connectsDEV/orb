@@ -63,7 +63,7 @@ body.beacon-page {
   border-radius: 1rem;
   background: var(--bagle-panel);
 }
-.bagle-lobby .bagle-entry-title { margin-bottom: .75rem; }
+.bagle-lobby .bagle-entry-title, .bagle-lobby .bagle-party { margin-bottom: .75rem; }
 .bagle-lobby fieldset { min-width: 0; border: 0; padding: 0; margin: 0; }
 .bagle-lobby label:not(.bagle-opt) { display: grid; gap: .25rem; font-weight: 650; font-size: .86rem; }
 .bagle-lobby .bagle-opt { display: flex; align-items: center; gap: .45rem; min-height: 2.75rem; }
