@@ -7,6 +7,7 @@ const entry = 'platform/metering/preflight/index.mjs';
 const parameterFile = 'platform/metering/preflight/plan.json';
 const cpuFile = 'platform/metering/preflight/cpu.json';
 const executableFiles = [entry, 'platform/metering/preflight/routes.mjs', 'platform/metering/preflight/service.mjs',
+  'platform/local-artifacts.mjs', 'platform/metering/preflight/staging.mjs',
   'platform/offline-dispatch.mjs', 'platform/routes/audit.mjs', 'platform/routes/dispatch.mjs', 'platform/routes/index.mjs',
   'platform/metering/core.mjs', 'platform/metering/index.mjs', 'platform/metering/pricing.mjs', 'platform/metering/registry.mjs',
   'platform/service-evidence/exercise.mjs', 'platform/service-evidence/index.mjs', 'platform/service-evidence/projection.mjs',
@@ -83,8 +84,21 @@ export async function checkPackage() {
 
 if (import.meta.main) {
   const [command = 'inspect', ...extra] = process.argv.slice(2);
-  if (extra.length || !['inspect', 'check'].includes(command)) {
-    console.error('Usage: node platform/metering/preflight/index.mjs [inspect|check]');
+  if (command === 'check-inputs' && extra.length === 1) {
+    try {
+      const inventory = inspectPackage();
+      const { compareInputs } = await import('./staging.mjs');
+      const { manifest, fileSha256 } = inventory.cpuStaging;
+      const result = await compareInputs(extra[0], manifest.inputs);
+      console.log(JSON.stringify({ ...result, manifestSha256: fileSha256, status: 'four-inputs-matched-source-unverified',
+        mayAcquire: false, mayBuild: false, mayRun: false, mayDispatch: false }));
+    } catch {
+      // Filesystem errors may contain local paths or unreviewed file names.
+      console.error('CPU staging refused. Check the local directory, exact inventory, file sizes and SHA-256 pins.');
+      process.exitCode = 1;
+    }
+  } else if (extra.length || !['inspect', 'check'].includes(command)) {
+    console.error('Usage: node platform/metering/preflight/index.mjs [inspect|check|check-inputs <trusted-directory>]');
     process.exitCode = 2;
   } else {
     try {

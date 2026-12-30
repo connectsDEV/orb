@@ -1,4 +1,10 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { compareInputs } from './staging.mjs';
 import { test } from 'node:test';
 import { checkPackage, inspectPackage, reviewedCpuPlan, reviewedPlan } from './index.mjs';
 import { reconcile } from '../../service-evidence/reconcile.mjs';
@@ -34,6 +40,36 @@ test('CPU preparation binds the reviewed inputs and pause without authorizing ac
     assert.throws(() => reviewedCpuPlan(encode({ ...manifest, ...change })), { message: 'Unreviewed offline plan.' });
   }
   assert.throws(() => reviewedPlan(encode(manifest)), /Unreviewed/);
+});
+
+test('input comparison checks the full immutable layout before trusting any bytes', async t => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'private-marker-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const pins = ['alpha', 'bravo'].map(file => ({ file, bytes: 5, sha256: createHash('sha256').update(file).digest('hex') }));
+  const first = join(root, 'alpha'), second = join(root, 'bravo');
+  writeFileSync(first, 'alpha');
+  await assert.rejects(compareInputs(root, pins), /inventory/);
+  writeFileSync(second, 'bravo');
+  assert.deepEqual(await compareInputs(root, pins), { matchedFiles: 2, totalBytes: 10 });
+  writeFileSync(first, 'other');
+  await assert.rejects(compareInputs(root, pins), /digest mismatch/);
+  writeFileSync(second, 'shortened');
+  await assert.rejects(compareInputs(root, pins), /size mismatch/);
+  rmSync(second);
+  mkdirSync(second);
+  await assert.rejects(compareInputs(root, pins), /ordinary file/);
+  rmSync(second, { recursive: true });
+  linkSync(first, second);
+  await assert.rejects(compareInputs(root, pins), /Hard-linked/);
+  writeFileSync(join(root, 'private-marker'), 'never disclose');
+  await assert.rejects(compareInputs(root, pins), /inventory/);
+  for (const path of [root, join(root, 'private-marker-missing'), `${root}/../private-marker`]) {
+    const result = spawnSync(process.execPath, [join(import.meta.dirname, 'index.mjs'), 'check-inputs', path], { encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /CPU staging refused/);
+    assert.doesNotMatch(result.stderr, /private-marker/);
+  }
 });
 
 test('inspection separates the local byte closure from missing live inputs', () => {

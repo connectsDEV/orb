@@ -32,7 +32,8 @@ function stage(directory, except) {
 
 test('artifact CLI refuses prohibited path syntax before candidate filesystem access', () => {
   // The child cannot access the supplied path even if the CLI regresses.
-  const permissions = ['--permission', `--allow-fs-read=${dirname(command)}`];
+  const permissions = ['--permission', `--allow-fs-read=${dirname(command)}`,
+    `--allow-fs-read=${join(dirname(command), '../local-artifacts.mjs')}`];
   for (const candidate of [
     String.raw`\\reserved.invalid\share\circuits`, '//reserved.invalid/share/circuits',
     String.raw`\\?\GLOBALROOT\Device\Null`, String.raw`\\.\NUL`, 'file:///circuits', 'a/../circuits',
