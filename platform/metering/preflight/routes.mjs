@@ -95,7 +95,8 @@ export function checkRoutes({ after }, { projectId, roomId }, plan, auditPins, r
   assert.throws(() => book.issue(creator, serviceRouteId), /Sponsor consent/);
   for (const { routeId, sponsorId } of routes) book.issue(sponsors.get(sponsorId), routeId);
   assert.throws(() => book.read(sponsor, comparisonRouteId), /authority/);
-  assert.throws(() => book.credit(operator, scope(routes[1]), first), /scope/);
+  assert.throws(() => book.credit(operator, { ...scope(routes[0]), roomId: comparisonRoomId }, first), /scope/);
+  assert.throws(() => book.credit(operator, { ...scope(routes[0]), campaignId: routed.comparisonCampaignId }, first), /scope/);
   book.credit(operator, scope(routes[0]), first);
   book.credit(operator, scope(routes[1]), second);
   assert.throws(() => book.credit(operator, scope(routes[0]), first), /Replayed/);
@@ -117,6 +118,6 @@ export function checkRoutes({ after }, { projectId, roomId }, plan, auditPins, r
   const [treasury] = audit.recipients;
   assert.equal(treasury.treasury, confirmed.treasury);
   assert.equal(treasury.observedStroops, payerCut.treasuryAfterRelease);
-  return { confirmed, approvalSha256: approvedDigest, audit, refusals: [...refusals, 'wrong-room', 'wrong-sponsor',
+  return { confirmed, approvalSha256: approvedDigest, audit, refusals: [...refusals, 'wrong-room', 'wrong-campaign', 'wrong-sponsor',
     'replayed-deposit', 'changed-release-amount', 'replayed-release'] };
 }
