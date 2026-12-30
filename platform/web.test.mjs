@@ -9,7 +9,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { createInterface } from 'node:readline';
-import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 test('clean private install distinguishes a live two-seat game from a static preview', { timeout: 30000 }, async t => {
   const start = performance.now();
@@ -60,6 +61,67 @@ test('clean private install distinguishes a live two-seat game from a static pre
   const next = await fetch(`${url}/api/state`, { headers: { authorization: `Bearer ${b.session}` } }).then(r => r.json());
   const second = await post('action', { choice: { take: 1 }, revision: next.state.room.game.revision }, b.session);
   assert.equal(second.state.room.game.public.lights, 4);
+
+  await t.test('a public Last Light player resumes the same seat, acts once and loses control when kicked', async t => {
+    const { resolve } = createRequire(join(cwd, 'package.json'));
+    const { createLobbyClient } = await import(pathToFileURL(resolve('@bagle/lobby/client')).href);
+    const { request } = createLobbyClient({ url });
+    const match = name => request('match', { name, optIn: true, attempt: attempt() }, { signal: t.signal });
+    const ada = await match('Ada');
+    const bo = await match('Bo');
+    assert.equal(ada.state.room.visibility, 'public');
+    assert.equal(bo.state.room.id, ada.state.room.id);
+    const player = ({ session }) => (route, data) => request(route, data, { session, signal: t.signal });
+    const sun = player(ada);
+    const moon = player(bo);
+    await sun('ready', { ready: true });
+    await moon('ready', { ready: true });
+    const { state: started } = await sun('start', {});
+    const { id, seatId, generation } = started.you;
+    assert.equal(seatId, 'Sun');
+    assert.ok(generation > 0);
+    assert.equal(started.you.canAct, true);
+    assert.equal(started.room.game.public.lights, 7);
+    const { revision, choices } = started.room.game;
+    const choice = choices.find(choice => choice.take === 2);
+    assert.deepEqual(choice, { take: 2 });
+    const decision = { choice, revision };
+
+    const reconnectStart = performance.now();
+    const { state: disconnected } = await sun('disconnect', {});
+    assert.equal(disconnected.you.connected, false);
+    assert.equal(disconnected.you.canAct, false);
+    await assert.rejects(sun('action', decision), { status: 409, code: 'disconnected' });
+    const { state: resumed } = await sun('resume', {});
+    const reconnectMs = Math.round(performance.now() - reconnectStart);
+    assert.equal(resumed.room.id, started.room.id);
+    assert.equal(resumed.room.hostId, bo.state.you.id);
+    assert.equal(resumed.room.members.length, 2);
+    assert.equal(resumed.you.id, id);
+    assert.equal(resumed.you.seatId, seatId);
+    assert.equal(resumed.you.generation, generation);
+    assert.equal(resumed.you.connected, true);
+    assert.equal(resumed.you.canAct, true);
+    assert.equal(resumed.room.game.revision, revision);
+    assert.equal(resumed.room.game.public.lights, 7);
+
+    const { action, state: played } = await sun('action', decision);
+    assert.ok(action.submissionId);
+    assert.equal(played.room.game.public.lights, 5);
+    const receipt = played.you.receipt ?? (await sun('state')).state.you.receipt;
+    assert.deepEqual(receipt, { submissionId: action.submissionId, status: 'applied', revision });
+    await assert.rejects(sun('action', decision), { status: 409, code: 'stale' });
+
+    await moon('kick', { memberId: id });
+    await assert.rejects(sun('action', decision), { status: 401, code: 'revoked' });
+    await assert.rejects(sun('resume', {}), { status: 401, code: 'revoked' });
+    await assert.rejects(sun('state'), { status: 401, code: 'revoked' });
+    const { state: remaining } = await moon('state');
+    assert.equal(remaining.room.seats.find(seat => seat.id === seatId).memberId, null);
+    assert.equal(remaining.room.game.public.lights, 5);
+    t.diagnostic(`Disconnect through resume (including disconnected action refusal): ${reconnectMs} ms; ` +
+      'same seat and generation; lights 7 → 5 → 5; replay 409 stale, revoked action/resume/state 401');
+  });
   await writeFile(join(cwd, 'node_modules/@bagle/lobby/package.json'), JSON.stringify({ name: '@bagle/lobby', version: '0.1.0', exports: './server.mjs' }));
   assert.throws(() => check(url), /version mismatch: expected @bagle\/lobby/);
   await writeFile(join(cwd, 'node_modules/@bagle/lobby/package.json'), JSON.stringify({ name: '@bagle/lobby', version: '0.2.0', exports: './server.mjs' }));
