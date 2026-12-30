@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual as isSame } from 'node:util';
 
 const scale = 10_000n;
 const network = Buffer.from('Bagle capacity local fixture v01').toString('hex');
@@ -170,7 +171,7 @@ function allocation(input, book) {
 }
 
 function delivery(input, book, [partial, unavailable]) {
-  const { states, times, policy, meterReports, supplierLog, requests, direct } = input;
+  const { states, times, policy, meterReports, supplierLog, requests } = input;
   const { service } = policy;
   for (const order of [partial, unavailable]) {
     assert(times.dispatch < order.allocation.expires, 'Dispatch used an expired allocation');
@@ -205,33 +206,36 @@ function delivery(input, book, [partial, unavailable]) {
     }
     const q = order.allocation;
     assert(outcome === 'Interrupted' ? 0 < measured && measured < q.units : measured === 0, 'Invalid measured quantity');
-    const released = q.units - measured;
-    const charged = measured * q.price;
-    const returned = released * q.price;
-    const buyer = book.buyers[requests.find(r => r.id === order.id).buyer];
-    const sellerIndex = book.inventories.findIndex(i => i.id === q.inventory);
-    const inv = book.inventories[sellerIndex];
-    inv.held -= q.units;
-    inv.used += measured;
-    inv.available += released;
-    buyer.held -= charged + returned;
-    buyer.paid += charged;
-    book.sellers[sellerIndex].earned += charged;
-    for (const exposure of [book.exposure, book.projectExposure]) {
-      exposure.held -= charged + returned;
-      exposure.paid += charged;
-      exposure.earned += charged;
-    }
-    order.status = 'Settled';
-    order.receipt = { confirmation: attestation.confirmation, outcome, measured, released, charged, returned,
-      directCost: integer(measured * direct.price, 0), at: times.reconcile };
+    settle(input, book, order, 'Settled', attestation.confirmation, outcome, measured, times.reconcile);
   }
   confirmState(states.final, book, 'reconciled');
 }
 
-/** Independently replay the controlled capture; the caller is responsible for capture provenance. */
-export function verifyCapacityCapture(capture, { wasm } = {}) {
-  assert.equal(capture.schema, 'bagle-capacity-fixture/v1');
+function settle(input, book, order, status, confirmation, outcome, measured, at) {
+  const q = order.allocation;
+  const released = q.units - measured;
+  const charged = measured * q.price;
+  const returned = released * q.price;
+  const buyer = book.buyers[input.requests.find(r => r.id === order.id).buyer];
+  const sellerIndex = book.inventories.findIndex(i => i.id === q.inventory);
+  const inv = book.inventories[sellerIndex];
+  inv.held -= q.units;
+  inv.used += measured;
+  inv.available += released;
+  buyer.held -= charged + returned;
+  buyer.paid += charged;
+  book.sellers[sellerIndex].earned += charged;
+  for (const exposure of [book.exposure, book.projectExposure]) {
+    exposure.held -= charged + returned;
+    exposure.paid += charged;
+    exposure.earned += charged;
+  }
+  order.status = status;
+  order.receipt = { confirmation, outcome, measured, released, charged, returned,
+    directCost: integer(measured * input.direct.price, 0), at };
+}
+
+function checkHost(capture, wasm) {
   assert.equal(capture.protocol, 30);
   assert.equal(capture.network, network, 'Not the fictional local market network');
   assert.equal(hex32(capture.scope), scope, 'Capture project scope differs');
@@ -244,6 +248,12 @@ export function verifyCapacityCapture(capture, { wasm } = {}) {
     assert.deepEqual([...wasm.subarray(0, 8)], [0, 97, 115, 109, 1, 0, 0, 0], 'Not a Wasm module');
     assert.equal(hex32(capture.wasmSha256), createHash('sha256').update(wasm).digest('hex'), 'Executable digest differs');
   }
+}
+
+/** Independently replay the controlled capture; the caller is responsible for capture provenance. */
+export function verifyCapacityCapture(capture, { wasm } = {}) {
+  assert.equal(capture.schema, 'bagle-capacity-fixture/v1');
+  checkHost(capture, wasm);
   terms(capture);
   const book = opening(capture);
   const winners = allocation(capture, book);
@@ -255,4 +265,92 @@ export function verifyCapacityCapture(capture, { wasm } = {}) {
     released: settled.reduce((sum, r) => sum + r.released, 0), creatorCost: book.exposure.paid,
     supplierEarnings: book.exposure.earned, directCost, unfilled: book.orders.filter(o => o.status === 'Unfilled').length,
     directNoMoreExpensive: directCost <= book.exposure.paid, marketOutcome: 'held-for-owner' };
+}
+
+/** Replay one qualified-slot book. Eligibility and playable evidence are checked by the qualified operator. */
+export function verifySlotBook(capture, wasm) {
+  assert.equal(capture.schema, 'bagle-qualified-book/v1');
+  assert(wasm, 'Qualified slots require the exact executable');
+  checkHost(capture, wasm);
+  terms(capture);
+  assert(capture.offers.every(offer => offer.units === 1) && capture.requests.every(request => request.units === 1),
+    'Slots are indivisible');
+  const book = opening(capture);
+  allocation(capture, book);
+  const { service } = capture.policy;
+  const reports = new Map();
+  const events = new Set(), confirmations = new Set();
+  let now = capture.times.clear;
+  for (const { command, reply } of capture.steps) {
+    const { op, id, at = now, log, outcome, confirmation } = command;
+    assert(integer(at) >= now, 'Slot ledger moved backwards');
+    if (op === 'state') {
+      assert(!reply.denial, 'Slot recovery read denied');
+      confirmState(reply.state, book, 'recovered slot');
+      continue;
+    }
+    const o = book.orders.find(order => order.id === id);
+    assert(o, 'Unknown slot order');
+    const q = o.allocation;
+    const handling = o.status === 'Dispatched' || o.status === 'Unknown';
+    let denial;
+    switch (op) {
+      case 'dispatch':
+        if (o.status !== 'Reserved') denial = 'Phase';
+        else if (at < service.from || at >= q.expires) denial = 'Timing';
+        else {
+          o.status = 'Dispatched';
+          o.dispatched = at;
+          o.claim = { intent: capture.requests.find(r => r.id === id).intent, market: capture.contract, order: id };
+        }
+        break;
+      case 'cancel':
+        if (o.status === 'Reserved') settle(capture, book, o, 'Cancelled', null, null, 0, at);
+        else if (o.status === 'Dispatched') { o.status = 'Unknown'; o.interrupted = at; }
+        else denial = 'Phase';
+        break;
+      case 'expire':
+        if (o.status === 'Reserved' && at >= q.expires) settle(capture, book, o, 'Expired', null, null, 0, at);
+        else if (o.status === 'Dispatched' && at >= service.until) { o.status = 'Unknown'; o.interrupted = service.until; }
+        else denial = (o.status === 'Reserved' || o.status === 'Dispatched') ? 'Timing' : 'Phase';
+        break;
+      case 'interrupt':
+        if (o.status === 'Dispatched') { o.status = 'Unknown'; o.interrupted = at; }
+        else denial = 'Phase';
+        break;
+      case 'report':
+      case 'reconcile': {
+        if (op === 'report' && reports.has(id)) { denial = 'Duplicate'; break; }
+        if (!handling) { denial = 'Phase'; break; }
+        const cutoff = Math.min(o.interrupted ?? service.until, service.until);
+        assert(Array.isArray(log) && log.length <= 1, 'Invalid measured slot count');
+        if (log.some(row => row.model !== service.model || row.region !== service.region || row.units !== 1 ||
+          !Number.isSafeInteger(row.at) || row.at < o.dispatched || row.at >= cutoff || row.at >= at)) {
+          denial = 'Evidence'; break;
+        }
+        if (op === 'report') {
+          if (!log.length) { denial = 'Evidence'; break; }
+          const key = hex32(log[0].event);
+          assert(!events.has(key), 'Reused service event');
+          events.add(key);
+          reports.set(id, log);
+          assert.deepEqual(reply.supplierLog, log, 'Supplier readback differs');
+        } else {
+          if (!((outcome === 'Delivered' && log.length === 1) || (outcome === 'Unavailable' && !log.length && at >= cutoff))) {
+            denial = 'Evidence'; break;
+          }
+          if (!isSame(log, reports.get(id) ?? [])) { denial = 'Evidence'; break; }
+          assert(!confirmations.has(hex32(confirmation)), 'Duplicate slot confirmation');
+          confirmations.add(confirmation);
+          settle(capture, book, o, 'Settled', confirmation, outcome, log.length, at);
+        }
+        break;
+      }
+      default: assert.fail('Unknown slot operation');
+    }
+    assert.equal(reply.denial, denial, `Wrong ${op} disposition for slot ${id}`);
+    confirmState(reply.state, book, `${op} slot`);
+    if (!denial) now = at;
+  }
+  return book;
 }

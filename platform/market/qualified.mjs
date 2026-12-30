@@ -1,0 +1,260 @@
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { createTournament, pins, rules, verifyServicePlay, verifyStandings } from '@bagle/tournament';
+import { verifySlotBook } from './index.mjs';
+
+const from = 120, until = 140, expires = 135;
+const times = { bid: 108, clear: 110, dispatch: from, interrupt: 124, reconcile: 141 };
+const ledgers = { bid: 108, clear: 110, dispatch: from };
+const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const terms = {
+  model: hash(['Beacon qualified leg', rules]),
+  region: hash(['L', 'free-hold', rules.decisionMs, rules.turnsPerLeg, from, until]),
+};
+const oracleValues = [9800, 10100, 10000];
+const requestInputs = [[44, 46], [33, 45], [22, 45]];
+const accepted = grant => grant.id;
+const order = (state, id) => state.orders.find(row => row.id === id);
+
+function offerFor(marketId, index) {
+  return { marketId, inventory: 10 + 10 * index, ask: 39 + 2 * index, from, until, expires };
+}
+
+function reserveInput({ marketId, permits }) {
+  const offers = permits.map(({ offer, qualification, id }) => ({ id: offer.inventory, ask: offer.ask,
+    expires: offer.expires, rights: hash(['qualified reservation right', qualification, id, offer]) }));
+  const requests = requestInputs.map(([id, max], buyer) => {
+    const bid = { id, buyer, max, expires: 133, bundledIn: null };
+    return { ...bid, intent: hash(['qualified buyer intent', marketId, terms, bid]) };
+  });
+  return { op: 'reserve', terms, offers, requests, direct: { price: offers[0].ask, expires },
+    observations: oracleValues.map(value => ({ value, at: 102 })) };
+}
+
+function denialInputs(input) {
+  return [
+    ['Oracle', { ...input, observations: input.observations.slice(0, 2) }],
+    ['Oracle', { ...input, observations: input.observations.map((o, i) => i ? o : { ...o, at: 100 }) }],
+    ['Oracle', { ...input, observations: input.observations.map((o, i) => i ? o : { ...o, value: 7000 }) }],
+    ['Limit', { ...input, requests: input.requests.map((r, i) => i ? r : { ...r, max: 38 }) }],
+    ['Bundle', { ...input, requests: input.requests.map((r, i) => i ? r : { ...r, bundledIn: input.offers[0].rights }) }],
+  ];
+}
+
+async function competition(consent) {
+  const cup = createTournament();
+  const ports = pins.map(pin => cup.invite(pin.author));
+  const entries = await Promise.all(ports.map((port, i) => port.register(pins[i], consent[i] ?? accepted)));
+  const report = await cup.play(entries);
+  verifyStandings(report);
+  const marketId = randomUUID();
+  const offers = ports.map((_, i) => offerFor(marketId, i));
+  const records = report.qualifications;
+  await assert.rejects(ports[0].permitService(entries[0], offers[0]), /eligible/);
+  await assert.rejects(ports[0].permitService({ ...records[0], entry: entries[1] }, offers[0]), /eligible/);
+  await assert.rejects(ports[0].permitService(records[0], { ...offers[0], payToRank: true }), /service offer/);
+  const permits = await Promise.all(ports.map((port, i) => port.permitService(records[i], offers[i])));
+  return { cup, ports, entries, evidence: { marketId, report, permits } };
+}
+
+function reservation(evidence, state, id, at) {
+  const o = order(state, id);
+  assert(o?.status === 'Dispatched' && o.dispatched === at, 'No matching dispatched allocation');
+  const { allocation } = o;
+  return { marketId: evidence.marketId, inventory: allocation.inventory, order: id,
+    at, price: allocation.price, expires: allocation.expires };
+}
+
+function selected(evidence, allocation) {
+  return evidence.permits.find(permit => permit.offer.inventory === allocation.inventory);
+}
+
+function sample(service, event) {
+  return { event: hash([service.marketId, service.order, event]), ...terms, at: service.at + 1, units: 1 };
+}
+
+function expectedSettlement(id, permit, report, at, metric = verifyServicePlay(permit, report)) {
+  assert(report.service.order === id, 'Service order substituted');
+  assert(['completed', 'timeout'].includes(metric.status), 'Disputed or revoked service must stay reserved');
+  const log = metric.measured ? [sample(report.service, report.leg.effects.findLast(e => e.seatId === 'L').submissionId)] : [];
+  return { op: 'reconcile', id, confirmation: hash(['restricted service meter', permit.id, report]),
+    outcome: metric.measured ? 'Delivered' : 'Unavailable', log, at };
+}
+
+async function withHost(openHost, task) {
+  const host = await openHost();
+  try { return await task(host.request); }
+  finally { await host.close(); }
+}
+
+async function withBook(openHost, evidence, transact) {
+  const input = reserveInput(evidence);
+  return withHost(openHost, async request => {
+    const { host, awards, bids, state, denial } = await request(input);
+    assert(!denial && host, `Qualified bidding refused: ${denial}`);
+    const book = { ...host, schema: 'bagle-qualified-book/v1', times, ledgers, states: { bids, reserved: state }, awards, steps: [] };
+    async function step(command) {
+      const { host: recovered, ...reply } = await request(command);
+      if (command.op === 'state') assert.deepEqual(recovered, host, 'Recovered a different slot book');
+      book.steps.push({ command, reply });
+      return reply;
+    }
+    return { ...evidence, book, plays: await transact(step, state) };
+  });
+}
+
+const op = (op, id, at) => ({ op, id, at });
+
+/** Exercise trusted local fixture principals only. openHost creates a fresh Wasm host session. */
+export async function runQualifiedExercise({ openHost, wasm }) {
+  const live = await competition([accepted, grant => grant.service && grant.kind === 'decision' ? new Promise(() => {}) : grant.id]);
+  const delivered = await withBook(openHost, live.evidence, async step => {
+    for (const id of [44, 22]) {
+      const allocation = order((await step({ op: 'state' })).state, id).allocation;
+      live.cup.checkService(selected(live.evidence, allocation));
+      await step(op('dispatch', id, from));
+    }
+    const { state } = await step({ op: 'state' });
+    const plays = [];
+    for (const id of [44, 22]) {
+      const booking = reservation(live.evidence, state, id, from);
+      const permit = selected(live.evidence, booking);
+      await assert.rejects(live.cup.playService({ ...permit, id: 'substituted' }, booking), /eligible/);
+      await assert.rejects(live.cup.playService(permit, { ...booking, at: booking.expires }), /reservation/);
+      const report = await live.cup.playService(permit, booking);
+      await assert.rejects(live.cup.playService(permit, booking), /reservation/);
+      plays.push({ id, report });
+    }
+    await step(op('interrupt', 44, 124));
+    await step({ op: 'state' }); // recover from host state without resubmitting either dispatch
+    const [completed, missed] = plays;
+    const supplier = completed.report.leg.applied.findLast(([, holder]) => holder === `${pins[0].author}:1`);
+    assert(supplier && completed.report.leg.handback?.reason === 'completed', 'No completed supplier observation');
+    await step({ ...op('report', 44, 125), log: [sample(completed.report.service, supplier[0])] });
+    const meter = expectedSettlement(44, live.evidence.permits[0], completed.report, 126);
+    await step(meter);
+    await step(op('expire', 22, 140));
+    const unavailable = expectedSettlement(22, live.evidence.permits[1], missed.report, 141);
+    await step(unavailable);
+    await step(unavailable);
+    live.ports[0].revoke();
+    assert.throws(() => live.cup.checkService(live.evidence.permits[0]), /eligible/);
+    return plays;
+  });
+
+  const unused = await competition([]);
+  const released = await withBook(openHost, unused.evidence, async step => {
+    await step(op('cancel', 44, 111));
+    await step(op('dispatch', 22, 133));
+    await step(op('expire', 22, 133));
+    return [];
+  });
+
+  const disputed = await competition([grant => {
+    if (grant.service && grant.kind === 'decision') disputed.cup.dispute(disputed.entries[0]);
+    return grant.id;
+  }]);
+  const frozen = await withBook(openHost, disputed.evidence, async (step, state) => {
+    const permit = selected(disputed.evidence, order(state, 44).allocation);
+    await step(op('cancel', 22, 111));
+    disputed.cup.checkService(permit);
+    const dispatched = await step(op('dispatch', 44, from));
+    const booking = reservation(disputed.evidence, dispatched.state, 44, from);
+    const report = await disputed.cup.playService(permit, booking);
+    assert.throws(() => disputed.cup.checkService(permit), /eligible/);
+    await step(op('interrupt', 44, 124));
+    await step({ op: 'state' });
+    return [{ id: 44, report }];
+  });
+
+  const denials = [];
+  for (const [expected, command] of denialInputs(reserveInput(delivered))) {
+    const denial = await withHost(openHost, async request => (await request(command)).denial);
+    assert.equal(denial, expected);
+    denials.push({ command, denial });
+  }
+  const evidence = { schema: 'bagle-qualified-slots/v1', delivered, released, frozen, denials };
+  return { evidence, summary: verifyQualifiedCapture(evidence, { wasm }) };
+}
+
+function checkBook(scenario, wasm) {
+  const { report, permits, book, marketId } = scenario;
+  verifyStandings(report);
+  assert.equal(typeof marketId, 'string');
+  assert.equal(report.qualifications.length, 2, 'Two actual qualified entries are required');
+  assert.equal(permits.length, 2);
+  assert.notEqual(permits[0].id, permits[1].id);
+  for (const [i, permit] of permits.entries()) {
+    assert(typeof permit.id === 'string' && permit.id.length);
+    assert.deepEqual(permit.qualification, report.qualifications[i]);
+    assert.deepEqual(permit.rules, rules);
+    assert.deepEqual(permit.offer, { ...offerFor(marketId, i), role: 'L', opponent: 'free-hold',
+      responseMs: rules.decisionMs, decisionCap: rules.turnsPerLeg });
+  }
+  const input = reserveInput(scenario);
+  assert.deepEqual(book.policy.service, { ...terms, from, until, rate: 1 });
+  assert.deepEqual(book.times, times);
+  assert.deepEqual(book.ledgers, ledgers);
+  assert.deepEqual(book.offers, input.offers.map(o => ({ ...o, units: 1 })));
+  assert.deepEqual(book.states.bids.inventories.map(inv => inv.rights), input.offers.map(o => o.rights));
+  assert.deepEqual(book.requests, input.requests.map(r => ({ ...r, units: 1 })));
+  assert.deepEqual(book.direct, { ...input.direct, units: 1, terms: book.policy.service, id: 1, provider: book.actors.direct.address });
+  assert.deepEqual(book.observations.map(({ source, ...o }) => o), input.observations);
+  return verifySlotBook(book, wasm);
+}
+
+function checkPlays(scenario, ids) {
+  assert.deepEqual(scenario.plays.map(play => play.id), ids);
+  const roomIds = new Set(scenario.report.legs.map(leg => leg.roomId));
+  return scenario.plays.map(({ id, report }) => {
+    assert(!roomIds.has(report.leg.roomId), 'Repeated competition or service room');
+    roomIds.add(report.leg.roomId);
+    const dispatched = scenario.book.steps.find(({ command }) => command.op === 'dispatch' && command.id === id);
+    assert(dispatched, 'Service has no contract dispatch');
+    const booking = reservation(scenario, dispatched.reply.state, id, dispatched.command.at);
+    const permit = selected(scenario, booking);
+    assert.deepEqual(report.service, { ...booking, permit: permit.id });
+    return { metric: verifyServicePlay(permit, report), permit, report };
+  });
+}
+
+/** Check JSON, separately remeasure gameplay and reconcile all units with the exact Wasm capture. */
+export function verifyQualifiedCapture(capture, { wasm } = {}) {
+  assert.equal(capture.schema, 'bagle-qualified-slots/v1');
+  const { delivered, released, frozen } = capture;
+  const scenarios = [delivered, released, frozen];
+  assert.equal(new Set(scenarios.map(s => s.marketId)).size, 3);
+  assert.equal(new Set(scenarios.map(s => s.report.tournamentId)).size, 3);
+  const [paid, unused, dispute] = scenarios.map(scenario => checkBook(scenario, wasm));
+  const [onTime, missed] = checkPlays(delivered, [44, 22]);
+  checkPlays(released, []);
+  const [contested] = checkPlays(frozen, [44]);
+  assert.equal(onTime.metric.status, 'completed');
+  assert.equal(missed.metric.status, 'timeout');
+  assert.equal(contested.metric.status, 'disputed');
+  const meter = expectedSettlement(44, onTime.permit, onTime.report, 126, onTime.metric);
+  const unavailable = expectedSettlement(22, missed.permit, missed.report, 141, missed.metric);
+  assert.deepEqual(delivered.book.steps.map(step => step.command), [
+    { op: 'state' }, op('dispatch', 44, 120), { op: 'state' }, op('dispatch', 22, 120), { op: 'state' },
+    op('interrupt', 44, 124), { op: 'state' }, { ...op('report', 44, 125), log: meter.log }, meter,
+    op('expire', 22, 140), unavailable, unavailable,
+  ]);
+  assert.deepEqual(released.book.steps.map(step => step.command), [op('cancel', 44, 111), op('dispatch', 22, 133), op('expire', 22, 133)]);
+  assert.deepEqual(frozen.book.steps.map(step => step.command), [op('cancel', 22, 111), op('dispatch', 44, 120),
+    op('interrupt', 44, 124), { op: 'state' }]);
+  assert.deepEqual(capture.denials, denialInputs(reserveInput(delivered)).map(([denial, command]) => ({ command, denial })));
+
+  const charged = order(paid, 44).receipt;
+  const returned = order(paid, 22).receipt;
+  assert.equal(order(paid, 33).status, 'Unfilled');
+  assert.equal(charged.charged, charged.directCost, 'Direct comparison must be price-matched');
+  assert.equal(returned.charged, 0);
+  assert.equal(unused.exposure.held, 0);
+  assert.equal(dispute.exposure.held, order(dispute, 44).allocation.price);
+  return { tier: 'controlled-local-wasm', unit: 'nonredeemable', measured: charged.measured,
+    availability: { completed: charged.measured, committed: delivered.book.awards.length },
+    responses: [onTime.metric, missed.metric, contested.metric], creatorCost: paid.exposure.paid,
+    supplierEarnings: paid.exposure.earned, directCost: charged.directCost, directSupplierEarnings: charged.directCost,
+    returnedAfterMiss: returned.returned, returnedUnused: order(unused, 44).receipt.returned + order(unused, 22).receipt.returned,
+    frozenForDispute: dispute.exposure.held, marketOutcome: 'held-for-owner' };
+}

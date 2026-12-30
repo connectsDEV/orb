@@ -15,10 +15,18 @@ async function refusal(request, expected) {
 }
 
 const expired = Symbol();
-async function timedConsent(slot, grant, interrupted) {
+async function timedConsent(slot, grant, interrupted, start) {
   let timer;
   try {
-    const cutoff = new Promise(resolve => { timer = setTimeout(resolve, rules.decisionMs, expired); });
+    const deadline = start + rules.decisionMs;
+    const cutoff = new Promise(resolve => {
+      function checkDeadline() {
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) resolve(expired);
+        else timer = setTimeout(checkDeadline, Math.ceil(remaining));
+      }
+      checkDeadline();
+    });
     const pending = [slot.consent(grant), cutoff];
     if (interrupted) pending.push(interrupted);
     return await Promise.race(pending);
@@ -26,24 +34,28 @@ async function timedConsent(slot, grant, interrupted) {
 }
 
 // The controller gets exactly its projection. The entrant approves a scope, not a choice.
-async function decide(player, view) {
+async function decide(player, view, service, interrupted, responses) {
   const { slot, seatId, client } = player;
   if (player.fallback || slot.stopped) return null;
   const grant = Object.freeze({ kind: 'decision', id: randomUUID(), entry: slot.entry,
-    roomId: client.scope.roomId, seatId, generation: view.authority.generation, turn: view.revision, rules });
+    roomId: client.scope.roomId, seatId, generation: view.authority.generation, turn: view.revision, rules,
+    ...(service && { service }) });
   const start = performance.now();
-  const answer = await timedConsent(slot, grant);
-  if (slot.stopped) return null;
+  const answer = await timedConsent(slot, grant, service && interrupted, start);
+  if (slot.stopped) {
+    if (service) responses.push({ turn: view.revision, elapsedMs: performance.now() - start, status: slot.stopped });
+    return null;
+  }
   const choice = answer === grant.id && performance.now() - start < rules.decisionMs ? choose(slot.pin, view) : null;
   const elapsedMs = performance.now() - start;
   if (elapsedMs >= rules.decisionMs || answer === expired) slot.stopped = 'timeout';
   else if (answer !== grant.id) slot.stopped = 'revoked';
   else if (!view.choices.includes(choice)) slot.stopped = 'illegal_choice';
-  else return { choice, consent: grant.id, elapsedMs };
-  return null;
+  if (service) responses.push({ turn: view.revision, elapsedMs, status: slot.stopped ?? 'accepted' });
+  return slot.stopped ? null : { choice, consent: grant.id, elapsedMs };
 }
 
-export async function playLeg(pair, interrupted) {
+export async function playLeg(pair, interrupted, service) {
   const started = performance.now();
   const labels = new Map();
   let time = 0, game, carrier;
@@ -68,6 +80,7 @@ export async function playLeg(pair, interrupted) {
     const { scope } = await operator.request('create', beacon);
     const { roomId } = scope;
     const seats = [], players = [], handoffs = [], effects = [];
+    const responses = service ? [] : undefined;
 
     async function claim(seatId, label, slot) {
       const begin = performance.now();
@@ -81,11 +94,12 @@ export async function playLeg(pair, interrupted) {
       const { result: { offerId } } = await operator.request('offer', { seatId, memberId, expiresAtMs });
       const consent = randomUUID();
       if (slot) {
-        const grant = Object.freeze({ kind: 'pair', id: consent, roomId, seatId, memberId, entry: slot.entry, rules });
-        if (pair.some(s => s.stopped)) throw new Error('Pair interrupted.');
+        const grant = Object.freeze({ kind: 'pair', id: consent, roomId, seatId, memberId, entry: slot.entry, rules,
+          ...(service && { service }) });
+        if (pair.some(s => s?.stopped)) throw new Error('Pair interrupted.');
         const requested = performance.now();
-        const answer = await timedConsent(slot, grant, interrupted);
-        if (pair.some(s => s.stopped)) throw new Error('Pair interrupted.');
+        const answer = await timedConsent(slot, grant, interrupted, requested);
+        if (pair.some(s => s?.stopped)) throw new Error('Pair interrupted.');
         if (answer === expired || performance.now() - requested >= rules.decisionMs) throw new Error('Pair timeout.');
         if (answer !== consent) throw new Error('Pair consent refused.');
       }
@@ -100,7 +114,7 @@ export async function playLeg(pair, interrupted) {
 
     for (const [i, seatId] of ['L', 'R'].entries()) {
       const slot = pair[i];
-      const { client, view, receipt } = await claim(seatId, slot.pin.author, slot);
+      const { client, view, receipt } = await claim(seatId, slot?.pin.author ?? 'FreeHold', slot);
       const other = i ? 'L' : 'R';
       receipt.refused = {
         illegal: await refusal(client.request('action', command(view, 'grant-budget')), 'illegal_choice'),
@@ -108,16 +122,21 @@ export async function playLeg(pair, interrupted) {
         offer: await refusal(client.request('offer', { seatId: other, memberId: client.memberId, expiresAtMs: rules.turnMs }), 'forbidden'),
       };
       seats.push(receipt);
-      players.push({ slot, seatId, client });
+      players.push({ slot, seatId, client, fallback: !slot });
+    }
+
+    async function release(client, view) {
+      const { result } = await operator.request('revoke', view.authority);
+      if (result.status !== 'vacant') throw new Error('Unresolved effect.');
+      const former = await snapshot(client);
+      if (former.private !== null || former.authority || former.choices.length) throw new Error('Revocation failed.');
+      return former;
     }
 
     async function fallback(player, view) {
       const begin = performance.now();
       const { client, slot, seatId } = player;
-      const { result } = await operator.request('revoke', view.authority);
-      if (result.status !== 'vacant') throw new Error('Unresolved effect.');
-      const former = await snapshot(client);
-      if (former.private !== null || former.authority || former.choices.length) throw new Error('Revocation failed.');
+      const former = await release(client, view);
       const next = await claim(seatId, 'Fallback', null);
       const late = await refusal(client.request('action', command(view, 'push')), 'revoked');
       handoffs.push({ ...next.receipt, turn: view.revision, reason: slot.stopped, late,
@@ -128,7 +147,7 @@ export async function playLeg(pair, interrupted) {
     }
 
     const start = (await snapshot(players[0].client)).public;
-    let finish = start;
+    let finish = start, lastServiceView;
     while (finish.winner === null) {
       if (effects.length >= rules.turnsPerLeg * 2) throw new Error('Decision budget exceeded.');
       // Both observe before either acts. No opponent intent, operator, token or callback enters choose().
@@ -139,9 +158,10 @@ export async function playLeg(pair, interrupted) {
       }
       // A synchronous callback must not consume the other seat's wall-clock allowance.
       const decisions = [];
-      for (const [i, player] of players.entries()) decisions.push(await decide(player, views[i]));
+      for (const [i, player] of players.entries()) decisions.push(await decide(player, views[i], service, interrupted, responses));
+      if (service) lastServiceView = views[0];
       for (const [i, player] of players.entries()) {
-        if (player.slot.stopped && !player.fallback) views[i] = await fallback(player, views[i]);
+        if (!player.fallback && player.slot.stopped) views[i] = await fallback(player, views[i]);
         const { client } = player;
         const decision = player.fallback ? { choice: 'hold', consent: null } : decisions[i];
         const view = views[i];
@@ -162,8 +182,18 @@ export async function playLeg(pair, interrupted) {
     if (!same(applied, effects.map(row => [row.submissionId, `${labels.get(row.memberId)}:${row.generation}`]))) {
       throw new Error('Game effect mismatch.');
     }
+    let handback = null;
+    if (service && !players[0].fallback) {
+      const begin = performance.now();
+      const { client, slot } = players[0];
+      const former = await release(client, lastServiceView);
+      handback = { reason: slot.stopped ?? 'completed', formerPrivate: former.private !== null,
+        late: await refusal(client.request('action', command(lastServiceView, 'push')), 'revoked'),
+        elapsedMs: performance.now() - begin };
+    }
     await operator.request('close', {});
-    return { roomId, seats, start, finish, effects, applied, handoffs, elapsedMs: performance.now() - started };
+    return { roomId, seats, start, finish, effects, applied, handoffs, elapsedMs: performance.now() - started,
+      ...(service && { responses, handback }) };
   } finally {
     try { await carrier?.close(); }
     finally { try { await host.shutdown(); } finally { game?.stop(); } }

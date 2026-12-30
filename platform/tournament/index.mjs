@@ -2,9 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual as same } from 'node:util';
 import { checkInstall, digest, pins, rules } from './rules.mjs';
 import { playLeg } from './play.mjs';
-import { verifyStandings } from './verify.mjs';
+import { verifyServicePlay, verifyStandings } from './verify.mjs';
 
-export { pins, rules, verifyStandings };
+export { pins, rules, verifyServicePlay, verifyStandings };
 export { practicePolicy } from './rules.mjs';
 
 // Score the two public final boards. The checker independently replays every move.
@@ -19,6 +19,17 @@ function score(legs) {
   rows.sort((a, b) => b.points - a.points);
   if (rows[1].points < rows[0].points) rows[1].rank = 2;
   return rows;
+}
+
+function serviceOffer(offer) {
+  const { marketId, inventory, ask, from, until, expires } = offer;
+  const terms = { marketId, inventory, ask, from, until, expires };
+  if (!same(offer, terms) || typeof marketId !== 'string' || !marketId || ![inventory, ask, from, until, expires]
+      .every(value => Number.isSafeInteger(value) && value > 0) || !(from < expires && expires <= until)) {
+    throw new Error('Invalid service offer.');
+  }
+  return Object.freeze({ ...terms, role: 'L',
+    opponent: 'free-hold', responseMs: rules.decisionMs, decisionCap: rules.turnsPerLeg });
 }
 
 // One trusted host, one competition. Only the corresponding invitation goes to each author.
@@ -48,11 +59,12 @@ export function createTournament() {
         slot.stopped = 'revoked';
         interrupted.resolve();
       },
-      async permitService(record) {
+      async permitService(record, offer) {
         const qualification = qualifications.find(q => q.entry === slot.entry);
         if (!qualification || !same(record, qualification) || slot.permit || !current()) throw new Error('Not eligible.');
         const grant = Object.freeze({ kind: 'service', id: randomUUID(), qualification, rules,
-          scope: 'one local Beacon seat for one leg; no spend' });
+          scope: 'one local Beacon seat for one leg; no spend',
+          ...(offer === undefined ? {} : { offer: serviceOffer(offer) }) });
         if (await slot.consent(grant) !== grant.id) throw new Error('Service consent refused.');
         if (slot.permit || !current()) throw new Error('Not eligible.');
         return slot.permit = grant;
@@ -63,6 +75,12 @@ export function createTournament() {
   function current() {
     checkInstall();
     return slots.every(slot => !slot.stopped);
+  }
+
+  function eligible(permit) {
+    const slot = current() && slots.find(s => s.permit && same(permit, s.permit));
+    if (!slot) throw new Error('Not eligible.');
+    return slot;
   }
 
   return Object.freeze({
@@ -95,8 +113,26 @@ export function createTournament() {
       return { ...results, standings, qualifications: [...qualifications] };
     },
     checkService(permit) {
-      if (!current() || !slots.some(s => s.permit && same(permit, s.permit))) throw new Error('Not eligible.');
+      eligible(permit);
       return true;
+    },
+    async playService(permit, reservation) {
+      const slot = eligible(permit);
+      const offer = slot.permit.offer;
+      const { marketId, inventory, order, at, expires, price } = reservation;
+      if (!offer || slot.used || marketId !== offer.marketId || inventory !== offer.inventory ||
+          ![order, at, expires, price].every(value => Number.isSafeInteger(value) && value > 0) ||
+          !(offer.from <= at && at < expires && expires <= offer.expires)) throw new Error('Invalid service reservation.');
+      // Claim once before opening the room; an interrupted attempt may have applied effects.
+      slot.used = true;
+      const service = Object.freeze({ marketId, inventory, order, at, expires, price, permit: slot.permit.id });
+      let stopped;
+      const playing = {
+        pin: slot.pin, entry: slot.entry, consent: slot.consent,
+        get stopped() { return slots.find(s => s.stopped)?.stopped ?? stopped; },
+        set stopped(reason) { stopped = reason; },
+      };
+      return { service, leg: await playLeg([playing, null], interrupted.promise, service) };
     },
   });
 }
