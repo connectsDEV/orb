@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { createServer } from 'node:http';
  import { existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs';
 import { extname, resolve } from 'node:path';
@@ -78,7 +79,32 @@ export function demo({ directory, checkout, storePath } = {}) {
     }
   });
   server.once('close', () => kit.close());
-  return { server, capabilities };
+  let closing;
+  function close() {
+    return closing ??= (async () => {
+      const stopped = server.listening && new Promise((resolve, reject) =>
+        server.close(error => error ? reject(error) : resolve()));
+      if (stopped) server.closeAllConnections();
+      await Promise.all([stopped, kit.close()]);
+    })();
+  }
+  return { server, capabilities, close };
+}
+
+export async function listenDemo({ port = 0, ...options } = {}) {
+  let app;
+  try {
+    app = demo(options);
+    app.server.listen(port, '127.0.0.1');
+    await once(app.server, 'listening');
+    const origin = new URL('http://127.0.0.1');
+    origin.port = app.server.address().port;
+    return { ...app, url: origin.origin };
+  } catch (error) {
+    if (app) await app.close();
+    else await options.checkout?.close?.();
+    throw error;
+  }
 }
 
  async function configuredCheckout() {
@@ -95,14 +121,12 @@ export function demo({ directory, checkout, storePath } = {}) {
    return createCheckout({ storePath: resolve('.bagle/checkout.sqlite'), pins, rpcUrl, maxFeeStroops, expiresAt: Number(expires) });
  }
  
- export async function launch({ directory } = {}) {
-   const checkout = await configuredCheckout();
-   const { server, capabilities } = demo({ directory, checkout });
-  server.listen(48373, '127.0.0.1', () => {
-    console.log('http://127.0.0.1:48373/ · Free guest play (this computer only)');
-     if (capabilities.detention) console.log('Detention: /detention/ · Night Council: /council/');
-    console.log(`Local proof: ${capabilities.local ? 'available' : 'needs prover and parameters'} · Testnet: ${capabilities.testnet ? 'configured' : 'disabled'}`);
-  });
+export async function launch({ directory } = {}) {
+  const checkout = await configuredCheckout();
+  const { server, capabilities, url } = await listenDemo({ port: 48373, directory, checkout });
+  console.log(`${url}/ · Free guest play (this computer only)`);
+  if (capabilities.detention) console.log('Detention: /detention/ · Night Council: /council/');
+  console.log(`Local proof: ${capabilities.local ? 'available' : 'needs prover and parameters'} · Testnet: ${capabilities.testnet ? 'configured' : 'disabled'}`);
   return server;
 }
 

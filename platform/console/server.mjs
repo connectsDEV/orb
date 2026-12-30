@@ -128,23 +128,27 @@ export async function listenConsole() {
   };
 }
 
+export async function runConsoleCommand(app, line) {
+  const [verb, first, second, ...rest] = line.trim().split(/\s+/);
+  try {
+    if (verb === 'allow') console.log(`Approved until ${new Date(app.allow(first, second, rest)).toISOString()}.`);
+    else if (verb === 'export' && !rest.length) console.log(JSON.stringify(await app.exportCut(first, second)));
+    else if (verb === 'accounts' && !second) console.log(JSON.stringify(await app.exportAccounts(first)));
+    else console.error('Unknown command.');
+  } catch (error) {
+    console.error(error.code === 'restart_required' ? 'Studio expired. Export evidence, quit and restart.' :
+      'Refused. Check tab, role, project and event.');
+  }
+}
+
 if (import.meta.main) {
   const app = await listenConsole();
   console.log(`${app.url}\nallow <tab code> creator|operator|player|sponsor alpha [beta]  ·  export <project> <event>  ·  accounts <project>  ·  quit`);
   const terminal = createInterface({ input: process.stdin });
   try {
     for await (const line of terminal) {
-      const [verb, first, second, ...rest] = line.trim().split(/\s+/);
-      try {
-        if (verb === 'quit') break;
-        if (verb === 'allow') console.log(`Approved until ${new Date(app.allow(first, second, rest)).toISOString()}.`);
-        else if (verb === 'export' && !rest.length) console.log(JSON.stringify(await app.exportCut(first, second)));
-        else if (verb === 'accounts' && !second) console.log(JSON.stringify(await app.exportAccounts(first)));
-        else console.error('Unknown command.');
-      } catch (error) {
-        console.error(error.code === 'restart_required' ? 'Studio expired. Export evidence, quit and restart.' :
-          'Refused. Check tab, role, project and event.');
-      }
+      if (/^\s*quit(?:\s|$)/.test(line)) break;
+      await runConsoleCommand(app, line);
     }
   } finally { terminal.close(); await app.close(); }
 }

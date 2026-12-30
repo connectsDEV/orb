@@ -72,6 +72,8 @@ export function select(path, kit) {
   } else {
     if (paths.has(path) || synthetic.has(path)) return true;
     if (path === 'AGENTS.md' || path.startsWith('.agents/') || path.startsWith('artifacts/') ||
+        path.startsWith('entry/') ||
+        path === 'tools/release/combined-policy.mjs' || path === 'tools/release/combined.test.mjs' ||
         path === 'docs/adr/0001-public-harness-interface.md' ||
         path === 'docs/room-v2.md' || path === 'docs/beacon-v2.json' ||
         path.startsWith('platform/') ||
@@ -101,7 +103,7 @@ const publicUrls = new Set([
 ]);
 const marker = /^(?:504b0[357]0[468]|1f8b08|7f454c46|89504e470d0a1a0a|474946383[79]61|255044462d|0061736d|526172211a07|377abcaf271c)/u;
 
-function scan(text, path, kit) {
+function scan(text, path, kit, approvedUrls) {
   if (secret.test(text) || bearer.test(text) || envSecret.test(text)) throw new Error(`${path}: possible credential`);
   if (/^\s*(?:-\s*)?["']?(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|password|secret|private[_-]?key|stellar[_-]?seed)["']?\s*:[ \t]*[^\s#]/imu.test(text)
       && /\.ya?ml$/iu.test(path)) throw new Error(`${path}: possible credential`);
@@ -113,7 +115,7 @@ function scan(text, path, kit) {
   for (const [raw] of text.matchAll(urlPattern)) {
     const value = raw.replace(/[.,;]+$/u, '');
     if (raw === 'https://...') continue;
-    if (publicUrls.has(value) || /^https:\/\/registry\.npmjs\.org\/[\w@./-]+$/u.test(value)) continue;
+    if (publicUrls.has(value) || approvedUrls?.includes(value) || /^https:\/\/registry\.npmjs\.org\/[\w@./-]+$/u.test(value)) continue;
     if ((kit || path === 'tools/release/kit-policy.mjs') && kitPublicUrls.has(value)) continue;
     if (kit && (kitLoopbackTemplates.get(path) === value || kitTestUrls.get(path) === value)) continue;
     if (path === 'kit/package-lock.json' && kitFundingUrls.has(value)) continue;
@@ -130,7 +132,8 @@ function scan(text, path, kit) {
   }
 }
 
-export function review(path, bytes, digest, kit) {
+export function review(path, bytes, digest, kit, approvedUrls, vectorDigest) {
+  if (vectorDigest !== undefined && digest !== vectorDigest) throw new Error(`${path}: changed reviewed verification vectors`);
   if (kitPins.has(path)) {
     if (!kit || kitPins.get(path) !== digest) throw new Error(`${path}: changed reviewed kit artifact`);
     if (path.endsWith('.woff2') || path.endsWith('/pk.bin') || path === liveReceipt) return;
@@ -153,8 +156,8 @@ export function review(path, bytes, digest, kit) {
   }
   const unescaped = text.replace(/\\\/\\\/(?=[\da-z.-]+(?:[/:]|["'\s]))/giu, '//')
     .replace(/%([\da-f]{2})/giu, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
-  scan(text, path, kit);
-  if (unescaped !== text) scan(unescaped, path, kit);
+  scan(text, path, kit, approvedUrls);
+  if (unescaped !== text) scan(unescaped, path, kit, approvedUrls);
   for (const [encoded] of text.matchAll(/[\da-f]{48,}|[a-z\d+/_-]{24,}={0,2}/giu)) {
     if (path === 'tools/stellar/session.test.mjs' && encoded === ['0061736d', '0100000000020152'].join('')) continue;
     const bytes = Buffer.from(encoded, /^(?:[\da-f]{2})+$/iu.test(encoded) ? 'hex' : 'base64');
@@ -162,7 +165,8 @@ export function review(path, bytes, digest, kit) {
     if (marker.test(bytes.subarray(0, 16).toString('hex')) || inner.startsWith('SQLite format 3\0')) {
       throw new Error(`${path}: embedded binary artifact`);
     }
-    if (bytes.length > 512 && control.test(inner)) throw new Error(`${path}: opaque embedded artifact`);
-    scan(inner, path, kit);
+    // The exact NIST vector fixture includes fixed hex keys and signatures.
+    if (vectorDigest === undefined && bytes.length > 512 && control.test(inner)) throw new Error(`${path}: opaque embedded artifact`);
+    scan(inner, path, kit, approvedUrls);
   }
 }

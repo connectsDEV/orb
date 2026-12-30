@@ -1,7 +1,7 @@
 // Test only. Rust consumes public outputs in the real SAC host; no private key is exported or persisted.
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -30,6 +30,14 @@ async function run() {
     return { proposal, signature: signProposal(proposal, key) };
   };
   const apply = (entry, proof = { signature: entry.signature }) => book.approveHybridChange(a.administrator, entry.proposal, proof);
+  const refused = (action, reason) => {
+    let message;
+    assert.throws(action, error => {
+      message = error.message;
+      return reason.test(message);
+    });
+    return message;
+  };
   const deniedSpend = (nonce, amount) => {
     const request = f.intent(book, { nonce, amount });
     f.approvals(book, request);
@@ -78,7 +86,7 @@ async function run() {
     assert.throws(() => book.proposeBudget(a.administrator, { total: '120', daily: '80', expiresAt: first.proposal.expiresAt }), /ML-DSA/);
     assert.throws(() => book.approveBudget(a.coApprover, first.proposal), /ML-DSA/);
     assert.throws(() => book.approveHybridChange(a.coApprover, first.proposal, { signature: first.signature }), /role required/);
-    assert.throws(() => apply(first, {}), /Missing/);
+    const missingProof = refused(() => apply(first, {}), /Missing/);
     assert.throws(() => apply(first, { signature: first.signature + '00' }), /exact ML-DSA/);
     const wrongContext = signProposal(first.proposal, initial, Buffer.from('unrelated synthetic approval'));
     assert.throws(() => apply(first, { signature: wrongContext }), /Invalid active/);
@@ -91,7 +99,8 @@ async function run() {
     }
     deniedSpend('1', '60');
     assert.equal(book.snapshot(a.auditor).limits.daily, '50');
-    assert.equal(apply(first).revision, 2);
+    const approved = apply(first);
+    assert.equal(approved.revision, 2);
     assert.throws(() => apply(first), /Stale/);
     deniedSpend('2', '81');
 
@@ -115,7 +124,7 @@ async function run() {
     assert.throws(() => apply(rotation, proofs), /Stale/);
     const second = signedBudget('120', '70', replacement);
     const retired = signProposal(second.proposal, initial);
-    assert.throws(() => apply(second, { signature: retired }), /Invalid active/);
+    const retiredKey = refused(() => apply(second, { signature: retired }), /Invalid active/);
     assert.equal(apply(second).revision, 4);
     deniedSpend('4', '11');
     const secondPlan = spend('5', '10');
@@ -128,15 +137,27 @@ async function run() {
     book.stop(a.administrator);
     book.close();
     book = f.open(path);
-    assert.throws(() => apply(afterStop), /Spending stopped/);
+    const stopped = refused(() => apply(afterStop), /Spending stopped/);
     const { hybridPublicKey: _, ...unprotected } = f.policy;
     const registry = openSpendingRegistry(path);
     try {
       const legacy = offlineFixture(unprotected);
       assert.throws(() => registry.openPolicy(legacy.approval(registry), a, f.clock), /different spending policy/);
     } finally { registry.close(); }
-    assert.equal(book.snapshot(a.auditor).limits.daily, '70');
-    assert.equal(book.snapshot(a.auditor).issued, '70');
+    const final = book.snapshot(a.auditor);
+    assert.equal(final.limits.daily, '70');
+    assert.equal(final.issued, '70');
+    const receiptPath = process.env.BAGLE_HYBRID_AUDIT_OUT;
+    if (receiptPath) {
+      writeFileSync(receiptPath, JSON.stringify({
+        approvalMode: approved.approvalMode,
+        dailyLimits: [start.limits.daily, approved.daily, final.limits.daily],
+        revision: final.revision,
+        spent: final.issued,
+        feeExposure: final.fees,
+        refusals: { missingProof, retiredKey, stopped },
+      }), { flag: 'wx' });
+    }
 
     emit('stopped', { afterStop });
   } finally {

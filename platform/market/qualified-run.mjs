@@ -3,11 +3,10 @@ import { spawn } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { runQualifiedExercise, verifyQualifiedCapture } from '@bagle/market-evidence/qualified';
 
 const prefix = 'BAGLE_QUALIFIED ';
 
-function openHost(wasmPath, executable, args) {
+export function openHost(wasmPath, executable, args) {
   const child = spawn(executable, args, { shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'],
     env: { ...process.env, CARGO_NET_OFFLINE: 'true', BAGLE_MARKET_TEST_WASM: wasmPath } });
   const exit = new Promise(resolve => {
@@ -38,22 +37,25 @@ function openHost(wasmPath, executable, args) {
   };
 }
 
-try {
-  const [mode, capturePath, wasmArg, separator, executable, ...args] = process.argv.slice(2);
-  assert(capturePath && wasmArg && ((mode === 'verify' && separator === undefined) ||
-      (mode === 'run' && separator === '--' && executable)),
-    'Usage: qualified-run.mjs verify CAPTURE.json EXACT.wasm | run CAPTURE.json EXACT.wasm -- HOST [ARGS...]');
-  const wasmPath = resolve(wasmArg);
-  const wasm = readFileSync(wasmPath);
-  if (mode === 'run') {
-    const { evidence, summary } = await runQualifiedExercise({ openHost: () => openHost(wasmPath, executable, args), wasm });
-    writeFileSync(capturePath, JSON.stringify(evidence, null, 2), { flag: 'wx' });
-    console.log(JSON.stringify(summary));
-  } else {
-    const evidence = JSON.parse(readFileSync(capturePath, 'utf8'));
-    console.log(JSON.stringify(verifyQualifiedCapture(evidence, { wasm })));
+if (import.meta.main) {
+  try {
+    const [mode, capturePath, wasmArg, separator, executable, ...args] = process.argv.slice(2);
+    assert(capturePath && wasmArg && ((mode === 'verify' && separator === undefined) ||
+        (mode === 'run' && separator === '--' && executable)),
+      'Usage: qualified-run.mjs verify CAPTURE.json EXACT.wasm | run CAPTURE.json EXACT.wasm -- HOST [ARGS...]');
+    const { runQualifiedExercise, verifyQualifiedCapture } = await import('@bagle/market-evidence/qualified');
+    const wasmPath = resolve(wasmArg);
+    const wasm = readFileSync(wasmPath);
+    if (mode === 'run') {
+      const { evidence, summary } = await runQualifiedExercise({ openHost: () => openHost(wasmPath, executable, args), wasm });
+      writeFileSync(capturePath, JSON.stringify(evidence, null, 2), { flag: 'wx' });
+      console.log(JSON.stringify(summary));
+    } else {
+      const evidence = JSON.parse(readFileSync(capturePath, 'utf8'));
+      console.log(JSON.stringify(verifyQualifiedCapture(evidence, { wasm })));
+    }
+  } catch (error) {
+    console.error(`Qualified market refused: ${error.message}`);
+    process.exitCode = 1;
   }
-} catch (error) {
-  console.error(`Qualified market refused: ${error.message}`);
-  process.exitCode = 1;
 }

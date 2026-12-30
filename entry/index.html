@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bagle Game Kit · Local workspace</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.mjs"></script>
+</head>
+<body>
+  <header><a href="#play"><i></i>Bagle Game Kit</a><nav><a href="#play">Play</a><a href="#build">Build</a><a href="#evidence">Verify</a></nav></header>
+  <main>
+    <section id="play">
+      <small>01 / Play · Loopback only</small>
+      <h1>Who takes the next turn?</h1>
+      <p>Give a friend one decision, hand it back to a bot or switch the board without changing the room. Open each player in a fresh tab. No wallet or paid model needed.</p>
+      <div id="games"></div>
+    </section>
+    <section id="build">
+      <small>02 / Build</small>
+      <h2>Give your coding agent a room</h2>
+      <p>From the source root, create a fresh Council project. Ask your agent to replace a policy with a guest for one ballot and keep the game in charge of the outcome.</p>
+      <pre><code>node kit/cli.mjs init sample
+node kit/cli.mjs check sample
+node kit/cli.mjs demo sample</code></pre>
+      <details><summary>Connect the agent and inspect your own game</summary>
+      <p>In the new project, install the project-local skill. Review it before use. Set your agent’s stdio MCP command to Node with the absolute CLI path and <code>mcp</code> argument. It cannot approve a release or sign a payment.</p>
+      <pre><code>cd sample
+node ../kit/cli.mjs install-skill codex
+node ../kit/cli.mjs mcp</code></pre>
+      <p>For your own trusted game, use <code>node kit/cli.mjs import &lt;directory&gt;</code> from the source root and review the proposed file list. See kit/README.md for preview consent, seat handoff and release planning.</p></details>
+    </section>
+    <section id="evidence">
+      <small>03 / Verify · Local fixtures</small>
+      <h2>What did this run prove?</h2>
+      <p>Each check runs in a separate local fixture, not your open match. Inspect the accepted result, the refusal and what remains unverified. No testnet operations or real payments.</p>
+      <p id="status" role="status">Connecting to your workspace…</p>
+      <div id="reports"></div>
+    </section>
+  </main>
+  <footer>Keep this terminal private. Type <code>quit</code> there to close the workspace.</footer>
+</body>
+</html>

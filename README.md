@@ -8,13 +8,13 @@ Bagle is a game development kit. The goal is to let creators bring an existing g
 
 The private v1 kit lets a compatible game offer a ballot on loopback. The server hosts the decision, the client proposes a choice for a leased seat, and the game confirms the effect. Free play needs neither a wallet nor paid AI. An optional local proof checks a seven-seat tally against commitments, not the origin of the votes or a testnet payment.
 
-Night Council is an in-house starter, not independent adoption. Detention is a showcase, not the boundary of the product. General multiplayer, hosting, a creator console, markets and cross-network operation are qualification targets, not features of this version.
+Night Council is an in-house starter, not independent adoption. Detention is a showcase, not the boundary of the product. The [combined local workspace](entry/README.md) also runs Beacon multiplayer, four renderers, a creator console and offline Stellar exercises from source. These are not all included in the ballot npm package. No hosted, commercial or live settlement result is implied.
 
 In the full checkout, `docs/room-v2.md` specifies the portable game harness and `docs/beacon-v2.json` pins the shared conformance exercise. These are design inputs, not v1 package commands or a runtime qualification.
 
 ## How to run
 
-For the kit in a full checkout, start with `kit/README.md`. In the private package, use its included README. For the separate Ship source archive, follow the study below.
+For the combined workspace, [prepare the locked inputs](entry/README.md) and run `node entry/start.mjs --proofs`. For the standalone author package, start with `kit/README.md`. For the separate Ship source archive, follow the study below.
 
 ### Historical Ship and inference study
 
