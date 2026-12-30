@@ -42,6 +42,9 @@ for (const [label, change, error] of [
   ['displaced policy pin', c => { c.delivered.permits[0].qualification.entry.pin.digest = '0'.repeat(64); }, /Service consent differs/],
   ['transposed registration consent', c => { c.delivered.permits[0].kind = 'register'; }, /Service consent differs/],
   ['missing unused permit scope', c => { delete c.released.permits[1].scope; }, /Service consent differs/],
+  ['direct supplier authorizing a different pool', c => {
+    c.delivered.book.direct.terms.region = c.delivered.book.offers[1].rights;
+  }, /strictly deep-equal/],
   ['direct quote policy substitution', c => {
     c.delivered.comparator.policyDigest = c.delivered.permits[1].qualification.entry.pin.digest;
     c.delivered.comparator.right = c.delivered.book.offers[1].rights;

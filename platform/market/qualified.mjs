@@ -7,10 +7,10 @@ const from = 120, until = 140, expires = 135;
 const times = { bid: 108, clear: 110, dispatch: from, interrupt: 124, reconcile: 141 };
 const ledgers = { bid: 108, clear: 110, dispatch: from };
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const terms = {
-  model: hash(['Beacon qualified leg', rules]),
-  region: hash(['L', 'free-hold', rules.decisionMs, rules.turnsPerLeg, from, until]),
-};
+// Both suppliers bid into one fixture pool. The contract's region key names
+// that pool by its direct comparator right, not by geographic location.
+const rightFor = permit => hash(['qualified reservation right', permit]);
+const pool = right => ({ model: hash(['Beacon qualified leg', rules, 'L', 'free-hold', from, until]), region: right });
 const oracleValues = [9800, 10100, 10000];
 const requestInputs = [[44, 46], [33, 45], [22, 45]];
 const accepted = grant => grant.id;
@@ -22,7 +22,8 @@ function offerFor(marketId, index) {
 
 function reserveInput({ marketId, permits }) {
   const offers = permits.map(permit => ({ id: permit.offer.inventory, ask: permit.offer.ask,
-    expires: permit.offer.expires, rights: hash(['qualified reservation right', permit]) }));
+    expires: permit.offer.expires, rights: rightFor(permit) }));
+  const terms = pool(offers[0].rights);
   const direct = { price: offers[0].ask, expires };
   const benchmark = { ...direct, right: offers[0].rights };
   const requests = requestInputs.map(([id, max], buyer) => {
@@ -35,7 +36,8 @@ function reserveInput({ marketId, permits }) {
 
 function comparisonFor(evidence, input, direct) {
   const [offer] = input.offers;
-  return { quoteId: direct.id, inventory: offer.id, right: offer.rights,
+  assert.equal(direct.terms.region, offer.rights, 'Direct supplier did not authorize this right');
+  return { quoteId: direct.id, inventory: offer.id, right: direct.terms.region,
     policyDigest: evidence.permits[0].qualification.entry.pin.digest };
 }
 
@@ -77,15 +79,15 @@ function selected(evidence, allocation) {
   return evidence.permits.find(permit => permit.offer.inventory === allocation.inventory);
 }
 
-function sample(service, event) {
-  return { event: hash([service.marketId, service.order, event]), ...terms, at: service.at + 1, units: 1 };
+function sample(service, event, permit) {
+  return { event: hash([service.marketId, service.order, event]), ...pool(rightFor(permit)), at: service.at + 1, units: 1 };
 }
 
 function expectedSettlement(id, permit, report, at, metric = verifyServicePlay(permit, report)) {
   assert(report.service.order === id, 'Service order substituted');
   assert(['completed', 'timeout', 'revoked'].includes(metric.status), 'Disputed or uncertain service must stay reserved');
   if (metric.status === 'revoked') assert(report.leg.handoffs.length === 1, 'Withdrawal without verified fallback');
-  const log = metric.measured ? [sample(report.service, report.leg.effects.findLast(e => e.seatId === 'L').submissionId)] : [];
+  const log = metric.measured ? [sample(report.service, report.leg.effects.findLast(e => e.seatId === 'L').submissionId, permit)] : [];
   return { op: 'reconcile', id, confirmation: hash(['restricted service meter', permit.id, report]),
     outcome: metric.measured ? 'Delivered' : 'Unavailable', log, at };
 }
@@ -167,7 +169,7 @@ export async function runQualifiedExercise({ openHost, wasm }) {
     const [completed, missed] = plays;
     const supplier = completed.report.leg.applied.findLast(([, holder]) => holder === `${pins[0].author}:1`);
     assert(supplier && completed.report.leg.handback?.reason === 'completed', 'No completed supplier observation');
-    await step({ ...op('report', 44, 125), log: [sample(completed.report.service, supplier[0])] });
+    await step({ ...op('report', 44, 125), log: [sample(completed.report.service, supplier[0], live.evidence.permits[0])] });
     const meter = expectedSettlement(44, live.evidence.permits[0], completed.report, 126);
     await step(meter);
     await step(op('expire', 22, 140));
@@ -214,7 +216,7 @@ function checkBook(scenario, wasm) {
         opponent: 'free-hold', responseMs: rules.decisionMs, decisionCap: rules.turnsPerLeg } }, 'Service consent differs');
   }
   const input = reserveInput(scenario);
-  assert.deepEqual(book.policy.service, { ...terms, from, until, rate: 1 });
+  assert.deepEqual(book.policy.service, { ...input.terms, from, until, rate: 1 });
   assert.deepEqual(book.times, times);
   assert.deepEqual(book.ledgers, ledgers);
   assert.deepEqual(book.offers, input.offers.map(o => ({ ...o, units: 1 })));

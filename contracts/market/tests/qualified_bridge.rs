@@ -180,6 +180,9 @@ impl Host {
             self.auth(seller, "offer", (id, &terms));
             invoke(c.try_offer(&id, &terms))?;
         }
+        if c.inventory(&INVENTORY_IDS[0]).rights != self.policy.service.region {
+            return Err(invalid("direct benchmark must authorize the first qualified inventory right"));
+        }
         let direct = &input["direct"];
         fields(direct, &["price", "expires"])?;
         let terms = Direct { provider: self.direct.clone(), service: self.policy.service.clone(), units: 1,
