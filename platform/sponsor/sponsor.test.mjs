@@ -130,7 +130,8 @@ test('managed evidence compares only separately billed hosted costs, never the t
   const charges = f.read(), effects = f.effects();
   const [a] = charges.attempts;
   const quote = { scope: charges.scope, allocationId: charges.allocationId, provider, model: charges.servedModel,
-    capUsd: '0.010239', feeUsd: '0.01' };
+    capUsd: '0.010239', feeUsd: '0.01',
+    meterCapsUsd: { input: '0.00004', cache_read: '0.000004', cache_write: '0.000005', output: '0.00019' } };
   const row = { id: 'ab'.repeat(16), request_group_id: a.requestGroupId, attempt_count: 1, attempt_position: 1,
     provider, model: charges.servedModel, deployment_paid: true, source: 'gateway', status: 'success',
     billing_meters: { input: '4', cache_read: '2', cache_write: '1', output: '1' }, cost: '0.000239',
@@ -147,6 +148,10 @@ test('managed evidence compares only separately billed hosted costs, never the t
   assert.equal(result.rows[0].tariffStroops, '12');
   assert.equal(result.rows[0].effect, 'unknown');
   assert.equal(compare(row, { ...quote, capUsd: '0.010238999999999999' }).reason, 'over-cap');
+  const shifted = structuredClone(row);
+  Object.assign(shifted.pricing_breakdown[0], { rate_per_million: '20', cost: '0.00008' });
+  Object.assign(shifted.pricing_breakdown[3], { rate_per_million: '150', cost: '0.00015' });
+  assert.equal(compare(shifted, quote, { ...statement, rows: [{ ...statement.rows[0], usageRow: shifted }] }).reason, 'over-meter-cap');
   assert.equal(compare({ ...row, deployment_paid: false }).reason, 'not-hosted');
   assert.equal(compare({ ...row, attempt_count: 2 }).reason, 'unsupported-group');
   assert.equal(compare({ ...row, cost: null }).reason, 'unpriced-or-unsupported');

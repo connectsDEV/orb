@@ -20,13 +20,15 @@ const rowFields = ['id', 'request_group_id', 'attempt_count', 'attempt_position'
 /** One complete, controlled operator cut. No statement collection, authorization or dispatch. */
 export function compareManaged({ charges, effects, quote, usage, statement }, { quotePin, statementPin }) {
   const core = reconcile(charges, effects);
-  insist(exact(quote, ['scope', 'allocationId', 'provider', 'model', 'capUsd', 'feeUsd']) && digest(quote) === quotePin &&
+  insist(exact(quote, ['scope', 'allocationId', 'provider', 'model', 'capUsd', 'feeUsd', 'meterCapsUsd']) &&
+    exact(quote.meterCapsUsd, meters) && digest(quote) === quotePin &&
     exact(quote.scope, scopeKeys) && same(quote.scope, charges.scope, scopeKeys) && quote.allocationId === charges.allocationId &&
     quote.provider === charges.provider && quote.model === charges.servedModel, 'Wrong managed quote.');
   insist(exact(statement, ['source', 'allocationId', 'currency', 'rows']) && digest(statement) === statementPin &&
     statement.source === 'synthetic-operator-statement' && statement.currency === 'USD' &&
     statement.allocationId === charges.allocationId && Array.isArray(statement.rows), 'Wrong payer statement.');
   const cap = units(quote.capUsd), fee = units(quote.feeUsd);
+  const remaining = new Map(meters.map(name => [name, units(quote.meterCapsUsd[name])]));
   const hold = reason => ({ status: 'held', reason, comparisonUsd: null, collectibleUsd: null, core });
   if (charges.services.agentService || charges.services.bundledCompute) return hold('compute-already-included');
   if (!charges.attempts.length || !Array.isArray(usage) || usage.length !== charges.attempts.length ||
@@ -59,8 +61,11 @@ export function compareManaged({ charges, effects, quote, usage, statement }, { 
       const name = line.meter;
       insist(!seen.has(name) && line.units === quantities[name] && line.units === row.billing_meters[name] &&
         BigInt(line.units) * units(line.rate_per_million) === units(line.cost) * 1_000_000n, 'Duplicate or inconsistent token line.');
+      const amount = units(line.cost);
+      if (amount > remaining.get(name)) return hold('over-meter-cap');
+      remaining.set(name, remaining.get(name) - amount);
       seen.add(name);
-      cost += units(line.cost);
+      cost += amount;
     }
     if (seen.size !== meters.length) return hold('incomplete-pricing');
     insist(cost === units(row.cost) && (attempt.providerReportedUsd === null || units(attempt.providerReportedUsd) === cost),
