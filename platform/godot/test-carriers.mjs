@@ -9,12 +9,12 @@ export function memoryWebSocket(accept) {
       assert.equal(this.readyState, 1);
       queueMicrotask(() => { if (this.peer.readyState === 1) this.peer.dispatchEvent(new MessageEvent('message', { data: text })); });
     }
-    close() {
+    close(code = 1000, reason = '') {
       if (this.readyState === 3) return;
       this.readyState = this.peer.readyState = 3;
       queueMicrotask(() => {
-        this.dispatchEvent(new Event('close'));
-        this.peer.dispatchEvent(new Event('close'));
+        this.dispatchEvent(new CloseEvent('close', { code, reason }));
+        this.peer.dispatchEvent(new CloseEvent('close', { code, reason }));
       });
     }
   }
