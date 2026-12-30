@@ -60,6 +60,8 @@ const vectors = 'contracts/policy/src/fips204-sigver.json';
 const urls = new Map([
   [vectors, [acvp + 'prompt.json', acvp + 'expectedResults.json']],
   ['entry/start.mjs', [loopbackAddress]],
+  ['submission/detention.patch', [loopbackAddress]],
+  ['submission/README.md', ['sorodoom', 'zkp-pong', 'quarterly-ascension'].map(name => https + 'stellar.org/frontier/projects/' + name + '/')],
   ['platform/console/server.mjs', [requestHost, loopbackAddress]],
   ['platform/lobby/server.mjs', [loopbackAddress]],
   ['platform/metering/sdk/package-lock.json', [
@@ -93,5 +95,38 @@ export const combined = {
   },
   inspect(path, bytes, digest) {
     review(path, bytes, digest, true, urls.get(path), path === vectors ? vectorDigest : undefined);
+  },
+};
+
+// The submission is a separate, history-free product. Never promote a local
+// rehearsal or discover evidence by scanning a working directory.
+const prefix = 'submission/';
+const submissionPins = new Map([
+  ['submission/LICENSE', 'f8364926580ea0e3fcf0124ab05d27882887d58040979c6b9ff308c1c98eb002'],
+  ['submission/detention.patch', 'd3f9b8669d51b146fee1374bcbd4634956a934dcfacaef44baa9bb3dc3866c35'],
+  ['submission/evidence/verdict.json', '9669ab211918c3fce94ff954f9d2bb88624b2c575b892e35bf2c74524b65d508'],
+  ['submission/evidence/release.json', '7244e76e264c09c03862e9192e52b4e398c30f2b32f48c416f3b2688fc12269c'],
+]);
+const extra = new Set(['submission/README.md', 'submission/NOTICE', 'submission/.gitattributes', ...submissionPins.keys()]);
+export const submission = {
+  name: 'submission', tools, required: new Set([...required, ...extra]),
+  pathspecs: [...combined.pathspecs, 'submission'],
+  receipt: 'submission/evidence/verdict.json',
+  release: 'submission/evidence/release.json',
+  context: 'badf15f9bb464fe17e1818a453bea5d73b7359c1650189b8c05d87ece5fd0194',
+  select(path) {
+    return extra.has(path) || combined.select(path);
+  },
+  inspect(path, bytes, digest) {
+    if (submissionPins.has(path) && digest !== submissionPins.get(path)) {
+      throw new Error(`${path}: changed reviewed submission input`);
+    }
+    // Exact pinned receipt contains opaque XDR. Verify it with the separate
+    // release pins and context before emitting any files.
+    if (path !== this.receipt) combined.inspect(path, bytes, digest);
+  },
+  destination(path) {
+    if (path === '.gitattributes' || (path.startsWith('tools/release/') && path !== 'tools/release/kit-pack.mjs')) return null;
+    return path.startsWith(prefix) ? path.slice(prefix.length) : path;
   },
 };

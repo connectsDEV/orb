@@ -1,0 +1,94 @@
+Bagle Game Kit — license and source notices
+
+Original included Bagle code, assets and project-generated proof inputs under
+brianzilla's control: MIT, see LICENSE and kit/LICENSE. The license does not
+replace the separate terms below or apply to the rest of the development tree.
+
+Detention, Please! · After the Bell was created by brianzilla for MozQuest.
+The original school code, art and sound precede the Bagle integration. See
+examples/detention/LICENSE and examples/detention/NOTICE for authorship and the
+34-file school baseline at 2be9dd3becc15a25397bc567fcdb9bb695228110.
+The exact integration delta is detention.patch: scoped guest control, final
+ballot pause, certificate controls and conformance checks. It is not a full
+upstream game release.
+
+The three school WOFF2 files retain the SIL Open Font License 1.1:
+- Atkinson Hyperlegible 400 and 700 (embedded version 1.006), copyright 2020
+  Braille Institute of America, Inc. See
+  examples/detention/school/licenses/atkinson-OFL.txt.
+- Bricolage Grotesque 800 (embedded version 1.001), copyright 2022 The
+  Bricolage Grotesque Project Authors (ateliertriay/bricolage). See
+  examples/detention/school/licenses/bricolage-OFL.txt.
+The font bytes trace to the school snapshot and are pinned in the private
+export manifest. That snapshot does not identify a font upstream revision or
+record how those exact WOFF2 files were produced.
+
+The Bagle Verdict BN254 pairing check and point encodings adapt Stellar
+Development Foundation's stellar/soroban-examples, revision
+2c482d3eafba836731fcde04569bf07aeac0aeaa. The example is
+groth16_verifier/contracts/bn254_verifier (Apache License 2.0); see
+contracts/verdict/LICENSE and contracts/verdict/NOTICE. The latter records
+the fixed tally statement and scalar encoding, pinned verification key and
+deployment checks added by Bagle. See contracts/verdict/LICENSE-MIT for
+original Bagle portions. The checked-in demonstration parameters in
+kit/parameters/plurality-7-v1 were generated for the project's circuit with
+the Gnark toolchain from kit/prover. Its manifest pins pk.bin,
+verification_key.json and vk-contract.json. The random single-developer
+setup is unaudited; regenerating it does not recreate these bytes or verify
+an old receipt. The proving key is a setup output, not a signing credential.
+
+Dependency manifests and locks identify external packages, not bundled
+copies or a complete inventory of license texts. See package-lock.json in
+kit, tools/stellar, platform/releases, platform/renderers and
+platform/metering/sdk; the contracts' Cargo.lock files; and kit/prover/go.mod
+and kit/prover/go.sum. External packages use their upstream terms, including
+GPL-3.0 for snarkjs, Apache-2.0 for Gnark and Gnark Crypto, and MIT for
+gnark-to-snarkjs. A lock can lack a license field or refer to a license file
+in the package; consult the resolved upstream package, not this notice, for
+its terms. No installed dependency trees are included.
+
+The optional local metering exercise requires the separately built, unaudited
+Stellar Development Foundation stellar-experimental/one-way-channel,
+revision 25dea1b303495a7a4184af7605bbb7671ff08da6 (Apache License 2.0).
+Neither its source nor its Wasm is bundled. See contracts/metering-host/README.md
+for the required channel Wasm digest and the limits of the simulated exercise.
+
+Source and evidence chronology (UTC)
+
+- Original deadline, 29 Dec 2026 20:00: source snapshot
+  19682115f193ae7ec5eafe31a0a26eb690e91629. The school integration and
+  local proof inputs already existed at this point; the paid receipt did not.
+- During the extension, the combined local source rehearsal was pinned at
+  6c1c46c71392d97a993d63148c695aaff0007ea5. That revision supplied the
+  unchanged Verdict Wasm deployed to Stellar testnet. The verifier was then
+  updated to account for canonical Stellar fee debits and refunds separately
+  from game effects (79c5264889053b5bec01f9e9475fa213547dc806).
+- The 30 Dec automated guest meeting, seal and certification ran from
+  ed398485a37129dfc03b5688db3b42bd5d360929. That revision excluded variable
+  RPC diagnostics from comparisons of confirmed effects. The public evidence
+  pair, evidence/verdict.json and evidence/release.json, records that run,
+  not the original deadline or the local rehearsal. The same receipt was
+  independently corroborated with the later verifier at
+  55e7d55faefc89e45cf8e14b0be18933abb990e8. It tolerates RPC reorderings across
+  supported independent ledger keys within an operation, not altered effects,
+  operation or payout order, or order within a key. No new payment was made.
+- The submission staging baseline is
+  7cba4c3409ccd3aef69d8d1859d2ac1fa6b763ef. See README.md for public evidence
+  pins and verification commands. Offline proof validity is not ledger
+  inclusion, and the receipt does not attest to a human vote.
+
+NIST test data
+
+The National Institute of Standards and Technology (NIST) ACVP-Server project
+is the source of the test vectors in contracts/policy/src/fips204-sigver.json.
+On 29 Dec 2026 Bagle extracted ML-DSA-65 signature-verification cases 32 and 40
+(vector set 42, group 3) from gen-val/json-files/ML-DSA-sigVer-FIPS204/
+prompt.json and expectedResults.json at c719d09ba78c58c8a2083f0967c23fafb2e088bc
+and combined the selected inputs and expected outcomes into a test fixture.
+The pinned upstream project README gives the following license notice:
+
+NIST-developed software is provided by NIST as a public service. You may use, copy, and distribute copies of the software in any medium, provided that you keep intact this entire notice. You may improve, modify, and create derivative works of the software or any portion of the software, and you may copy and distribute such modifications or works. Modified works should carry a notice stating that you changed the software and should note the date and nature of any such change. Please explicitly acknowledge the National Institute of Standards and Technology as the source of the software.
+
+NIST-developed software is expressly provided "AS IS." NIST MAKES NO WARRANTY OF ANY KIND, EXPRESS, IMPLIED, IN FACT, OR ARISING BY OPERATION OF LAW, INCLUDING, WITHOUT LIMITATION, THE IMPLIED WARRANTY OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, NON-INFRINGEMENT, AND DATA ACCURACY. NIST NEITHER REPRESENTS NOR WARRANTS THAT THE OPERATION OF THE SOFTWARE WILL BE UNINTERRUPTED OR ERROR-FREE, OR THAT ANY DEFECTS WILL BE CORRECTED. NIST DOES NOT WARRANT OR MAKE ANY REPRESENTATIONS REGARDING THE USE OF THE SOFTWARE OR THE RESULTS THEREOF, INCLUDING, BUT NOT LIMITED TO, THE CORRECTNESS, ACCURACY, RELIABILITY, OR USEFULNESS OF THE SOFTWARE.
+
+You are solely responsible for determining the appropriateness of using and distributing the software and you assume all risks associated with its use, including but not limited to the risks and costs of program errors, compliance with applicable laws, damage to or loss of data, programs or equipment, and the unavailability or interruption of operation. This software is not intended to be used in any situation where a failure could cause risk of injury or damage to property. The software developed by NIST employees is not subject to copyright protection within the United States.

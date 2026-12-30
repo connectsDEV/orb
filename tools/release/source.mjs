@@ -15,12 +15,15 @@ const usage = `Private source rehearsal (Node 26, Git, from the source checkout)
   node tools/release/source.mjs verify-kit <revision> <output-directory>
   node tools/release/source.mjs stage-combined <revision> <new-output-directory>
   node tools/release/source.mjs verify-combined <revision> <output-directory>
+  node tools/release/source.mjs stage-submission <revision> <new-output-directory>
+  node tools/release/source.mjs verify-submission <revision> <output-directory>
   node tools/release/source.mjs verify-kit-pack <revision> <output-directory> <unpacked-directory> <private-pack-directory>
 The private pack directory must contain exactly the tarball and its npm pack --json
 output (pack.json). Pack from the verified unpack with --offline and --ignore-scripts.
 Use the printed full commit ID to verify. Only committed blobs are archived. The kit
 and combined profiles require the checkout's exporter, policies, and ZIP code to match
 the named revision. The combined profile never includes live receipts.
+Submission requires locked Kit dependencies for the offline proof and signed receipt check.
 Use a private output location outside the checkout.
 Creates bagle-source.zip, bagle-source.zip.sha256 and manifest.json.
 No publication, release or licensing approval, build verification, or ledger checks.`;
@@ -124,24 +127,39 @@ async function checkExporter({ revision, selected }, profile, live) {
   }
 }
 
-async function checkLiveReceipt({ bytes, digest }) {
+async function checkLiveReceipt({ bytes, digest }, profile, selected) {
   const receipt = JSON.parse(decoder.decode(bytes));
   if (receipt?.networkPassphrase === 'local' || receipt?.contractId === 'local') {
     throw new Error('A local proof cannot be exported as a live verdict');
   }
   const { verifyReceipt } = await import('../../kit/receipt.mjs');
-  await verifyReceipt(bytes, { digest });
+  const pins = profile.release
+    ? JSON.parse(decoder.decode(selected.find(entry => entry.path === profile.release).bytes))
+    : undefined;
+  await verifyReceipt(bytes, { digest, context: profile.context, pins });
 }
 
 function prepare({ revision, selected, hasShip }, scope, profile, live) {
+  if (profile?.destination) {
+    const outputs = new Set();
+    selected = selected.flatMap(entry => {
+      const path = profile.destination(entry.path);
+      if (path === null) return [];
+      if (outputs.has(path.toLowerCase())) throw new Error(`Duplicate export path: ${path}`);
+      outputs.add(path.toLowerCase());
+      return path === entry.path ? entry : [{ ...entry, path, source: entry.path }];
+    }).sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+  }
   const archive = zip(selected);
   const digest = sha256(archive);
   const manifest = {
     format: 'bagle-source-rehearsal/v1', scope, revision, archive: { name: archiveName, sha256: digest },
     adaptedUpstream: hasShip ? [upstream] : [],
-    ...(profile ? { profile: profile.name, evidence: { local: localReceipt, live: live ? liveReceipt : null } } : {}),
-    files: selected.map(({ path, object, executable, bytes, digest }) => ({
-      path, blob: object, mode: executable ? '100755' : '100644', size: bytes.length, sha256: digest,
+    ...(profile ? { profile: profile.name, evidence: { local: localReceipt,
+      live: live ? (profile.destination ? profile.destination(live.path) : live.path) : null,
+      ...(profile.release ? { release: profile.destination(profile.release), context: profile.context } : {}) } } : {}),
+    files: selected.map(({ path, source, object, executable, bytes, digest }) => ({
+      path, source, blob: object, mode: executable ? '100755' : '100644', size: bytes.length, sha256: digest,
     })),
   };
   return new Map([
@@ -197,19 +215,21 @@ if (args.length === 1 && ['--help', '-h'].includes(command)) {
   console.log(usage);
 } else if ((checkingPack ? args.length !== 5
   : args.length !== 3 || !['stage', 'verify', 'stage-kit', 'verify-kit',
-    'stage-combined', 'verify-combined'].includes(command)) || args.some(arg => !arg)) {
+    'stage-combined', 'verify-combined', 'stage-submission', 'verify-submission'].includes(command)) || args.some(arg => !arg)) {
   console.error(usage);
   process.exitCode = 2;
 } else {
   try {
     const profile = checkingPack || command.endsWith('-kit') ? kitProfile
-      : command.endsWith('-combined') ? (await import('./combined-policy.mjs')).combined : undefined;
+      : command.endsWith('-combined') ? (await import('./combined-policy.mjs')).combined
+      : command.endsWith('-submission') ? (await import('./combined-policy.mjs')).submission : undefined;
     const source = readRevision(ref, profile);
-    const live = profile === kitProfile ? source.selected.find(({ path }) => path === liveReceipt) : undefined;
+    const receiptPath = profile === kitProfile ? liveReceipt : profile?.receipt;
+    const live = receiptPath && source.selected.find(({ path }) => path === receiptPath);
     if (profile) await checkExporter(source, profile, live);
-    if (live) await checkLiveReceipt(live);
+    if (live) await checkLiveReceipt(live, profile, source.selected);
     const description = !profile ? scope : (live
-      ? 'private kit source rehearsal; pinned live receipt included; ledger not checked here'
+      ? `private ${profile.name} source rehearsal; pinned live receipt included; ledger not checked here`
       : `LOCAL-ONLY private ${profile.name} source rehearsal; local proof only, no live Stellar receipt`)
       + '; not a release, rights approval, or build result';
     const files = prepare(source, description, profile, live);

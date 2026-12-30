@@ -14,3 +14,4 @@ contracts/policy/** text eol=lf
 examples/detention/** text eol=lf
 examples/detention/school/fonts/*.woff2 -text
 tools/release/*.mjs text eol=lf
+submission/** text eol=lf
