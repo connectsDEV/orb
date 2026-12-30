@@ -90,40 +90,25 @@ export async function runGamePractice(kit, binding, { policyRef, consent, illega
     const since = performance.now();
     const pairing = await openPairing(kit, match, leaseTtlMs);
     try {
-      const { pairCode, agentId } = await pairing.ui('pair');
-      const { policy: player, close } = await kit.launchPolicy(pairing.origin, pairCode);
-      try {
-        const observed = await player.observe();
-        const paired = pairing.agent.client;
-        const view = await snapshot(paired);
-        const { projection } = await pairing.ui('state');
-        if (observed.status !== 'observed' || observed.agentId !== agentId || observed.generation !== view.authority.generation ||
-            observed.revision !== view.revision || observed.choiceCount !== view.choices.length || !view.choices.length) {
-          throw new Error('Wrong player lease or no open decision.');
-        }
-        record('human', agent, humanView.authority, view,
-          projection.authority !== null || projection.private !== null || projection.choices.length !== 0, since, 'pair');
-        denials.delegatedHuman = await refused(match.command('action', {
-          revision: beforePair.revision, choice: beforePair.choices[0],
-        }), 'forbidden');
-        if (handback === 'stop') {
-          const { submissionId } = await player.act();
-          await confirm(agent, view.authority, view.revision, submissionId, paired);
-          const { outcome } = await player.wait();
-          if (outcome?.submissionId !== submissionId || outcome.status !== 'applied') throw new Error('Missing player outcome.');
-        }
-        const returning = performance.now();
-        if (handback === 'timeout') match.elapse(leaseTtlMs);
-        const stop = () => pairing.ui('revoke');
-        if (handback === 'stop' && (await stop()).status !== 'left') throw new Error('Player handback is draining.');
-        const late = await player.act();
-        const code = handback === 'stop' ? 'revoked' : 'expired';
-        if (late.status !== 'stopped' || late.code !== code) throw new Error('Stale player still active.');
-        denials.lateAgent = late.code;
-        if (handback === 'timeout' && (await stop()).status !== 'left') throw new Error('Player handback is draining.');
-        record(agent, 'human', view.authority, await snapshot(human.client),
-          (await player.observe()).status !== 'stopped', returning, handback);
-      } finally { await close(); }
+      denials.lateAgent = await pairing.rehearse({ timeout: handback === 'timeout',
+        async inspect({ agent: participant, agentId, observed, projection }) {
+          const view = await snapshot(participant.client);
+          if (observed.status !== 'observed' || observed.agentId !== agentId || observed.generation !== view.authority.generation ||
+              observed.revision !== view.revision || observed.choiceCount !== view.choices.length || !view.choices.length) {
+            throw new Error('Wrong player lease or no open decision.');
+          }
+          record('human', agent, humanView.authority, view,
+            projection.authority !== null || projection.private !== null || projection.choices.length !== 0, since, 'pair');
+          denials.delegatedHuman = await refused(match.command('action', {
+            revision: beforePair.revision, choice: beforePair.choices[0],
+          }), 'forbidden');
+          return { authority: view.authority, revision: view.revision, client: participant.client };
+        },
+        confirm: ({ authority, revision, client }, submissionId) => confirm(agent, authority, revision, submissionId, client),
+        async handback({ view, previousCovered, returning }) {
+          record(agent, 'human', view.authority, await snapshot(human.client), previousCovered, returning, handback);
+        },
+      });
     } finally { await pairing.close(); }
 
     match.elapse(1);

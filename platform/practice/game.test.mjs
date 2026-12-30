@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { practiceLastLight, rehearsal } from './last-light.mjs';
+import { runGamePractice } from '@bagle/practice/game';
+import { listenLobby } from '../lobby/server.mjs';
+import { createRoomClient } from '../room/client.mjs';
+import { createRoomHost, listenLoopback } from '../room/node.mjs';
+import { controls } from './controls.mjs';
+import { binding, practiceLastLight, rehearsal } from './last-light.mjs';
 
 const approve = grant => grant.id;
 const run = options => practiceLastLight({ consent: approve, ...options });
@@ -35,6 +40,27 @@ test('Last Light confirms a pinned choice, one paired move and a human move afte
   ]);
   assert.ok(result.handoffs.every((row, i, rows) => i === 0 || row.generation > rows[i - 1].generation));
   assert.deepEqual(result.cost, { paidRequests: 0, authorizedStroops: '0', chargedStroops: '0' });
+});
+
+test('a game can resolve controller labels at seat claim without replacing lobby display names', async () => {
+  const labels = new Map(binding.seats.map(seat => [seat.id, new Set()]));
+  const definition = {
+    ...binding.definition,
+    exchange(context) {
+      const exchange = binding.definition.exchange(context);
+      return request => {
+        if (request.op === 'membership' && request.data.change === 'claim') {
+          const { authority, memberId } = request.data;
+          labels.get(authority.seatId).add(context.memberLabel(memberId));
+        }
+        return exchange(request);
+      };
+    },
+  };
+  await runGamePractice({ ...controls, listenLobby, createRoomClient, createRoomHost, listenLoopback },
+    { ...binding, definition }, { ...rehearsal, consent: approve });
+  assert.deepEqual(labels.get('Sun'), new Set(['Player', rehearsal.policyRef, 'player-mcp']));
+  assert.deepEqual(labels.get('Moon'), new Set(['Bot Moon']));
 });
 
 test('an expired paired lease has no effect and the same human can take the open decision', async t => {

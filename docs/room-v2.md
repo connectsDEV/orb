@@ -30,7 +30,7 @@ const pending = attempts.find(row => row.effect === 'unknown' && row.submissionI
 if (pending) console.table([await inspector.reconcile(pending.actionId)]);
 ```
 
-The timeline lists the last 128 Room action requests for this process and room, not lobby admission errors, transport failures before Room or a durable audit log. The action ID identifies a request; retries can share a submission ID. Generation and revision are the requested values, not proof of authority. `expired` means the deadline passed; `revoked` means that controller no longer holds the seat. `not_sent` describes that attempt only. A proposal with `unknown` effect may already have changed the game. Reconcile by ID, never by resubmitting. A terminal `applied` or `rejected` receipt comes from Room's game record, not a payment. Missing history is not a refusal or a safe retry.
+The timeline lists the last 128 Room action requests and authenticated lobby action refusals for this process and room, not admission errors, transport failures before dispatch or a durable audit log. The action ID identifies a request; retries can share a submission ID. Generation and revision are diagnostic values, not proof of authority; a lobby refusal can lack either. `expired` means the deadline passed; `revoked` means that controller no longer holds the seat. `not_sent` describes that attempt only. A proposal with `unknown` effect may already have changed the game. Reconcile by ID, never by resubmitting. A terminal `applied` or `rejected` receipt comes from Room's game record, not a payment. Missing history is not a refusal or a safe retry.
 
 ## What changes, and what stays frozen
 

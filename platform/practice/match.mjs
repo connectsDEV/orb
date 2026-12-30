@@ -61,9 +61,20 @@ function practiceRoom({ createRoomClient, createRoomHost, listenLoopback }) {
   };
 }
 
-async function privateLobby(listenLobby, transport, { definition, seats, chooseBot, isFinished, legacyTurns }, clock) {
+async function privateLobby(listenLobby, transport, { definition, seats, chooseBot, isFinished, legacyTurns, humanLabel }, clock) {
   const { room, participants } = transport;
-  const lobby = await listenLobby({ room, definition, seats, chooseBot, isFinished, legacyTurns, clock, tickMs: 0 });
+  const labeledDefinition = {
+    ...definition,
+    exchange(context) {
+      return definition.exchange({ ...context, memberLabel(id) {
+        // Delegated Room members are not in Lobby's names. Keep Lobby's
+        // display names for its own members unless the legacy run overrides one.
+        const controller = participants.find(p => p.client.memberId === id)?.controller;
+        return (controller === 'human' ? humanLabel : controller) ?? context.memberLabel(id);
+      } });
+    },
+  };
+  const lobby = await listenLobby({ room, definition: labeledDefinition, seats, chooseBot, isFinished, legacyTurns, clock, tickMs: 0 });
   let session;
   const command = (route, data = {}) => post(`${lobby.url}/api/${route}`, session, data);
   async function state() {
@@ -118,8 +129,7 @@ export async function openMatch(kit) {
   const transport = practiceRoom(kit);
   const definition = beaconDefinition(({ scope, memberLabel }) => {
     if (game) throw new Error('One match per practice session.');
-    game = createBeaconGame({ scope, clock, startMs: time, store: openBeaconGameStore(':memory:'),
-      label: id => transport.participants.find(p => p.client.memberId === id)?.controller ?? memberLabel(id) });
+    game = createBeaconGame({ scope, clock, startMs: time, store: openBeaconGameStore(':memory:'), label: memberLabel });
     return request => {
       const reply = game.exchange(request, { reportedOnly: delayed });
       if (request.op === 'submit' && reply.result?.status === 'proposed') {
@@ -133,7 +143,7 @@ export async function openMatch(kit) {
   let lobby;
   try {
     lobby = await privateLobby(listenLobby, transport, {
-      definition, legacyTurns: true, seats: [{ id: 'L', team: 'L' }, { id: 'R', team: 'R' }],
+      definition, legacyTurns: true, humanLabel: 'human', seats: [{ id: 'L', team: 'L' }, { id: 'R', team: 'R' }],
       chooseBot: () => 'push', isFinished: board => board.winner !== null,
     }, clock);
   } catch (error) {

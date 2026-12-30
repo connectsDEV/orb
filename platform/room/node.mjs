@@ -60,6 +60,13 @@ export function createRoomHost({ filename = ':memory:', clock = Date.now, graceM
     return room;
   }
 
+  function recordAttempt(room, attempt) {
+    let rows = attempts.get(room);
+    if (!rows) attempts.set(room, rows = []);
+    if (rows.length === 128) rows.shift();
+    rows.push(attempt);
+  }
+
   function evidence(scope, query) {
     check(!shutdown, 'closed');
     check(scopeValid(scope));
@@ -219,6 +226,13 @@ export function createRoomHost({ filename = ':memory:', clock = Date.now, graceM
         });
       });
     },
+    recordRefusal(scope, { generation, revision, reason }) {
+      const room = existing(scope);
+      check((generation === null || int(generation, 1)) && (revision === null || int(revision)) &&
+        ['stale', 'disconnected', 'wrong_phase', 'forbidden', 'malformed'].includes(reason));
+      recordAttempt(room, { actionId: randomUUID(), atMs: now(), generation, revision,
+        submissionId: null, proposal: 'refused', reason, source: 'lobby' });
+    },
     inspectRoom(scope) {
       const room = existing(scope);
       const rows = () => {
@@ -298,10 +312,7 @@ export function createRoomHost({ filename = ':memory:', clock = Date.now, graceM
             // Record before transport delivery. Never retain caller-controlled text, even a rejected seat or key.
             const reply = messages.at(-1);
             const { generation, revision } = request.data;
-            let rows = attempts.get(room);
-            if (!rows) attempts.set(room, rows = []);
-            if (rows.length === 128) rows.shift();
-            rows.push({ actionId: reply.messageId, atMs: reply.serverTimeMs, generation, revision,
+            recordAttempt(room, { actionId: reply.messageId, atMs: reply.serverTimeMs, generation, revision, source: 'room',
               submissionId: reply.result?.submissionId ?? null, proposal: reply.result?.status ?? 'refused',
               reason: reply.error ?? null });
           }

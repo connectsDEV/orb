@@ -60,7 +60,7 @@ export interface GameBinding extends GameDefinition {
 }
 export type Evidence = Scope & Authority & Submission & Readonly<{ memberId: string; revision: number }>;
 export type ActionTrace = Scope & Readonly<{
-  actionId: string; atMs: number; generation: number; revision: number;
+  actionId: string; atMs: number; generation: number | null; revision: number | null; source: 'room' | 'lobby';
   submissionId: string | null; proposal: SubmissionStatus | 'refused'; reason: string | null;
   effect: Outcome | 'unknown' | 'not_sent'; receipt: Submission<Outcome> | null;
 }>;
@@ -86,6 +86,11 @@ export interface RoomHost {
   /** Game-only. Report an already durable terminal result; never use this to apply it. */
   acknowledge(scope: Scope, submissionId: string, outcome: Outcome): Promise<Submission<Outcome>>;
   reconcile(scope: Scope, submissionId: string): Promise<Submission>;
+  /** Record an authenticated pre-dispatch refusal, never a submission or receipt. */
+  recordRefusal(scope: Scope, refusal: {
+    generation: number | null; revision: number | null;
+    reason: 'stale' | 'disconnected' | 'wrong_phase' | 'forbidden' | 'malformed';
+  }): void;
   /** Trusted server-only metadata. Neither choice nor credentials cross this seam. */
   inspectRoom(scope: Scope): Readonly<{
     timeline(): ActionTrace[];

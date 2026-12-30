@@ -139,6 +139,31 @@ function readInviteQr(svg) {
   return String.fromCharCode(...Array.from({ length }, (_, i) => parseInt(bits.slice(12 + 8 * i, 20 + 8 * i), 2)));
 }
 
+test('trusted inspection includes rejected lobby attempts without recording party codes or choices', async t => {
+  const { inspectRoom, call, url } = await open(t, {}, openConsole);
+  const party = await call('party-create', { name: 'Ada', attempt: newAttempt() });
+  const { session } = party;
+  const matched = await call('party-match', { optIn: true }, session);
+  const id = matched.state.room.id;
+  const inspector = inspectRoom(id);
+  await call('ready', { ready: true }, session, 200, id);
+  const { state } = await call('start', {}, session, 200, id);
+  const data = { revision: state.room.game.revision, choice: calibrate };
+  await call('action', data, session, 409, 'private-old-room');
+  await call('action', data, session, 200, id);
+  await call('action', data, session, 409, id);
+  const { invite } = await call('invite', { role: 'spectator' }, session, 200, id);
+  const viewer = await call('join', { code: invite.code, name: 'Viewer' });
+  await call('action', data, viewer.session, 403);
+  assert.equal((await fetch(`${url}/api/inspect`, { headers: { authorization: `Bearer ${viewer.session}` } })).status, 404);
+  const rows = inspector.timeline();
+  assert.deepEqual(rows.map(r => r.reason), ['stale', null, 'stale', 'forbidden']);
+  assert.deepEqual(rows.map(r => r.effect), ['not_sent', 'applied', 'not_sent', 'not_sent']);
+  for (const secret of [session, invite.code, 'private-old-room', 'calibrate', 'Viewer']) {
+    assert.equal(JSON.stringify(rows).includes(secret), false);
+  }
+});
+
 test('friends use a one-use invitation, explicitly transfer leadership and allocate only as a public party', async t => {
   const { url, call, create, state } = await open(t);
   const client = createLobbyClient({ url });
@@ -192,6 +217,42 @@ test('a party can fill an existing public room without assuming its host control
   assert.deepEqual((await state(privateHost.session)).room.members.map(member => member.name), ['Private']);
   await call('party-transfer', { memberId: peer.state.party.youId }, leader.session);
   assert.equal((await state(peer.session)).room.hostId, host.state.you.id);
+  await call('leave', {}, host.session);
+  const successor = await state(leader.session);
+  assert.equal(successor.you.isHost, true);
+  assert.equal(successor.party.leaderId, peer.state.party.youId);
+  assert.equal(successor.room.id, placed.room.id);
+  await call('ready', { ready: true }, leader.session, 200, placed.room.id);
+  await call('ready', { ready: true }, peer.session, 200, placed.room.id);
+  assert.equal((await call('start', {}, leader.session, 200, placed.room.id)).state.room.phase, 'playing');
+});
+
+test('a solo player can host after the last member of the room’s founding party leaves', async t => {
+  const { call, state, ready } = await open(t);
+  const leader = await call('party-create', { name: 'Ada' });
+  const placed = (await call('party-match', { optIn: true }, leader.session)).state;
+  const solo = await call('match', { name: 'Bo', optIn: true });
+  assert.equal(solo.state.room.id, placed.room.id);
+  assert.equal(solo.state.you.isHost, false);
+  await call('leave', {}, leader.session);
+  assert.equal((await state(solo.session)).you.isHost, true);
+  await ready(solo.session);
+  assert.equal((await call('start', {}, solo.session)).state.room.phase, 'playing');
+});
+
+test('allocation does not refresh the inactivity deadline of a party member who did not request it', async t => {
+  const { call, state, tick } = await open(t, { idleMs: 1000 });
+  const leader = await call('party-create', { name: 'Ada' });
+  const peer = await call('party-join', { name: 'Bo', code: (await call('party-invite', {}, leader.session)).invite.code });
+  tick(999);
+  const placed = (await call('party-match', { optIn: true }, leader.session)).state;
+  tick(1);
+  const inactive = await state(peer.session);
+  assert.equal(inactive.room.id, placed.room.id);
+  assert.equal(inactive.you.connected, false);
+  assert.equal(inactive.party.members.find(member => member.id === peer.state.party.youId).connected, false);
+  assert.equal((await state(leader.session)).you.connected, true);
+  assert.equal((await call('resume', {}, peer.session)).state.you.connected, true);
 });
 
 test('an oversized party stays intact and can retry after a member explicitly leaves', async t => {
@@ -622,6 +683,36 @@ test('bot fills an empty team and spectators receive terminal game state only af
   assert.equal(finished.you.promotion, null);
   assert.deepEqual(Object.keys(finished.room.game), ['public']);
   assert.deepEqual(await call('promote', { memberId: watcher.state.you.id }, watcher.session, 409), { error: 'no_promotion' });
+});
+
+test('a party rematch does not remove a spectator offer before the old room’s delayed finish', async t => {
+  const { call, enter, state, tick } = await open(t);
+  const leader = await call('party-create', { name: 'Ada' });
+  const initial = (await call('party-match', { optIn: true }, leader.session)).state.room.id;
+  const invitation = (await call('invite', { role: 'spectator' }, leader.session, 200, initial)).invite;
+  const watcher = await enter('Cy', invitation);
+  await call('ready', { ready: true }, leader.session, 200, initial);
+  await call('start', {}, leader.session, 200, initial);
+  for (let turn = 0; turn < 3; turn++) {
+    tick(3000);
+    await state(leader.session);
+  }
+  await call('promote', { memberId: watcher.state.you.id }, leader.session, 200, initial);
+  tick(3000);
+  assert.equal((await state(leader.session)).room.phase, 'finished');
+  const fresh = (await call('party-rematch', {}, leader.session, 200, initial)).state;
+  assert.notEqual(fresh.room.id, initial);
+  tick(1999);
+  const delayed = await state(watcher.session);
+  assert.equal(delayed.room.id, initial);
+  assert.equal(delayed.room.phase, 'playing');
+  assert.equal(delayed.room.members.some(member => member.name === 'Ada'), false);
+  assert.equal(delayed.you.promotion.seatId, 'R');
+  assert.deepEqual(await call('promote', { memberId: watcher.state.you.id }, watcher.session, 409), { error: 'no_promotion' });
+  tick(1);
+  const finished = await state(watcher.session);
+  assert.equal(finished.room.phase, 'finished');
+  assert.equal(finished.you.promotion, null);
 });
 
 test('a spectator can consent to replace a bot without minting a new member or reading its pending intent', async t => {
