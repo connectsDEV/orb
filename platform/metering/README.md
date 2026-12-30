@@ -2,6 +2,24 @@
 
 `@bagle/service-metering` is a private Node operator interface for the **offline, unaudited** portion of [#118](https://github.com/brianzilla/orbit/issues/118). It does not call a provider, sign, create a voucher, transmit output, or open or settle a Stellar channel. Funding, authorization, close and return in this package are synthetic observations, not transferable value. `signedStroops` stays `null`. Do not use this package for live operation or treat these controls as Wild evidence.
 
+## Inspect the integrated run package without dispatch
+
+[Issue #162](https://github.com/brianzilla/orbit/issues/162) separates preparation from permission. From the private checkout, with the existing Node 26.13.1 runtime:
+
+```sh
+node platform/metering/preflight/index.mjs inspect
+node platform/metering/preflight/index.mjs check
+node --test platform/metering/preflight/preflight.test.mjs
+```
+
+`inspect` needs no installed SDK. It inventories the preparation base and hashes the current local entry point, first-party fixture source, dependency locks, configuration and exact fixture parameters. These are observations of the checkout, not provenance for an installed dependency tree or a pin for a live executable. `check` and its test also need the previously reviewed `tools/stellar` lock and its existing SDK 17.4.0 dependency closure; there is no acquisition fallback. They do not use the separate local MPP SDK, Wasm, a provider, an RPC endpoint, a signer or network access. A successful command means only that its **offline** work finished; `live.mayDispatch` remains false.
+
+The check reads two unsigned synthetic W captures using the existing route book and audits the balance cut: 150 and 80 test stroops on two distinct routes, 100 released only from the service room’s route. That independently checked fixture release is linked by scope, digest and amount to the existing Beacon allocation before it can fund service. The service book then authorizes fixture deltas cumulatively at 20, 35 and 41 test stroops. A room acknowledgment confirms one effect; the second decision becomes stale and the interrupted third decision cannot submit after Stop. Unknown authorization and unknown effect survive restart without blind retry. The separate payer fixture cut is compared to the synthetic close and return (41 paid, 59 returned). It neither proves movement on a ledger nor settles any USD invoice. Missing provider lines remain unpriced and non-collectible. The existing route guard checks distinct principals, expiry, substitution, duplicate obligations and aggregate asset/fee/USD reservations without dispatching; overlapping service calls also exercise the single-claim rule.
+
+The check emits redacted evidence on stdout and removes the temporary books; it does not export credentials, prompts, vouchers, witnesses or private room state. The service `report` and `observations` can be replayed by the existing reconciliation CLI below; preserve an independently trusted pin separately for any review. A digest printed alongside a fixture does not corroborate it independently. The fixture funding join is not a live durable cross-adapter execution fence.
+
+All external asset, fee and USD exposure remains zero. The `live.blockers` inventory names the exact missing live inputs for [#124](https://github.com/brianzilla/orbit/issues/124), including a supported integrated executable and routed endpoints, an incremental provider contract and itemized payer source, reviewed parameter bounds and distinct human consents and authorities, and rights, Stop, recovery, retention and disclosure. Testnet remains last. Independent standards/spec review and an exact dated owner decision on the completed candidate must precede any operation; provider cost and testnet approvals are separate. No existing Ship or contest decision carries over. No live evidence or verdict is claimed for [#125](https://github.com/brianzilla/orbit/issues/125).
+
 ## Join a controlled room to the same allocation
 
 Import `openServiceRegistry` from `../service-evidence/index.mjs` and call `const registry = openServiceRegistry(absoluteSqlitePath)`. The standalone `@bagle/service-metering` package stays v1-only. A local SDK deposit can be observed even if Stop prevents the funding commitment. Compare `observedDepositStroops` and `fundedStroops`; an observation alone does not release service.

@@ -1,0 +1,80 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+
+const root = new URL('../../../', import.meta.url);
+const revision = '4c11c4f55c1a8c6fa6c56b437c2a1eee433fafac';
+const entry = 'platform/metering/preflight/index.mjs';
+const parameterFile = 'platform/metering/preflight/plan.json';
+const executableFiles = [entry, 'platform/metering/preflight/routes.mjs', 'platform/metering/preflight/service.mjs',
+  'platform/offline-dispatch.mjs', 'platform/routes/audit.mjs', 'platform/routes/dispatch.mjs', 'platform/routes/index.mjs',
+  'platform/metering/core.mjs', 'platform/metering/index.mjs', 'platform/metering/pricing.mjs', 'platform/metering/registry.mjs',
+  'platform/service-evidence/exercise.mjs', 'platform/service-evidence/index.mjs', 'platform/service-evidence/projection.mjs',
+  'platform/service-evidence/reconcile.mjs', 'platform/sponsor/accounting.mjs', 'platform/sponsor/reconcile.mjs',
+  'platform/room/package.json', 'platform/room/client.mjs', 'platform/room/definition.mjs', 'platform/room/journal.mjs',
+  'platform/room/node.mjs', 'platform/room/protocol.mjs', 'platform/room/room.mjs', 'platform/room/snapshot.mjs', 'platform/room/store.mjs',
+  'platform/room/beacon/definition.mjs', 'platform/room/beacon/game.mjs', 'platform/room/beacon/game-journal.mjs',
+  'platform/room/beacon/game-store.mjs', 'platform/room/beacon/index.mjs',
+  'tools/stellar/fixtures/build-synthetic.mjs', 'tools/stellar/fixtures/capture-rpc.mjs', 'tools/stellar/package.json',
+  'tools/stellar/routes-v2-fixture.mjs', 'tools/stellar/routes-v2.mjs', 'tools/stellar/xdr.mjs'];
+const relatedLocks = ['tools/stellar/package-lock.json', 'platform/metering/sdk/package-lock.json', 'contracts/metering-host/Cargo.lock'];
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+const file = path => readFileSync(new URL(path, root));
+const hashes = paths => Object.fromEntries(paths.map(path => [path, sha256(file(path))]));
+
+/** Inventory the current local bytes. Neither hashes nor fixture results confer authority. */
+export function inspectPackage() {
+  const parameters = file(parameterFile);
+  const sources = hashes(executableFiles);
+  const dependencyLocks = hashes(relatedLocks);
+  const configuration = hashes(['platform/room/package.json', 'tools/stellar/package.json', 'evidence/synthetic.json']);
+  const executableHash = sha256(JSON.stringify({ sources, routedDependencyLock: dependencyLocks[relatedLocks[0]], configuration }));
+  return {
+    schema: 'bagle/sponsored-run-preflight/v1', status: 'live-blocked',
+    local: { source: 'synthetic-offline', revision, revisionKind: 'preparation-base-not-candidate', executableHash, sources,
+      executable: { entry, sha256: sources[entry], nodeVersion: process.version }, dependencyLocks, configuration,
+      parameters: JSON.parse(parameters), parameterHash: sha256(parameters),
+      endpoints: [], protocol: 'fixture XDR and synthetic-not-mpp in-process room metering' },
+    exposure: { externalAssets: '0', fees: '0', usd: '0' },
+    live: { ready: false, mayDispatch: false, supportedEndpoints: [], blockers: [
+      { id: 'candidate', missing: 'Reviewed integrated live source revision, dependency closure, executable, configuration and immutable parameter hashes; existing offline binaries and locks are not a candidate.' },
+      { id: 'routed-channel', missing: 'Integrated supported Stellar Testnet RPC/network reset anchor, W receiver/asset and route bindings, actual deposit/release/channel funding, close and independent return verification; existing route reader requires pre-pinned synthetic captures.' },
+      { id: 'provider', missing: 'Supported provider/API endpoint, exact served model and trustworthy incremental usage with bounded continuation within the same generation; final request totals are not a substitute.' },
+      { id: 'payer-statement', missing: 'Provider itemized billing contract and authorized restricted payer statement or settled usage records; attempt and currency attribution, disjoint quantities, rates, provenance and unpriced line handling.' },
+      { id: 'limits-and-roles', missing: 'Named operator, distinct owners/creator, sponsors, participant, provider payer, signer, fee payer and independent auditor; accounts, recipients, asset, deposit and tariff terms, per-action and aggregate asset/fee/USD limits, single-run count and expiry.' },
+      { id: 'execution-fence', missing: 'Reviewed durable shared live reservation and recovery across adapters, dispatch-time exact scope/expiry/Stop revalidation, no blind retry on unknown, close/refund and teardown plan.' },
+      { id: 'consent-and-authority', missing: 'Exact human opt-in and opt-out for each service; fresh separate provider-cost and testnet decisions on the same reviewed candidate; final-phase testnet gate. No Ship/contest reuse.' },
+      { id: 'review-and-disclosure', missing: 'Independent standards and spec review of the live candidate and exact dated #124 owner decision; reviewed rights, privacy, eligibility, compliance, terms, data retention and disclosure.' },
+      { id: 'live-evidence-reader', missing: 'Supported integrated operator/evidence interface for live provider, ledger, close and independently corroborated payer and game receipts. Live verdict belongs to #125 after authorization and is not a prerequisite receipt for #124.' },
+    ] },
+  };
+}
+
+/** Disposable local fixture only. No caller input is interpreted as an approval. */
+export async function checkPackage() {
+  const inventory = inspectPackage();
+  const { checkService } = await import('./service.mjs');
+  const cleanup = [];
+  try {
+    const fixture = await checkService({ after: dispose => cleanup.push(dispose) }, inventory.local.parameters, inventory.local);
+    return { ...inventory, status: 'offline-fixture-checked-live-blocked', fixture };
+  } finally {
+    await Promise.all(cleanup.map(async dispose => dispose()));
+  }
+}
+
+if (import.meta.main) {
+  const [command = 'inspect', ...extra] = process.argv.slice(2);
+  if (extra.length || !['inspect', 'check'].includes(command)) {
+    console.error('Usage: node platform/metering/preflight/index.mjs [inspect|check]');
+    process.exitCode = 2;
+  } else {
+    try {
+      console.log(JSON.stringify(command === 'inspect' ? inspectPackage() : await checkPackage(), null, 2));
+    } catch (error) {
+      console.error(error.code === 'ERR_MODULE_NOT_FOUND' && error.message.includes('@stellar/stellar-sdk')
+        ? 'Offline fixture check blocked: provide the separately reviewed tools/stellar locked SDK closure (17.4.0). No acquisition attempted.'
+        : `Preflight failed: ${error.message}`);
+      process.exitCode = 1;
+    }
+  }
+}

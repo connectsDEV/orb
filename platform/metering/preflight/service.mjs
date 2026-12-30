@@ -1,0 +1,135 @@
+import assert from 'node:assert/strict';
+import { delta, exercise, first, interrupted, next, second } from '../../service-evidence/exercise.mjs';
+import { fingerprint, reconcile } from '../../service-evidence/reconcile.mjs';
+import { checkRoutes } from './routes.mjs';
+
+/** Compare fixture payer movements, not a provider invoice or a Testnet credit. */
+function readPayerCut(cut) {
+  assert.equal(cut.currency, 'test-stroop');
+  const difference = (start, end) => {
+    const amount = BigInt(cut[end]) - BigInt(cut[start]);
+    assert.ok(amount >= 0n, 'Fixture payer cut moves in the wrong direction.');
+    return String(amount);
+  };
+  return { source: 'synthetic-offline', currency: cut.currency,
+    releasedStroops: difference('treasuryBeforeRelease', 'treasuryAfterRelease'),
+    fundedStroops: difference('treasuryAfterFunding', 'treasuryAfterRelease'),
+    paidStroops: difference('recipientBeforeClose', 'recipientAfterClose'),
+    returnedStroops: difference('treasuryAfterFunding', 'treasuryAfterReturn') };
+}
+
+export async function checkService(lifetime, plan, pins) {
+  const f = await exercise(lifetime, undefined, { fund: false });
+  const { player, sponsor, operator, provider, signer, observer } = f.roles;
+  const offer = f.service.offer(player, first.grantId);
+  assert.equal(offer.funded, false);
+  assert.equal(offer.maximumLiabilityStroops, '35');
+  assert.equal(offer.activity, 'choose-room-intent');
+  assert.equal(offer.tariff, plan.service.tariff);
+  assert.equal(offer.providerId, plan.service.providerId);
+  assert.equal(offer.servedModel, plan.service.modelId);
+  assert.equal(offer.mode, plan.service.mode);
+  assert.equal(offer.canStop, true);
+  const route = checkRoutes(lifetime, offer, plan, pins, f.roles);
+  const payer = readPayerCut(plan.payerCut);
+  const { confirmed } = route;
+  const { charges, fundingId, approvalDigest, allocationId } = f.service.read(operator);
+  assert.equal(confirmed.projectId, offer.projectId);
+  assert.equal(confirmed.roomId, offer.roomId);
+  assert.equal(confirmed.amountStroops, payer.releasedStroops);
+  assert.equal(payer.releasedStroops, payer.fundedStroops);
+  assert.equal(payer.fundedStroops, charges.capStroops);
+  // The fixture's `funder` is the logical alias of the routed treasury. This
+  // join describes the test handoff; it does not prove any transfer happened.
+  const funding = { projectId: offer.projectId, buildId: offer.buildId, roomId: offer.roomId,
+    routeId: confirmed.routeId, releaseId: confirmed.releaseId,
+    releaseEvidenceSha256: route.audit.evidence.find(row => row.releaseId === confirmed.releaseId).digest,
+    fixtureTreasury: confirmed.treasury, allocationId, fundingId, approvalDigest, fundedStroops: payer.fundedStroops };
+  f.meter.fund(sponsor);
+  assert.equal(f.service.read(operator).charges.fundedStroops, payer.fundedStroops);
+  assert.throws(() => f.service.exportEvidence(sponsor), /role/);
+  assert.throws(() => f.service.read(player), /role/);
+  f.service.consent(sponsor, first.grantId);
+  await assert.rejects(f.service.issue(operator, first), /consent/);
+  f.service.consent(player, first.grantId);
+  const beforeService = f.service.offer(player, first.grantId);
+  assert.deepEqual(beforeService.consent, { grantId: first.grantId, sponsor: true, player: true });
+  assert.equal(beforeService.funded, true);
+  assert.equal(beforeService.stopped, false);
+  await assert.rejects(f.service.issue(operator, { ...first, generation: 'another-generation' }), /Substituted/);
+  const racing = await Promise.allSettled([f.service.issue(operator, first), f.service.issue(operator, first)]);
+  const winner = racing.find(result => result.status === 'fulfilled');
+  assert.equal(racing.filter(result => result.status === 'fulfilled').length, 1);
+  assert.match(racing.find(result => result.status === 'rejected').reason.message, /obligation already claimed/);
+  const one = winner.value;
+  const report = delta(one);
+  assert.throws(() => f.service.observe(player, one, report), /role/);
+  assert.throws(() => f.service.observe(provider, one, { ...report, mode: 'final-total' }), /incremental/);
+  assert.throws(() => f.service.observe(provider, one, { ...report, servedModel: 'substituted-model' }), /binding/);
+  f.service.observe(provider, one, report);
+  const pending = f.meter.beginAuthorization(signer, one);
+  f.meter.checkAuthorization(signer, pending);
+  await f.restart();
+  const held = f.service.read(operator).charges;
+  assert.equal(held.heldStroops, '20');
+  assert.equal(held.authorizedStroops, '0');
+  assert.throws(() => f.meter.checkAuthorization(signer, pending), /already used/);
+  await assert.rejects(f.service.issue(operator, next(one)), /continuation/);
+  const original = { authorizationId: pending.authorizationId, evidenceId: 'fixture-first-confirmation', result: 'confirmed' };
+  assert.throws(() => f.meter.reconcileAuthorization(operator, pending, original), /independent observation/);
+  f.meter.recordAuthorization(observer, pending, original);
+  f.meter.reconcileAuthorization(operator, pending, original);
+  const two = await f.measure(next(one));
+  f.confirm(two);
+  assert.equal(await f.service.deliver(operator, two, 'push'), 'unknown');
+  const pendingEffect = f.service.read(operator).attempts[0].effect;
+  await f.restart();
+  await assert.rejects(f.service.deliver(operator, two, 'push'), /already claimed/);
+  assert.equal(await f.service.reconcileEffect(operator, two), 'unknown');
+  f.room.report(pendingEffect.submissionId);
+  assert.equal(await f.service.reconcileEffect(operator, two), 'accepted');
+  await f.room.next();
+  f.consent(second);
+  const another = await f.measure(second);
+  f.confirm(another);
+  await f.room.next();
+  assert.equal(await f.service.deliver(operator, another, 'push'), 'rejected');
+  assert.deepEqual(f.room.effects(), [[pendingEffect.submissionId, 'Left:1']]);
+  f.consent(interrupted);
+  const interruptedStep = await f.measure(interrupted);
+  await f.restart();
+  f.service.stop(player);
+  await f.restart();
+  assert.equal(await f.service.deliver(operator, interruptedStep, 'push'), 'late');
+  assert.throws(() => f.meter.beginAuthorization(signer, interruptedStep), /stopped/);
+  await assert.rejects(f.service.issue(operator, interrupted), /stopped/);
+  const stopped = f.meter.snapshot(operator);
+  assert.equal(stopped.heldStroops, '0');
+  assert.equal(stopped.authorizedStroops, payer.paidStroops);
+  const close = { approvalDigest, allocationId, recipientId: plan.service.recipientId,
+    finalAuthorizationId: another.stepId, paidStroops: payer.paidStroops, evidenceId: 'fixture-payer-close' };
+  const returned = { approvalDigest, allocationId, recipientId: plan.service.returnRecipientId,
+    closeEvidenceId: close.evidenceId, returnedStroops: payer.returnedStroops, evidenceId: 'fixture-payer-return' };
+  assert.throws(() => f.meter.recordReturn(observer, returned), /close observation/);
+  f.meter.recordClose(observer, close);
+  f.meter.reconcileClose(operator, close);
+  f.meter.recordReturn(observer, returned);
+  f.meter.reconcileReturn(operator, returned);
+  assert.equal((await f.room.freePlay()).status, 'applied');
+  const { report: closed, observations } = f.service.exportEvidence(operator);
+  assert.equal(observations.roles.returnRecipientId, fingerprint([approvalDigest, plan.service.returnRecipientId]));
+  const observationsSha256 = fingerprint(observations);
+  const { game, independentProof } = reconcile(closed, observations, observationsSha256);
+  assert.deepEqual(game, { accepted: 1, rejected: 1, unknown: 0, notSubmitted: 1 });
+  assert.deepEqual(closed.attempts.flatMap(attempt => attempt.increments.map(increment => increment.cumulativeStroops)), ['20', '35', '41', null]);
+  assert.equal(closed.charges.fundedStroops, payer.fundedStroops);
+  assert.equal(closed.charges.paidStroops, payer.paidStroops);
+  assert.equal(closed.charges.returnedStroops, payer.returnedStroops);
+  assert.equal(closed.attempts[1].costs.providerReportedUsd, null);
+  assert.ok(closed.attempts.every(attempt => attempt.costs.collectibleUsd === null));
+  return { funding, routing: { approvalSha256: route.approvalSha256, ...route.audit }, payer, offer: beforeService,
+    report: closed, observations, observationsSha256, game, independentProof,
+    refusals: [...route.refusals, 'missing-player-consent', 'wrong-generation', 'duplicate-concurrent-chunk', 'untrusted-meter',
+      'final-only-usage', 'wrong-model', 'unknown-authorization-no-retry', 'unknown-effect-no-retry', 'stale-result', 'late-after-stop',
+      'unpriced-not-collectible', 'return-before-close'] };
+}

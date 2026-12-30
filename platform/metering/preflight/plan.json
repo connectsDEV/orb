@@ -1,0 +1,32 @@
+{
+  "source": "synthetic-offline",
+  "network": "offline",
+  "routed": {
+    "campaignId": "preflight-campaign",
+    "comparisonRoomId": "preflight-comparison",
+    "serviceRouteId": "0",
+    "comparisonRouteId": "1",
+    "serviceDepositStroops": "150",
+    "comparisonDepositStroops": "80",
+    "releaseStroops": "100",
+    "openingPoolStroops": "25",
+    "comparisonTreasuryStroops": "4500"
+  },
+  "service": {
+    "mode": "synthetic-not-mpp",
+    "providerId": "controlled-text",
+    "modelId": "bounded-v1",
+    "tariff": "xlm-stroops-tokens-v1",
+    "recipientId": "recipient",
+    "returnRecipientId": "funder"
+  },
+  "payerCut": {
+    "currency": "test-stroop",
+    "treasuryBeforeRelease": "3000",
+    "treasuryAfterRelease": "3100",
+    "treasuryAfterFunding": "3000",
+    "treasuryAfterReturn": "3059",
+    "recipientBeforeClose": "0",
+    "recipientAfterClose": "41"
+  }
+}
