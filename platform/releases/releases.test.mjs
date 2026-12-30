@@ -333,7 +333,9 @@ test('reviewed builds accept exact cyclic modules and a pinned server package wi
     server: `import '@fixture/runtime'; export const boot = () => import('./second.mjs');
       const label = { process: 'process.env', env: 'import.meta.env' };
       export const metadata = [label.process, label.env, import.meta.url];`,
-    serverFiles: { 'server/second.mjs': 'export { boot } from "./game.mjs";' },
+    serverFiles: { 'server/second.mjs': `export { boot, boot as process } from "./game.mjs";
+      import { process as run } from "./names.mjs"; process: { if (run) break process; }`,
+      'server/names.mjs': 'const run = () => {}; export { run as process };' },
     publicFiles: {
       'ui/start.mjs': `export { other } from './other.mjs';
         export const start = 1;
@@ -398,6 +400,11 @@ for (const [description, settings, code = 'unreviewed_dependency'] of [
   ['a shadowed process parameter', { server: 'export const read = process => process.env;' }],
   ['a process handle passed to another function', { server: 'inspect(process);' }],
   ['an inline global process read', { html: '<script>globalThis.process?.env.VALUE</script>' }],
+  ['a Window process read', { html: '<script>window.process.env.VALUE</script>' }],
+  ['a classic top-level process read', { html: '<script>this.process.env.VALUE</script>' }],
+  ['a browser-global destructured process', { html: '<script>const {process: runtime} = self;</script>' }],
+  ['an imported process binding', { server: 'import { run as process } from "./names.mjs";',
+    serverFiles: { 'server/names.mjs': 'export const run = 1;' } }],
   ['a computed global process read', { server: 'global[`process`].env.VALUE;' }],
   ['a destructured process handle', { server: 'const { process: runtime } = globalThis;' }],
   ['a public bundler environment read', { publicFiles: { 'ui.mjs': 'export const env = import.meta.env;' } }],

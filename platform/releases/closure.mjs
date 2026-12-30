@@ -35,9 +35,14 @@ function checkHostProperty(owner, key, computed) {
   const metadata = owner?.type === 'MetaProperty' && owner.meta.name === 'import';
   const global = owner?.type === 'Identifier' && ['globalThis', 'global'].includes(owner.name);
   const commonJs = owner?.type === 'Identifier' && owner.name === 'module';
-  if (!metadata && !global && !commonJs) return;
+  const browser = owner?.type === 'ThisExpression' ||
+    (owner?.type === 'Identifier' && (owner.name === 'window' || owner.name === 'self'));
+  if (!metadata && !global && !commonJs && !browser) return;
   const name = computed || key.type === 'Literal' ? staticString(key) : key.name;
-  reviewed(typeof name === 'string' && (metadata ? name !== 'env' : name !== 'require' && (!global || name !== 'process')));
+  if (browser) return reviewed(name !== 'process');
+  reviewed(typeof name === 'string');
+  if (metadata) return reviewed(name !== 'env');
+  reviewed(name !== 'require' && (!global || name !== 'process'));
 }
 
 function walkScript(source, sourceType, edge) {
@@ -92,7 +97,10 @@ function walkScript(source, sourceType, edge) {
       } else if (child.type) {
         // Reject host capability references, not ordinary object keys or properties.
         if (restrictedIdentifier(child)) {
-          reviewed((key === 'property' && !node.computed) || (key === 'key' && !node.computed));
+          // Export specifiers declare no local binding; imports still check their local name.
+          const nameOnly = child.name === 'process' && (node.type === 'ExportSpecifier' ||
+            key === 'exported' || key === 'imported' || key === 'label');
+          reviewed(nameOnly || (!node.computed && (key === 'property' || key === 'key')));
         }
         pending.push(child);
       }
