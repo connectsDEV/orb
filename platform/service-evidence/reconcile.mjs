@@ -58,8 +58,12 @@ function verifySettlement({ terms, book, channel }, last, authorized, held) {
     check(exact(channel, ['deposit', 'handoffs', 'close']) && Array.isArray(channel.handoffs));
     const deposit = { balance: capStroops, paid: '0', returned: '0', closed: false };
     if (channel.deposit === null) check(book.fundedStroops === '0');
-    else same(channel.deposit, { ...deposit,
-      evidenceId: fingerprint(['deposit', approvalDigest, terms.allocationId, terms.fundingId, deposit]) });
+    else {
+      // The SDK binds the host's serialized field order, not our expected object's.
+      const { evidenceId, ...observed } = channel.deposit;
+      same(observed, deposit);
+      check(evidenceId === fingerprint(['deposit', approvalDigest, terms.allocationId, terms.fundingId, observed]));
+    }
     if (channel.close !== null) {
       check(book.stopped && !held && last);
       same(channel.close, { balance: '0', paid: String(authorized), returned: String(BigInt(capStroops) - authorized), closed: true });

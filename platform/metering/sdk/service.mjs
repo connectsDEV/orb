@@ -82,7 +82,7 @@ test('local SDK: interrupted Beacon service, independent effect, stale response,
       }
     }
     for (const [part, data] of Object.entries({ report, observations })) {
-      writeFileSync(join(output, `${name}.${part}.json`), JSON.stringify(data), { flag: 'wx', mode: 0o600, flush: true });
+      writeFileSync(join(output, `${name}.${part}.json`), JSON.stringify(data), { flag: 'wx', mode: 0o600 });
     }
     t.diagnostic(JSON.stringify({ name, observationsSha256: pin, charges: result.charges, game: result.game }));
     return result;
