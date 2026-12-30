@@ -232,10 +232,11 @@ export function openSponsorship({ directory, approval, approvedDigest }, {
     // room seat and decision. The generation is still part of the effect join.
     const attemptId = id(), decisionId = alias(pins.releaseId, ...scopeKeys.map(key => scope[key]), binding.seatId, binding.revision);
     const messages = makeMessages({ activity, publicState: first.publicState });
-    const remaining = Math.min(expiresAt, first.deadline) - Date.now();
+    const deadline = Math.min(expiresAt, first.deadline);
+    if (admitAttempt && admitAttempt(deadline) !== true) return { status: 'denied' };
+    const remaining = deadline - Date.now();
     if (remaining <= 0) return { status: 'late' };
     const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(Math.min(remaining, 2_147_483_647))]);
-    if (admitAttempt && admitAttempt() !== true) return { status: 'denied' };
     const measured = await meter.run({ seatId: alias(pins.releaseId, binding.seatId), decisionId, attemptId, messages, signal, room: bound });
     const result = status => ({ attemptId, status });
     if (measured.status !== 'measured') return result(measured.status);

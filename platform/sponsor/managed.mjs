@@ -63,7 +63,6 @@ const profile = {
 /** One synthetic hosted attempt per allocation. Only a reserved request can reach the fixture. */
 export function openManagedDispatch(config, principals, clock = Date.now) {
   const { operator } = principals;
-  const { adapterId, policy: { revision, executableHash } } = config;
   const book = openOfflineDispatch(config, principals, clock, profile);
   function openAllocation(actor, request, sponsorship, hooks) {
     const pinned = structuredClone(request);
@@ -72,22 +71,23 @@ export function openManagedDispatch(config, principals, clock = Date.now) {
     const { services, funding, otari, scope } = approval;
     const { completeSynthetic } = hooks;
     insist(actor === operator && hooks.operator === operator && typeof completeSynthetic === 'function' &&
-      pinned.action.adapterId === adapterId && pinned.revision === revision && pinned.executableHash === executableHash &&
-      pinned.parameterHash === digest(pinned.action) &&
+      book.isReserved(actor, pinned) &&
       sponsorshipDigest === approvedDigest && !services.agentService && !services.bundledCompute &&
       quote.allocationId === funding.pins.releaseId && same(quote.scope, scope, scopeKeys) &&
       quote.provider === otari.provider && quote.model === otari.servedModel &&
       units(quote.feeUsd) === (services.bagleFee ? BigInt(services.bagleFee.quantity) * units(services.bagleFee.rate) : 0n),
     'Managed request differs from sponsorship.');
+    let decisionDeadline;
     return openSponsorship(sponsorship, {
       ...hooks,
-      admitAttempt() {
-        const claim = book.read(actor, quote.allocationId);
-        return claim?.phase === 'reserved' && claim.grantDigest === pinned.grantDigest;
+      admitAttempt(deadline) {
+        decisionDeadline = deadline;
+        return book.isReserved(actor, pinned);
       },
       completeSynthetic(body, signal) {
         // Recheck atomically at handoff. A gateway reply is not independent payer evidence.
         book.dispatch(actor, pinned);
+        insist(Date.now() < decisionDeadline, 'Managed decision expired during dispatch.');
         return completeSynthetic(body, signal);
       },
     });

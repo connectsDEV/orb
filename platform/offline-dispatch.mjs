@@ -252,6 +252,15 @@ export function openOfflineDispatch({ path, policy: terms, policyDigest, adapter
         return status(claimRow(action.obligation));
       });
     },
+    // Advisory only. Dispatch repeats the check under its own write lock.
+    isReserved(actor, request) {
+      authorize(actor, 'operator');
+      return atomic(now => {
+        const row = claimRow(request.action.obligation);
+        if (row?.phase !== 'reserved' || row.expires_at <= now) return false;
+        return row.dispatch_id === requestFor(request, now).binding;
+      });
+    },
     dispatch(actor, request) {
       authorize(actor, 'operator');
       return atomic(now => {

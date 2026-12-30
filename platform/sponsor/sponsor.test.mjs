@@ -136,8 +136,13 @@ for (const delivery of ['lost', 'measured']) test(`managed ${delivery} reply ret
   const costs = usdMicros => ({ assetStroops: '0', feeStroops: '0', usdMicros });
   const policy = { version: MANAGED_DISPATCH_VERSION, source: SOURCE, network: 'offline', exercise: 'managed-inference',
     ...candidate, ...parties, adapters: ['first', 'second'], ceilings: costs('20479') };
+  let admissionDelay = 0;
   const open = adapterId => openManagedDispatch({ adapterId, path: join(root, 'book.sqlite'), policy,
-    policyDigest: digest(policy) }, actors);
+    policyDigest: digest(policy) }, actors, () => {
+    const now = Date.now();
+    if (admissionDelay) t.mock.method(Date, 'now', () => now + admissionDelay);
+    return now;
+  });
   const first = open('first');
   let second = open('second');
   t.after(() => { first.close(); second.close(); rmSync(root, { recursive: true, force: true }); });
@@ -162,8 +167,9 @@ for (const delivery of ['lost', 'measured']) test(`managed ${delivery} reply ret
       assert.throws(() => first.reserve(actors.operator, { ...request, action: { ...action, ...swap } }), /reviewed/);
     }
     assert.equal(first.reserve(actors.operator, request).phase, 'reserved');
-    assert.throws(() => first.openAllocation(actors.operator, { ...request, parameterHash: 'aa'.repeat(32) }, config, hooks),
-      /differs from sponsorship/);
+    const changed = { ...action, quote: { ...quote, capUsd: '1' } };
+    assert.throws(() => first.openAllocation(actors.operator,
+      { ...request, parameterHash: digest(changed), action: changed }, config, hooks), /reviewed candidate/);
     return first.openAllocation(actors.operator, request, config, hooks);
   }, gateway() {
     phaseAtGateway = second.read(actors.auditor, action.obligation).phase;
@@ -171,6 +177,17 @@ for (const delivery of ['lost', 'measured']) test(`managed ${delivery} reply ret
     return complete(1);
   } });
   f.activate();
+  if (delivery === 'measured') {
+    const delayed = await f.reserve();
+    admissionDelay = 130_000;
+    try {
+      assert.deepEqual(await f.run(delayed), { status: 'late' });
+    } finally {
+      admissionDelay = 0;
+      t.mock.restoreAll();
+    }
+    assert.deepEqual(f.read().attempts, []);
+  }
   const otherSeat = await f.reserve(1);
   await f.run(await f.reserve());
   if (delivery === 'measured') {
