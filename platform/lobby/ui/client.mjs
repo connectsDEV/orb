@@ -101,9 +101,9 @@ const errorMessages = {
   expired: 'Your room session expired. A new admission is required.',
   unauthenticated: 'This room session is no longer recognized. A new admission is required.',
   closed: 'The room has closed.',
-  stale: 'That turn or room action is no longer current.',
-  already_acted: 'You already submitted an intent for this turn.',
-  illegal_choice: 'That choice is not available in this turn.',
+  stale: 'That room action is no longer current.',
+  already_acted: 'You already submitted an action for this decision.',
+  illegal_choice: 'That choice is not available.',
   not_ready: 'All players must be connected and ready before the match can start.',
   wrong_phase: 'That action is not available in this phase.',
   opt_in_required: 'Opt in before finding a public match.',
@@ -111,6 +111,12 @@ const errorMessages = {
   no_promotion: 'That offer is no longer available.',
   pending_effect: 'The room is still settling a previous action.',
   disconnected: 'Resume your room session before acting.',
+};
+
+const legacyActionErrors = {
+  stale: 'That turn or room action is no longer current.',
+  already_acted: 'You already submitted an intent for this turn.',
+  illegal_choice: 'That choice is not available in this turn.',
 };
 
 const setText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
@@ -201,7 +207,8 @@ export function mountLobby(container, { mountGame, teamLabel = team => `Team ${t
   el.code.value = inviteFromLink || draft?.code || '';
   el.name.value = draft?.name ?? '';
   el.publicOpt.checked = !inviteFromLink && !!draft?.publicOpt;
-  const renderGame = mountGame?.(el.game, (choice, turn) => run('action', { choice, turn }), lifetime.signal);
+  const renderGame = mountGame?.(el.game, (action, turn) =>
+    run('action', turn === undefined ? action : { choice: action, turn }), lifetime.signal);
   el.game.hidden = !renderGame;
   container.replaceChildren(root);
 
@@ -239,16 +246,16 @@ export function mountLobby(container, { mountGame, teamLabel = team => `Team ${t
     room = state.room;
     you = state.you;
     if (!you?.isHost || !you.connected) invite = null;
-    if (you?.receipt) showReceipt(you.receipt.turn, you.receipt.status);
+    if (you?.receipt) showReceipt(you.receipt, you.receipt.status);
     else if (!you?.generation) setText(el.receipt, '');
   }
 
-  function showReceipt(turn, status) {
+  function showReceipt(decision, status) {
     const result = status === 'applied' ? 'recorded' : status === 'rejected' ? 'rejected' : 'is awaiting confirmation';
-    setText(el.receipt, `Turn ${turn} intent ${result}.`);
+    setText(el.receipt, Object.hasOwn(decision, 'turn') ? `Turn ${decision.turn} intent ${result}.` : `Action ${result}.`);
   }
 
-  function reportFailure(failure, action) {
+  function reportFailure(failure, action, legacy = false) {
     const { status, code } = failure;
     if (status === 401 && (code === 'revoked' || code === 'expired' || code === 'unauthenticated')) {
       storeSession(null);
@@ -258,7 +265,8 @@ export function mountLobby(container, { mountGame, teamLabel = team => `Team ${t
     if (action === 'state' && status !== 401) {
       setText(el.network, 'Connection interrupted. Your browser will check the existing session again.');
     } else {
-      setText(el.notice, Object.hasOwn(errorMessages, code) ? errorMessages[code] : action === 'state'
+      const messages = legacy && Object.hasOwn(legacyActionErrors, code) ? legacyActionErrors : errorMessages;
+      setText(el.notice, Object.hasOwn(messages, code) ? messages[code] : action === 'state'
         ? 'Unable to check this session.'
         : 'That request could not be confirmed. Check the room before trying again.');
     }
@@ -269,6 +277,7 @@ export function mountLobby(container, { mountGame, teamLabel = team => `Team ${t
   }
 
   async function poll() {
+    if (lifetime.signal.aborted) return;
     const current = new AbortController();
     pollRequest = current;
     try {
@@ -322,11 +331,15 @@ export function mountLobby(container, { mountGame, teamLabel = team => `Team ${t
       if (reply.invite) invite = reply.invite;
       setText(el.network, '');
       if (confirmation) setText(el.notice, confirmation);
-      if (reply.action) showReceipt(data.turn, reply.action.status);
+      if (reply.action) {
+        showReceipt(data, reply.action.status);
+        return reply.action;
+      }
     } catch (failure) {
       if (!lifetime.signal.aborted) {
         if (admission && failure.status >= 400 && failure.status < 500) clearAttempt();
-        reportFailure(failure, action);
+        reportFailure(failure, action, action === 'action' && data?.turn !== undefined);
+        if (action === 'action') return { error: failure.code ?? 'unavailable' };
       }
     } finally {
       busy = false;
@@ -373,6 +386,7 @@ export function mountLobby(container, { mountGame, teamLabel = team => `Team ${t
   }
 
   function render() {
+    if (lifetime.signal.aborted) return;
     const currentRegion = region(room, session || pending);
     el.retry.hidden = !pending || busy;
     el.entry.hidden = currentRegion !== 'entry';

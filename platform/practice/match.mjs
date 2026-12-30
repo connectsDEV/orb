@@ -52,7 +52,7 @@ export async function openMatch({ listenLobby, createRoomClient, createRoomHost,
       return reply;
     };
   });
-  const lobby = await listenLobby({ room, definition, clock, tickMs: 0, seats: [{ id: 'L', team: 'L' }, { id: 'R', team: 'R' }],
+  const lobby = await listenLobby({ room, definition, legacyTurns: true, clock, tickMs: 0, seats: [{ id: 'L', team: 'L' }, { id: 'R', team: 'R' }],
     chooseBot: () => 'push', isFinished: board => board.winner !== null });
   const command = (route, data = {}) => post(`${lobby.url}/api/${route}`, session, data);
   async function close() {

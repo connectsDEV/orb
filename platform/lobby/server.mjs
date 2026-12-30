@@ -4,10 +4,15 @@ import { createServer } from 'node:http';
 
 const payloads = new Map([
   ['create', ['name', 'visibility', 'attempt']], ['match', ['name', 'optIn', 'attempt']], ['join', ['name', 'code', 'attempt']],
-  ['invite', ['role']], ['ready', ['ready']], ['start', []], ['action', ['choice', 'turn']],
+  ['invite', ['role']], ['ready', ['ready']], ['start', []],
   ['disconnect', []], ['resume', []], ['leave', []], ['kick', ['memberId']], ['promote', ['memberId']],
 ]);
 const anonymous = { room: null, you: null };
+const eventHistoryLimit = 128;
+const deliveryFor = (member, { seatId, generation }) => {
+  const delivery = member.delivery;
+  return delivery?.seatId === seatId && delivery.generation === generation ? delivery : null;
+};
 const credential = () => randomBytes(32).toString('base64url');
 const invitePattern = /^[A-Z2-7]{12}$/;
 const codeAlphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -60,7 +65,7 @@ function json(response, status, value) {
 /** A local, in-memory lobby for one public room game binding. See README for the game and HTTP contracts. */
 export async function listenLobby({
   room: { createRoomHost, listenLoopback, createRoomClient }, definition, seats, assets = new Map(),
-  chooseBot, isFinished, onRoomClose, privateEvent, clock = Date.now, tickMs = 100, inviteTtlMs = 120_000,
+  chooseBot, isFinished, onRoomClose, legacyTurns = false, privateEvent, clock = Date.now, tickMs = 100, inviteTtlMs = 120_000,
   graceMs = 15_000, idleMs = 60_000, spectatorDelayMs = 2000, spectatorCapacity = 8,
 }) {
   const rooms = new Map();
@@ -72,8 +77,12 @@ export async function listenLobby({
   const { gameId, definitionVersion, projectId, buildId } = definition;
   const selection = { gameId, definitionVersion };
   const build = { projectId, buildId };
-  if (privateEvent !== undefined && !Object.hasOwn(definition.schemas.events, privateEvent)) {
-    throw new TypeError('Expected a declared game event');
+  const actionFields = legacyTurns ? ['choice', 'turn'] : ['choice', 'revision'];
+  const eventNames = new Set(Object.keys(definition.schemas.events));
+  if (legacyTurns) {
+    if (privateEvent !== undefined && !eventNames.has(privateEvent)) throw new TypeError('Expected a declared game event');
+    eventNames.clear();
+    if (privateEvent !== undefined) eventNames.add(privateEvent);
   }
   const sdkHost = createRoomHost({
     clock, tickMs: 0, graceMs, idleMs: Number.MAX_SAFE_INTEGER,
@@ -92,9 +101,15 @@ export async function listenLobby({
 
   const roomClient = (role, principal, scope, member) => createRoomClient({
     url: carrier.url, token: carrier.credential({ ...build, role, principal, ...(scope && { scope }) }),
-    // Keep the latest named poll or resume delivery on the member, not the seat.
-    onEvent: member && privateEvent ? ({ result }) => {
-      if (result.name === privateEvent && member.authority) member.delivery = { ...member.authority, event: result };
+    // RoomClient only accepts contiguous deliveries from this member's scope.
+    // Keep accepted game events on the member and authority, never on the seat.
+    onEvent: member && eventNames.size ? ({ epoch, sequence, result }) => {
+      const authority = member.authority;
+      if (!authority || !eventNames.has(result.name)) return;
+      const delivery = deliveryFor(member, authority) ?? (member.delivery = { ...authority, events: [] });
+      const { events } = delivery;
+      if (events.length === (legacyTurns ? 1 : eventHistoryLimit)) events.shift();
+      events.push(legacyTurns ? result : { epoch, sequence, ...result });
     } : undefined,
   });
   const standbySeat = room => room.seats.find(seat => seat.memberId === null);
@@ -170,7 +185,7 @@ export async function listenLobby({
   async function revoke(room, member) {
     if (!member.authority) return;
     await room.operator.request('revoke', member.authority);
-    member.authority = null;
+    member.authority = member.delivery = member.receipt = null;
   }
 
   async function remove(room, member, reason) {
@@ -230,7 +245,7 @@ export async function listenLobby({
       room.pending.delete(seatId);
       const member = room.members.get(pending.memberId);
       if (member?.authority?.seatId === seatId && member.authority.generation === pending.generation) {
-        member.receipt = { ...result, turn: pending.turn };
+        member.receipt = { ...result, ...pending.decision };
       }
       return result;
     }, error => {
@@ -244,16 +259,16 @@ export async function listenLobby({
 
   async function play(room, member, projection, choice) {
     const proposal = await submit(member, projection, choice);
+    const decision = legacyTurns ? { turn: projection.public.turn } : { revision: projection.revision };
     if (proposal.status !== 'proposed') {
-      member.receipt = { ...proposal, turn: projection.public.turn };
+      member.receipt = { ...proposal, ...decision };
       return proposal;
     }
     const { seatId, generation } = projection.authority;
     const current = room.pending.get(seatId);
     if (current) return proposal;
     member.receipt = null;
-    const pending = { submissionId: proposal.submissionId, memberId: member.id, generation,
-      turn: projection.public.turn, lookup: null };
+    const pending = { submissionId: proposal.submissionId, memberId: member.id, generation, decision, lookup: null };
     room.pending.set(seatId, pending);
     return await reconcile(room, seatId, pending) ?? proposal;
   }
@@ -338,12 +353,16 @@ export async function listenLobby({
       const { result, serverTimeMs } = await member.client.request('snapshot', {});
       ({ authority } = result);
       game = { public: result.public };
-      if (authority) game.private = { ...result.private, choices: result.choices };
-      if (authority && privateEvent) {
-        await member.client.poll();
-        const delivery = member.delivery;
-        game.private.event = delivery?.seatId === authority.seatId && delivery.generation === authority.generation
-          ? delivery.event : null;
+      if (authority) {
+        if (eventNames.size) await member.client.poll();
+        const delivery = deliveryFor(member, authority);
+        if (legacyTurns) {
+          game.private = { ...result.private, choices: result.choices };
+          if (privateEvent !== undefined) game.private.event = delivery?.events[0] ?? null;
+        } else {
+          const { private: observation, choices, revision, deadlineMs } = result;
+          Object.assign(game, { private: observation, choices, revision, deadlineMs, events: delivery?.events ?? [] });
+        }
       }
       phase = isFinished(result.public) ? 'finished' : 'playing';
       canAct = phase === 'playing' && !!authority && result.choices.length > 0 &&
@@ -525,9 +544,12 @@ export async function listenLobby({
       case 'action': {
         requireLobby(member.role === 'player', 'forbidden');
         requireLobby(room.phase === 'playing', 'wrong_phase');
-        requireLobby(Number.isSafeInteger(data.turn) && typeof data.choice === 'string');
+        requireLobby(legacyTurns
+          ? Number.isSafeInteger(data.turn) && typeof data.choice === 'string'
+          : Number.isSafeInteger(data.revision) && data.revision > 0);
         const { result } = await member.client.request('snapshot', {});
-        requireLobby(data.turn === result.public.turn, 'stale');
+        requireLobby(result.authority, 'forbidden');
+        requireLobby(legacyTurns ? data.turn === result.public.turn : data.revision === result.revision, 'stale');
         try { action = await play(room, member, result, data.choice); }
         catch (error) { if (error.code === 'expired') throw new LobbyError('stale'); throw error; }
         break;
@@ -570,7 +592,7 @@ export async function listenLobby({
         }
       }
       const route = request.url.startsWith('/api/') ? request.url.slice(5) : '';
-      const fields = request.method === 'POST' ? payloads.get(route) : null;
+      const fields = request.method === 'POST' ? (route === 'action' ? actionFields : payloads.get(route)) : null;
       requireLobby(fields || (request.method === 'GET' && route === 'state'), 'not_found');
       const header = request.headers.authorization;
       const token = header && bearerPattern.exec(header)?.[1];

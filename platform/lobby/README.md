@@ -13,8 +13,11 @@ node platform/room/beacon/replay.mjs docs/beacon-v2.json
 # With lobby integration: print an ephemeral loopback URL and keep the terminal open.
 node platform/lobby/local.mjs
 
-# Deterministic public HTTP checks with the original Beacon and real room transport.
+# Deterministic public HTTP checks with Beacon and a structured-choice game through the real RoomClient.
 node --test platform/lobby/lobby.test.mjs
+
+# Open the printed URL in a browser; the page reports the late-delivery verdict.
+node platform/lobby/browser-check.mjs
 ```
 
 The pre-lobby Beacon runs the same lane, legal actions, three-second turns, hidden opposing intents and revocable generations. Its replay provisions peers in the driver using public room commands; it does not offer a ready room, match queue or an invitation for an unscripted human. Use the replay to compare the game rules and observations, not as a measured participant time or evidence of a human trial. For a time-to-player workflow comparison, separately time an equivalent manual integration with the public room primitives and record its actual edits; do not count “not available” as zero. Stop the lobby with Ctrl+C; rooms and credentials are kept in memory and do not survive shutdown.
@@ -23,7 +26,7 @@ The pre-lobby Beacon runs the same lane, legal actions, three-second turns, hidd
 
 1. `demo.mjs` supplies the unchanged public `@bagle/room/beacon` fixture to `listenLobby`, identifies the two teams (`L` and `R`) and uses a `push` bot. It pauses Beacon's game clock until Start, then maps game deadlines back to the room clock. The game reports its own effects; the room verifies and reconciles them. No game rule or game store was replaced.
 2. `ui/index.html` loads `ui/client.mjs` and `ui/style.css` from the same host; `ui/beacon.mjs` provides the game-specific lane and choices. The lobby browser client and style are exposed as `@bagle/lobby/client` and `@bagle/lobby/style.css` for another game page.
-3. A creator replacing Beacon changes the game binding, seat/team identifiers, win predicate, bot choices and game-specific UI. They do not edit lobby policy, the room authority protocol, or admission and reconnect code. `local.mjs` wires the source checkout to `demo.mjs`; `consumer.mjs` runs the same integration through the two packaged interfaces. Unused invitations and outstanding offers are canceled when the host changes.
+3. The demo opts into `legacyTurns: true` to preserve the Beacon view, action body, and optional `privateEvent`. For a custom game, use the default revision interface below. `local.mjs` wires the source checkout to `demo.mjs`; `consumer.mjs` runs the same integration through the packaged interfaces. Unused invitations and outstanding offers are canceled when the host changes.
 
 ### Rehearse with only the two private packages
 
@@ -45,11 +48,80 @@ node --test "$work/lobby.test.mjs"
 node "$work/local.mjs"
 ```
 
-### API for game authors
+### Use your own game, with or without the DOM lobby
 
-A `proposed` action is pending, not success. The lobby retries lookup, never submission, while unrelated seats keep playing. For a connected player, `state.you.receipt` identifies the latest reconciled submission, turn and terminal result for that seat authority. Spectators never receive it. `memberLabel(id)` on the game binding supplies the public display name at claim time, so the final board retains its attribution after a player leaves.
+Use `@bagle/lobby@0.1.0` with `@bagle/room@0.1.0` (`bagle/room/v2`) on Node 26.13.1 or later. These are private packages. The lobby uses a real RoomClient for each member. DOM and headless callers use the same admission and session routes; a lobby bearer is not a RoomClient credential.
 
-Import `listenLobby` from `@bagle/lobby`, `createRoomClient` from `@bagle/room`, and `createRoomHost` / `listenLoopback` from `@bagle/room/node`. Pass those three functions as `room` to `await listenLobby({ room, definition, seats, chooseBot, isFinished, assets })`. `definition` is a public room game binding; its `exchange` factory also receives a `startedAt()` getter (epoch milliseconds or `null`). Before Start, freeze the game's clock and expose no actionable decision. The HTTP fixture accepts string choices and uses the game's integer `public.turn` to fence stale clicks; optionally provide seat-private object fields or `null`. Each seat entry is a unique `{ id, team }`. `chooseBot(projection, seat)` picks a legal choice from that bot's own projection (or `undefined` to abstain). `isFinished(publicProjection)` defines game completion. `assets` is a `Map` from exact URL paths to `{ type, body }`, where `type` is the Content-Type and `body` is a string or Buffer. `onRoomClose(scope)` is optional for disposing a retired game's resources; also dispose any remaining game resources when shutting down the creator's host. The returned `{ url, close }` owns both loopback listeners.
+Given a public room binding exported as `definition` from `./game.mjs`, add this creator-owned entry point. This example has two console seats, finishes when `public.completed` reaches 2, and lets a bot select its first legal structured choice.
+
+```js
+// server.mjs
+import { readFile } from 'node:fs/promises';
+import { listenLobby } from '@bagle/lobby';
+import { createRoomClient } from '@bagle/room';
+import { createRoomHost, listenLoopback } from '@bagle/room/node';
+import { definition } from './game.mjs';
+
+const assets = new Map();
+for (const [path, file, type] of [
+  ['/', new URL('./public/index.html', import.meta.url), 'text/html'],
+  ['/game.mjs', new URL('./public/game.mjs', import.meta.url), 'text/javascript'],
+  ['/lobby.mjs', import.meta.resolve('@bagle/lobby/client'), 'text/javascript'],
+  ['/lobby.css', import.meta.resolve('@bagle/lobby/style.css'), 'text/css'],
+]) {
+  assets.set(path, { type: `${type}; charset=utf-8`, body: await readFile(new URL(file)) });
+}
+const lobby = await listenLobby({
+  room: { createRoomHost, listenLoopback, createRoomClient },
+  definition, assets,
+  seats: [{ id: 'north', team: 'N' }, { id: 'south', team: 'S' }],
+  chooseBot: projection => projection.choices[0],
+  isFinished: board => board.completed === 2,
+});
+console.log(lobby.url);
+process.once('SIGINT', () => void lobby.close());
+```
+
+In `public/index.html`, add `<link rel="stylesheet" href="/lobby.css">` to the head, `<main id="lobby"></main>` for the lobby, and `<script type="module" src="/game.mjs"></script>` to the body. Add this renderer:
+
+```js
+// public/game.mjs
+import { mountLobby } from '/lobby.mjs';
+
+const unmount = mountLobby(document.querySelector('#lobby'), {
+  mountGame(element, submit, signal) {
+    const board = document.createElement('p');
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = 'Apply first available setting';
+    element.append(board, button);
+    let decision;
+    button.addEventListener('click', () => {
+      if (decision) void submit(decision);
+    }, { signal });
+    return view => {
+      const game = view?.game;
+      board.textContent = game ? `Completed: ${game.public.completed}` : 'Waiting to play';
+      decision = view?.you.canAct && !view.busy && game?.choices?.length
+        ? { choice: game.choices[0], revision: game.revision } : null;
+      button.disabled = !decision;
+    };
+  },
+});
+// Call unmount() before replacing this screen.
+```
+
+`mountGame(element, submit, signal)` returns a renderer. It receives `null` outside a room or `{ game, phase, spectatorDelayMs, you, busy }`. A connected seat's game is `{ public, private, choices, revision, deadlineMs, events }`. `private` is the game's exact JSON value or `null`, and `choices` are the exact JSON values the game declared legal. `deadlineMs` is an absolute server deadline in epoch milliseconds or `null`. Use `you.canAct` and `busy` to enable controls, and submit the choice and revision from the same rendered decision; do not derive either from the public board. `submit` resolves to `{ submissionId, status }`, `{ error }` on refusal, or `undefined` if busy or unmounted. Unmount aborts in-flight browser requests and the supplied signal, and prevents late responses from rendering or delivering events. It does not undo a server command already accepted. Use the signal to stop any game-owned work.
+
+The binding's `exchange` factory also receives `startedAt()` (epoch milliseconds or `null`) and `memberLabel(id)` (the public display name). Before Start, freeze the game's clock and expose no actionable decision. Use unique seat IDs. `chooseBot(projection, seat)` returns a choice from that bot's own projection or `undefined` to abstain. `isFinished(publicProjection)` defines completion. `assets` maps exact same-origin URL paths to `{ type, body }`; `body` may be a string or `Buffer`. `onRoomClose(scope)` optionally disposes a retired game; the creator must still dispose any remaining game resources at shutdown. The returned `{ url, close }` owns both loopback listeners.
+
+Each item in `game.events` is `{ epoch, sequence, name, value }`, ordered as accepted by RoomClient. The lobby keeps the latest 128 declared game events for that member and seat generation, without coalescing repeated names. This is a bounded, repeated state window, not a durable queue: handle a cursor at most once per `you.id` and generation if producing a side effect. Foreign member, seat or generation events and room-control events do not enter this window. Spectators receive only delayed `game.public`. A replacement controller does not inherit the prior controller's events or receipts.
+
+A `proposed` action is pending, not success. The lobby retries lookup, never submission, while unrelated seats keep playing. `state.you.receipt` identifies the latest reconciled submission ID, revision and terminal status for the connected authority. If the game emits events about an accepted effect, include its `submissionId` in the declared payload and correlate it with the action and receipt. An event alone is not confirmation or a payment record.
+
+To use the same lobby headlessly, execute the admission and ready/start commands below. The public console test submits `{"choice":{"task":"calibrate","setting":4},"revision":1}` and observes one applied submission. After the decision advances, replaying that body returns `409 {"error":"stale"}` rather than a second effect. The local run uses no paid services or external dependencies. The consumer files to add or edit are the entry point, same-origin page assets, and renderer above; the binding and game rules remain creator code. Record setup duration and browser acceptance from the independent consumer run, not the fixture. Loopback only, in-memory sessions and bounded event history are not a hosted deployment or guaranteed event delivery.
+
+### Lobby and seat policy
 
 A player opts in by selecting public matching or creating a public room. Matching uses the oldest public waiting room with a free player seat. Private rooms never enter that queue. A host can invite a player into a waiting room or invite a spectator. A fragment link and the typed code are the same one-use admission: the issued code is consumed when it is exchanged for one short-lived, principal-bound room admission. A full room does not consume an unused code. Neither code nor link contains a bearer, member ID, authority generation or payment. Joining reserves a team position but cannot acquire game authority until the host starts with every human player connected and ready. Empty positions get bots at Start. Spectators can watch without readying. Host nomination plus the spectator's explicit acceptance is required to take an empty or bot seat; it never displaces a present human. Kicks and departures revoke through public room operations before anyone else can claim the seat. Beacon still applies at most one action per seat per turn, so an action recorded before a replacement remains in that turn and is not transferred as the replacement's private intent.
 
@@ -71,12 +143,12 @@ Before sending `create`, `match` or `join`, generate an `attempt` from 32 crypto
 | `invite` | `{role}` | Host issues a `player` or `spectator` invite; return `{state, invite: {code, link, expiresAt, role}}`. |
 | `ready` | `{ready}` | Set own ready flag (`true` or `false`) in the waiting room. |
 | `start` | `{}` | Ready check and bot fill, then start the game. |
-| `action` | `{choice, turn}` | Submit against the current turn and live seat generation; return `{state, action}` with the room's submission ID and status. |
+| `action` | `{choice, revision}` | Submit the selected JSON choice at the displayed RoomClient revision and the authenticated seat generation; return `{state, action}` with the room's submission ID and status. The legacy Beacon listener uses `{choice, turn}` instead. |
 | `disconnect`, `resume`, `leave` | `{}` | Drop the carrier within grace, return with a new carrier, or end membership. |
 | `kick` | `{memberId}` | Host removes another human member and fences any authority. |
 | `promote` | `{memberId}` | Host nominates a spectator; the same spectator calls with their own ID to accept. |
 
-Other successful calls return `{state}`. Errors return `{error}` with a stable code, e.g. `full`, `invite_used`, `invite_expired`, `not_ready`, `stale`, `revoked` or `expired`. Invalidating a session is an HTTP 401; a stale move or full seat is not a sign-out. Never log or copy a bearer into invite material, transcripts, or URLs.
+Other successful calls return `{state}`. POST bodies are limited to 4096 bytes, including the action envelope. Errors return `{error}` with a stable code, e.g. `full`, `invite_used`, `invite_expired`, `not_ready`, `stale`, `revoked` or `expired`. Invalidating a session is an HTTP 401; a stale decision or full seat is not a sign-out. Never log or copy a bearer into invite material, transcripts, or URLs.
 
 ## Consented private trial
 

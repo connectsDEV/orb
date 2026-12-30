@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { test } from 'node:test';
-import { openLobbyDemo } from './local.mjs';
+import { listenLobby } from '@bagle/lobby';
+import { openLobbyDemo, room } from './local.mjs';
 
 const admissionRoutes = new Set(['create', 'match', 'join']);
 const newAttempt = () => randomBytes(32).toString('base64url');
 
-async function open(t, options = {}) {
+async function open(t, options = {}, launch = openLobbyDemo) {
   let at = 1_000_000;
-  const lobby = await openLobbyDemo({ tickMs: 0, clock: () => at, inviteTtlMs: 10_000,
+  const lobby = await launch({ tickMs: 0, clock: () => at, inviteTtlMs: 10_000,
     graceMs: 4000, idleMs: 90_000, spectatorDelayMs: 2000, ...options });
   t.after(() => lobby.close());
   async function request(route, data, session) {
@@ -38,6 +39,128 @@ async function open(t, options = {}) {
   }
   return { ...lobby, request, call, create, invite, enter, ready, state, loseReply, tick: ms => { at += ms; } };
 }
+
+const record = properties => ({ type: 'object', properties, required: Object.keys(properties), additionalProperties: false });
+const text = { type: 'string', maxLength: 100 };
+const calibrate = { task: 'calibrate', setting: 4 };
+const verify = { task: 'verify', setting: 8 };
+
+function openConsole(options) {
+  return listenLobby({
+    ...options,
+    room,
+    seats: [{ id: 'north', team: 'N' }, { id: 'south', team: 'S' }],
+    chooseBot: () => undefined,
+    isFinished: board => board.completed === 2,
+    definition: {
+      projectId: 'console-project', buildId: 'console-build', gameId: 'console', definitionVersion: 'one', maxInputAgeMs: 20,
+      schemas: {
+        public: record({ completed: { type: 'integer' } }),
+        private: text,
+        choice: record({ task: text, setting: { type: 'integer' } }),
+        input: record({}),
+        events: { calibrated: record({ submissionId: text }), setting: { type: 'integer' } },
+      },
+      exchange({ startedAt }) {
+        const holders = new Map();
+        const applied = new Set();
+        let completed = 0;
+        let queued = [];
+        const handlers = {
+          membership({ change, memberId, authority }) {
+            if (change === 'claim') holders.set(authority.seatId, { memberId, authority });
+            if (change === 'revoke' || change === 'leave') {
+              for (const [seatId, holder] of holders) if (holder.memberId === memberId) holders.delete(seatId);
+            }
+            return { accepted: true };
+          },
+          project({ authority }) {
+            const start = startedAt();
+            return {
+              public: { completed }, private: authority ? `${authority.seatId} console` : null,
+              choices: authority && start !== null && completed < 2 ? [completed ? verify : calibrate] : [],
+              deadlineMs: authority && start !== null && completed < 2 ? start + 8000 + completed * 1000 : null,
+              decisionId: authority && start !== null && completed < 2 ? `console-${completed}` : null,
+            };
+          },
+          submit({ memberId, seatId, generation, submissionId, choice }) {
+            completed++;
+            applied.add(submissionId);
+            const authority = { seatId, generation };
+            const peer = [...holders.values()].find(holder => holder.memberId !== memberId);
+            queued.push(
+              { memberId, authority, name: 'calibrated', value: { submissionId } },
+              { memberId, authority, name: 'setting', value: choice.setting },
+              { memberId, authority, name: 'setting', value: choice.setting + 1 },
+              { memberId: peer.memberId, authority, name: 'setting', value: 99 },
+              { memberId, authority: { seatId, generation: generation + 1 }, name: 'setting', value: 98 },
+            );
+            return { status: 'proposed' };
+          },
+          lookup: ({ submissionId }) => ({ status: applied.has(submissionId) ? 'applied' : 'unknown' }),
+          checkpoint: ({ tick }) => ({ checkpointId: `console-${tick}`, tick }),
+          advance() {
+            const events = queued;
+            queued = [];
+            return { events };
+          },
+        };
+        return ({ version, scope, messageId, op, data }) => ({ version, scope, messageId, result: handlers[op](data) });
+      },
+    },
+  });
+}
+
+test('headless lobby plays a structured choice once and exposes ordered events only to its current seat authority', async t => {
+  const { call, create, invite, enter, ready, state, tick } = await open(t, {}, openConsole);
+  const host = await create('Ada');
+  const guest = await enter('Bo', await invite(host.session, 'player'));
+  const spectator = await enter('Cy', await invite(host.session, 'spectator'));
+  await ready(host.session);
+  await ready(guest.session);
+  const start = (await call('start', {}, host.session)).state;
+  assert.deepEqual(start.room.game, {
+    public: { completed: 0 }, private: 'north console', choices: [calibrate],
+    deadlineMs: 1_008_000, revision: 1, events: [],
+  });
+  const { revision, choices: [choice] } = start.room.game;
+  assert.deepEqual(await call('action', { revision, choice }, spectator.session, 403), { error: 'forbidden' });
+  assert.deepEqual(await call('action', { revision, choice: { ...choice, setting: 5 } }, host.session, 422), { error: 'illegal_choice' });
+  const { action } = await call('action', { revision, choice }, host.session);
+  assert.deepEqual(await call('action', { revision, choice }, host.session, 409), { error: 'stale' });
+  assert.deepEqual(await call('action', { revision: 2, choice, seatId: 'south' }, host.session, 400), { error: 'malformed' });
+  await call('disconnect', {}, host.session);
+  tick(2000);
+  const other = await state(guest.session);
+  assert.deepEqual(other.room.game.events, []);
+  assert.equal(other.you.receipt, null);
+  assert.deepEqual((await state(spectator.session)).room.game, { public: { completed: 0 } });
+  const resumed = (await call('resume', {}, host.session)).state;
+  const { events, ...decision } = resumed.room.game;
+  assert.deepEqual(decision, {
+    public: { completed: 1 }, private: 'north console', choices: [verify], deadlineMs: 1_009_000, revision: 2,
+  });
+  assert.deepEqual(resumed.you.receipt, { submissionId: action.submissionId, status: 'applied', revision });
+  assert.deepEqual(events.map(({ name, value }) => ({ name, value })), [
+    { name: 'calibrated', value: { submissionId: action.submissionId } },
+    { name: 'setting', value: 4 },
+    { name: 'setting', value: 5 },
+  ]);
+  assert(events.every(({ epoch, sequence }, index) =>
+    Number.isSafeInteger(epoch) && Number.isSafeInteger(sequence) &&
+    (index === 0 || (epoch === events[index - 1].epoch && sequence > events[index - 1].sequence))));
+  assert.deepEqual((await state(host.session)).room.game.events, events);
+  await call('kick', { memberId: host.state.you.id }, guest.session);
+  assert.deepEqual(await call('resume', {}, host.session, 401), { error: 'revoked' });
+  const nomination = { memberId: spectator.state.you.id };
+  await call('promote', nomination, guest.session);
+  const replacement = (await call('promote', nomination, spectator.session)).state;
+  assert.equal(replacement.you.generation, 2);
+  assert.deepEqual(replacement.room.game.events, []);
+  assert.equal(replacement.you.receipt, null);
+  tick(7000);
+  assert.deepEqual(await call('action', { revision: 2, choice: verify }, spectator.session, 409), { error: 'stale' });
+});
 
 test('public matching requires opt-in and does not find an available private room', async t => {
   const { call, create, state } = await open(t);

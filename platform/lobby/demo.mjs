@@ -46,7 +46,7 @@ export async function openBeaconLobby({ createRoomClient, createRoomHost, listen
     return wrapExchange ? wrapExchange(exchange) : exchange;
   });
   try {
-    const lobby = await listenLobby({ ...options, assets, definition,
+    const lobby = await listenLobby({ ...options, assets, definition, legacyTurns: true,
       room: { createRoomClient, createRoomHost, listenLoopback },
       seats: [{ id: 'L', team: 'L' }, { id: 'R', team: 'R' }],
       chooseBot: () => 'push', isFinished: board => board.winner !== null,
