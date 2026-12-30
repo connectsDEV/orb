@@ -44,9 +44,18 @@ test('Last Light confirms a pinned choice, one paired move and a human move afte
 
 test('a game can resolve controller labels at seat claim without replacing lobby display names', async () => {
   const labels = new Map(binding.seats.map(seat => [seat.id, new Set()]));
+  let roomId, timeline;
+  async function inspectedLobby(options) {
+    const lobby = await listenLobby(options);
+    return { ...lobby, async close() {
+      try { timeline = lobby.inspectRoom(roomId).timeline(); }
+      finally { await lobby.close(); }
+    } };
+  }
   const definition = {
     ...binding.definition,
     exchange(context) {
+      roomId = context.scope.roomId;
       const exchange = binding.definition.exchange(context);
       return request => {
         if (request.op === 'membership' && request.data.change === 'claim') {
@@ -57,8 +66,11 @@ test('a game can resolve controller labels at seat claim without replacing lobby
       };
     },
   };
-  await runGamePractice({ ...controls, listenLobby, createRoomClient, createRoomHost, listenLoopback },
+  const result = await runGamePractice({ ...controls, listenLobby: inspectedLobby, createRoomClient, createRoomHost, listenLoopback },
     { ...binding, definition }, { ...rehearsal, consent: approve });
+  const refusals = timeline.filter(row => row.source === 'lobby');
+  assert.equal(refusals.find(row => row.reason === 'forbidden').generation, null);
+  assert.equal(refusals.find(row => row.reason === 'stale').generation, result.handoffs.at(-1).generation);
   assert.deepEqual(labels.get('Sun'), new Set(['Player', rehearsal.policyRef, 'player-mcp']));
   assert.deepEqual(labels.get('Moon'), new Set(['Bot Moon']));
 });

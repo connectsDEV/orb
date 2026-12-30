@@ -806,10 +806,10 @@ export async function listenLobby({
         invite = issue({ room, role: data.role });
         break;
       case 'action': {
-        const requireAction = (allowed, reason) => {
+        const revision = Number.isSafeInteger(data.revision) && data.revision > 0 ? data.revision : null;
+        const requireAction = (allowed, reason, generation = null) => {
           if (allowed) return;
-          sdkHost.recordRefusal(room.scope, { reason, generation: member.authority?.generation ?? null,
-            revision: Number.isSafeInteger(data.revision) && data.revision > 0 ? data.revision : null });
+          sdkHost.recordRefusal(room.scope, { reason, generation, revision });
           throw new LobbyError(reason);
         };
         requireAction(!peer || roomId === room.scope.roomId, 'stale');
@@ -818,10 +818,10 @@ export async function listenLobby({
         requireAction(room.phase === 'playing', 'wrong_phase');
         requireAction(legacyTurns
           ? Number.isSafeInteger(data.turn) && typeof data.choice === 'string'
-          : Number.isSafeInteger(data.revision) && data.revision > 0, 'malformed');
+          : revision !== null, 'malformed');
         const { result } = await member.client.request('snapshot', {});
         requireAction(result.authority, 'forbidden');
-        requireAction(legacyTurns ? data.turn === result.public.turn : data.revision === result.revision, 'stale');
+        requireAction(legacyTurns ? data.turn === result.public.turn : revision === result.revision, 'stale', result.authority.generation);
         try { action = await play(room, member, result, data.choice); }
         catch (error) { if (error.code === 'expired') throw new LobbyError('stale'); throw error; }
         break;
