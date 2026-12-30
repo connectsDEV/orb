@@ -4,6 +4,10 @@
 
 ## Inspect the integrated run package without dispatch
 
+`inspect` and `check` include a separate `cpuStaging` proposal. Compare the four expected byte counts and SHA-256 values in `cpu.json` to independently staged files **only after separate approval**. The llama.cpp Git tree is not an archive digest. A missing digest, unresolved dependency or unverified host holds the build. The manifest pins the proposed inputs, not installed binaries. Neither command downloads, builds or runs a model.
+
+The proposed worker must stay in one context: ten prompt IDs and two outputs, pause before decoding the second output, then three more outputs only after durable authorization of 20 simulated stroops. Accept the final cumulative 35 before releasing a proposal. Withheld authorization must produce no new decode or sample calls. Padding to 256 positions does not raise the 128-position logical limit. The Windows experiment cannot establish an operator invoice or a game effect. The existing synthetic fixture below does not exercise this worker.
+
 [Issue #162](https://github.com/brianzilla/orbit/issues/162) separates preparation from permission. From the private checkout, with the existing Node 26.13.1 runtime:
 
 ```sh

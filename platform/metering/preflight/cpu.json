@@ -1,0 +1,156 @@
+{
+  "schema": "bagle/cpu-staging/v1",
+  "status": "proposal-only",
+  "proposalSha256": "2a4439602d657f0b4d3d2a68285b0281a30a6a2eb8d785de7a86ccb425ece770",
+  "target": "windows-x64-ucrt",
+  "inputs": [
+    {
+      "publisher": "Kitware/CMake",
+      "revision": "53ae242d55f89bee1f44ecc6e2fc460ae0f92f20",
+      "file": "cmake-4.2.3-windows-x86_64.zip",
+      "bytes": 50391842,
+      "sha256": "eb4ebf5155dbb05436d675706b2a08189430df58904257ae5e91bcba4c86933c"
+    },
+    {
+      "publisher": "ninja-build/ninja",
+      "revision": "3441b633c2fe2c494e958780ba0f4227b1327634",
+      "file": "ninja-win.zip",
+      "bytes": 291570,
+      "sha256": "07fc8261b42b20e71d1720b39068c2e14ffcee6396b76fb7a795fb460b78dc65"
+    },
+    {
+      "publisher": "mstorsjo/llvm-mingw",
+      "revision": "75e3a85a31b8375785d5a8b1656b3c5bf1c5144a",
+      "file": "llvm-mingw-20261215-ucrt-x86_64.zip",
+      "bytes": 190743735,
+      "sha256": "3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797"
+    },
+    {
+      "publisher": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+      "revision": "9217f5db79a29953eb74d5343926648285ec7e67",
+      "file": "qwen2.5-0.5b-instruct-q5_k_m.gguf",
+      "bytes": 522186592,
+      "sha256": "041474553fcabfc2a2d67903f9d2c2e50bd92528e670da4f33b5d0ce6e59fd55"
+    }
+  ],
+  "source": {
+    "publisher": "ggml-org/llama.cpp",
+    "revision": "7b923e60af99239b876f33c192b736623ab573cf",
+    "gitTree": "a9bae5759585c4ddb18a0978dbae7bb74018ecb4",
+    "archiveSha256": null
+  },
+  "build": {
+    "generator": "Ninja",
+    "configuration": "Release",
+    "compiler": "x86_64-w64-mingw32-clang",
+    "compilerCxx": "x86_64-w64-mingw32-clang++",
+    "workerOnly": true,
+    "gitOnPath": false,
+    "nonCpuBackends": false,
+    "cache": {
+      "LLAMA_BUILD_COMMIT": "7b923e60af99239b876f33c192b736623ab573cf",
+      "LLAMA_BUILD_NUMBER": 0,
+      "CMAKE_DISABLE_FIND_PACKAGE_Git": "ON",
+      "GIT_EXECUTABLE": "GIT_EXECUTABLE-NOTFOUND",
+      "GGML_CPU": "ON",
+      "FETCHCONTENT_FULLY_DISCONNECTED": "ON",
+      "BUILD_SHARED_LIBS": "OFF",
+      "LLAMA_USE_SYSTEM_GGML": "OFF",
+      "LLAMA_BUILD_COMMON": "OFF",
+      "LLAMA_BUILD_TESTS": "OFF",
+      "LLAMA_BUILD_TOOLS": "OFF",
+      "LLAMA_BUILD_EXAMPLES": "OFF",
+      "LLAMA_BUILD_SERVER": "OFF",
+      "LLAMA_BUILD_APP": "OFF",
+      "LLAMA_BUILD_MTMD": "OFF",
+      "LLAMA_BUILD_UI": "OFF",
+      "LLAMA_USE_PREBUILT_UI": "OFF",
+      "LLAMA_CONNECT": "OFF",
+      "LLAMA_OPENSSL": "OFF",
+      "LLAMA_SUBPROCESS": "OFF",
+      "LLAMA_LLGUIDANCE": "OFF",
+      "GGML_BACKEND_DL": "OFF",
+      "GGML_CPU_ALL_VARIANTS": "OFF",
+      "GGML_NATIVE": "OFF",
+      "GGML_CCACHE": "OFF",
+      "GGML_OPENMP": "OFF",
+      "GGML_OPENMP_FETCH": "OFF",
+      "GGML_BLAS": "OFF",
+      "GGML_ACCELERATE": "OFF",
+      "GGML_LLAMAFILE": "OFF",
+      "GGML_CPU_REPACK": "OFF",
+      "GGML_SSE42": "OFF",
+      "GGML_AVX": "OFF",
+      "GGML_AVX_VNNI": "OFF",
+      "GGML_AVX2": "OFF",
+      "GGML_BMI2": "OFF",
+      "GGML_AVX512": "OFF",
+      "GGML_AVX512_VBMI": "OFF",
+      "GGML_AVX512_VNNI": "OFF",
+      "GGML_AVX512_BF16": "OFF",
+      "GGML_FMA": "OFF",
+      "GGML_F16C": "OFF",
+      "GGML_AMX_TILE": "OFF",
+      "GGML_AMX_INT8": "OFF",
+      "GGML_AMX_BF16": "OFF",
+      "GGML_CPU_HBM": "OFF",
+      "GGML_CPU_KLEIDIAI": "OFF"
+    }
+  },
+  "limits": {
+    "externalEgress": false,
+    "channel": "authenticated-inherited-ipc",
+    "generationsInFlight": 1,
+    "logicalPositions": 128,
+    "expectedPaddedPositions": 256,
+    "sampledIds": 5,
+    "nativeStepSeconds": 60,
+    "runSeconds": 600,
+    "retries": 0
+  },
+  "worker": {
+    "n_gpu_layers": 0,
+    "offload_kqv": false,
+    "op_offload": false,
+    "n_ctx": 128,
+    "n_batch": 32,
+    "n_ubatch": 32,
+    "n_seq_max": 1,
+    "n_threads": 2,
+    "n_threads_batch": 2,
+    "sampler": "greedy",
+    "parse_special": true,
+    "add_special": false,
+    "contextShift": false,
+    "crossRequestCache": false
+  },
+  "trial": {
+    "tariff": "synthetic-only",
+    "maximumStroops": 35,
+    "steps": [
+      {
+        "promptIds": 10,
+        "outputIds": 2,
+        "decodeEntries": 2,
+        "sampleEntries": 2,
+        "requiredCumulativeStroops": 20
+      },
+      {
+        "promptIds": 0,
+        "outputIds": 3,
+        "decodeEntries": 3,
+        "sampleEntries": 3,
+        "requiredCumulativeStroops": 35
+      }
+    ]
+  },
+  "requiredEvidence": [
+    "separate acquisition and staging permission, rights and notice review",
+    "verified local bytes and source tree, staged source digest",
+    "isolated host snapshot with external egress denied before configure, CPU, memory and disk limits",
+    "reproducible builds and reviewed tool, DLL, runtime, adapter and worker hashes",
+    "exact synthetic template, tokenizer, parameters, trace and authenticated channel pins",
+    "named operator, consents, expiry, stop, recovery, teardown and separate run decision",
+    "independent itemized payer contract and statement for any billing claim"
+  ]
+}

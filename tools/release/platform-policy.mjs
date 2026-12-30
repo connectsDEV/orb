@@ -26,7 +26,7 @@ platform/godot/beacon/strict_json_test.gd platform/godot/beacon/wss.test.mjs pla
 platform/godot/package.json platform/godot/player-gateway.mjs platform/godot/project.godot platform/godot/sidecar.mjs platform/godot/test-carriers.mjs platform/godot/wire.mjs
 platform/identity/README.md platform/install-web.mjs platform/inventory/README.md platform/lobby/README.md platform/lobby/browser-check.mjs
 platform/lap-rule/circuit.go platform/lap-rule/consumer.test.mjs platform/lap-rule/go.mod platform/lap-rule/go.sum platform/lap-rule/lap_rule_test.go platform/lap-rule/main.go platform/lap-rule/verify-lap.mjs
-platform/metering/preflight/index.mjs platform/metering/preflight/plan.json platform/metering/preflight/preflight.test.mjs platform/metering/preflight/routes.mjs platform/metering/preflight/service.mjs
+platform/metering/preflight/cpu.json platform/metering/preflight/index.mjs platform/metering/preflight/plan.json platform/metering/preflight/preflight.test.mjs platform/metering/preflight/routes.mjs platform/metering/preflight/service.mjs
 platform/policy-example/cli.mjs platform/policy-example/package.json platform/policy-example/policy.test.mjs
 platform/practice/README.md platform/practice/game.mjs platform/practice/game.test.mjs platform/practice/last-light.mjs
 platform/profiles/README.md platform/profiles/consumer.test.mjs platform/profiles/index.mjs platform/profiles/package.json platform/profiles/plurality.mjs platform/profiles/scope.mjs platform/profiles/verifier.mjs platform/profiles/verify-resource.mjs

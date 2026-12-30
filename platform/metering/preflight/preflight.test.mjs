@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { checkPackage, inspectPackage, reviewedPlan } from './index.mjs';
+import { checkPackage, inspectPackage, reviewedCpuPlan, reviewedPlan } from './index.mjs';
 import { reconcile } from '../../service-evidence/reconcile.mjs';
 
 test('rejects substituted scope and extra private fields without reflecting their values', () => {
@@ -10,6 +10,30 @@ test('rejects substituted scope and extra private fields without reflecting thei
   for (const changed of [{ ...plan, network: 'mainnet' }, { ...plan, service: { ...plan.service, prompt: 'sensitive' } }]) {
     assert.throws(() => reviewedPlan(encode(changed)), { message: 'Unreviewed offline plan.' });
   }
+});
+
+test('CPU preparation binds the reviewed inputs and pause without authorizing acquisition or execution', () => {
+  const { manifest, mayAcquire, mayRun } = inspectPackage().cpuStaging;
+  assert.equal(mayAcquire, false);
+  assert.equal(mayRun, false);
+  assert.equal(manifest.source.archiveSha256, null);
+  assert.equal(manifest.inputs.reduce((total, item) => total + item.bytes, 0), 763613739);
+  assert.equal(manifest.limits.logicalPositions, 128);
+  assert.equal(manifest.limits.expectedPaddedPositions, 256);
+  const encode = value => Buffer.from(JSON.stringify(value, null, 2) + '\n');
+  const [cmake, ...rest] = manifest.inputs;
+  for (const change of [
+    { inputs: [{ ...cmake, sha256: '0'.repeat(64) }, ...rest] },
+    { inputs: rest },
+    { inputs: [...manifest.inputs, cmake] },
+    { source: { ...manifest.source, gitTree: manifest.source.revision } },
+    { limits: { ...manifest.limits, logicalPositions: 256 } },
+    { trial: { ...manifest.trial, steps: manifest.trial.steps.slice(1) } },
+    { mayRun: true, prompt: 'private-marker' },
+  ]) {
+    assert.throws(() => reviewedCpuPlan(encode({ ...manifest, ...change })), { message: 'Unreviewed offline plan.' });
+  }
+  assert.throws(() => reviewedPlan(encode(manifest)), /Unreviewed/);
 });
 
 test('inspection separates the local byte closure from missing live inputs', () => {

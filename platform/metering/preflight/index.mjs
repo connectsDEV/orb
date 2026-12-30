@@ -5,6 +5,7 @@ const root = new URL('../../../', import.meta.url);
 const revision = '4c11c4f55c1a8c6fa6c56b437c2a1eee433fafac';
 const entry = 'platform/metering/preflight/index.mjs';
 const parameterFile = 'platform/metering/preflight/plan.json';
+const cpuFile = 'platform/metering/preflight/cpu.json';
 const executableFiles = [entry, 'platform/metering/preflight/routes.mjs', 'platform/metering/preflight/service.mjs',
   'platform/offline-dispatch.mjs', 'platform/routes/audit.mjs', 'platform/routes/dispatch.mjs', 'platform/routes/index.mjs',
   'platform/metering/core.mjs', 'platform/metering/index.mjs', 'platform/metering/pricing.mjs', 'platform/metering/registry.mjs',
@@ -23,23 +24,31 @@ const hashes = paths => Object.fromEntries(paths.map(path => [path, sha256(file(
 
 // Only the reviewed offline parameter set may be disclosed, including nested
 // fields. Reject unknown bytes before parsing; never echo unreviewed input.
-export function reviewedPlan(bytes) {
-  const text = new TextDecoder('utf8', { fatal: true }).decode(bytes).replaceAll('\r\n', '\n');
-  if (sha256(text) !== '7cba30f6661331b943e3832b3c72356a9d9fe3f81e2b9b5cb2164ca5ed4bd134') {
-    throw new Error('Unreviewed offline plan.');
-  }
+function reviewedJson(bytes, expected) {
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes).replaceAll('\r\n', '\n');
+  if (sha256(text) !== expected) throw new Error('Unreviewed offline plan.');
   return JSON.parse(text);
+}
+
+export function reviewedPlan(bytes) {
+  return reviewedJson(bytes, '7cba30f6661331b943e3832b3c72356a9d9fe3f81e2b9b5cb2164ca5ed4bd134');
+}
+
+export function reviewedCpuPlan(bytes) {
+  return reviewedJson(bytes, 'c8df8c5769d9b2251404de75fa2e958801da4b648c4129b0df95bda92e183e6d');
 }
 
 /** Inventory the current local bytes. Neither hashes nor fixture results confer authority. */
 export function inspectPackage() {
   const parameters = file(parameterFile);
+  const cpu = file(cpuFile);
   const sources = hashes(executableFiles);
   const dependencyLocks = hashes(relatedLocks);
   const configuration = hashes(['platform/room/package.json', 'tools/stellar/package.json', 'evidence/synthetic.json']);
   const executableHash = sha256(JSON.stringify({ sources, routedDependencyLock: dependencyLocks[relatedLocks[0]], configuration }));
   return {
     schema: 'bagle/sponsored-run-preflight/v1', status: 'live-blocked',
+    cpuStaging: { manifest: reviewedCpuPlan(cpu), fileSha256: sha256(cpu), mayAcquire: false, mayRun: false },
     local: { source: 'synthetic-offline', revision, revisionKind: 'preparation-base-not-candidate', executableHash, sources,
       executable: { entry, sha256: sources[entry], nodeVersion: process.version }, dependencyLocks, configuration,
       parameters: reviewedPlan(parameters), parameterHash: sha256(parameters),
