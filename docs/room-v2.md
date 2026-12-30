@@ -18,6 +18,28 @@ The installer packs private `@bagle/room` and `@bagle/lobby` 0.2.0, then install
 
 **Creator changes:** [package.json](../platform/web/package.json) adds two file dependencies and `start` / `check`. [host.mjs](../platform/web/host.mjs) connects the public Room functions to `listenLobby`; retain [check.mjs](../platform/web/check.mjs) for the host probe. Replace [game.mjs](../platform/web/game.mjs) with your trusted game harness, match the seats, bot selection and finish condition in the host, and mount your renderer in [play.mjs](../platform/web/play.mjs) and [index.html](../platform/web/index.html). Never import game authority into the browser. Last Light is a first-party example, not independent adoption. Its effects are in memory, not durable evidence or a payment.
 
+## Try the private browser bindings
+
+These are **candidate packages**, not qualified framework support. The first trial changes the renderer of Last Light, not its rules or its membership. The second requires a separate existing application for each framework. Neither trial qualifies a device, external game, hosted room or independent creator.
+
+On Windows x64 with Node 26.13.1, bundled npm and Chromium, no editor required, use a fresh directory and a separately approved install. This trial uses the seven integrity-pinned registry dependencies in `platform/renderers/package-lock.json` including Windows esbuild 0.25.12. The five private packages come from offline tarballs, not source links. Lifecycle scripts are disabled.
+
+```powershell
+node platform/bindings/install.mjs D:\games\bindings-trial
+cd D:\games\bindings-trial
+node bindings.mjs
+```
+
+Open the printed URL independently in two tabs. Select a renderer in each, enter names, opt in to matching, find a public match, ready both, then start from the first tab. Keep the same lobby while switching. Compare the count, disabled controls on the inactive side and the number of action requests. A reconnect or renderer switch is not another action.
+
+| Private package | Browser target | Creator integration and adverse check |
+| --- | --- | --- |
+| `@bagle/react` 0.1.0 | React + React DOM 19.3.1 | [Provider and hooks](../platform/bindings/react/demo.mjs). Remount twice and take one light. Expect a single POST and outcome. |
+| `@bagle/phaser` 0.1.0 | Phaser 3.90.0 Canvas | [Scene binding](../platform/bindings/phaser/demo.mjs). Restart the scene and take a light; check for a single board and movement, not a duplicate seat or handler. |
+| `@bagle/three` 0.1.0 | Three.js 0.182.0 | [Object binding](../platform/bindings/three/demo.mjs). Join a running room as a spectator. Switch away and back; the delayed view must never include active-player affordances. |
+
+The [consumer change](../platform/bindings/switch.mjs) selects `mountGame` at `mountLobby` and disposes the previous renderer before handing over the draft. The [host](../platform/bindings/bindings.mjs) bundles those entries locally and gives Phaser its own disposable window. For one framework, install only its reviewed tarball alongside the matching framework and Room/Lobby 0.2.0, import its public interface as in the linked demo, and adapt the projection and controls to your own game. No Beacon import. To remove, dispose the renderer, restore the original entry point and remove its `@bagle` package with `npm uninstall --offline --ignore-scripts` in the consumer. For the disposable trial, stop the host and remove the trial directory instead.
+
 ## Inspect a rejected action
 
 On the trusted Node 26.13.1 host only, add this to the creator’s existing room handler (`@bagle/room` and `@bagle/lobby` 0.2.0). Keep the inspector out of browser assets, player sessions, public logs and spectator views. Possession of the server object grants access; a room ID, invitation or participant token does not.

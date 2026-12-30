@@ -1,0 +1,10 @@
+{
+  "name": "@bagle/three",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": "./index.mjs",
+  "files": ["index.mjs"],
+  "peerDependencies": { "three": "0.182.0" },
+  "scripts": { "test": "node --test three.test.mjs" }
+}

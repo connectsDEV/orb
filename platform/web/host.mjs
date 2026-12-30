@@ -17,10 +17,17 @@ async function version(name) {
 assets.set('/profile.json', { type: 'application/json', body: JSON.stringify({
   protocol: ROOM_VERSION, gameId, definitionVersion, room: await version('@bagle/room'), lobby: await version('@bagle/lobby'),
 }) });
-const lobby = await listenLobby({ room: { createRoomClient, createRoomHost, listenLoopback }, definition, assets,
-  seats: [{ id: 'Sun', team: 'Sun' }, { id: 'Moon', team: 'Moon' }],
-  chooseBot: game => game.choices[0], isFinished: board => board.winner !== null,
-});
-console.log(lobby.url);
-process.once('SIGINT', () => void lobby.close());
-process.once('SIGTERM', () => void lobby.close());
+export function openLastLight(overrides) {
+  const page = overrides ? new Map([...assets, ...overrides]) : assets;
+  return listenLobby({ room: { createRoomClient, createRoomHost, listenLoopback }, definition, assets: page,
+    seats: [{ id: 'Sun', team: 'Sun' }, { id: 'Moon', team: 'Moon' }],
+    chooseBot: game => game.choices[0], isFinished: board => board.winner !== null,
+  });
+}
+
+if (import.meta.main) {
+  const lobby = await openLastLight();
+  console.log(lobby.url);
+  process.once('SIGINT', () => void lobby.close());
+  process.once('SIGTERM', () => void lobby.close());
+}
