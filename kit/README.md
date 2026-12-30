@@ -103,7 +103,7 @@ The independent policy observes and proposes one move. Select **Stop / take back
 
 ## Optional local proof
 
-From `kit/prover` with Go 1.25.7, run `go test -mod=readonly ./...` and `go build -mod=readonly -o ../../artifacts/verdict-prover.exe .` (omit `.exe` outside Windows). Restart the demo with the matching `kit/parameters/plurality-7-v1` files. A local proof is **not** a Stellar pre-lock or a payment.
+From `kit/prover` with Go 1.25.7, run `go test -mod=readonly ./...` and `go build -buildvcs=false -mod=readonly -o ../../artifacts/verdict-prover.exe .` (omit `.exe` outside Windows). The ZIP carries no Git history. Restart the demo with the matching `kit/parameters/plurality-7-v1` files. A local proof is **not** a Stellar pre-lock or a payment.
 
 Use the checked-in demo parameters. Only to make a different verifier, run `artifacts/verdict-prover.exe setup <new-directory>` from the root. Setup uses fresh randomness; a new key cannot validate an old run. This single-developer setup and the circuit are unaudited. The host sees the ballots. Public verification checks seven legal openings and one exact tally, not the deal, voter identities, when anyone chose or the host’s honesty before commitment. The original host may still reveal votes in its private recap. Do not publish recaps, invites, seeds or logs.
 
@@ -113,7 +113,7 @@ Use the checked-in demo parameters. Only to make a different verifier, run `arti
  node kit/cli.mjs verify kit/evidence/local.json --sha256 73ebf8fbdfc184b81adb805b80e8d124ed9220d4eafbfb6c6e680340766a04c0
  ```
  
- Expected: “Proof valid; ledger inclusion not checked”. Get a real receipt’s digest and context from an independent source. Use `verify <file> --sha256 <digest> --context <64-hex-context>`; add `--rpc <credential-free-https-url>` for testnet corroboration. A conflict exits 1. Missing RPC history is unavailable (2), not proof of payment. There is no live receipt in this rehearsal.
+ Expected: “Proof valid; ledger inclusion not checked”. Get a real receipt’s digest and context from an independent source. Use `verify <file> --sha256 <digest> --context <64-hex-context>`; add `--rpc <credential-free-https-url>` for testnet corroboration. A conflict exits 1. Missing RPC history is unavailable (2), not proof of payment. The npm package includes only the local example. For the recorded paid testnet receipt use the full submission’s root README and `evidence/` directory.
  
 ## Configure a private product
 

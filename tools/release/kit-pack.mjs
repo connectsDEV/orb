@@ -68,6 +68,16 @@ export async function verifyKitPack(selected, unpackedDirectory, packDirectory) 
     if (typeof path !== 'string' || expected.has(path) || !bytes) throw new Error('Invalid package.json files inventory');
     expected.set(path, bytes);
   }
+  // npm can omit extra skills that a source-based agent would still discover.
+  const skills = join(unpackedDirectory, 'kit', 'skills');
+  if (!(await lstat(skills)).isDirectory()) throw new Error('Expected a regular Kit skills directory');
+  const dirs = await readdir(skills, { withFileTypes: true });
+  if (dirs.length !== 1 || dirs[0].name !== 'bagle-game-kit' || !dirs[0].isDirectory()) {
+    throw new Error('Unexpected Kit skill directory');
+  }
+  const skillFiles = await readdir(join(skills, dirs[0].name), { withFileTypes: true });
+  if (skillFiles.length !== 1 || skillFiles[0].name !== 'SKILL.md' || !skillFiles[0].isFile() ||
+      !expected.has('skills/bagle-game-kit/SKILL.md')) throw new Error('Unexpected Kit skill contents');
   for (const [path, bytes] of expected) {
     const unpacked = await readRegular(join(unpackedDirectory, 'kit', path), bytes.length);
     if (!unpacked.equals(bytes)) throw new Error(`Unpacked file differs from verified source: ${path}`);

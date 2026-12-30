@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { access, copyFile, cp, lstat, mkdir, readFile, readdir, stat } from 'node:fs/promises';
+import { access, copyFile, lstat, mkdir, readFile, readdir, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { exampleDigest, manifestDigest, parameter, rules } from './proof.mjs';
 
@@ -67,14 +67,14 @@ export async function installSkill(target) {
   const parent = resolve(target === 'codex' ? '.agents' : '.claude');
   const skills = resolve(parent, 'skills');
   const destination = resolve(skills, skill);
+  const source = new URL(`./skills/${skill}/`, import.meta.url);
+  const entries = await readdir(source, { withFileTypes: true });
+  if (entries.length !== 1 || entries[0].name !== 'SKILL.md' || !entries[0].isFile()) {
+    throw new Error('Unexpected Kit skill contents.');
+  }
   await directory(parent, true, 'Project skill parent');
   await directory(skills, true, 'Project skills');
   await directory(destination, false, 'Bagle skill');
-  const source = new URL(`./skills/${skill}/`, import.meta.url);
-  for (const name of await readdir(source)) {
-    await cp(new URL(encodeURIComponent(name), source), resolve(destination, name), {
-      recursive: true, force: false, errorOnExist: true,
-    });
-  }
+  await copyFile(new URL('SKILL.md', source), resolve(destination, 'SKILL.md'), constants.COPYFILE_EXCL);
   return destination;
 }

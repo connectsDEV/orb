@@ -215,7 +215,7 @@ test('both kit commands reject dirty exporter code and an exporter from a differ
 test('private npm pack check binds tar membership and bytes to the verified unpack', async t => {
   const { root, put, commit, runKit } = await kitWorkspace(t);
   await put('kit/package.json', JSON.stringify({
-    name: '@bagle/game-kit', version: '0.0.1', private: true, files: ['client.mjs', 'README.md', 'LICENSE'],
+    name: '@bagle/game-kit', version: '0.0.1', private: true, files: ['client.mjs', 'README.md', 'LICENSE', 'skills/bagle-game-kit/SKILL.md'],
   }));
   const revision = commit();
   const staged = join(root, 'staged source');
@@ -236,6 +236,15 @@ test('private npm pack check binds tar membership and bytes to the verified unpa
   const verified = check();
   expectOk(verified);
   assert.match(verified.stdout, /sha256 [a-f0-9]{64}; inventory and contents match/);
+  const extra = join(unpacked, 'kit', 'skills', 'unexpected');
+  await mkdir(extra);
+  await writeFile(join(extra, 'SKILL.md'), 'Not in the frozen setup');
+  expectFailure(check(), /Unexpected Kit skill directory/);
+  await rm(extra, { recursive: true });
+  const hidden = join(unpacked, 'kit', 'skills', 'bagle-game-kit', 'extra.md');
+  await writeFile(hidden, 'Not in the frozen setup');
+  expectFailure(check(), /Unexpected Kit skill contents/);
+  await unlink(hidden);
   const client = join(unpacked, 'kit', 'client.mjs');
   const original = await readFile(client);
   const modified = Buffer.from(original);
