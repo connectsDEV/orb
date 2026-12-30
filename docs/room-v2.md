@@ -2,6 +2,22 @@
 
 This is a specification and [conformance transcript](beacon-v2.json), not a shipped runtime. Keep the game’s entry point, clock, assets, physics, legal moves and outcomes. Supply one **game harness** on the authoritative side. A controller gets a projection and proposes a move; only the game confirms an effect. First-party games use [the same public interface](adr/0001-public-harness-interface.md).
 
+## Install a private web game
+
+On Windows x64 with Node 26.13.1 and its bundled npm, choose a **new** directory outside this checkout. From the repository root:
+
+```powershell
+node platform/install-web.mjs D:\games\last-light
+cd D:\games\last-light
+npm start
+```
+
+Open the printed loopback URL independently in two tabs. In a second terminal in that directory run `npm run check -- http://127.0.0.1:PORT` with the printed port. This checks installed and served versions, game profile and anonymous refusal, **not play**. A static page, missing host or incompatible package fails. Create a private room, invite a player, join by code in the other tab, ready both and start. Sun takes two, Moon takes one: both should see four lights. Take the last light to win. Stop with Ctrl+C; local rooms and game state do not survive a restart.
+
+The installer packs private `@bagle/room` and `@bagle/lobby` 0.1.0, then installs only those tarballs offline without lifecycle scripts. Keep the tarballs with the generated lockfile for `npm ci --offline --ignore-scripts`. No checkout links, wallet, cloud account or global packages. To remove the standalone project, stop it and remove its directory.
+
+**Creator changes:** [package.json](../platform/web/package.json) adds two file dependencies and `start` / `check`. [host.mjs](../platform/web/host.mjs) connects the public Room functions to `listenLobby`; retain [check.mjs](../platform/web/check.mjs) for the host probe. Replace [game.mjs](../platform/web/game.mjs) with your trusted game harness, match the seats, bot selection and finish condition in the host, and mount your renderer in [play.mjs](../platform/web/play.mjs) and [index.html](../platform/web/index.html). Never import game authority into the browser. Last Light is a first-party example, not independent adoption. Its effects are in memory, not durable evidence or a payment.
+
 ## What changes, and what stays frozen
 
 Reference tree: `5776d0fcffe89b38d93558bae630969bdf49e2fc`; specification starting tree: `3e799f89665149fa6e40f6d525d39ba2285528e1`. These are input revisions, not a platform release. Keep original authorship, modification dates and notices separate from later work. Do not backdate a port or change a contest export.
