@@ -20,7 +20,13 @@ The installer packs private `@bagle/room` and `@bagle/lobby` 0.2.0, then install
 
 ## Try the private browser bindings
 
-The Last Light trial below changes the renderer, not the rules or membership. The React binding was also exercised in a separate application, Afterglow Lock, with two Chromium tabs on Windows x64. After two board remounts, click listener counts stayed unchanged and one action produced one confirmed receipt. Phaser and Three.js remain candidates. These local trials do not establish hosted or device support.
+The Last Light trial below changes the renderer, not the rules or membership. Separate applications also exercised each binding in local Chromium tabs on Windows x64:
+
+- **React — Afterglow Lock:** after two board remounts, click listener counts stayed unchanged and one action produced one confirmed receipt.
+- **Phaser — Wickway:** two scene restarts kept one canvas and two player sprites. A single move updated both players’ views.
+- **Three.js — Prism Berth:** a late spectator saw the public board but not a pilot’s private draft, including after a WebGL2 renderer remount.
+
+These were agent-run local trials. They do not establish hosted or device support.
 
 On Windows x64 with Node 26.13.1, bundled npm and Chromium, no editor required, use a fresh directory and a separately approved install. This trial uses the seven integrity-pinned registry dependencies in `platform/renderers/package-lock.json` including Windows esbuild 0.25.12. The five private packages come from offline tarballs, not source links. Lifecycle scripts are disabled.
 
