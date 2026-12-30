@@ -332,6 +332,7 @@ test('reviewed builds accept exact cyclic modules and a pinned server package wi
       <script src="./classic.js"></script>`,
     server: `import '@fixture/runtime'; export const boot = () => import('./second.mjs');
       const label = { process: 'process.env', env: 'import.meta.env' };
+      export class Job { #process; read() { return this.#process; } }
       export const metadata = [label.process, label.env, import.meta.url];`,
     serverFiles: { 'server/second.mjs': `export { boot, boot as process } from "./game.mjs";
       import { process as run } from "./names.mjs"; process: { if (run) break process; }`,

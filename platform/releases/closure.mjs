@@ -32,6 +32,7 @@ function staticString(node) {
 const restrictedIdentifier = node => node.type === 'Identifier' && (node.name === 'require' || node.name === 'process');
 
 function checkHostProperty(owner, key, computed) {
+  if (key.type === 'PrivateIdentifier') return;
   const metadata = owner?.type === 'MetaProperty' && owner.meta.name === 'import';
   const global = owner?.type === 'Identifier' && ['globalThis', 'global'].includes(owner.name);
   const commonJs = owner?.type === 'Identifier' && owner.name === 'module';
