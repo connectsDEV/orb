@@ -9,6 +9,12 @@ const MAX_BYTES = 16384;
 const MAX_INPUTS = 32;
 const MAX_SCALAR = 21888242871839275222246405745257275088548364400416034343698204186575808495616n;
 const MAX_COORDINATE = 21888242871839275222246405745257275088696311157297823662689037894645226208582n;
+const LAP_RULE = 'lap-target-3-v1';
+const LAP_VERSION = 1;
+const LAP_SOURCE = '32ee2b124dddce8771b65d6cfc6919ec5ed02e61f899c825c1919de22bc4776a';
+const LAP_MAX_MS = 4294967295n;
+const LAP_LAYOUT = JSON.stringify([['thresholdMs', '3', String(LAP_MAX_MS)],
+  ...['lap1Commitment', 'lap2Commitment', 'lap3Commitment'].map(name => [name, '0', String(MAX_SCALAR)])]);
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const scalar = (value, max = MAX_SCALAR) => typeof value === 'string' && /^(?:0|[1-9][0-9]{0,76})$/.test(value) && BigInt(value) <= max;
 const coordinate = value => scalar(value, MAX_COORDINATE);
@@ -64,18 +70,20 @@ export function parsePublicProfileJson(bytes) {
   return parsePublicJson(fromBytes(bytes));
 }
 
-function versionId(ruleId, version) {
+function versionId(ruleId, version, allowLap = false) {
   if (!identifier(ruleId) || !Number.isSafeInteger(version) || version < 1) {
     throw new Error('Invalid proof profile identity.');
   }
-  if (ruleId === 'plurality-7-v1' || ruleId === 'lap-target-3-v1') throw new Error('Reserved proof profile identity.');
+  if (ruleId === 'plurality-7-v1' || (ruleId === LAP_RULE && !(allowLap && version === LAP_VERSION))) {
+    throw new Error('Reserved proof profile identity.');
+  }
   return `${ruleId}/${version}`;
 }
 
-function reviewedRule(definition, keyBytes) {
+function reviewedRule(definition, keyBytes, allowLap = false) {
   exact(definition, ['ruleId', 'version', 'sourceSha256', 'setupId', 'publicInputs']);
   const { ruleId, version, sourceSha256, setupId, publicInputs } = definition;
-  const id = versionId(ruleId, version);
+  const id = versionId(ruleId, version, allowLap);
   if (!digest(sourceSha256) || !identifier(setupId) || !Array.isArray(publicInputs) ||
       publicInputs.length < 1 || publicInputs.length > MAX_INPUTS) throw new Error('Invalid proof profile definition.');
   const names = new Set();
@@ -102,8 +110,13 @@ function reviewedRule(definition, keyBytes) {
       !array(key.IC, nPublic + 1, g1) || String(key.vk_gamma_2) === String(key.vk_delta_2)) {
     throw new Error('Malformed verification key.');
   }
-  const reviewSha256 = sha256(['bagle/profile-review/v1', ENGINE, ruleId, version, sourceSha256, setupId,
-    fields.map(({ name, min, max }) => [name, min, max]), createHash('sha256').update(keyText, 'utf8').digest('hex')]);
+  const keySha256 = createHash('sha256').update(keyText, 'utf8').digest('hex');
+  const layout = fields.map(({ name, min, max }) => [name, min, max]);
+  if (allowLap && (id !== `${LAP_RULE}/${LAP_VERSION}` || sourceSha256 !== LAP_SOURCE ||
+      setupId !== `ephemeral-${keySha256}` || JSON.stringify(layout) !== LAP_LAYOUT)) {
+    throw new Error('Wrong reserved lap profile definition or setup.');
+  }
+  const reviewSha256 = sha256(['bagle/profile-review/v1', ENGINE, ruleId, version, sourceSha256, setupId, layout, keySha256]);
   return { id, ruleId, version, reviewSha256, fields, key };
 }
 
@@ -121,7 +134,7 @@ function bindingFor(rule, scope) {
 
 function checkedBinding(binding) {
   exact(binding, ['format', 'ruleId', 'version', 'reviewSha256', 'scope', 'contextSha256']);
-  versionId(binding.ruleId, binding.version);
+  versionId(binding.ruleId, binding.version, true);
   if (binding.format !== BINDING || !digest(binding.reviewSha256)) throw new Error('Invalid proof profile binding.');
   const expected = bindingFor(binding, binding.scope);
   if (binding.contextSha256 !== expected.contextSha256) throw new Error('Proof profile context mismatch.');
@@ -155,12 +168,17 @@ function verifyOffline(workerData) {
 }
 
 export function createProfileRegistry({ reviews }) {
+  return createRegistry(reviews);
+}
+
+function createRegistry(reviews, reservedRule) {
+  const allowLap = reservedRule !== undefined;
   const allowed = new Map();
   const registered = new Map();
   for (const review of reviews) {
     exact(review, ['ruleId', 'version', 'reviewSha256', 'state']);
     const { ruleId, version, reviewSha256, state } = review;
-    const id = versionId(ruleId, version);
+    const id = versionId(ruleId, version, allowLap);
     if (!digest(reviewSha256) || !['active', 'retired'].includes(state) || allowed.has(id)) throw new Error('Invalid proof profile review policy.');
     allowed.set(id, { reviewSha256, state });
   }
@@ -179,7 +197,16 @@ export function createProfileRegistry({ reviews }) {
     return rule;
   }
 
-  function publicEvidence(evidence, binding, rule) {
+  function enroll(rule) {
+    const review = active(rule.id);
+    if (registered.has(rule.id)) throw new Error('Proof profile already registered.');
+    if (rule.reviewSha256 !== review.reviewSha256) throw new Error('Proof profile review mismatch.');
+    registered.set(rule.id, rule);
+    return rule.reviewSha256;
+  }
+  if (reservedRule) enroll(reservedRule);
+
+  function publicEvidence(evidence, binding, rule, expectedThresholdMs) {
     exact(evidence, ['format', 'binding', 'publicInputs', 'proof']);
     if (evidence.format !== EVIDENCE || checkedBinding(evidence.binding).contextSha256 !== binding.contextSha256) {
       throw new Error('Proof profile context mismatch.');
@@ -188,6 +215,9 @@ export function createProfileRegistry({ reviews }) {
     const inputs = rule.fields.map(({ name, min, max }) => {
       const value = evidence.publicInputs[name];
       if (!scalar(value) || BigInt(value) < BigInt(min) || BigInt(value) > BigInt(max)) throw new Error('Proof profile public input out of range.');
+      if (allowLap && name === 'thresholdMs' && value !== expectedThresholdMs) {
+        throw new Error('Lap proof threshold does not match the expected challenge.');
+      }
       return [name, value];
     });
     return { format: EVIDENCE, binding, publicInputs: Object.fromEntries(inputs), proof: checkedProof(evidence.proof) };
@@ -195,42 +225,81 @@ export function createProfileRegistry({ reviews }) {
 
   return Object.freeze({
     register(candidate) {
-      const { ruleId, version } = candidate.definition;
-      const id = versionId(ruleId, version);
-      const review = active(id);
+      const { definition, keyBytes } = candidate;
+      const id = versionId(definition.ruleId, definition.version);
+      active(id);
       if (registered.has(id)) throw new Error('Proof profile already registered.');
-      const rule = reviewedRule(candidate.definition, candidate.keyBytes);
-      if (rule.id !== id || rule.reviewSha256 !== review.reviewSha256) throw new Error('Proof profile review mismatch.');
-      registered.set(id, rule);
-      return rule.reviewSha256;
+      const rule = reviewedRule(definition, keyBytes);
+      if (rule.id !== id) throw new Error('Proof profile review mismatch.');
+      return enroll(rule);
     },
     bind({ ruleId, version, scope }) {
-      return bindingFor(registeredRule(versionId(ruleId, version)), scope);
+      return bindingFor(registeredRule(versionId(ruleId, version, allowLap)), scope);
     },
     retire(ruleId, version) {
-      const id = versionId(ruleId, version);
+      const id = versionId(ruleId, version, allowLap);
       if (!allowed.has(id)) throw new Error('Proof profile not reviewed.');
       allowed.get(id).state = 'retired';
       registered.delete(id);
     },
-    encodeEvidence(binding, publicInputs, proof) {
+    encodeEvidence(binding, publicInputs, proof, expectedThresholdMs) {
       binding = checkedBinding(binding);
-      const rule = registeredRule(versionId(binding.ruleId, binding.version));
+      const rule = registeredRule(versionId(binding.ruleId, binding.version, allowLap));
       if (binding.reviewSha256 !== rule.reviewSha256) throw new Error('Proof profile review mismatch.');
-      return Buffer.from(JSON.stringify(publicEvidence({ format: EVIDENCE, binding, publicInputs, proof }, binding, rule)) + '\n');
+      const record = publicEvidence({ format: EVIDENCE, binding, publicInputs, proof }, binding, rule, expectedThresholdMs);
+      return Buffer.from(JSON.stringify(record) + '\n');
     },
-    async verify(evidence, expectedBinding) {
+    async verify(evidence, expectedBinding, expectedThresholdMs) {
       const binding = checkedBinding(expectedBinding);
-      const id = versionId(binding.ruleId, binding.version);
+      const id = versionId(binding.ruleId, binding.version, allowLap);
       const rule = registeredRule(id);
       if (binding.reviewSha256 !== rule.reviewSha256) throw new Error('Proof profile review mismatch.');
       const text = evidence instanceof Uint8Array ? fromBytes(evidence) : undefined;
-      const record = publicEvidence(text === undefined ? evidence : parsePublicJson(text), binding, rule);
+      const record = publicEvidence(text === undefined ? evidence : parsePublicJson(text), binding, rule, expectedThresholdMs);
       if (text !== undefined && text !== JSON.stringify(record) + '\n') throw new Error('Proof evidence is not canonical.');
       const signals = [...halves(binding.contextSha256), ...rule.fields.map(({ name }) => record.publicInputs[name])];
       if (await verifyOffline({ key: rule.key, signals, proof: record.proof }) !== true) throw new Error('Invalid proof profile proof.');
       active(id);
       return Object.freeze({ status: 'valid', contextSha256: binding.contextSha256 });
+    },
+  });
+}
+
+// The reserved rule is not enrollable through ordinary registry policy or registration.
+// Fingerprinting here is for the separate trusted review path, not setup approval.
+export function lapRuleReviewDigest({ definition, keyBytes }) {
+  return reviewedRule(definition, keyBytes, true).reviewSha256;
+}
+
+export function createLapRuleRegistry({ review, definition, keyBytes }) {
+  const registry = createRegistry([review], reviewedRule(definition, keyBytes, true));
+  const bind = scope => registry.bind({ ruleId: LAP_RULE, version: LAP_VERSION, scope });
+  function expected(challenge) {
+    exact(challenge, ['scope', 'trackId', 'driverSlot', 'kartId', 'thresholdMs']);
+    const scope = scopeFor(challenge.scope);
+    const { trackId, driverSlot, kartId, thresholdMs } = challenge;
+    if (scope.networkId !== 'local' || !digest(scope.buildId) || ![trackId, driverSlot, kartId].every(identifier) ||
+        !scalar(thresholdMs, LAP_MAX_MS) || BigInt(thresholdMs) < 3n) {
+      throw new Error('Invalid offline lap challenge.');
+    }
+    // Preserve the usual scope layout while binding the full event and specific kart challenge.
+    const eventId = sha256(['bagle/lap-challenge/v1', scope.eventId, trackId, driverSlot, kartId, thresholdMs]);
+    return { binding: bind({ ...scope, eventId }), thresholdMs };
+  }
+  return Object.freeze({
+    bind(challenge) {
+      return expected(challenge).binding;
+    },
+    encodeEvidence(challenge, publicInputs, proof) {
+      const { binding, thresholdMs } = expected(challenge);
+      return registry.encodeEvidence(binding, publicInputs, proof, thresholdMs);
+    },
+    async verify(evidence, challenge) {
+      const { binding, thresholdMs } = expected(challenge);
+      return registry.verify(evidence, binding, thresholdMs);
+    },
+    retire() {
+      registry.retire(LAP_RULE, LAP_VERSION);
     },
   });
 }

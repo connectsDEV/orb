@@ -21,6 +21,67 @@ const result = await verifyPluralityEvent(publicRecord, scope);
 
 Assign a fresh session ID for each event occurrence. The adapter derives a synthetic local meeting from the entire scope and the reviewed parameter manifest, requires the original statement shape, and verifies with `@bagle/game-kit/operator` against the expected scope. Do not set the scope from the proof record. Only the local template is supported by this adapter; the original receipt and checkout interfaces, parameters, and old evidence stay unchanged. Never regenerate the old key, reinterpret its seat limits, or use the template as a new claim. `lap-target-3-v1` is a different profile, not a fallback for either example.
 
+## Verify the reserved three-lap rule locally
+
+`lap-target-3-v1` verifies that a specific kart's three completed integer-millisecond laps were positive and totalled no more than the challenge threshold. It is not proof of physics, sensor input, race completion, game provenance, skill, ledger inclusion or settlement. The trusted operator must obtain three authoritative completed crossings in order; declaring synthetic crossings complete does not authenticate them. Do not enter real game, driver or network data in this offline, unaudited experiment.
+
+```js
+import { createLapRuleRegistry, parsePublicProfileJson } from '@bagle/proof-profiles';
+
+const definition = parsePublicProfileJson(definitionBytes);
+const laps = createLapRuleRegistry({ review, definition, keyBytes });
+const challenge = {
+  scope: { projectId: 'synthetic-kart', buildId: '1'.repeat(64), eventId: 'target-laps',
+    sessionId: 'heat-1', networkId: 'local' },
+  trackId: 'test-track', driverSlot: 'seat-1', kartId: 'kart-1', thresholdMs: '90000',
+};
+const binding = laps.bind(challenge);
+// Send binding.contextSha256 and the threshold with the three completed laps
+// over the trusted local prover pipe. Use only its public response below.
+const bytes = laps.encodeEvidence(challenge, publicInputs, proof);
+// A separate verifier loads the public setup and trusted { review, challenge } independently.
+const result = await laps.verify(bytes, challenge);
+```
+
+The normal `createProfileRegistry` cannot enroll this rule, even if given a review object with the reserved ID. The dedicated adapter fixes the rule/version, normalized circuit-source SHA-256, ordered public schema and local setup-ID format. It accepts only the exact verification-key bytes pinned by the active review policy. A trusted reviewer of a locally launched setup can use `lapRuleReviewDigest({ definition, keyBytes })` to fingerprint the candidate before distributing `{ ruleId: 'lap-target-3-v1', version: 1, reviewSha256, state: 'active' }` separately from the evidence. Computing the fingerprint is not approval. Never derive that policy or the expected challenge from a proof claimant's evidence. Use `laps.retire()` for local-instance retirement and distribute state `retired` through the trusted policy channel for restarts.
+
+The verified public statement contains the two standard context signals, `thresholdMs`, and `lap1Commitment`, `lap2Commitment`, `lap3Commitment` in that order. Use a lowercase SHA-256 for the immutable build ID, a fresh session ID per occurrence, and the exact project, event, track, driver slot and kart identifiers. The standard binding uses a derived event ID to lock the full challenge, so provide the separately agreed original challenge alongside the public setup for verification. The threshold is a canonical decimal string in `[3, 4294967295]`; each private lap is an integer in `[1, 4294967295]`. The helper computes an ordered commitment for each split with its own fresh opening in memory. Never log private requests, openings or full witnesses. The generated keys are for a fresh local in-memory setup only; this is not a release ceremony or a trusted ingestion path.
+
+### Reproduce the synthetic exchange
+
+From the repository root in PowerShell, using the existing cached Go modules, Node 26.13.1 or newer, existing `kit/node_modules`, and `artifacts/go/bin/go.exe` (Go 1.25.7). No dependencies are downloaded or installed.
+
+```powershell
+$root = (Get-Location).Path
+$work = Join-Path ([IO.Path]::GetTempPath()) ('lap-rule-' + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $work | Out-Null
+$env:GOPROXY = 'off'; $env:GOTOOLCHAIN = 'local'; $env:GOSUMDB = 'off'; $env:GOMAXPROCS = '4'
+$env:BAGLE_LAP_RULE = Join-Path $work 'lap-rule.exe'
+Push-Location platform/lap-rule
+try {
+  & "$root/artifacts/go/bin/go.exe" test -mod=readonly -count=1 .
+  if ($LASTEXITCODE -ne 0) { throw 'Lap-rule tests failed' }
+  & "$root/artifacts/go/bin/go.exe" build -mod=readonly -o $env:BAGLE_LAP_RULE .
+  if ($LASTEXITCODE -ne 0) { throw 'Lap-rule build failed' }
+} finally { Pop-Location }
+
+$package = Join-Path $work 'node_modules/@bagle/proof-profiles'
+New-Item -ItemType Directory -Force -Path $package | Out-Null
+$packed = npm pack ./platform/profiles --offline --ignore-scripts --pack-destination $work --json | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw 'Offline pack failed' }
+$archive = $packed.PSObject.Properties['@bagle/proof-profiles'].Value.filename
+& "$env:SystemRoot/System32/tar.exe" -xf (Join-Path $work $archive) -C $package --strip-components 1
+if ($LASTEXITCODE -ne 0) { throw 'Extraction failed' }
+New-Item -ItemType Junction -Path "$package/node_modules" -Target (Resolve-Path 'kit/node_modules').Path | Out-Null
+Copy-Item 'platform/lap-rule/consumer.test.mjs','platform/lap-rule/verify-lap.mjs' $work
+node --test "$work/consumer.test.mjs"
+if ($LASTEXITCODE -ne 0) { throw 'Lap-rule consumer checks failed' }
+```
+
+The prover command is `lap-rule.exe prove --out <new-public-setup-dir>`. It writes only `definition.json` and `verification-key.json` there. After one public `ready` line, send one private JSON object per stdin line: `{binding, thresholdMs, laps}` where `binding` is the binding digest, `thresholdMs` is an integer, and `laps` is an array of exactly three `{ms, completed}` objects (integer milliseconds, boolean completion). Use field names exactly as shown, once each and without escapes. Close stdin when done. Responses are `proved` with public inputs, proof and timings, or `rejected` without evidence. Malformed requests end the process without evidence. Export the registry-encoded evidence, not the prover transcript. An independent consumer runs `node verify-lap.mjs <trusted-policy.json> <public-setup-dir> <evidence.json>` with only those inputs and pinned local dependencies.
+
+The consumer runs the actual native and independent snarkjs verifiers, checks equality and +1 ms, DNF, invalid ranges, wraparound, witness disclosure, and context/slot/track/key/version substitutions. Diagnostics report constraint count, local setup/proving time, native and cold independent verification time, public sizes, sampled Go runtime system memory after proving (not peak RSS), and the independent verifier's peak RSS. Record the revision, environment, commands, measured results and limitations alongside any local evidence. The local engineering targets are proof ≤60 s, independent verification ≤2 s and peak verifier RSS ≤2 GiB; these are not production guarantees. No changes to the legacy kit, proof keys or contracts are required.
+
 ## Author a new rule without a kit fork
 
 1. Specify a distinct `ruleId`, integer `version`, public statement and private witness. The built-in IDs `plurality-7-v1` and `lap-target-3-v1` are reserved; an extension cannot enroll either ID. Prove the exact predicate with an already trusted implementation; package the prover independently. This registry supports Groth16/BN254 keys and proofs in the snarkjs JSON format. The first two public field elements are the high and low 128-bit big-endian halves of the **context SHA-256**, in that order as canonical decimal strings (`contextSignals(binding)` gives both). A circuit must constrain them as part of the claim, not merely declare unused public inputs. The remaining signals are in `publicInputs` declaration order. A schema range check is not a substitute for a constraint that the intended claim needs.
