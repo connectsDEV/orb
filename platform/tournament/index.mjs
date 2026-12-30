@@ -36,7 +36,7 @@ function serviceOffer(offer) {
 export function createTournament() {
   const tournamentId = randomUUID();
   const slots = pins.map(pin => ({ pin, entry: null, stopped: null, permit: null }));
-  let started = false, qualifications = [];
+  let started = false, awardDeclared = false, qualifications = [];
   const interrupted = Promise.withResolvers();
 
   function invite(author) {
@@ -77,6 +77,10 @@ export function createTournament() {
     return slots.every(slot => !slot.stopped);
   }
 
+  function registered(entries) {
+    return slots.every(slot => slot.entry) && same(entries, slots.map(slot => slot.entry));
+  }
+
   function eligible(permit) {
     const slot = current() && slots.find(s => s.permit && same(permit, s.permit));
     if (!slot) throw new Error('Not eligible.');
@@ -91,8 +95,14 @@ export function createTournament() {
       slot.stopped = 'disputed';
       interrupted.resolve();
     },
+    declareAward(entries) {
+      if (started || awardDeclared || !current() || !registered(entries)) {
+        throw new Error('An award must be declared once, before tournament play.');
+      }
+      awardDeclared = true;
+    },
     async play(entries) {
-      if (started || !current() || !slots.every(s => s.entry) || !same(entries, slots.map(s => s.entry))) {
+      if (started || !current() || !registered(entries)) {
         throw new Error('Stale or invalid entry.');
       }
       started = true;
@@ -111,6 +121,10 @@ export function createTournament() {
         rules, resultsDigest, points: row.points, rank: row.rank,
       }));
       return { ...results, standings, qualifications: [...qualifications] };
+    },
+    checkQualification(record) {
+      if (!current() || !qualifications.some(qualification => same(record, qualification))) throw new Error('Not eligible.');
+      return true;
     },
     checkService(permit) {
       eligible(permit);

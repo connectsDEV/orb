@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,7 +12,7 @@ const CLOSE = 2_000;
 const END = 3_000;
 const accept = grant => grant.id;
 
-async function fixture(t, { both = false, wrongPayee = false } = {}) {
+async function fixture(t, { both = false, wrongPayee = false, predeclare = true } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'bagle-award-'));
   const path = join(dir, 'treasury.db');
   const principals = Object.fromEntries(treasuryRoles.map(role => [role, Object.freeze({})]));
@@ -25,17 +26,18 @@ async function fixture(t, { both = false, wrongPayee = false } = {}) {
   });
   const tournament = createTournament();
   const ports = pins.map(pin => tournament.invite(pin.author));
-  const entries = await Promise.all(ports.map((port, i) => port.register(pins[i], accept)));
+  const entries = await Promise.all(ports.map((port, i) => port.register(pins[i],
+    grant => grant.kind === 'service' ? undefined : accept(grant))));
   const enrollments = [{ registration: entries[0].registration, payee: wrongPayee ? 'unrelated' : routes.its.target.account }];
   if (both) enrollments.push({ registration: entries[1].registration, payee: 'other-fixture-payee' });
   const options = { treasury, tournament, observer: principals.observer, clock,
     policy: { awardId: 'free-beacon-award', lane: 'its', entries, enrollments,
       resultDueAt: CLOSE - 500, disputeEndsAt: CLOSE, fixtureEndsAt: END } };
-  const award = openSkillAwardPreflight(options);
-  const alternate = openSkillAwardPreflight({ ...options, policy: { ...options.policy, awardId: 'other-award' } });
+  const declare = overrides => openSkillAwardPreflight({ ...options, policy: { ...options.policy, ...overrides } });
+  const award = predeclare ? declare() : undefined;
+  if (predeclare) assert.throws(() => declare({ awardId: 'other-award' }), /declared once/);
   const report = await tournament.play(entries);
-  const permit = await ports[0].permitService(report.qualifications[0]);
-  return Object.assign(f, { award, alternate, treasury, tournament, entries, report, permit,
+  return Object.assign(f, { award, declare, treasury, tournament, entries, report,
     restart() { treasury.close(); return treasury = open(); } });
 }
 
@@ -81,15 +83,17 @@ function receipts(envelope, observedAt, delivered) {
 
 test('only the exact predeclared eligible first place can produce one reserved and reconciled obligation', async t => {
   const f = await fixture(t);
-  const { award, alternate, report, permit, principals: p, treasury } = f;
+  const { award, report, principals: p, treasury } = f;
   const changed = structuredClone(report);
   changed.legs[0].finish.winner = 'L';
-  assert.throws(() => award.publishResult(p.observer, changed, permit), /Invalid tournament evidence/);
-  const rival = await f.tournament.invite(pins[1].author).permitService(report.qualifications[1]);
-  assert.throws(() => award.publishResult(p.observer, report, rival), /eligibility or payee/);
-  award.publishResult(p.observer, report, permit);
-  alternate.publishResult(p.observer, report, permit);
-  assert.throws(() => award.publishResult(p.observer, report, permit), /Duplicate result/);
+  assert.throws(() => award.publishResult(p.observer, changed), /Invalid tournament evidence/);
+  const { tournamentId, rules, entries, legs, qualifications } = structuredClone(report);
+  legs[0].elapsedMs++;
+  const forgedDigest = createHash('sha256').update(JSON.stringify({ tournamentId, rules, entries, legs })).digest('hex');
+  for (const row of qualifications) row.resultsDigest = forgedDigest;
+  assert.throws(() => award.publishResult(p.observer, { ...report, legs, qualifications }), /Not eligible/);
+  award.publishResult(p.observer, report);
+  assert.throws(() => award.publishResult(p.observer, report), /Duplicate result/);
   f.now = CLOSE - 1;
   assert.throws(() => award.dispatch(p.operator, 'plan', 'grant'), /window remains open/);
   award.openChallenge(p.observer, 'question');
@@ -106,17 +110,25 @@ test('only the exact predeclared eligible first place can produce one reserved a
   assert.throws(() => award.reserve(p.operator, planId, 'reserve-only'), /Fresh exact grant/);
   approve(f, planId, 'approved');
   approve(f, planId, 'duplicate');
-  alternate.observe(p.observer, snapshot(f));
-  assert.equal(alternate.propose(p.proposer).planId, planId); // Same treasury obligation; not the same award authority.
-  assert.throws(() => alternate.reserve(p.operator, planId, 'approved'), /Fresh exact grant/);
   assert.equal(award.reserve(p.operator, planId, 'approved').status, 'reserved');
   assert.throws(() => award.reserve(p.operator, planId, 'duplicate'), /prior reservation/);
   award.openChallenge(p.observer, 'late-finding');
+  assert.throws(() => f.declare({ awardId: 'other-award',
+    resultDueAt: CLOSE + 10, disputeEndsAt: CLOSE + 20 }), /before tournament play/);
   assert.throws(() => award.dispatch(p.operator, planId, 'approved'), /unresolved or upheld/);
   assert.deepEqual(treasury.status(p.auditor, operation).legs, [{ leg: 'forward', status: 'reserved' }]);
   award.resolveChallenge(p.observer, 'late-finding', 'cleared');
   assert.throws(() => award.dispatch(p.operator, planId, 'duplicate'), /exact reservation/);
   assert.throws(() => award.dispatch(p.owner, planId, 'approved'), /role required/);
+  const old = snapshot(f);
+  f.now++;
+  const invalid = snapshot(f);
+  invalid.fees['stellar-execution'] = '1000001';
+  assert.throws(() => award.observe(p.observer, invalid), /Per-action fee cap exceeded/);
+  award.observe(p.observer, old);
+  assert.throws(() => award.dispatch(p.operator, planId, 'approved'), /no longer matches fresh treasury evidence/);
+  f.now++;
+  award.observe(p.observer, snapshot(f));
   const envelope = award.dispatch(p.operator, planId, 'approved');
   assert.throws(() => award.dispatch(p.operator, planId, 'approved'), /not dispatchable/);
   f.now = END + 1;
@@ -137,12 +149,17 @@ test('only the exact predeclared eligible first place can produce one reserved a
   assert.throws(() => reopened.reserve(p.operator, planId, envelope.grantId), /one reservation/);
 });
 
-for (const [options, mismatch] of [[{ both: true }, /no unique eligible/], [{ wrongPayee: true }, /eligibility or payee/]]) {
+test('a completed tournament cannot have an award declared after the standings are known', async t => {
+  const f = await fixture(t, { predeclare: false });
+  assert.throws(() => f.declare(), /before tournament play/);
+});
+
+for (const [options, mismatch] of [[{ both: true }, /no unique eligible/], [{ wrongPayee: true }, /payee does not match/]]) {
   test(`hold ${options.both ? 'two eligible joint firsts' : 'an incompatible predeclared payee'}`, async t => {
     const f = await fixture(t, options);
-    assert.throws(() => f.award.publishResult(f.principals.observer, f.report, f.permit), mismatch);
+    assert.throws(() => f.award.publishResult(f.principals.observer, f.report), mismatch);
     f.now = CLOSE;
-    assert.throws(() => f.award.publishResult(f.principals.observer, f.report, f.permit), /closed result window/);
+    assert.throws(() => f.award.publishResult(f.principals.observer, f.report), /closed result window/);
     assert.throws(() => prepare(f), /no authoritative result/);
   });
 }
@@ -150,14 +167,19 @@ for (const [options, mismatch] of [[{ both: true }, /no unique eligible/], [{ wr
 test('dispatch rechecks payee, fee evidence, exact expiry, and live tournament authority after reservation', async t => {
   const f = await fixture(t);
   const { award, treasury, principals: p } = f;
-  award.publishResult(p.observer, f.report, f.permit);
+  award.publishResult(p.observer, f.report);
   f.now = CLOSE;
   const { planId, operation } = prepare(f);
   approve(f, planId, 'exact', CLOSE + 5);
   award.reserve(p.operator, planId, 'exact');
   const old = snapshot(f);
-  assert.throws(() => award.observe(p.observer, { ...old, target: { ...old.target, account: 'replaced' } }), /fixed obligation, payee/);
+  f.now++;
+  assert.throws(() => award.observe(p.observer, { ...snapshot(f), target: { ...old.target, account: 'replaced' } }), /fixed obligation, payee/);
   assert.throws(() => award.dispatch(p.operator, planId, 'exact'), /no current approved award proposal/);
+  award.observe(p.observer, old);
+  assert.throws(() => award.dispatch(p.operator, planId, 'exact'), /no longer matches fresh treasury evidence/);
+  award.observe(p.observer, snapshot(f));
+  assert.throws(() => award.dispatch(p.operator, planId, 'exact'), /no longer matches fresh treasury evidence/);
   f.now++;
   const changed = snapshot(f);
   changed.fees['stellar-execution'] = '2';

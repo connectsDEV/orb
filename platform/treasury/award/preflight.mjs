@@ -35,8 +35,9 @@ export function openSkillAwardPreflight({ treasury, tournament, observer, clock,
   const scope = digest(SCOPE, ARTIFACT, EXERCISE, PROJECT, awardId, entries,
     entries.map(({ registration }) => enrollments.find(row => row.registration === registration)?.payee ?? null),
     lane, route, resultDueAt, disputeEndsAt, fixtureEndsAt);
+  tournament.declareAward(entries);
   const challenges = new Map();
-  let permit, currentPlan, reviewedOperation;
+  let qualification, currentPlan, reviewedOperation;
 
   function now() {
     const at = clock();
@@ -48,21 +49,20 @@ export function openSkillAwardPreflight({ treasury, tournament, observer, clock,
     requireThat(actor === observer, 'Independent award observer required.');
   }
 
-  function publishResult(actor, report, eligibility) {
+  function publishResult(actor, report) {
     independent(actor);
-    requireThat(!permit && now() <= resultDueAt, 'Duplicate result or closed result window.');
+    requireThat(!qualification && now() <= resultDueAt, 'Duplicate result or closed result window.');
     requireThat(report?.tournamentId === tournamentId && same(report.entries, entries) && same(report.rules, rules) &&
       Array.isArray(report.qualifications) && Array.isArray(report.standings), 'The declared tournament result is required.');
-    const standings = verifyStandings(report);
+    verifyStandings(report);
     const winners = report.qualifications.filter(({ entry }) =>
-      standings.some(row => row.rank === 1 && row.author === entry.pin.author) &&
       enrollments.some(row => row.registration === entry.registration));
     requireThat(winners.length === 1, 'Award held: no unique eligible first-place entrant.');
     const [winner] = winners;
-    requireThat(enrollments.find(row => row.registration === winner.entry.registration).payee === route.target.account &&
-      same(eligibility?.qualification, winner), 'Award result, eligibility or payee does not match the declared award.');
-    requireThat(tournament.checkService(eligibility) === true, 'Current tournament eligibility required.');
-    permit = structuredClone(eligibility);
+    requireThat(enrollments.find(row => row.registration === winner.entry.registration).payee === route.target.account,
+      'Award payee does not match the declared award.');
+    tournament.checkQualification(winner);
+    qualification = structuredClone(winner);
   }
 
   function openChallenge(actor, challengeId) {
@@ -81,11 +81,11 @@ export function openSkillAwardPreflight({ treasury, tournament, observer, clock,
   function revalidate() {
     const at = now();
     requireThat(at >= disputeEndsAt, 'Award held: dispute window remains open.');
-    requireThat(at < fixtureEndsAt && permit, 'Award held: fixture expired or no authoritative result.');
+    requireThat(at < fixtureEndsAt && qualification, 'Award held: fixture expired or no authoritative result.');
     for (const outcome of challenges.values()) {
       requireThat(outcome === 'cleared', 'Award held: unresolved or upheld challenge.');
     }
-    requireThat(tournament.checkService(permit) === true, 'Current tournament eligibility required.');
+    tournament.checkQualification(qualification);
   }
 
   function observe(actor, snapshot) {
@@ -93,11 +93,13 @@ export function openSkillAwardPreflight({ treasury, tournament, observer, clock,
     // A refused new review must not leave an earlier positive review dispatchable through this preflight.
     reviewedOperation = undefined;
     revalidate();
-    requireThat(snapshot?.project === PROJECT && snapshot.obligation === obligation && snapshot.lane === lane &&
-      snapshot.direction === 'forward' && snapshot.purpose === 'verified-obligation' &&
-      same(snapshot.target, route.target) && snapshot.uncovered === route.target.unit && snapshot.dueAt <= fixtureEndsAt,
-      'Award snapshot must match the fixed obligation, payee, test amount and fixture window.');
-    const operation = treasury.observe(actor, snapshot);
+    if (snapshot?.project !== PROJECT || snapshot.obligation !== obligation || snapshot.lane !== lane ||
+        snapshot.direction !== 'forward' || snapshot.purpose !== 'verified-obligation' ||
+        !same(snapshot.target, route.target) || snapshot.uncovered !== route.target.unit || !(snapshot.dueAt <= fixtureEndsAt)) {
+      treasury.refuseLane(actor, lane, snapshot?.at);
+      throw new Error('Award snapshot must match the fixed obligation, payee, test amount and fixture window.');
+    }
+    const operation = treasury.observe(actor, snapshot, lane);
     if (snapshot.ready) reviewedOperation = operation;
     return operation;
   }
@@ -115,8 +117,8 @@ export function openSkillAwardPreflight({ treasury, tournament, observer, clock,
   }
 
   function grantKey(planId, grantId) {
-    requireThat(id(planId) && id(grantId) && permit, 'Exact award proposal and grant required.');
-    return digest(scope, permit.qualification.resultsDigest, permit.id, planId, grantId);
+    requireThat(id(planId) && id(grantId) && qualification, 'Exact award proposal and grant required.');
+    return digest(scope, qualification.resultsDigest, qualification.entry.registration, planId, grantId);
   }
 
   function requirePlan(planId) {
