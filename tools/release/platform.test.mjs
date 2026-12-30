@@ -70,9 +70,12 @@ test('the pinned platform profile stages identical private exports and rejects a
 test('staging refuses missing, unclassified or forbidden committed platform inputs', async t => {
   const { root, cwd, put, original, commit, run } = await workspace(t, platform.required);
   commit();
+  const transport = 'platform/rooms/transport.test.mjs';
+  const template = 'https://rooms.example/parties/room/${roomName(a)}';
+  const source = (await original(transport)).toString();
+  assert.ok(source.includes(template));
   const cases = [
-    ['platform/rooms/transport.test.mjs', (await original('platform/rooms/transport.test.mjs')).toString()
-      .replace('${roomName(a)}', '${roomName(a)}?extra'), /changed reviewed transport fixture/],
+    [transport, source.replace(template, `${template}?extra`), /changed reviewed transport fixture/],
     ['platform/room/node.d.mts', null, /Missing required platform source: platform\/room\/node\.d\.mts/],
     ['platform/room/sidecar.mjs', 'export default 1;\n', /Unclassified committed path/],
     ['kit/evidence/verdict.json', '{}', /not admitted to the platform profile/],
