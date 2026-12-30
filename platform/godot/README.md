@@ -1,8 +1,22 @@
 # Godot Room v2 and Beacon
 
-Copy `addons/bagle_room/` into a **Godot 4 Standard** project and add a `BagleRoomClient` node. Listen for its phase, projection, offer, reply and failure signals. Call `open_room` with a WSS endpoint, participant credential, exact room scope and game selection; then call `join` with a single-use admission or `resume` with the existing membership. Observe the projection, accept a seat offer, and use `action`, `input_frame`, or `revoke`. A false return means the command was **not sent** (including while a poll is in flight). Only a terminal receipt confirms an effect. `retry_action` queries a known key for the same live seat authority; it never resends an unknown action. Focus or visibility loss clears the view and requires an explicit reconnect.
+## Install or remove the private client
+
+`@bagle/godot` 0.1.0 targets Godot 4.8 Standard. The archive is a source bundle, not an editor plugin or a Node runtime dependency. Windows x64 and single-threaded Web are export targets; paired play is not yet qualified.
+
+From the Orbit root, run `npm pack ./platform/godot --offline --ignore-scripts` to create `bagle-godot-0.1.0.tgz`. Extract the reviewed archive into an empty directory with `tar -xzf bagle-godot-0.1.0.tgz`. Keep the extracted `package/` outside your game.
+
+- **Existing project:** close the editor. Copy only `package/addons/bagle_room/` to `res://addons/bagle_room/`, preserving both scripts and the directory name. If that directory already exists, stop and review the existing version rather than merging files. Reopen the project to register the node.
+- **Sample:** use `package/project.godot` as a separate project. Its main scene, `beacon/player.tscn`, needs an approved Beacon room, WSS endpoint, participant credential, project/build/room IDs and first-join admission. It does not start a server. Never copy the sample project settings over your own.
+- **Removal:** disconnect, remove the client nodes and any references to the class, scripts and signals, then close the editor and remove only `addons/bagle_room/` from your project. Reopen to refresh the class cache. Removing the client does not revoke a server seat; withdraw active authority first.
+
+## Use the client
+
+Add a `BagleRoomClient` node. Listen for its phase, projection, offer, reply and failure signals. Call `open_room` with a WSS endpoint, participant credential, exact room scope and game selection; then call `join` with a single-use admission or `resume` with the existing membership. Observe the projection, accept a seat offer, and use `action`, `input_frame`, or `revoke`. A false return means the command was **not sent** (including while a poll is in flight). Only a terminal receipt confirms an effect. `retry_action` queries a known key for the same live seat authority; it never resends an unknown action. Focus or visibility loss clears the view and requires an explicit reconnect.
 
 ## Connect an authoritative engine
+
+The remaining instructions and relative links refer to the private Orbit source checkout, not the client archive. The archive excludes the authority, sidecar, export presets and test harness.
 
 Use **Node 26.13.1+** with built-in SQLite and WebSocket support. Run the sidecar and operator-pinned headless Godot executable together in the isolated game deployment, with private stdio, writable local SQLite journals, and no signing keys. `startEngine` opens ordered JSON lines; `connectSidecar` opens outbound WSS using the exact assignment. The service never calls the game deployment's localhost. Mount `openAuthorityBroker().accept` on a trusted TLS WebSocket server's game-only upgrade. Pass the public host's `reconcile(scope, submissionId)` as its `reconcile` callback; it queues a durable lookup behind the proposed action. Pass `broker.exchange` through the game's public `GameBinding` at the assigned scope. Call `confirmCheckpoint` only after the Room Host's own `checkpoint` has persisted. For the Node player carrier, mount `createPlayerGateway().accept` on a separate WSS route; gate it with `broker.ready` and call `gateway.interrupt()` on authority loss. Use a certificate trusted by each target and keep participant credentials and authority grants out of URLs, engine arguments and logs.
 

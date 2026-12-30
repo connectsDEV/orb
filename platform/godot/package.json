@@ -1,0 +1,12 @@
+{
+  "name": "@bagle/godot",
+  "version": "0.1.0",
+  "private": true,
+  "files": [
+    "addons/bagle_room/room_client.gd",
+    "addons/bagle_room/strict_json.gd",
+    "beacon/player.gd",
+    "beacon/player.tscn",
+    "project.godot"
+  ]
+}
