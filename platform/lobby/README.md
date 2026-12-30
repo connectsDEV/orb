@@ -50,7 +50,7 @@ node "$work/local.mjs"
 
 ### Use your own game, with or without the DOM lobby
 
-Use `@bagle/lobby@0.1.0` with `@bagle/room@0.1.0` (`bagle/room/v2`) on Node 26.13.1 or later. These are private packages. The lobby uses a real RoomClient for each member. DOM and headless callers use the same admission and session routes; a lobby bearer is not a RoomClient credential.
+Use `@bagle/lobby@0.2.0` with `@bagle/room@0.2.0` (`bagle/room/v2`) on Node 26.13.1 or later. These are private packages. The lobby uses a real RoomClient for each member. DOM and headless callers use the same admission and session routes; a lobby bearer is not a RoomClient credential.
 
 Given a public room binding exported as `definition` from `./game.mjs`, add this creator-owned entry point. This example has two console seats, finishes when `public.completed` reaches 2, and lets a bot select its first legal structured choice.
 
@@ -115,7 +115,7 @@ const unmount = mountLobby(document.querySelector('#lobby'), {
 
 The binding's `exchange` factory also receives `startedAt()` (epoch milliseconds or `null`) and `memberLabel(id)` (the public display name). Before Start, freeze the game's clock and expose no actionable decision. Use unique seat IDs. `chooseBot(projection, seat)` returns a choice from that bot's own projection or `undefined` to abstain. `isFinished(publicProjection)` defines completion. `assets` maps exact same-origin URL paths to `{ type, body }`; `body` may be a string or `Buffer`. `onRoomClose(scope)` optionally disposes a retired game; the creator must still dispose any remaining game resources at shutdown. The returned `{ url, close }` owns both loopback listeners.
 
-Each item in `game.events` is `{ epoch, sequence, name, value }`, ordered as accepted by RoomClient. The lobby keeps the latest 128 declared game events for that member and seat generation, without coalescing repeated names. This is a bounded, repeated state window, not a durable queue: handle a cursor at most once per `you.id` and generation if producing a side effect. Foreign member, seat or generation events and room-control events do not enter this window. Spectators receive only delayed `game.public`. A replacement controller does not inherit the prior controller's events or receipts.
+Each item in `game.events` is `{ epoch, sequence, name, value }`, ordered as accepted by RoomClient. The lobby keeps the latest 128 declared game events for that member and seat generation, without coalescing repeated names. Like Room, it checks the private observation, revision, deadline and choices: a change clears the event window even if the seat generation stays the same. This is a bounded, repeated state window, not a durable queue: handle a cursor at most once per `you.id` and generation if producing a side effect. Foreign member, seat or generation events and room-control events do not enter this window. Spectators receive only delayed `game.public`. A replacement controller does not inherit the prior controller's events or receipts.
 
 A `proposed` action is pending, not success. The lobby retries lookup, never submission, while unrelated seats keep playing. `state.you.receipt` identifies the latest reconciled submission ID, revision and terminal status for the connected authority. If the game emits events about an accepted effect, include its `submissionId` in the declared payload and correlate it with the action and receipt. An event alone is not confirmation or a payment record.
 

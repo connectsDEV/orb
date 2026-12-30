@@ -60,6 +60,8 @@ export interface GameBinding extends GameDefinition {
 }
 export type Evidence = Scope & Authority & Submission & Readonly<{ memberId: string; revision: number }>;
 export interface RoomHost {
+  /** Parse one bounded JSON message without silently discarding duplicate keys. */
+  decodeJson(text: string): unknown;
   /** Issues a single-use admission bound to the authenticated participant principal. */
   admit(scope: Scope, principal: string, expiresAtMs: number): string;
   advance(scope: Scope): Promise<void>;

@@ -7,7 +7,7 @@
   "exports": { ".": { "node": "./index.mjs" } },
   "files": ["index.mjs", "rules.mjs", "play.mjs", "verify.mjs"],
   "peerDependencies": {
-    "@bagle/room": "0.1.0",
+    "@bagle/room": "0.2.0",
     "@bagle/practice-policy": "0.1.0",
     "@bagle/rival-policy": "0.1.0"
   },

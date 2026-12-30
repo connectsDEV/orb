@@ -6,7 +6,7 @@ Node hosts can import `beacon`, `beaconBuild`, `beaconDefinition`, `createBeacon
 
 ## Bind your own networked entities
 
-`@bagle/room` **0.1.0** on Node **26.13.1 or later** exposes `@bagle/room/entities` with JS and TypeScript declarations. It uses existing `bagle/room/v2` projections; Beacon does not need to change. Here is the creator-side change for a switchyard whose game already stores its wagons in `Map<string, Wagon>` and decides which track changes are legal:
+`@bagle/room` **0.2.0** on Node **26.13.1 or later** exposes `@bagle/room/entities` with JS and TypeScript declarations. It uses existing `bagle/room/v2` projections; Beacon does not need to change. Here is the creator-side change for a switchyard whose game already stores its wagons in `Map<string, Wagon>` and decides which track changes are legal:
 
 ```diff
 +import { createEntityBinding } from '@bagle/room/entities';

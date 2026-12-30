@@ -50,11 +50,21 @@ test('clean private install distinguishes a live two-seat game from a static pre
   t.diagnostic(`Install to second join (including checks): ${Math.round(performance.now() - start)} ms`);
   for (const player of [a, b]) await post('ready', { ready: true }, player.session);
   const { state } = await post('start', {}, a.session);
+  const ambiguous = await fetch(`${url}/api/action`, { method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${a.session}` },
+    body: `{"revision":${state.room.game.revision},"choice":{"take":1,"t\\u0061ke":2}}`,
+  });
+  assert.equal(ambiguous.status, 400);
   const first = await post('action', { choice: { take: 2 }, revision: state.room.game.revision }, a.session);
   assert.equal(first.state.room.game.public.lights, 5);
   const next = await fetch(`${url}/api/state`, { headers: { authorization: `Bearer ${b.session}` } }).then(r => r.json());
   const second = await post('action', { choice: { take: 1 }, revision: next.state.room.game.revision }, b.session);
   assert.equal(second.state.room.game.public.lights, 4);
-  await writeFile(join(cwd, 'node_modules/@bagle/lobby/package.json'), JSON.stringify({ name: '@bagle/lobby', version: '0.0.1', exports: './server.mjs' }));
+  await writeFile(join(cwd, 'node_modules/@bagle/lobby/package.json'), JSON.stringify({ name: '@bagle/lobby', version: '0.1.0', exports: './server.mjs' }));
+  assert.throws(() => check(url), /version mismatch: expected @bagle\/lobby/);
+  await writeFile(join(cwd, 'node_modules/@bagle/lobby/package.json'), JSON.stringify({ name: '@bagle/lobby', version: '0.2.0', exports: './server.mjs' }));
+  await writeFile(join(cwd, 'game.mjs'), "export const definition = { gameId: 'last-light', definitionVersion: '2' };");
+  assert.throws(() => check(url), /incompatible host or game definition/);
+  await writeFile(join(cwd, 'game.mjs'), "export const definition = { gameId: 'other', definitionVersion: '1' };");
   assert.throws(() => check(url), /version mismatch/);
 });

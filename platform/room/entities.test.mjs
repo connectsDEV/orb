@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { createRoomClient, RoomError } from '@bagle/room';
 import { createEntityBinding } from '@bagle/room/entities';
 import { createRoomHost, listenLoopback } from '@bagle/room/node';
+import { drawWagons } from './entities-consumer.mts';
 
 const project = { projectId: 'yard-project', buildId: 'yard-build' };
 const selection = { gameId: 'switchyard', definitionVersion: 'yard/1' };
@@ -162,6 +163,7 @@ test('the game controls wagon moves and private projections across transfer, joi
   assert.deepEqual(fresh.public.entities, [entry('wagon-b', 2)]);
   assert.equal(fresh.private, null);
   assert.deepEqual(await reconnected.poll(), []);
+  assert.deepEqual(await drawWagons(reconnected), new Map([['wagon-b', 2]]));
   assert.deepEqual((await snapshot(bob)).private.entities, [secret('wagon-b', 'green-switch')]);
   await assert.rejects(move(bob, beta, 'wagon-a', 3, 'despawned-target'), code('illegal_choice'));
 

@@ -45,7 +45,7 @@ const text = { type: 'string', maxLength: 100 };
 const calibrate = { task: 'calibrate', setting: 4 };
 const verify = { task: 'verify', setting: 8 };
 
-function openConsole(options) {
+function openConsole({ hidePrivateAt, ...options }) {
   return listenLobby({
     ...options,
     room,
@@ -74,10 +74,10 @@ function openConsole(options) {
             }
             return { accepted: true };
           },
-          project({ authority }) {
+          project({ authority, serverTimeMs }) {
             const start = startedAt();
             return {
-              public: { completed }, private: authority ? `${authority.seatId} console` : null,
+              public: { completed }, private: authority && serverTimeMs !== hidePrivateAt ? `${authority.seatId} console` : null,
               choices: authority && start !== null && completed < 2 ? [completed ? verify : calibrate] : [],
               deadlineMs: authority && start !== null && completed < 2 ? start + 8000 + completed * 1000 : null,
               decisionId: authority && start !== null && completed < 2 ? `console-${completed}` : null,
@@ -160,6 +160,37 @@ test('headless lobby plays a structured choice once and exposes ordered events o
   assert.equal(replacement.you.receipt, null);
   tick(7000);
   assert.deepEqual(await call('action', { revision: 2, choice: verify }, spectator.session, 409), { error: 'stale' });
+});
+
+test('same-generation permission loss clears cached structured events on poll and resume', async t => {
+  for (const route of ['state', 'resume']) await t.test(route, async t => {
+    const { call, create, invite, enter, ready, state, tick } = await open(t, { hidePrivateAt: 1_000_002 }, openConsole);
+    const host = await create('Ada');
+    const guest = await enter('Bo', await invite(host.session, 'player'));
+    await ready(host.session);
+    await ready(guest.session);
+    const { state: started } = await call('start', {}, host.session);
+    await call('action', { revision: started.room.game.revision, choice: calibrate }, host.session);
+    tick(1);
+    const visible = await state(host.session);
+    assert.equal(visible.room.game.private, 'north console');
+    assert.deepEqual(visible.room.game.events.map(({ name }) => name), ['calibrated', 'setting', 'setting']);
+
+    if (route === 'resume') await call('disconnect', {}, host.session);
+    tick(1);
+    const hidden = route === 'resume' ? (await call('resume', {}, host.session)).state : await state(host.session);
+    assert.equal(hidden.you.generation, visible.you.generation);
+    assert.equal(hidden.room.game.revision, visible.room.game.revision);
+    assert.equal(hidden.room.game.deadlineMs, visible.room.game.deadlineMs);
+    assert.deepEqual(hidden.room.game.choices, visible.room.game.choices);
+    assert.equal(hidden.room.game.private, null);
+    assert.deepEqual(hidden.room.game.events, []);
+
+    tick(1);
+    const restored = await state(host.session);
+    assert.equal(restored.room.game.private, 'north console');
+    assert.deepEqual(restored.room.game.events, []);
+  });
 });
 
 test('public matching requires opt-in and does not find an available private room', async t => {

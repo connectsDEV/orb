@@ -1,4 +1,4 @@
-import { createRoomClient, type Authority } from '@bagle/room';
+import type { Authority, RoomClient } from '@bagle/room';
 import { createEntityBinding, type EntityCollection } from '@bagle/room/entities';
 import type { GameResults } from '@bagle/room/node';
 
@@ -25,9 +25,8 @@ export function controlledTrack(wagons: ReadonlyMap<string, Wagon>, id: string, 
   return track;
 }
 
-export async function drawWagons(url: string, token: string) {
-  const client = createRoomClient<Public, Private, Move>({ url, token });
-  // Once admitted, replace the view with the complete snapshot rather than merging stale rows.
+export async function drawWagons(client: RoomClient<Public, Private, Move, unknown, {}>) {
+  // Replace the view with the complete snapshot rather than merging stale rows.
   const { result } = await client.request('snapshot', {});
   return new Map(result.public.entities.map(({ id, state }) => [id, state.track]));
 }

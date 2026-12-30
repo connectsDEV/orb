@@ -13,6 +13,12 @@ const deliveryFor = (member, { seatId, generation }) => {
   const delivery = member.delivery;
   return delivery?.seatId === seatId && delivery.generation === generation ? delivery : null;
 };
+// Room compares the structured permission cut, not the public view or object key order.
+const eventGuard = ({ authority, revision, deadlineMs, private: observation, choices }) => authority &&
+  JSON.stringify([authority, revision, deadlineMs, observation, choices], (_, value) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+      : value);
 const credential = () => randomBytes(32).toString('base64url');
 const invitePattern = /^[A-Z2-7]{12}$/;
 const codeAlphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -34,7 +40,7 @@ const requireLobby = (condition, code = 'malformed') => {
   if (!condition) throw new LobbyError(code);
 };
 
-async function body(request, fields) {
+async function body(request, fields, decodeJson) {
   requireLobby(request.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() === 'application/json');
   const chunks = [];
   let size = 0;
@@ -44,7 +50,7 @@ async function body(request, fields) {
     chunks.push(chunk);
   }
   let value;
-  try { value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size))); }
+  try { value = decodeJson(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size))); }
   catch { throw new LobbyError('malformed'); }
   requireLobby(value && typeof value === 'object' && !Array.isArray(value) &&
     Object.keys(value).length === fields.length && fields.every(key => Object.hasOwn(value, key)));
@@ -99,19 +105,26 @@ export async function listenLobby({
     return operation;
   };
 
-  const roomClient = (role, principal, scope, member) => createRoomClient({
+  const isGameEvent = ({ result }) => eventNames.has(result.name);
+  const roomClient = (role, principal, scope, member, onEvent) => createRoomClient({
     url: carrier.url, token: carrier.credential({ ...build, role, principal, ...(scope && { scope }) }),
-    // RoomClient only accepts contiguous deliveries from this member's scope.
-    // Keep accepted game events on the member and authority, never on the seat.
-    onEvent: member && eventNames.size ? ({ epoch, sequence, result }) => {
+    onEvent: legacyTurns && member && eventNames.size ? ({ result }) => {
       const authority = member.authority;
-      if (!authority || !eventNames.has(result.name)) return;
-      const delivery = deliveryFor(member, authority) ?? (member.delivery = { ...authority, events: [] });
-      const { events } = delivery;
-      if (events.length === (legacyTurns ? 1 : eventHistoryLimit)) events.shift();
-      events.push(legacyTurns ? result : { epoch, sequence, ...result });
-    } : undefined,
+      if (authority && eventNames.has(result.name)) member.delivery = { ...authority, events: [result] };
+    } : onEvent,
   });
+
+  function eventWindow(member, guard, incoming) {
+    if (member.delivery?.guard !== guard) member.delivery = null;
+    if (guard && incoming?.length) {
+      const { events } = member.delivery ?? (member.delivery = { guard, events: [] });
+      for (const { epoch, sequence, result } of incoming) {
+        if (events.length === eventHistoryLimit) events.shift();
+        events.push({ epoch, sequence, ...result });
+      }
+    }
+    return member.delivery?.events ?? [];
+  }
   const standbySeat = room => room.seats.find(seat => seat.memberId === null);
   const connected = member => member.graceUntil === null;
   const playersReady = room => room.hostId !== null && room.seats.every(seat => {
@@ -216,10 +229,16 @@ export async function listenLobby({
   }
 
   async function resume(room, member) {
-    const client = roomClient('participant', member.principal, room.scope, member);
+    // RoomClient invokes callbacks before returning the resume projection. Room
+    // already checked these contiguous pushes against that exact projection.
+    let incoming = !legacyTurns && eventNames.size ? [] : null;
+    const client = roomClient('participant', member.principal, room.scope, member,
+      incoming ? event => { if (incoming && isGameEvent(event)) incoming.push(event); } : undefined);
     try {
       const { result } = await client.request('resume', { ...selection, memberId: member.id, after: member.cursor }, room.scope);
       member.authority = result.projection.authority;
+      if (incoming) eventWindow(member, eventGuard(result.projection), incoming);
+      incoming = null;
       member.client = client;
       member.graceUntil = null;
       electHost(room);
@@ -350,18 +369,31 @@ export async function listenLobby({
       phase = delayed?.phase ?? 'lobby';
       if (delayed && active) game = { public: delayed.public };
     } else if (active && phase !== 'lobby') {
-      const { result, serverTimeMs } = await member.client.request('snapshot', {});
+      let { result, serverTimeMs } = await member.client.request('snapshot', {});
+      let events;
+      if (!legacyTurns && eventNames.size) {
+        const incoming = result.authority ? (await member.client.poll()).filter(isGameEvent) : [];
+        if (member.delivery || incoming.length) {
+          const before = eventGuard(result);
+          if (member.delivery?.guard !== before) member.delivery = null;
+          // Poll does not return a projection and may advance the Room clock.
+          // Never associate its events with a different permission cut.
+          ({ result, serverTimeMs } = await member.client.request('snapshot', {}));
+          const after = eventGuard(result);
+          events = eventWindow(member, after, before === after ? incoming : null);
+        }
+      }
       ({ authority } = result);
       game = { public: result.public };
       if (authority) {
-        if (eventNames.size) await member.client.poll();
-        const delivery = deliveryFor(member, authority);
         if (legacyTurns) {
+          if (eventNames.size) await member.client.poll();
+          const delivery = deliveryFor(member, authority);
           game.private = { ...result.private, choices: result.choices };
           if (privateEvent !== undefined) game.private.event = delivery?.events[0] ?? null;
         } else {
           const { private: observation, choices, revision, deadlineMs } = result;
-          Object.assign(game, { private: observation, choices, revision, deadlineMs, events: delivery?.events ?? [] });
+          Object.assign(game, { private: observation, choices, revision, deadlineMs, events: events ?? [] });
         }
       }
       phase = isFinished(result.public) ? 'finished' : 'playing';
@@ -597,7 +629,7 @@ export async function listenLobby({
       const header = request.headers.authorization;
       const token = header && bearerPattern.exec(header)?.[1];
       requireLobby(header === undefined || token, 'unauthenticated');
-      const data = fields ? await body(request, fields) : null;
+      const data = fields ? await body(request, fields, sdkHost.decodeJson) : null;
       await order(async () => {
         const reply = await dispatch(route, data, token);
         if (!response.destroyed) json(response, 200, reply);

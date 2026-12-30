@@ -98,6 +98,7 @@ export function createRoomHost({ filename = ':memory:', clock = Date.now, graceM
   }
 
   const host = Object.freeze({
+    decodeJson: decode,
     admit(scope, principal, expiresAtMs) {
       const room = existing(scope);
       check(room.ready && !room.state.closed, 'closed');
