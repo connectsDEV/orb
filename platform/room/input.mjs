@@ -11,15 +11,21 @@ function standardPad(window) {
 export function mountInput(surface, { touch = {}, readGamepad } = {}) {
   const document = surface.ownerDocument;
   const window = document.defaultView;
-  const readPad = readGamepad ?? (() => standardPad(window));
+  function readPad() {
+    const override = readGamepad?.();
+    return override === undefined ? standardPad(window) : override;
+  }
   const listeners = new AbortController();
   const options = { signal: listeners.signal };
   const keys = new Set();
   const pointers = new Map();
   let interactions = 0;
   let down = false;
+  let gamepadIndex;
   let gamepadReady = false;
   let gamepadHeld = false;
+  let gamepadX = 0;
+  let gamepadZ = 0;
   let disposed = false;
 
   const focused = () => !document.hidden && document.hasFocus() && surface.contains(document.activeElement);
@@ -33,8 +39,21 @@ export function mountInput(surface, { touch = {}, readGamepad } = {}) {
     down = held;
   }
   function resetPad() {
-    gamepadReady = false;
-    gamepadHeld = false;
+    gamepadIndex = undefined;
+    gamepadReady = gamepadHeld = false;
+    gamepadX = gamepadZ = 0;
+  }
+  function refreshPad() {
+    const pad = readPad();
+    if (!pad || gamepadIndex !== pad.index) resetPad();
+    gamepadIndex = pad?.index;
+    const x = axis(pad?.axes[0]), z = axis(pad?.axes[1]);
+    const stickNeutral = Math.hypot(x, z) <= 0.2;
+    const pressed = pad?.buttons[0]?.pressed === true;
+    if (pad && stickNeutral && !pressed) gamepadReady = true;
+    gamepadX = gamepadReady && !stickNeutral ? x : 0;
+    gamepadZ = gamepadReady && !stickNeutral ? z : 0;
+    gamepadHeld = gamepadReady && pressed;
     updateInteraction();
   }
   function releasePointer(id) {
@@ -48,8 +67,7 @@ export function mountInput(surface, { touch = {}, readGamepad } = {}) {
     for (const id of pointers.keys()) releasePointer(id);
     down = false;
     interactions = 0;
-    gamepadReady = false;
-    gamepadHeld = false;
+    resetPad();
   }
 
   surface.addEventListener('keydown', event => {
@@ -59,22 +77,29 @@ export function mountInput(surface, { touch = {}, readGamepad } = {}) {
         if (!focused() || event.altKey || event.ctrlKey || event.metaKey ||
             event.target.isContentEditable || event.target.matches?.('input, select, textarea')) return;
         event.preventDefault();
-        if (event.repeat) return;
+        if (event.repeat || keys.has(event.code)) return;
+        // Resolve handoffs before changing the digital hold, not at the next render poll.
+        if (event.code === 'Space') refreshPad();
         keys.add(event.code);
-        updateInteraction();
+        if (event.code === 'Space') updateInteraction();
     }
   }, options);
   surface.addEventListener('keyup', event => {
-    if (keys.delete(event.code)) {
-      event.preventDefault();
-      updateInteraction();
-    }
+    if (!keys.has(event.code)) return;
+    event.preventDefault();
+    if (event.code === 'Space' && focused()) refreshPad();
+    keys.delete(event.code);
+    if (event.code === 'Space') updateInteraction();
   }, options);
   surface.addEventListener('focusout', event => {
     if (!surface.contains(event.relatedTarget)) clear();
   }, options);
   window.addEventListener('blur', clear, options);
-  window.addEventListener('gamepaddisconnected', resetPad, options);
+  window.addEventListener('gamepaddisconnected', event => {
+    if (event.gamepad.index !== gamepadIndex) return;
+    resetPad();
+    updateInteraction();
+  }, options);
   document.addEventListener('visibilitychange', () => { if (document.hidden) clear(); }, options);
 
   for (const name of controlNames) {
@@ -86,12 +111,15 @@ export function mountInput(surface, { touch = {}, readGamepad } = {}) {
       if (!focused()) return;
       event.preventDefault();
       button.setPointerCapture(event.pointerId);
+      if (name === 'interact') refreshPad();
       pointers.set(event.pointerId, { name, button });
-      updateInteraction();
+      if (name === 'interact') updateInteraction();
     }, options);
     const end = event => {
+      if (pointers.get(event.pointerId)?.button !== button) return;
+      if (name === 'interact' && focused()) refreshPad();
       releasePointer(event.pointerId);
-      updateInteraction();
+      if (name === 'interact') updateInteraction();
     };
     button.addEventListener('pointerup', end, options);
     button.addEventListener('pointercancel', end, options);
@@ -105,15 +133,8 @@ export function mountInput(surface, { touch = {}, readGamepad } = {}) {
         clear();
         return neutral;
       }
-      const pad = readPad();
-      let x = axis(pad?.axes[0]), z = axis(pad?.axes[1]);
-      const stickNeutral = Math.hypot(x, z) <= 0.2;
-      const pressed = pad?.buttons[0]?.pressed === true;
-      if (!pad) gamepadReady = false;
-      else if (stickNeutral && !pressed) gamepadReady = true;
-      if (!gamepadReady || stickNeutral) x = z = 0;
-      gamepadHeld = gamepadReady && pressed;
-      updateInteraction();
+      refreshPad();
+      let x = gamepadX, z = gamepadZ;
 
       if (keys.has('ArrowLeft') || keys.has('KeyA') || touchHeld('left')) x--;
       if (keys.has('ArrowRight') || keys.has('KeyD') || touchHeld('right')) x++;

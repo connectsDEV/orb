@@ -27,11 +27,7 @@ async function play() {
   const controls = new AbortController();
   const options = { signal: controls.signal };
   const touch = { left: byId('left'), right: byId('right'), up: byId('up'), down: byId('down'), interact: byId('interact') };
-  const input = mountInput(surface, { touch, readGamepad() {
-    if (emulate.checked) return emulatedPad;
-    const pad = navigator.getGamepads?.()[0];
-    return pad?.connected && pad.mapping === 'standard' ? pad : null;
-  } });
+  const input = mountInput(surface, { touch, readGamepad: () => emulate.checked ? emulatedPad : undefined });
   byId('touch').addEventListener('pointerdown', event => { pointerSource.value = event.pointerType; }, options);
   function toggle(id, apply) {
     const button = byId(id);

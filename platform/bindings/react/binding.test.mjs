@@ -20,10 +20,87 @@ test('publishes the server refusal and reconciles only the matching proposed sub
   await submit(action);
   binding.render(roomView('room', { submissionId: 'earlier', revision: 3, status: 'applied' }));
   assert.deepEqual(binding.getSnapshot().outcome, { submissionId: 'next', status: 'proposed' });
+  binding.render(roomView('room', { submissionId: 'next', revision: 3, status: 'applied' }));
+  assert.deepEqual(binding.getSnapshot().outcome, { submissionId: 'next', status: 'proposed' });
   const receipt = { submissionId: 'next', revision: 4, status: 'applied' };
   binding.render(roomView('room', receipt));
   assert.deepEqual(binding.getSnapshot().outcome, receipt);
   lifetime.abort();
+});
+
+test('a lost action reply stays unknown until a new receipt matches the sent revision', async () => {
+  const lifetime = new AbortController();
+  const earlier = { submissionId: 'earlier', revision: 4, status: 'rejected' };
+  const binding = createLobbyBinding({ signal: lifetime.signal, submit: async () => ({ error: 'unavailable' }) });
+  binding.render(roomView('room', earlier));
+  await binding.getSnapshot().submit(action);
+  assert.deepEqual(binding.getSnapshot().outcome, { status: 'unknown', revision: 4 });
+
+  binding.render(roomView('room', { submissionId: 'other', revision: 3, status: 'applied' }));
+  assert.deepEqual(binding.getSnapshot().outcome, { status: 'unknown', revision: 4 });
+  binding.render(roomView('room', earlier));
+  assert.deepEqual(binding.getSnapshot().outcome, { status: 'unknown', revision: 4 });
+
+  const receipt = { submissionId: 'current', revision: 4, status: 'applied' };
+  const next = roomView('room', receipt);
+  next.game.revision = 5;
+  binding.render(next);
+  assert.deepEqual(binding.getSnapshot().outcome, receipt);
+  binding.render(roomView('room'));
+  assert.deepEqual(binding.getSnapshot().outcome, receipt);
+  lifetime.abort();
+});
+
+test('a pending effect is not a refusal and can reconcile a receipt delivered before the reply', async () => {
+  const lifetime = new AbortController();
+  const receipt = { submissionId: 'current', revision: 4, status: 'rejected' };
+  const binding = createLobbyBinding({ signal: lifetime.signal, submit: async () => ({ error: 'pending_effect' }) });
+  binding.render(roomView('room'));
+  const sent = binding.getSnapshot().submit(action);
+  assert.deepEqual(await sent, { error: 'pending_effect' });
+  assert.deepEqual(binding.getSnapshot().outcome, { status: 'pending', revision: 4 });
+  binding.render(roomView('room', receipt));
+  assert.deepEqual(binding.getSnapshot().outcome, receipt);
+  lifetime.abort();
+
+  const otherLifetime = new AbortController();
+  const early = createLobbyBinding({ signal: otherLifetime.signal, submit: async () => {
+    early.render(roomView('room', receipt));
+    return { error: 'unavailable' };
+  } });
+  early.render(roomView('room'));
+  await early.getSnapshot().submit(action);
+  assert.deepEqual(early.getSnapshot().outcome, receipt);
+  otherLifetime.abort();
+});
+
+test('a lost reply to a stale replay cannot claim the original action receipt', async () => {
+  const lifetime = new AbortController();
+  const binding = createLobbyBinding({ signal: lifetime.signal, submit: async () => ({ error: 'unavailable' }) });
+  const view = roomView('room');
+  view.game.revision = 5;
+  binding.render(view);
+  await binding.getSnapshot().submit(action);
+  binding.render({ ...view, you: { ...view.you, receipt: { submissionId: 'original', revision: 4, status: 'applied' } } });
+  assert.deepEqual(binding.getSnapshot().outcome, { status: 'unknown', revision: 4 });
+  lifetime.abort();
+});
+
+test('a lost response cannot carry an attempt into a different room, player or generation', async () => {
+  for (const replacement of [
+    view => ({ ...view, roomId: 'new' }),
+    view => ({ ...view, you: { ...view.you, id: 'bo' } }),
+    view => ({ ...view, you: { ...view.you, generation: 3 } }),
+  ]) {
+    const lifetime = new AbortController();
+    const binding = createLobbyBinding({ signal: lifetime.signal, submit: async () => ({ error: 'unavailable' }) });
+    binding.render(roomView('room'));
+    await binding.getSnapshot().submit(action);
+    assert.deepEqual(binding.getSnapshot().outcome, { status: 'unknown', revision: 4 });
+    binding.render(replacement(roomView('room')));
+    assert.equal(binding.getSnapshot().outcome, null);
+    lifetime.abort();
+  }
 });
 
 test('room replacement and abort fence retained commands and discard late outcomes', async () => {

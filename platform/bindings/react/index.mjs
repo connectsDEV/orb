@@ -9,12 +9,17 @@ const getEmpty = () => empty;
 export function createLobbyBinding({ submit, signal }) {
   const listeners = new Set();
   let snapshot = empty;
-  let reply;
+  let attempt;
 
   function publish(view, action) {
     const receipt = view?.you.receipt ?? null;
-    if (receipt && receipt.submissionId === reply?.submissionId) reply = receipt;
-    const outcome = reply ?? receipt;
+    if (attempt && receipt && receipt.revision === attempt.revision &&
+        (receipt.submissionId === attempt.outcome.submissionId ||
+         (attempt.matchRevision && receipt.submissionId !== attempt.priorReceiptId))) {
+      attempt.outcome = receipt;
+      attempt.matchRevision = false;
+    }
+    const outcome = attempt?.outcome ?? receipt;
     if (snapshot.view === view && snapshot.submit === action && snapshot.outcome === outcome) return;
     snapshot = { view, outcome, submit: action };
     for (const listener of listeners) listener();
@@ -23,10 +28,19 @@ export function createLobbyBinding({ submit, signal }) {
   function scopedSubmit() {
     async function send(envelope) {
       if (signal.aborted || snapshot.submit !== send) return;
+      const { revision } = envelope;
+      const { view } = snapshot;
+      const priorReceiptId = view.you.receipt?.submissionId;
+      const matchCurrent = view.game?.revision === revision;
       const result = await submit(envelope);
       if (signal.aborted || snapshot.submit !== send) return;
       if (result !== undefined) {
-        reply = result;
+        // Lobby cannot tell whether an unavailable reply reached the game.
+        const status = result.error === 'unavailable' ? 'unknown' : result.error === 'pending_effect' ? 'pending' : null;
+        attempt = {
+          revision, priorReceiptId, matchRevision: status !== null && matchCurrent,
+          outcome: status ? { status, revision } : result,
+        };
         publish(snapshot.view, send);
       }
       return result;
@@ -35,7 +49,7 @@ export function createLobbyBinding({ submit, signal }) {
   }
 
   if (!signal.aborted) signal.addEventListener('abort', () => {
-    reply = undefined;
+    attempt = undefined;
     publish(null, inactive);
     listeners.clear();
   }, { once: true });
@@ -49,7 +63,7 @@ export function createLobbyBinding({ submit, signal }) {
       let action = snapshot.submit;
       if (view?.roomId !== previous?.roomId || you?.id !== before?.id || you?.seatId !== before?.seatId ||
           you?.generation !== before?.generation || you?.connected !== before?.connected) {
-        reply = undefined;
+        attempt = undefined;
         action = you?.connected && you.generation != null ? scopedSubmit() : inactive;
       }
       publish(view, action);

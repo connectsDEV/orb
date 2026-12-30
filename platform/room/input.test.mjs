@@ -26,8 +26,9 @@ function controls(t) {
   const up = new Surface(doc, surface);
   const interact = new Surface(doc, surface);
   const outside = new Surface(doc);
-  let pad = null;
-  const mapping = mountInput(surface, { touch: { right, up, interact }, readGamepad: () => pad });
+  const pads = [null, null];
+  doc.defaultView.navigator = { getGamepads: () => pads };
+  const mapping = mountInput(surface, { touch: { right, up, interact } });
   t.after(() => mapping.dispose());
   function send(target, type, fields) {
     const event = Object.assign(new Event(type, { cancelable: true }), fields);
@@ -39,8 +40,14 @@ function controls(t) {
     key: (type, code, repeat = false) => send(surface, type, { code, repeat }),
     pointer: (target, type, pointerId = 1) => send(target, type, { pointerId, button: 0 }),
     blur() { outside.focus(); send(surface, 'focusout', { relatedTarget: outside }); },
-    gamepad(x, z, pressed = false) { pad = { axes: [x, z], buttons: [{ pressed }] }; },
-    unplug() { pad = null; send(doc.defaultView, 'gamepaddisconnected'); },
+    gamepad(x, z, pressed = false, index = 0) {
+      pads[index] = { index, connected: true, mapping: 'standard', axes: [x, z], buttons: [{ pressed }] };
+    },
+    unplug(index = 0) {
+      const gamepad = pads[index];
+      pads[index] = null;
+      send(doc.defaultView, 'gamepaddisconnected', { gamepad });
+    },
   };
 }
 
@@ -104,6 +111,44 @@ test('held controls share one edge and a release rearms the interaction', t => {
   c.pointer(c.interact, 'pointerdown');
   c.pointer(c.interact, 'pointerup');
   assert.equal(c.sample().interactions, 2, 'separate taps between samples are not lost');
+});
+
+test('a gamepad hold overlapping a keyboard or pointer release is not another interaction', t => {
+  const c = controls(t);
+  c.surface.focus();
+  c.gamepad(0, 0);
+  c.key('keydown', 'Space');
+  assert.equal(c.sample().interactions, 1);
+  c.gamepad(0, 0, true);
+  c.key('keyup', 'Space');
+  assert.equal(c.sample().interactions, 0, 'Space was still held when the gamepad button went down');
+
+  c.gamepad(0, 0);
+  c.pointer(c.interact, 'pointerdown');
+  assert.equal(c.sample().interactions, 1, 'a fresh pointer press counts even without an intervening poll');
+  c.gamepad(0, 0, true);
+  c.pointer(c.interact, 'pointercancel');
+  assert.equal(c.sample().interactions, 0, 'touch was still held when the gamepad button went down');
+
+  c.gamepad(0, 0);
+  c.sample();
+  c.gamepad(0, 0, true);
+  assert.equal(c.sample().interactions, 1, 'a full release rearms the gamepad');
+});
+
+test('an unrelated gamepad disconnect does not interrupt slot-zero input', t => {
+  const c = controls(t);
+  c.surface.focus();
+  c.gamepad(0, 0);
+  c.gamepad(0, 0, false, 1);
+  c.sample();
+  c.gamepad(1, 0, true);
+  assert.deepEqual(c.sample(), { ...neutral, x: 1, interactions: 1 });
+  c.unplug(1);
+  assert.deepEqual(c.sample(), { ...neutral, x: 1 });
+  c.unplug();
+  c.gamepad(1, 0, true);
+  assert.deepEqual(c.sample(), neutral, 'a replacement pad must first be observed neutral');
 });
 
 test('focus loss discards held state and unconsumed edges; teardown detaches every control', t => {

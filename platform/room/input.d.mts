@@ -10,8 +10,13 @@ export type InputSample = Readonly<{
 export type InputOptions = Readonly<{
   /** Dedicated descendants of the surface, one element per control. Set touch-action: none on them. */
   touch?: Readonly<Partial<Record<'left' | 'right' | 'up' | 'down' | 'interact', HTMLElement>>>;
-  /** Override the default standard-mapped controller in slot zero. Return null when unavailable. */
-  readGamepad?: () => Readonly<{ axes: readonly number[]; buttons: readonly Readonly<{ pressed: boolean }>[] }> | null;
+  /** Supply controller state, return null for none, or return undefined to read the default standard pad in slot zero. */
+  readGamepad?: () => Readonly<{
+    /** Supply the slot index for hardware to receive disconnect handling. Omit it for emulated state. */
+    index?: number;
+    axes: readonly number[];
+    buttons: readonly Readonly<{ pressed: boolean }>[];
+  }> | null | undefined;
 }>;
 
 export type MountedInput = Readonly<{

@@ -5,6 +5,14 @@ import {
   usePlayer, useRoom, useSeat, useSubmitAction,
 } from '@bagle/react';
 
+function outcomeLabel(outcome) {
+  if (!outcome) return '';
+  if ('error' in outcome) return `Action refused: ${outcome.error}`;
+  if (outcome.status === 'unknown') return 'Action outcome unknown · awaiting receipt';
+  if (outcome.status === 'pending' || outcome.status === 'proposed') return 'Action pending confirmation';
+  return `Action outcome: ${outcome.status}`;
+}
+
 function LastLight() {
   const game = useGameView();
   const player = usePlayer();
@@ -42,8 +50,7 @@ function LastLight() {
     h('button', { type: 'button', disabled: !canReplay, onClick: () => {
       if (canReplay) void submit(previous.envelope);
     } }, 'Replay previous revision'),
-    h('p', { role: 'status', 'aria-label': 'Action outcome' }, outcome ?
-      'error' in outcome ? `Action refused: ${outcome.error}` : `Action outcome: ${outcome.status}` : ''));
+    h('p', { role: 'status', 'aria-label': 'Action outcome' }, outcomeLabel(outcome)));
 }
 
 export function mountGame(container, submit, signal) {

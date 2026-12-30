@@ -147,7 +147,7 @@ The mapping reads WASD or arrows plus Space, the on-screen pointer buttons, and 
 From the repository root, use the Node and TypeScript tools already available:
 
 ```sh
-node --test platform/room/input.test.mjs
+node --test platform/room/input.test.mjs platform/room/input-browser.test.mjs
 tsc --noEmit --strict --module nodenext platform/room/input-consumer.mts
 node platform/room/input-browser-host.mjs
 ```
@@ -155,8 +155,8 @@ node platform/room/input-browser-host.mjs
 To exercise the packed package instead, use the offline unpack steps below through `tar`, then:
 
 ```powershell
-Copy-Item platform/room/input.test.mjs,platform/room/input-consumer.mts,platform/room/input-browser-host.mjs,platform/room/input-browser.mjs,platform/room/input-browser.html $work
-node --test "$work/input.test.mjs"
+Copy-Item platform/room/input.test.mjs,platform/room/input-consumer.mts,platform/room/input-browser.test.mjs,platform/room/input-browser-host.mjs,platform/room/input-browser.mjs,platform/room/input-browser.html $work
+node --test "$work/input.test.mjs" "$work/input-browser.test.mjs"
 tsc --noEmit --strict --module nodenext "$work/input-consumer.mts"
 node "$work/input-browser-host.mjs"
 ```

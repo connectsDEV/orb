@@ -59,8 +59,7 @@ export function mountGame(container, submit, signal) {
   let frame = null;
   let roomId = null;
   let lights = null;
-  let legal = 0;
-  let actionable = 0;
+  const legal = new Set();
   let revision;
 
   function cancelFrame() {
@@ -84,7 +83,7 @@ export function mountGame(container, submit, signal) {
   buttons.forEach((button, index) => {
     const take = choices[index];
     button.addEventListener('click', () => {
-      if (!root.isConnected || root.parentNode !== container || !(actionable & take)) return;
+      if (!root.isConnected || root.parentNode !== container || button.disabled || !legal.has(take)) return;
       void submit({ choice: { take }, revision });
     }, { signal });
   });
@@ -104,19 +103,24 @@ export function mountGame(container, submit, signal) {
     const board = game?.public;
     const nextLights = board?.lights ?? null;
     const nextRoom = view?.roomId ?? null;
-    let nextLegal = 0;
-    if (board && view.you?.canAct) {
-      for (const { take } of game.choices) if (choices.includes(take)) nextLegal |= take;
-    }
+    let changed = false;
     revision = game?.revision;
-    actionable = view?.busy ? 0 : nextLegal;
-    buttons.forEach((button, index) => { button.disabled = !(actionable & choices[index]); });
+    buttons.forEach((button, index) => {
+      const take = choices[index];
+      const offered = !!board && view.you.canAct && game.choices.some(choice => choice.take === take);
+      if (offered !== legal.has(take)) {
+        changed = true;
+        if (offered) legal.add(take);
+        else legal.delete(take);
+      }
+      button.disabled = !offered || view.busy;
+    });
     const label = !board ? 'Waiting for the room.' :
       `${nextLights} ${nextLights === 1 ? 'light' : 'lights'} left · ${board.winner ? `${board.winner} wins!` : `${board.active} to play`}`;
     if (status.textContent !== label) status.textContent = label;
 
     const roomChanged = roomId !== nextRoom;
-    if (roomChanged || lights !== nextLights || legal !== nextLegal) {
+    if (roomChanged || lights !== nextLights || changed) {
       const now = window.performance.now();
       if (roomChanged) {
         lamps.update(snapshot, now);
@@ -130,13 +134,12 @@ export function mountGame(container, submit, signal) {
       // Only this viewer's currently offered moves contribute meshes. Markers
       // snap with the projection and disappear immediately on loss of authority.
       for (const take of choices) {
-        if (nextLegal & take) snapshot.set(take, new Vector3(lampX(nextLights - take, nextLights), 0, 1.3));
+        if (legal.has(take)) snapshot.set(take, new Vector3(lampX(nextLights - take, nextLights), 0, 1.3));
       }
       moveMarkers.update(snapshot, now);
       snapshot.clear();
       roomId = nextRoom;
       lights = nextLights;
-      legal = nextLegal;
       draw();
     }
   };

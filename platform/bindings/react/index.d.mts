@@ -6,7 +6,9 @@ export type SubmissionStatus = 'proposed' | 'applied' | 'rejected';
 export type Submission = Readonly<{ submissionId: string; status: SubmissionStatus }>;
 export type ActionReply = Submission | Readonly<{ error: string }>;
 export type ActionReceipt = Readonly<{ submissionId: string; revision: number; status: Exclude<SubmissionStatus, 'proposed'> }>;
-export type ActionOutcome = ActionReply | ActionReceipt;
+export type UnconfirmedAction = Readonly<{ status: 'pending' | 'unknown'; revision: number }>;
+export type ActionOutcome = ActionReply | ActionReceipt | UnconfirmedAction;
+/** Returns the immediate Lobby reply; use useActionOutcome for reconciliation. */
 export type SubmitAction<Choice> = (action: Action<Choice>) => Promise<ActionReply | undefined>;
 
 export type GameView<Public, Private, Choice> = Readonly<{
