@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { meteringApprovalDigest } from '../metering/index.mjs';
@@ -45,8 +46,14 @@ export async function exercise(t, sdk, { fund = true } = {}) {
     try { await shutdown(); }
     finally { rmSync(directory, { recursive: true, force: true }); }
   });
+  const filename = join(directory, 'room.sqlite');
+  // This disposable exercise restarts the room in-process. Node's permission
+  // model forbids fsync; provision its private fixture key once, never on reopen.
+  if (process.permission) {
+    writeFileSync(`${filename}.fingerprint`, randomBytes(32), { flag: 'wx', mode: 0o600 });
+  }
   function openRoom() {
-    host = createRoomHost({ filename: join(directory, 'room.sqlite'), clock, games: [beaconDefinition(({ scope }) => {
+    host = createRoomHost({ filename, clock, games: [beaconDefinition(({ scope }) => {
       game = createBeaconGame({ scope, startMs: 10_000, clock, label: () => 'Left', store: openBeaconGameStore(join(directory, 'game.sqlite')) });
       return request => game.exchange(request, { reportedOnly: true });
     })] });
