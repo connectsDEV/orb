@@ -34,13 +34,13 @@ function pack(revision, paths) {
   execFileSync('tar', ['-xf', '-'], { cwd: directory, input });
   const reports = JSON.parse(npm('pack', '--json', ...paths.map(path => join(directory, path))));
   assert.equal(reports.length, paths.length);
-  return reports.map(({ name, version, filename, integrity }) => {
+  return new Map(reports.map(({ name, version, filename, integrity }) => {
     assert.equal(filename, `${name.slice(1).replace('/', '-')}-${version}.tgz`);
     const bytes = readFileSync(file(filename));
     assert.equal(integrity, `sha512-${createHash('sha512').update(bytes).digest('base64')}`);
     console.log(revision, name, version, sha256(bytes));
-    return `./${filename}`;
-  });
+    return [name, `./${filename}`];
+  }));
 }
 
 try {
@@ -57,19 +57,20 @@ try {
     execFileSync(process.execPath, ['consumer.mjs', version], { cwd, env, stdio: 'inherit' });
     console.log(version, Math.round(performance.now() - started), 'ms elapsed');
   };
-  npm('install', ...legacy, latest[2]);
+  const policyTarball = latest.get(independent);
+  npm('install', ...helpers.map(name => legacy.get(name)), policyTarball);
   check('0.1.0');
   const dependency = `node_modules/${independent}`;
   const retained = json('package-lock.json').packages[dependency];
   assert.ok(retained?.integrity);
-  npm('install', ...latest.slice(0, 2));
+  npm('install', ...helpers.map(name => latest.get(name)));
   check('0.2.0');
   npm('uninstall', ...helpers);
   check('removed');
   const manifest = json('package.json');
   const { packages } = json('package-lock.json');
   assert.equal(manifest.name, 'private-consumer');
-  assert.deepEqual(manifest.dependencies, { [independent]: `file:${latest[2].slice(2)}` });
+  assert.deepEqual(manifest.dependencies, { [independent]: `file:${policyTarball.slice(2)}` });
   assert.deepEqual(packages[''].dependencies, manifest.dependencies);
   assert.deepEqual(Object.keys(packages).sort(), ['', dependency]);
   assert.deepEqual(packages[dependency], retained);

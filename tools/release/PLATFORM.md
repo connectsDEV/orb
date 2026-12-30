@@ -67,8 +67,14 @@ npm install --offline --ignore-scripts --no-audit --no-fund ./bagle-room-0.2.0.t
 ```
 
 Keep both tarballs with the updated lock. The Room protocol stays at v2, but
-0.1.0 does not export `@bagle/room/motion`. Update imports before using new
-helpers. To remove them, detach their imports and host startup code, then run
+0.1.0 does not export `@bagle/room/motion`. **Lobby changes its default action
+format.** To keep the 0.1.0 Beacon view and `{choice, turn}` actions, pass
+`legacyTurns: true` to `listenLobby`. Otherwise migrate the renderer to the
+[revision interface](../../platform/lobby/README.md): submit `{choice, revision}`
+from the same displayed `game.choices` and `game.revision`. The offline check
+does not validate your renderer or play a match.
+
+To remove the helpers, detach their imports and host startup code, then run
 `npm uninstall --offline --ignore-scripts --no-audit --no-fund @bagle/room @bagle/lobby`.
 Check the manifest and lock diff and run the project's own checks. Package
 replacement does not migrate running rooms, stored state or application code.
