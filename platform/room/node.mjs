@@ -34,6 +34,7 @@ export function createRoomHost({ filename = ':memory:', clock = Date.now, graceM
   const store = openStore(filename);
   const options = { store, clock, graceMs, idleMs, exchangeTimeoutMs };
   const rooms = new Map();
+  const attempts = new WeakMap();
   const opening = new Map();
   const updating = new Set();
   let shutdown;
@@ -218,6 +219,29 @@ export function createRoomHost({ filename = ':memory:', clock = Date.now, graceM
         });
       });
     },
+    inspectRoom(scope) {
+      const room = existing(scope);
+      const rows = () => {
+        check(!shutdown, 'closed');
+        return attempts.get(room) ?? [];
+      };
+      function describe(attempt) {
+        const { submissionId } = attempt;
+        const outcome = submissionId && store.byId(room.scope, submissionId)?.status;
+        const receipt = outcomeValid(outcome) ? { submissionId, status: outcome } : null;
+        return { ...room.scope, ...attempt, receipt,
+          effect: receipt?.status ?? (submissionId || attempt.reason === 'unavailable' ? 'unknown' : 'not_sent') };
+      }
+      return Object.freeze({
+        timeline: () => rows().map(describe),
+        async reconcile(actionId) {
+          const attempt = rows().find(row => row.actionId === actionId);
+          check(attempt, 'forbidden');
+          if (attempt.submissionId) await host.reconcile(room.scope, attempt.submissionId);
+          return describe(attempt);
+        },
+      });
+    },
     evidence(scope, submissionId) {
       check(id(submissionId));
       return evidence(scope, () => store.byId(scope, submissionId));
@@ -268,7 +292,21 @@ export function createRoomHost({ filename = ':memory:', clock = Date.now, graceM
         if (connection.context.role !== 'participant') check(connection.scope, 'forbidden');
         const room = existing(request.scope);
         // Hand off authorized bytes inside the same order that fences the carrier and lease.
-        await room.order(async () => deliver(await room.command(connection, request)));
+        await room.order(async () => {
+          const messages = await room.command(connection, request);
+          if (request.op === 'action' && connection.memberId) {
+            // Record before transport delivery. Never retain caller-controlled text, even a rejected seat or key.
+            const reply = messages.at(-1);
+            const { generation, revision } = request.data;
+            let rows = attempts.get(room);
+            if (!rows) attempts.set(room, rows = []);
+            if (rows.length === 128) rows.shift();
+            rows.push({ actionId: reply.messageId, atMs: reply.serverTimeMs, generation, revision,
+              submissionId: reply.result?.submissionId ?? null, proposal: reply.result?.status ?? 'refused',
+              reason: reply.error ?? null });
+          }
+          deliver(messages);
+        });
       });
     },
     poll(connection, deliver, includeProjection) {

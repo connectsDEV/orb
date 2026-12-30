@@ -18,6 +18,20 @@ The installer packs private `@bagle/room` and `@bagle/lobby` 0.2.0, then install
 
 **Creator changes:** [package.json](../platform/web/package.json) adds two file dependencies and `start` / `check`. [host.mjs](../platform/web/host.mjs) connects the public Room functions to `listenLobby`; retain [check.mjs](../platform/web/check.mjs) for the host probe. Replace [game.mjs](../platform/web/game.mjs) with your trusted game harness, match the seats, bot selection and finish condition in the host, and mount your renderer in [play.mjs](../platform/web/play.mjs) and [index.html](../platform/web/index.html). Never import game authority into the browser. Last Light is a first-party example, not independent adoption. Its effects are in memory, not durable evidence or a payment.
 
+## Inspect a rejected action
+
+On the trusted Node 26.13.1 host only, add this to the creator’s existing room handler (`@bagle/room` and `@bagle/lobby` 0.2.0). Keep the inspector out of browser assets, player sessions, public logs and spectator views. Possession of the server object grants access; a room ID, invitation or participant token does not.
+
+```js
+const inspector = lobby.inspectRoom(roomId); // or host.inspectRoom(scope) for a direct Room host
+const attempts = inspector.timeline();
+console.table(attempts);
+const pending = attempts.find(row => row.effect === 'unknown' && row.submissionId);
+if (pending) console.table([await inspector.reconcile(pending.actionId)]);
+```
+
+The timeline lists the last 128 Room action requests for this process and room, not lobby admission errors, transport failures before Room or a durable audit log. The action ID identifies a request; retries can share a submission ID. Generation and revision are the requested values, not proof of authority. `expired` means the deadline passed; `revoked` means that controller no longer holds the seat. `not_sent` describes that attempt only. A proposal with `unknown` effect may already have changed the game. Reconcile by ID, never by resubmitting. A terminal `applied` or `rejected` receipt comes from Room's game record, not a payment. Missing history is not a refusal or a safe retry.
+
 ## What changes, and what stays frozen
 
 Reference tree: `5776d0fcffe89b38d93558bae630969bdf49e2fc`; specification starting tree: `3e799f89665149fa6e40f6d525d39ba2285528e1`. These are input revisions, not a platform release. Keep original authorship, modification dates and notices separate from later work. Do not backdate a port or change a contest export.

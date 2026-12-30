@@ -211,6 +211,59 @@ async function author(t, options = {}) {
   };
 }
 
+test('a creator diagnoses expired and revoked attempts and reconciles a lost game reply without redispatch', async t => {
+  const f = await author(t);
+  const room = await f.room();
+  let interrupt = false;
+  const player = await room.join('pilot', { async fetch(url, options) {
+    const response = await fetch(url, options);
+    if (interrupt) {
+      interrupt = false;
+      await response.body.cancel();
+      throw new Error('lost player reply');
+    }
+    return response;
+  } });
+  const spectator = await room.join('watcher');
+  const lease = await room.claim('private-seat', player);
+  const move = { ...lease, revision: (await player.request('snapshot', {})).result.revision,
+    key: 'private-key', choice: signal };
+  f.time(1100);
+  await assert.rejects(player.request('action', move), code('expired'));
+  await room.creator.request('revoke', lease);
+  await assert.rejects(player.request('action', move), code('revoked'));
+  const next = await room.claim('private-seat', player);
+  const revision = (await player.request('snapshot', {})).result.revision;
+  f.dropSubmit(true);
+  interrupt = true;
+  await assert.rejects(player.request('action', { ...move, ...next, revision }), /lost player reply/);
+  const inspector = f.host.inspectRoom(room.scope);
+  assert.throws(() => f.host.inspectRoom({ ...room.scope, buildId: 'other' }), code('forbidden'));
+  await assert.rejects(spectator.request('inspectRoom', {}), code('malformed'));
+  const timeline = inspector.timeline();
+  assert.deepEqual(timeline.map(row => row.reason), ['expired', 'revoked', null]);
+  assert.deepEqual(timeline.map(row => row.effect), ['not_sent', 'not_sent', 'unknown']);
+  assert.doesNotMatch(JSON.stringify(timeline), /private|observatory|choice|watcher|admission|token|memberId|extra/);
+  const pending = timeline.at(-1);
+  assert.equal(pending.roomId, room.scope.roomId);
+  assert.equal(pending.buildId, project.buildId);
+  assert.equal(pending.generation, next.generation);
+  assert.equal(pending.revision, revision);
+  assert.equal(pending.proposal, 'proposed');
+  assert.equal(pending.receipt, null);
+  assert.equal((await inspector.reconcile(pending.actionId)).effect, 'unknown');
+  f.outcome(room.scope, pending.submissionId, 'applied');
+  const confirmed = await inspector.reconcile(pending.actionId);
+  assert.equal(confirmed.effect, 'applied');
+  assert.deepEqual(confirmed.receipt, { submissionId: pending.submissionId, status: 'applied' });
+  assert.deepEqual(inspector.timeline().at(-1), confirmed);
+  assert.deepEqual(f.read(room.scope).effects, [pending.submissionId]);
+  assert.equal(Object.values(f.read(room.scope).messages).filter(m => m.request.op === 'submit').length, 1);
+  const other = await f.room();
+  assert.deepEqual(f.host.inspectRoom(other.scope).timeline(), []);
+  await assert.rejects(f.host.inspectRoom(other.scope).reconcile(pending.actionId), code('forbidden'));
+});
+
 test('a networkless participant cannot change scope or regain a disconnected seat without resume', async t => {
   const f = await author(t);
   const a = await f.room();

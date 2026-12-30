@@ -59,6 +59,11 @@ export interface GameBinding extends GameDefinition {
     GameExchange | Promise<GameExchange>;
 }
 export type Evidence = Scope & Authority & Submission & Readonly<{ memberId: string; revision: number }>;
+export type ActionTrace = Scope & Readonly<{
+  actionId: string; atMs: number; generation: number; revision: number;
+  submissionId: string | null; proposal: SubmissionStatus | 'refused'; reason: string | null;
+  effect: Outcome | 'unknown' | 'not_sent'; receipt: Submission<Outcome> | null;
+}>;
 export interface RoomHost {
   /** Parse one bounded JSON message without silently discarding duplicate keys. */
   decodeJson(text: string): unknown;
@@ -82,6 +87,10 @@ export interface RoomHost {
   acknowledge(scope: Scope, submissionId: string, outcome: Outcome): Promise<Submission<Outcome>>;
   reconcile(scope: Scope, submissionId: string): Promise<Submission>;
   /** Trusted server-only metadata. Neither choice nor credentials cross this seam. */
+  inspectRoom(scope: Scope): Readonly<{
+    timeline(): ActionTrace[];
+    reconcile(actionId: string): Promise<ActionTrace>;
+  }>;
   evidence(scope: Scope, submissionId: string): Evidence | null;
   evidenceByKey(scope: Scope, locator: Authority & { memberId: string; key: string }): Evidence | null;
   /** Stops this runtime without closing durable rooms; use close on the room protocol to end play. */
