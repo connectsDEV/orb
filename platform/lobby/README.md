@@ -198,7 +198,7 @@ Before sending `create`, `match` or `join`, generate an `attempt` from 32 crypto
 
 Other successful calls return `{state}`. A party session uses the same bearer across allocation and rematch and adds `state.party` (`id`, `leaderId`, `youId`, `capacity`, `connected`, `members`). Before allocation, `state.room` and `state.you` are `null`. Party member IDs stay stable when room member IDs change. `party-create` and `party-join` use the same admission-attempt recovery rules as ordinary admission. `state`, `disconnect`, `resume` and `leave` apply to the party session both before and after placement without a room header.
 
-POST bodies are limited to 4096 bytes, including the action envelope. Errors return `{error}` with a stable code, e.g. `full`, `invite_used`, `invite_expired`, `leader_transfer_required`, `not_ready`, `stale`, `revoked` or `expired`. Invalidating a session is an HTTP 401; a stale decision or full seat is not a sign-out. Never log or copy a bearer into invite material, transcripts, or URLs.
+POST bodies are limited to 4096 bytes, including the action envelope. Only structured actions carrying a valid `attemptId` get 51 additional bytes for that field. Errors return `{error}` with a stable code, e.g. `full`, `invite_used`, `invite_expired`, `leader_transfer_required`, `not_ready`, `stale`, `revoked` or `expired`. Invalidating a session is an HTTP 401; a stale decision or full seat is not a sign-out. Never log or copy a bearer into invite material, transcripts, or URLs.
 
 ## Consented private trial
 

@@ -139,6 +139,25 @@ function readInviteQr(svg) {
   return String.fromCharCode(...Array.from({ length }, (_, i) => parseInt(bits.slice(12 + 8 * i, 20 + 8 * i), 2)));
 }
 
+test('an exact attempt ID preserves the original 4096-byte structured action budget', async t => {
+  const { create, ready, call, url } = await open(t, {}, openConsole);
+  const { session } = await create('Ada');
+  await ready(session);
+  const { state } = await call('start', {}, session);
+  const action = { revision: state.room.game.revision, choice: calibrate };
+  const original = JSON.stringify(action);
+  const padding = ' '.repeat(4096 - Buffer.byteLength(original));
+  const identified = JSON.stringify({ ...action, attemptId: '8cded139-dc5b-4959-9603-6d6d21a778c7' });
+  const send = async body => {
+    const response = await fetch(`${url}/api/action`, { method: 'POST', body,
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${session}` } });
+    return response.json();
+  };
+  assert.deepEqual(await send(original + padding + ' '), { error: 'malformed' });
+  assert.deepEqual(await send(identified + padding + ' '), { error: 'malformed' });
+  assert.equal((await send(identified + padding)).state.room.game.public.completed, 1);
+});
+
 test('a lost action reply can only be attributed to the submitted attempt, not a competing choice', async t => {
   const { create, ready, call, state, request } = await open(t, {}, openConsole);
   const { session } = await create('Ada');

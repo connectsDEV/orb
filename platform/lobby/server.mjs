@@ -37,13 +37,16 @@ const requireLobby = (condition, code = 'malformed') => {
   if (!condition) throw new LobbyError(code);
 };
 
+const bodyLimit = 4096;
+const attemptOverhead = Buffer.byteLength(`,"attemptId":"${'0'.repeat(36)}"`);
+
 async function body(request, fields, decodeJson, allowAttempt) {
   requireLobby(request.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() === 'application/json');
   const chunks = [];
   let size = 0;
   for await (const chunk of request) {
     size += chunk.length;
-    requireLobby(size <= 4096);
+    requireLobby(size <= bodyLimit + (allowAttempt ? attemptOverhead : 0));
     chunks.push(chunk);
   }
   let value;
@@ -51,6 +54,7 @@ async function body(request, fields, decodeJson, allowAttempt) {
   catch { throw new LobbyError('malformed'); }
   requireLobby(value && typeof value === 'object' && !Array.isArray(value));
   const hasAttempt = allowAttempt && Object.hasOwn(value, 'attemptId');
+  requireLobby(hasAttempt || size <= bodyLimit);
   if (hasAttempt) requireLobby(typeof value.attemptId === 'string' &&
     /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value.attemptId));
   requireLobby(Object.keys(value).length === fields.length + Number(hasAttempt) && fields.every(key => Object.hasOwn(value, key)));
