@@ -156,6 +156,7 @@ for (const delivery of ['lost', 'measured']) test(`managed ${delivery} reply ret
   }
   let action, request, phaseAtGateway;
   const f = await setup(t, { operator: actors.operator, servedModel: 'vendor/model', agentService: null, openAdapter(config, hooks) {
+    if (request) return first.openAllocation(actors.operator, request, config, hooks);
     const { approval } = config;
     const quote = managedQuote(approval.scope, approval.funding.pins.releaseId, approval.otari.servedModel, '0.0102391');
     action = { ...parties, adapterId: 'first', quote, obligation: quote.allocationId,
@@ -198,6 +199,11 @@ for (const delivery of ['lost', 'measured']) test(`managed ${delivery} reply ret
   }
   assert.equal(f.calls.length, 1);
   assert.equal(phaseAtGateway, 'unknown');
+  const priorAttempts = f.read().attempts;
+  await f.restart();
+  assert.deepEqual(f.read().attempts, priorAttempts);
+  assert.equal(await f.reserve(1), null);
+  assert.equal(f.calls.length, 1);
   second.close();
   second = open('second');
   const held = second.read(actors.auditor, action.obligation);

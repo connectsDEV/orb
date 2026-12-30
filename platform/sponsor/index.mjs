@@ -21,7 +21,8 @@ const principal = value => value !== null && typeof value === 'object';
 
 /** Open one operator-owned allocation. This API is Node-only and authorizes no external operations. */
 export function openSponsorship({ directory, approval, approvedDigest }, {
-  operator, sponsor, roomHost, verifyPlayer, seatClient, makeMessages, choose, completeSynthetic, authorizeFixture, admitAttempt,
+  operator, sponsor, roomHost, verifyPlayer, seatClient, makeMessages, choose, completeSynthetic, authorizeFixture,
+  admitAttempt, recoveryOnly = false,
 }) {
   insist(isDigest(approvedDigest) && timingSafeEqual(Buffer.from(digest(approval)), Buffer.from(approvedDigest)) &&
     exact(approval, ['source', 'scope', 'funding', 'stages', 'expiresAt', 'activity', 'otari', 'catalog', 'services']) &&
@@ -68,7 +69,7 @@ export function openSponsorship({ directory, approval, approvedDigest }, {
     book = new CampaignBook(files.campaignPath, { ...pins, routes, allowedSources });
     channel = openSyntheticChannel(files.path('channel.sqlite'), pins, book, routes);
     if (channel.status().phase !== 'initial') files.bindChannel(pins.instance);
-    if (files.read('started') || existsSync(files.path('meter.sqlite'))) {
+    if (recoveryOnly || files.read('started') || existsSync(files.path('meter.sqlite'))) {
       openMeter(true);
       stopped = true; // A stopped or interrupted allocation is settlement-only, even before funding.
     }

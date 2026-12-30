@@ -71,18 +71,18 @@ export function openManagedDispatch(config, principals, clock = Date.now) {
     const { services, funding, otari, scope } = approval;
     const { completeSynthetic } = hooks;
     insist(actor === operator && hooks.operator === operator && typeof completeSynthetic === 'function' &&
-      book.isReserved(actor, pinned) &&
       sponsorshipDigest === approvedDigest && !services.agentService && !services.bundledCompute &&
       quote.allocationId === funding.pins.releaseId && same(quote.scope, scope, scopeKeys) &&
       quote.provider === otari.provider && quote.model === otari.servedModel &&
       units(quote.feeUsd) === (services.bagleFee ? BigInt(services.bagleFee.quantity) * units(services.bagleFee.rate) : 0n),
     'Managed request differs from sponsorship.');
+    const recoveryOnly = book.reservationPhase(actor, pinned) !== 'reserved';
     let decisionDeadline;
     return openSponsorship(sponsorship, {
-      ...hooks,
+      ...hooks, recoveryOnly,
       admitAttempt(deadline) {
         decisionDeadline = deadline;
-        return book.isReserved(actor, pinned);
+        return book.reservationPhase(actor, pinned) === 'reserved';
       },
       completeSynthetic(body, signal) {
         // Recheck atomically at handoff. A gateway reply is not independent payer evidence.
