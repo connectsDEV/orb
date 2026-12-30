@@ -2,6 +2,22 @@
 
 ## Is this version a fit?
 
+Choose the result you need:
+
+- **Inspect a build:** `bagle-kit import` inventories a trusted build. `preview` serves captured public files, not the server. A `bagle/room/v2` descriptor or a running preview does not prove multiplayer works.
+- **Play an existing game:** use the separate private Room and Lobby packages below. They are not included in `@bagle/game-kit`.
+- **Delegate one ballot:** use the v1 workflow in this package.
+
+### Keep the game's authority with Room v2
+
+On a reviewed local host use `@bagle/room` and `@bagle/lobby` together at 0.2.0. Pass `listenLobby` a `room` object with `createRoomClient` from `@bagle/room` and `createRoomHost` and `listenLoopback` from `@bagle/room/node`, plus your game definition, seat list, public assets, bot choice and finish condition. Serve `@bagle/lobby/client` to the game page. The private source example is `platform/web/host.mjs` (Last Light).
+
+Adapt the definition to the game's existing server. Forward each legal choice with its submission ID to the existing command handler. Let that server check the active controller and revision, advance on its own clock and return the committed result. Project only what each recipient may see. Keep physics and replication on the existing netcode. On a lost reply, look up the submission rather than sending the move again.
+
+Verify with two clients: join by invitation, confirm one interaction in the game, replace the controller, reject the old controller and reconnect without repeating the effect. This is local play, not a hosted release.
+
+### Delegate a v1 ballot
+
 **Can your existing game expose this choice and acknowledge one effect?** Private `@bagle/game-kit` 0.1.0 supports scoped ballot decisions on loopback. Even in free mode, seat IDs are 1–7, choices are `seat-1` through `seat-7` excluding self, or `skip`, and observations are public strings only. Movement, steering, arbitrary RPC, internet hosting and streaming are unsupported.
 
 The game keeps its rules, clock and final say. A room invite is for admission; a revocable lease controls one seat, not spending. Free decisions need no proof. Proof rooms require six locked ballots with seat 4 voting last. A room pass buys certification, not a vote.
