@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Address, Networks, nativeToScVal, xdr } from '@stellar/stellar-sdk';
 import { checkDeployment, corroborateLedger, invocationArgs, parseRelease, rpcClient, transactionEvidence,
-  validateConfirmed, validateDeployment, validateInvocation, xlmSac } from './ledger.mjs';
+  sameDeployment, validateConfirmed, validateDeployment, validateInvocation, xlmSac } from './ledger.mjs';
 import { b64, deployment, envelope, event, evidence, firstSix, meeting, participants, proof, rpcEvents, rpcTransaction,
   source, transaction, withNodeTiming } from './ledger-fixture.mjs';
 
@@ -104,6 +104,25 @@ test('deployment validates constructor trust and conflicts even when current dat
     if (method === 'getLedgerEntries') result.entries[1].xdr = b64(badCode);
     return result;
   }, pins), /wrong deployed WASM/);
+});
+
+test('ledger comparison accepts independent key permutations but not reordered history or changed effects', () => {
+  const parties = participants();
+  const {record, instance, ledgerEntries} = deployment(parties);
+  const {entries} = ledgerEntries(['instance', 'code', 'host', 'author', 'artist']);
+  const account = xdr.LedgerEntryData.fromXDR(entries[2].xdr, 'base64');
+  const entry = (data, lastModifiedLedgerSeq) => new xdr.LedgerEntry({data, lastModifiedLedgerSeq, ext:xdr.LedgerEntryExt.v0()});
+  const state = data => xdr.LedgerEntryChange.ledgerEntryState(entry(data, 9));
+  const update = data => xdr.LedgerEntryChange.ledgerEntryUpdated(entry(data, 11));
+  const [before, after, debit, credit] = [state(instance), update(instance), state(account), update(account)];
+  const operation = xdr.TransactionMeta.fromXDR(record.metaXdr, 'base64').value.operations[0];
+  const observed = changes => withNodeTiming(record, 42n, {operations:[new xdr.OperationMetaV2({...operation, changes})]});
+  const original = observed([before, after, debit, credit]);
+  assert.equal(sameDeployment(observed([debit, credit, before, after]), original), true);
+  for (const changes of [[after, before, debit, credit], [debit, before, after], [debit, credit, before, after, after],
+    [debit, credit, before, update(account)], [debit, credit, before, xdr.LedgerEntryChange.ledgerEntryUpdated(entry(instance, 12))]]) {
+    assert.equal(sameDeployment(observed(changes), original), false);
+  }
 });
 
 test('RPC retention gaps stay unavailable, but retained omissions and conflicting indexed events fail', async () => {

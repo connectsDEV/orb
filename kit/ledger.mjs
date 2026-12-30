@@ -333,11 +333,32 @@ function retained(result, ledger) {
     result.oldestLedger <= ledger && ledger <= result.latestLedger;
 }
 
+// Core may iterate independent keys in different orders. Stable sorting by
+// canonical ledger key keeps state/update order and every change byte intact.
+function orderedOperation(operation) {
+  const {changes} = operation;
+  if (changes.length < 2) return operation;
+  const keyed = [];
+  for (const change of changes) {
+    const data = change.value.data;
+    let key;
+    switch (data?.type) {
+      case 'account': key = xdr.LedgerKey.account(new xdr.LedgerKeyAccount(data.value)); break;
+      case 'contractData': key = xdr.LedgerKey.contractData(new xdr.LedgerKeyContractData(data.value)); break;
+      case 'ttl': key = xdr.LedgerKey.ttl(new xdr.LedgerKeyTtl(data.value)); break;
+      default: return operation; // Compare unfamiliar changes in their original order.
+    }
+    keyed.push({key:base64(key), change});
+  }
+  keyed.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  return new xdr.OperationMetaV2({...operation, changes:keyed.map(item => item.change)});
+}
+
 // RPC nodes report their own timings in diagnosticEvents. Keep the original
 // bytes for audit, but never let those timings decide whether a payment ran.
 function ledgerEffects(encoded) {
   const meta = arm(decode(xdr.TransactionMeta, encoded), 'v4');
-  return new xdr.TransactionMetaV4({...meta, diagnosticEvents:[]});
+  return new xdr.TransactionMetaV4({...meta, operations:meta.operations.map(orderedOperation), diagnosticEvents:[]});
 }
 
 function sameMetadata(observed, recorded) {
