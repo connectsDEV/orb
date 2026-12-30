@@ -69,6 +69,17 @@ export async function verifyKitPack(selected, unpackedDirectory, packDirectory) 
     expected.set(path, bytes);
   }
   // npm can omit extra skills that a source-based agent would still discover.
+  for (const root of [unpackedDirectory, join(unpackedDirectory, 'kit')]) {
+    for (const name of ['.agents', '.claude']) {
+      const directory = join(root, name);
+      let info;
+      try { info = await lstat(directory); }
+      catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+      if (!info.isDirectory() || (await readdir(directory)).some(item => item.toLowerCase() === 'skills')) {
+        throw new Error(`Unexpected project skill root: ${directory}`);
+      }
+    }
+  }
   const skills = join(unpackedDirectory, 'kit', 'skills');
   if (!(await lstat(skills)).isDirectory()) throw new Error('Expected a regular Kit skills directory');
   const dirs = await readdir(skills, { withFileTypes: true });

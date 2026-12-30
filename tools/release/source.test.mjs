@@ -236,6 +236,13 @@ test('private npm pack check binds tar membership and bytes to the verified unpa
   const verified = check();
   expectOk(verified);
   assert.match(verified.stdout, /sha256 [a-f0-9]{64}; inventory and contents match/);
+  for (const directory of [join(unpacked, '.agents'), join(unpacked, 'kit', '.claude')]) {
+    const unexpected = join(directory, 'skills', 'sidecar');
+    await mkdir(unexpected, { recursive: true });
+    await writeFile(join(unexpected, 'SKILL.md'), 'Not part of the packed Kit');
+    expectFailure(check(), /Unexpected project skill root/);
+    await rm(directory, { recursive: true });
+  }
   const extra = join(unpacked, 'kit', 'skills', 'unexpected');
   await mkdir(extra);
   await writeFile(join(extra, 'SKILL.md'), 'Not in the frozen setup');
