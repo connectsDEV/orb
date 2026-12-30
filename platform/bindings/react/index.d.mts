@@ -2,13 +2,19 @@ import type { ReactElement, ReactNode } from 'react';
 
 type ReadonlyValue<T> = T extends object ? { readonly [K in keyof T]: ReadonlyValue<T[K]> } : T;
 export type Action<Choice> = Readonly<{ choice: ReadonlyValue<Choice>; revision: number }>;
+export type ActionRequest<Choice> = Action<Choice> & Readonly<{ attemptId: string }>;
 export type SubmissionStatus = 'proposed' | 'applied' | 'rejected';
 export type Submission = Readonly<{ submissionId: string; status: SubmissionStatus }>;
 export type ActionReply = Submission | Readonly<{ error: string }>;
-export type ActionReceipt = Readonly<{ submissionId: string; revision: number; status: Exclude<SubmissionStatus, 'proposed'> }>;
-export type UnconfirmedAction = Readonly<{ status: 'pending' | 'unknown'; revision: number }>;
+export type ActionReceipt = Readonly<{
+  submissionId: string;
+  revision: number;
+  status: Exclude<SubmissionStatus, 'proposed'>;
+  attemptId?: string;
+}>;
+export type UnconfirmedAction = Readonly<{ status: 'unknown'; revision: number }>;
 export type ActionOutcome = ActionReply | ActionReceipt | UnconfirmedAction;
-/** Returns the immediate Lobby reply; use useActionOutcome for reconciliation. */
+/** Returns the immediate Lobby reply or a local pending_effect refusal; use useActionOutcome for reconciliation. */
 export type SubmitAction<Choice> = (action: Action<Choice>) => Promise<ActionReply | undefined>;
 
 export type GameView<Public, Private, Choice> = Readonly<{
@@ -57,7 +63,7 @@ export type LobbyBinding<Public, Private, Choice> = Readonly<{
 }>;
 
 export function createLobbyBinding<Public = unknown, Private = unknown, Choice = unknown>(options: {
-  submit: SubmitAction<Choice>;
+  submit: (action: ActionRequest<Choice>) => Promise<ActionReply | undefined>;
   signal: AbortSignal;
 }): LobbyBinding<Public, Private, Choice>;
 export function LobbyProvider<Public, Private, Choice>(props: {

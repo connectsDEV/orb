@@ -37,7 +37,7 @@ const requireLobby = (condition, code = 'malformed') => {
   if (!condition) throw new LobbyError(code);
 };
 
-async function body(request, fields, decodeJson) {
+async function body(request, fields, decodeJson, allowAttempt) {
   requireLobby(request.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() === 'application/json');
   const chunks = [];
   let size = 0;
@@ -49,8 +49,11 @@ async function body(request, fields, decodeJson) {
   let value;
   try { value = decodeJson(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size))); }
   catch { throw new LobbyError('malformed'); }
-  requireLobby(value && typeof value === 'object' && !Array.isArray(value) &&
-    Object.keys(value).length === fields.length && fields.every(key => Object.hasOwn(value, key)));
+  requireLobby(value && typeof value === 'object' && !Array.isArray(value));
+  const hasAttempt = allowAttempt && Object.hasOwn(value, 'attemptId');
+  if (hasAttempt) requireLobby(typeof value.attemptId === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value.attemptId));
+  requireLobby(Object.keys(value).length === fields.length + Number(hasAttempt) && fields.every(key => Object.hasOwn(value, key)));
   return value;
 }
 
@@ -274,11 +277,11 @@ export async function listenLobby({
     }
   }
 
-  async function submit(member, projection, choice) {
+  async function submit(member, projection, choice, attemptId) {
     const { authority, revision } = projection;
     requireLobby(authority, 'forbidden');
     const { result } = await member.client.request('action', {
-      ...authority, revision, key: String(revision), choice,
+      ...authority, revision, key: attemptId ?? String(revision), choice,
     });
     return result;
   }
@@ -302,9 +305,10 @@ export async function listenLobby({
     return Promise.race([pending.lookup, new Promise(resolve => setImmediate(resolve))]);
   }
 
-  async function play(room, member, projection, choice) {
-    const proposal = await submit(member, projection, choice);
+  async function play(room, member, projection, choice, attemptId) {
+    const proposal = await submit(member, projection, choice, attemptId);
     const decision = legacyTurns ? { turn: projection.public.turn } : { revision: projection.revision };
+    if (attemptId) decision.attemptId = attemptId;
     if (proposal.status !== 'proposed') {
       member.receipt = { ...proposal, ...decision };
       return proposal;
@@ -822,7 +826,7 @@ export async function listenLobby({
         const { result } = await member.client.request('snapshot', {});
         requireAction(result.authority, 'forbidden');
         requireAction(legacyTurns ? data.turn === result.public.turn : revision === result.revision, 'stale', result.authority.generation);
-        try { action = await play(room, member, result, data.choice); }
+        try { action = await play(room, member, result, data.choice, data.attemptId); }
         catch (error) { if (error.code === 'expired') throw new LobbyError('stale'); throw error; }
         break;
       }
@@ -869,7 +873,7 @@ export async function listenLobby({
       const header = request.headers.authorization;
       const token = header && bearerPattern.exec(header)?.[1];
       requireLobby(header === undefined || token, 'unauthenticated');
-      const data = fields ? await body(request, fields, sdkHost.decodeJson) : null;
+      const data = fields ? await body(request, fields, sdkHost.decodeJson, route === 'action' && !legacyTurns) : null;
       await order(async () => {
         const reply = await dispatch(route, data, token, request.headers['x-bagle-room']);
         if (!response.destroyed) json(response, 200, reply);

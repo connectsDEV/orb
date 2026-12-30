@@ -139,6 +139,24 @@ function readInviteQr(svg) {
   return String.fromCharCode(...Array.from({ length }, (_, i) => parseInt(bits.slice(12 + 8 * i, 20 + 8 * i), 2)));
 }
 
+test('a lost action reply can only be attributed to the submitted attempt, not a competing choice', async t => {
+  const { create, ready, call, state, request } = await open(t, {}, openConsole);
+  const { session } = await create('Ada');
+  await ready(session);
+  const start = await call('start', {}, session);
+  const attemptId = '78382af7-71d8-426e-a009-eae0c069476a';
+  const action = { revision: start.state.room.game.revision, choice: calibrate, attemptId };
+  await call('action', { ...action, attemptId: 'not-an-id' }, session, 400);
+  const reply = await request('action', action, session);
+  assert.equal(reply.status, 200);
+  await reply.body.cancel();
+  await call('action', { ...action, choice: verify, attemptId: '05c67251-3c15-4c8e-8a48-697d91ea0dcc' }, session, 409);
+  const current = await state(session);
+  assert.equal(current.you.receipt.attemptId, attemptId);
+  assert.equal(current.you.receipt.status, 'applied');
+  assert.equal(current.room.game.public.completed, 1);
+});
+
 test('trusted inspection includes rejected lobby attempts without recording party codes or choices', async t => {
   const { inspectRoom, call, url } = await open(t, {}, openConsole);
   const party = await call('party-create', { name: 'Ada', attempt: newAttempt() });

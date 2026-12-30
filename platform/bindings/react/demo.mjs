@@ -9,7 +9,7 @@ function outcomeLabel(outcome) {
   if (!outcome) return '';
   if ('error' in outcome) return `Action refused: ${outcome.error}`;
   if (outcome.status === 'unknown') return 'Action outcome unknown · awaiting receipt';
-  if (outcome.status === 'pending' || outcome.status === 'proposed') return 'Action pending confirmation';
+  if (outcome.status === 'proposed') return 'Action pending confirmation';
   return `Action outcome: ${outcome.status}`;
 }
 
@@ -25,12 +25,13 @@ function LastLight() {
   const board = game?.public;
   const label = board ? `${board.lights} ${board.lights === 1 ? 'light' : 'lights'} left · ${board.winner ?
     `${board.winner} wins!` : `${board.active} to play`}` : 'Sun plays first.';
-  const canReplay = !!previous && previous.submit === submit && room?.phase === 'playing' && !room.busy &&
+  const blocked = room?.busy || outcome?.status === 'unknown' || outcome?.status === 'proposed';
+  const canReplay = !blocked && !!previous && previous.submit === submit && room?.phase === 'playing' &&
     game?.revision != null && previous.envelope.revision !== game.revision;
 
   function take(amount) {
     const choice = game?.choices?.find(candidate => candidate.take === amount);
-    if (!player?.canAct || room.busy || !choice) return;
+    if (!player?.canAct || blocked || !choice) return;
     const envelope = { choice, revision: game.revision };
     setPrevious({ submit, envelope });
     void submit(envelope);
@@ -44,7 +45,7 @@ function LastLight() {
       key: amount,
       type: 'button',
       className: amount === 1 ? 'bagle-primary' : undefined,
-      disabled: !player?.canAct || room.busy || !game?.choices?.some(choice => choice.take === amount),
+      disabled: !player?.canAct || blocked || !game?.choices?.some(choice => choice.take === amount),
       onClick: () => take(amount),
     }, `Take ${amount}`))),
     h('button', { type: 'button', disabled: !canReplay, onClick: () => {

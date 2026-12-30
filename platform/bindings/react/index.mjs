@@ -14,10 +14,10 @@ export function createLobbyBinding({ submit, signal }) {
   function publish(view, action) {
     const receipt = view?.you.receipt ?? null;
     if (attempt && receipt && receipt.revision === attempt.revision &&
-        (receipt.submissionId === attempt.outcome.submissionId ||
-         (attempt.matchRevision && receipt.submissionId !== attempt.priorReceiptId))) {
+        (attempt.outcome.status === 'unknown'
+          ? receipt.attemptId === attempt.id
+          : receipt.submissionId === attempt.outcome.submissionId)) {
       attempt.outcome = receipt;
-      attempt.matchRevision = false;
     }
     const outcome = attempt?.outcome ?? receipt;
     if (snapshot.view === view && snapshot.submit === action && snapshot.outcome === outcome) return;
@@ -26,24 +26,26 @@ export function createLobbyBinding({ submit, signal }) {
   }
 
   function scopedSubmit() {
+    let sending = false;
     async function send(envelope) {
       if (signal.aborted || snapshot.submit !== send) return;
+      const status = attempt?.outcome.status;
+      if (sending || status === 'proposed' || status === 'unknown') return { error: 'pending_effect' };
       const { revision } = envelope;
-      const { view } = snapshot;
-      const priorReceiptId = view.you.receipt?.submissionId;
-      const matchCurrent = view.game?.revision === revision;
-      const result = await submit(envelope);
-      if (signal.aborted || snapshot.submit !== send) return;
-      if (result !== undefined) {
-        // Lobby cannot tell whether an unavailable reply reached the game.
-        const status = result.error === 'unavailable' ? 'unknown' : result.error === 'pending_effect' ? 'pending' : null;
-        attempt = {
-          revision, priorReceiptId, matchRevision: status !== null && matchCurrent,
-          outcome: status ? { status, revision } : result,
-        };
-        publish(snapshot.view, send);
+      const id = crypto.randomUUID();
+      sending = true;
+      try {
+        const result = await submit({ ...envelope, attemptId: id });
+        if (signal.aborted || snapshot.submit !== send) return;
+        if (result !== undefined) {
+          // A missing reply leaves the outcome unknown until Lobby publishes this attempt's receipt.
+          attempt = { id, revision, outcome: result.error === 'unavailable' ? { status: 'unknown', revision } : result };
+          publish(snapshot.view, send);
+        }
+        return result;
+      } finally {
+        sending = false;
       }
-      return result;
     }
     return send;
   }
