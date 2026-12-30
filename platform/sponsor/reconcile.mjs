@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { amount, effectKeys, exact, hexId, insist, itemize, opaque, positive, same, SCHEMA, scopeKeys, SOURCE,
-  STAGES, TARIFF, validatePricing, validateUsage, validUsd } from './accounting.mjs';
+  servedModelId, STAGES, TARIFF, validatePricing, validateUsage, validUsd } from './accounting.mjs';
 
 const reportedKeys = ['schema', 'source', 'scope', 'allocationId', 'allocation', 'campaignId', 'routeId', 'capStroops', 'provider', 'servedModel',
   'activity', 'tariff', 'expiresAt', 'stopReason', 'catalog', 'services', 'attempts', 'increments', 'settlement', 'campaigns', 'funding'];
@@ -121,8 +121,7 @@ export function reconcile(report, room) {
     exact(report.scope, scopeKeys) && exact(room.scope, scopeKeys) && scopeKeys.every(key => opaque(report.scope[key])) &&
     same(report.scope, room.scope, scopeKeys) && hexId(report.allocationId) && report.allocationId === room.allocationId &&
     hexId(report.campaignId) && amount(report.routeId) && amount(report.capStroops) && report.capStroops !== '0' &&
-    [report.provider, report.activity].every(opaque) && typeof report.servedModel === 'string' &&
-    /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,159}$/.test(report.servedModel) && positive(report.expiresAt) &&
+    [report.provider, report.activity].every(opaque) && servedModelId(report.servedModel) && positive(report.expiresAt) &&
     report.tariff === TARIFF && nullable(report.stopReason, value => reasons.includes(value)) &&
     Array.isArray(report.attempts) && Array.isArray(report.increments) && Array.isArray(room.effects));
   validatePricing(report.catalog, report.services);

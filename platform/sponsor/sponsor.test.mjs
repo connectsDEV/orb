@@ -29,7 +29,7 @@ const reached = (gate, attempt, phase) => Promise.race([
 ]);
 
 async function setup(t, { settlement = 'separate', gateway, authorizeFixture = async intent => intent, wrapClient, openAdapter = openSponsorship,
-  transformCaptures, durableRoom, operator = {}, agentService = { quantity: '1', rate: '0.15' } } = {}) {
+  transformCaptures, durableRoom, operator = {}, servedModel = 'text-model', agentService = { quantity: '1', rate: '0.15' } } = {}) {
   const room = await fixtureRoom(t, { durable: durableRoom });
   let left = await room.seat('player-left', 'L');
   const right = await room.seat('player-right', 'R');
@@ -51,7 +51,7 @@ async function setup(t, { settlement = 'separate', gateway, authorizeFixture = a
     const { pins, routes, allowedSources, depositStroops } = config;
     const approval = { source: SOURCE, scope: room.scope, funding: { pins, routes, allowedSources, depositStroops },
       stages: Object.fromEntries(Object.entries(captures).map(([kind,capture]) => [kind, digest(capture)])), expiresAt: Date.now() + 120_000,
-      activity: 'choose-beacon-like-intent', otari: { port: 1, provider, servedModel: 'text-model', model: `${provider}:text-model`,
+      activity: 'choose-beacon-like-intent', otari: { port: 1, provider, servedModel, model: `${provider}:${servedModel}`,
         maximumPromptTokens: 40, maximumOutputTokens: 3, framingTokens: 3, timeoutMs: 120_000 },
       catalog: { input: '0.000001', cacheRead: '0.0000005', cacheWrite: '0.000002', output: '0.000009', other: null },
       services: { agentService, bagleFee: { quantity: '1', rate: '0.01' },
@@ -123,7 +123,12 @@ async function setup(t, { settlement = 'separate', gateway, authorizeFixture = a
   };
 }
 
-test('managed attempts reserve the whole quote across adapters before the provider and retain unknown exposure', async t => {
+function managedQuote(scope, allocationId, model, capUsd) {
+  return { scope, allocationId, provider, model, capUsd, feeUsd: '0.01',
+    meterCapsUsd: { input: '0.00004', cache_read: '0.000004', cache_write: '0.000005', output: '0.00019' } };
+}
+
+for (const delivery of ['lost', 'measured']) test(`managed ${delivery} reply retains the quote across adapters without retry`, async t => {
   const root = mkdtempSync(join(tmpdir(), 'managed-book-'));
   const actors = { owner: {}, creator: {}, operator: {}, payer: {}, recipient: {}, auditor: {} };
   const candidate = { revision: 'build-1', executableHash: 'aa'.repeat(32) };
@@ -145,11 +150,9 @@ test('managed attempts reserve the whole quote across adapters before the provid
     return request;
   }
   let action, request, phaseAtGateway;
-  const f = await setup(t, { operator: actors.operator, agentService: null, openAdapter(config, hooks) {
+  const f = await setup(t, { operator: actors.operator, servedModel: 'vendor/model', agentService: null, openAdapter(config, hooks) {
     const { approval } = config;
-    const quote = { scope: approval.scope, allocationId: approval.funding.pins.releaseId, provider, model: approval.otari.servedModel,
-      capUsd: '0.0102391', feeUsd: '0.01',
-      meterCapsUsd: { input: '0.00004', cache_read: '0.000004', cache_write: '0.000005', output: '0.00019' } };
+    const quote = managedQuote(approval.scope, approval.funding.pins.releaseId, approval.otari.servedModel, '0.0102391');
     action = { ...parties, adapterId: 'first', quote, obligation: quote.allocationId,
       sponsorshipDigest: config.approvedDigest, costs: costs('10240') };
     assert.throws(() => approve(first, { ...action, costs: costs('10239') }), /invalid fixture grant/);
@@ -159,13 +162,23 @@ test('managed attempts reserve the whole quote across adapters before the provid
       assert.throws(() => first.reserve(actors.operator, { ...request, action: { ...action, ...swap } }), /reviewed/);
     }
     assert.equal(first.reserve(actors.operator, request).phase, 'reserved');
+    assert.throws(() => first.openAllocation(actors.operator, { ...request, parameterHash: 'aa'.repeat(32) }, config, hooks),
+      /differs from sponsorship/);
     return first.openAllocation(actors.operator, request, config, hooks);
   }, gateway() {
     phaseAtGateway = second.read(actors.auditor, action.obligation).phase;
-    throw new Error('lost reply');
+    if (delivery === 'lost') throw new Error('lost reply');
+    return complete(1);
   } });
   f.activate();
+  const otherSeat = await f.reserve(1);
   await f.run(await f.reserve());
+  if (delivery === 'measured') {
+    const before = f.read();
+    assert.equal(before.attempts[0].status, 'measured');
+    assert.deepEqual(await f.run(otherSeat, 1), { status: 'denied' });
+    assert.deepEqual(f.read().attempts, before.attempts);
+  }
   assert.equal(f.calls.length, 1);
   assert.equal(phaseAtGateway, 'unknown');
   second.close();
@@ -187,9 +200,7 @@ test('managed evidence compares only separately billed hosted costs, never the t
   await f.run(await f.reserve());
   const charges = f.read(), effects = f.effects();
   const [a] = charges.attempts;
-  const quote = { scope: charges.scope, allocationId: charges.allocationId, provider, model: charges.servedModel,
-    capUsd: '0.010239', feeUsd: '0.01',
-    meterCapsUsd: { input: '0.00004', cache_read: '0.000004', cache_write: '0.000005', output: '0.00019' } };
+  const quote = managedQuote(charges.scope, charges.allocationId, charges.servedModel, '0.010239');
   const row = { id: 'ab'.repeat(16), request_group_id: a.requestGroupId, attempt_count: 1, attempt_position: 1,
     provider, model: charges.servedModel, deployment_paid: true, source: 'gateway', status: 'success',
     billing_meters: { input: '4', cache_read: '2', cache_write: '1', output: '1' }, cost: '0.000239',

@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { costs, distinctPrincipals, fixture, isHash, openOfflineDispatch, token } from '../offline-dispatch.mjs';
-import { exact, hexId, insist, opaque, same, scopeKeys, validUsd } from './accounting.mjs';
+import { exact, hexId, insist, opaque, same, scopeKeys, servedModelId, validUsd } from './accounting.mjs';
 import { digest, openSponsorship } from './index.mjs';
 import { reconcile } from './reconcile.mjs';
 
@@ -30,7 +30,7 @@ function validAction(action, policy) {
       !isHash(action.sponsorshipDigest) || !usdOnly(action.costs)) return false;
   const { quote } = action;
   if (!exact(quote, quoteKeys) || !exact(quote.scope, scopeKeys) || !scopeKeys.every(key => opaque(quote.scope[key])) ||
-      !hexId(quote.allocationId) || action.obligation !== quote.allocationId || !opaque(quote.provider) || !opaque(quote.model) ||
+      !hexId(quote.allocationId) || action.obligation !== quote.allocationId || !opaque(quote.provider) || !servedModelId(quote.model) ||
       !exact(quote.meterCapsUsd, meters)) return false;
   // The allocation-wide cap includes the separate fee. Never round a fractional micro down.
   const cap = units(quote.capUsd);
@@ -63,6 +63,7 @@ const profile = {
 /** One synthetic hosted attempt per allocation. Only a reserved request can reach the fixture. */
 export function openManagedDispatch(config, principals, clock = Date.now) {
   const { operator } = principals;
+  const { adapterId, policy: { revision, executableHash } } = config;
   const book = openOfflineDispatch(config, principals, clock, profile);
   function openAllocation(actor, request, sponsorship, hooks) {
     const pinned = structuredClone(request);
@@ -71,16 +72,25 @@ export function openManagedDispatch(config, principals, clock = Date.now) {
     const { services, funding, otari, scope } = approval;
     const { completeSynthetic } = hooks;
     insist(actor === operator && hooks.operator === operator && typeof completeSynthetic === 'function' &&
+      pinned.action.adapterId === adapterId && pinned.revision === revision && pinned.executableHash === executableHash &&
+      pinned.parameterHash === digest(pinned.action) &&
       sponsorshipDigest === approvedDigest && !services.agentService && !services.bundledCompute &&
       quote.allocationId === funding.pins.releaseId && same(quote.scope, scope, scopeKeys) &&
       quote.provider === otari.provider && quote.model === otari.servedModel &&
       units(quote.feeUsd) === (services.bagleFee ? BigInt(services.bagleFee.quantity) * units(services.bagleFee.rate) : 0n),
     'Managed request differs from sponsorship.');
-    return openSponsorship(sponsorship, { ...hooks, completeSynthetic(body, signal) {
-      // Commit unknown before handing off. A gateway reply is not independent payer evidence.
-      book.dispatch(actor, pinned);
-      return completeSynthetic(body, signal);
-    } });
+    return openSponsorship(sponsorship, {
+      ...hooks,
+      admitAttempt() {
+        const claim = book.read(actor, quote.allocationId);
+        return claim?.phase === 'reserved' && claim.grantDigest === pinned.grantDigest;
+      },
+      completeSynthetic(body, signal) {
+        // Recheck atomically at handoff. A gateway reply is not independent payer evidence.
+        book.dispatch(actor, pinned);
+        return completeSynthetic(body, signal);
+      },
+    });
   }
   const { approve, revoke, consent, reserve, read, stop, close } = book;
   return Object.freeze({ approve, revoke, consent, reserve, read, stop, close, [Symbol.dispose]: close, openAllocation });

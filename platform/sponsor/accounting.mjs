@@ -9,6 +9,7 @@ export const exact = (value, keys) => !!value && typeof value === 'object' && !A
 export const amount = value => typeof value === 'string' && /^(0|[1-9]\d{0,38})$/.test(value) && BigInt(value) < 1n << 127n;
 export const opaque = value => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(value);
 export const hexId = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);
+export const servedModelId = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,159}$/.test(value);
 export const positive = value => Number.isSafeInteger(value) && value > 0;
 export const scopeKeys = ['projectId', 'buildId', 'roomId'];
 export const effectKeys = [...scopeKeys, 'seatId', 'generation', 'revision', 'submissionId', 'status'];

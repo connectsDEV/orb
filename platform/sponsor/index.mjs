@@ -21,7 +21,7 @@ const principal = value => value !== null && typeof value === 'object';
 
 /** Open one operator-owned allocation. This API is Node-only and authorizes no external operations. */
 export function openSponsorship({ directory, approval, approvedDigest }, {
-  operator, sponsor, roomHost, verifyPlayer, seatClient, makeMessages, choose, completeSynthetic, authorizeFixture,
+  operator, sponsor, roomHost, verifyPlayer, seatClient, makeMessages, choose, completeSynthetic, authorizeFixture, admitAttempt,
 }) {
   insist(isDigest(approvedDigest) && timingSafeEqual(Buffer.from(digest(approval)), Buffer.from(approvedDigest)) &&
     exact(approval, ['source', 'scope', 'funding', 'stages', 'expiresAt', 'activity', 'otari', 'catalog', 'services']) &&
@@ -235,6 +235,7 @@ export function openSponsorship({ directory, approval, approvedDigest }, {
     const remaining = Math.min(expiresAt, first.deadline) - Date.now();
     if (remaining <= 0) return { status: 'late' };
     const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(Math.min(remaining, 2_147_483_647))]);
+    if (admitAttempt && admitAttempt() !== true) return { status: 'denied' };
     const measured = await meter.run({ seatId: alias(pins.releaseId, binding.seatId), decisionId, attemptId, messages, signal, room: bound });
     const result = status => ({ attemptId, status });
     if (measured.status !== 'measured') return result(measured.status);
