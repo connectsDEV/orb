@@ -30,7 +30,7 @@ description: Inspect or preview an existing game, plan Room v2 multiplayer, comp
 # Integrate existing gameplay (Room v2)
 
 1. **Check the packages.** Read “Keep the game's authority with Room v2” in the installed `@bagle/game-kit` README. Verify the developer has the separate private `@bagle/room` and `@bagle/lobby` versions it names. If missing or mismatched, report the required pair and stop before running the host. A descriptor, static preview or v1 ballot check cannot establish v2 play.
-2. **Propose the smallest adapter.** Identify the existing authoritative command handler, clock, network path, controller check and recipient views. Show the developer the diff wiring their game definition and seats to `listenLobby`. Keep the existing simulation and netcode. Wait for the developer to review and apply it.
+2. **Propose the smallest game harness.** Identify the existing authoritative command handler, clock, network path, controller check and recipient views. Show the developer the diff wiring their game definition and seats to `listenLobby`. Keep the existing simulation and netcode. Wait for the developer to review and apply it.
 3. **Check the actual game.** On an approved local host, follow the README's two-client check. Record the versions, applied diff, accepted effect, stale rejection and reconnect result. If a reply is lost, reconcile by submission ID; leave unresolved effects unknown. Report missing evidence rather than substituting the sample.
 
 # Integrate one decision (v1 ballot only)
