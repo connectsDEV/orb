@@ -6,9 +6,11 @@ Copy only the section below after owner approval. This draft is not an entry or 
 
 ### Bagle Game Kit — replace one bot without handing over the game
 
+Start with `detention.patch` in the submitted source: the author’s exact integration diff against the 34-file baseline below. `git apply --reverse --check detention.patch` verifies the delta without editing files. A guest in the live game replaced one bot vote, the host and guest matched the same commitment, and a separate buyer authorized a proof-gated split. Check the signed receipt with the command below.
+
 Bagle gives game authors a way to let friends, bots and agents take turns in the same seat. The game keeps its rules. A guest gets one decision, not the full game state or control of a wallet. Stellar lets someone outside the room verify a private tally and a conditional payment to the creators.
 
-**Existing game, not a rewrite.** The pre-existing MozQuest game *Detention, Please! — After the Bell* is credited to brianzilla. Its pinned source baseline is `2be9dd3becc15a25397bc567fcdb9bb695228110` (unmodified archive SHA-256 `a101778157f67e93e0976c2e00c89bbce0d306c3922e76b7da923dd6c945db91`). Compare the integration in `examples/detention/school`: `guest.js` connects the scoped guest view and lease, `bell.js` gates the one guest ballot and the final vote, and `play.js` and `index.html` add the optional room controls. **Enter school** still works offline. Bagle is for authors who can expose a legal decision and confirm its actual effect. A room invite grants admission, a revocable lease grants one scoped decision, and a room pass buys certification, not a vote.
+**Existing game, not a rewrite.** The pre-existing MozQuest game *Detention, Please! — After the Bell* is credited to brianzilla. Its pinned source baseline is `2be9dd3becc15a25397bc567fcdb9bb695228110`. In `examples/detention/school`, `guest.js` connects the guest view and lease, `bell.js` gates both the guest and the final vote, and `play.js` and `index.html` add optional room controls. **Enter school** still works offline. A room invite lets a guest request admission, a revocable lease grants one scoped decision, and a room pass buys certification, not a vote.
 
 ### Working product (30; tiebreaker)
 
@@ -25,7 +27,7 @@ The deployed Soroban contract verified the Groth16 proof and atomically paid **8
 | Contract | `CDBO2NUZCAIRGJXGODF2GB7RNA2KXDWZVZUC3UHNKXZE7FAQB36RDFEO` |
 | Wasm SHA-256 | `ef40b3c6d6dc5853ede522e8ab3d2e5f0ed3768d425e8ed56caba463bcabccaf` |
 | Upload · ledger 6516771 | `211d989b18f005fd32f447d17c8447378b99001b434af7a17461cfc648346fac` |
-| Create · 6516781/15 | `8ffa72da300bc64db96aa44e4848e8d0c11281f1d075c7c7385d998ed1c814` |
+| Create · 6516781/15 | `8ffa72da300bc64db96aa44e4848e8d8d0c11281f1d075c7c7385d998ed1c814` |
 | Pre-lock · 6517216/30 · fee 79,072 | `6cf8a82c9ea8e52746551470b232ccb22e85cbed89979a5a68ab06d49e575745` |
 | Certify · 6517224/17 · fee 23,629 | `438258625c7d28188cf9aafd2297a6fbfd00cb198f919538a681f9e2c7aebf8f` |
 | `evidence/release.json` SHA-256 | `7244e76e264c09c03862e9192e52b4e398c30f2b32f48c416f3b2688fc12269c` |
@@ -43,13 +45,15 @@ Expected: `corroborated`, exit 0 if RPC history is retained. Without `--rpc`, pr
 
 ### Innovation (25)
 
-The game stays off-chain. Instead of disclosing ballots, the host submits commitments, a meeting digest, a proof and the result. Six votes are committed before the last seat opens. The contract checks the tally and splits the certification price in the same operation. The room can still play for free.
+[SoroDOOM](https://stellar.org/frontier/projects/sorodoom/) stores a replay; [ZKP Pong](https://stellar.org/frontier/projects/zkp-pong/) proves match rules. Bagle keeps the game off-chain and proves one hidden tally before the contract pays creators. [Quarterly Ascension](https://stellar.org/frontier/projects/quarterly-ascension/) pays for agent actions over testnet MPP. Our separate local path routes sponsorship to a room, meters an agent decision and enforces Stop: late responses cannot act, and authorized amounts still reconcile. No live provider is claimed.
 
 ### Market fit (25)
 
 A fresh coding agent built a rescue-lead election from the packaged Night Council starter. With the same final vote the bot tied, a guest elected Mara (3/7), and revocation restored the bot tie. Setup took **119 seconds** to scaffold, **five agent-edited files**, and **40m04s** end-to-end including a wait for a missing cached dependency. The CLI and MCP checked a bundled proof, not a rescue-game certificate. This measures an automated integration, not human usability or demand.
 
 ### Code quality (20)
+
+Use the README’s Beacon protocol replay, release controller, trusted preview and negative receipt tests. Repeat the local exercise to compare deterministic Beacon artifact IDs. Tenant boundaries are checked in the controller, not through hostile-code execution.
 
 Run `node entry/check.mjs` after native setup to inspect positive and refusal results. Two local builds were promoted and rolled back; a draining ticket stayed pinned to its original build. Out-of-role builds, promotion without checks and fenced ticket use were refused. These checks cover scoped project and room permissions, not hostile-tenant containment. Original included work is MIT; third-party terms still apply, including the fonts’ OFL and snarkjs’s GPL-3.0.
 

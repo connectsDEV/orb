@@ -1,5 +1,7 @@
 # Bagle Game Kit
 
+[Inspect the exact game integration diff](detention.patch) against the 34-file school snapshot `2be9dd3becc15a25397bc567fcdb9bb695228110`. From the exported root, `git apply --reverse --check detention.patch` checks it without modifying files. The game author added a guest controller, paused the first hearing before the last vote and wired the proof to the actual tally. The guest client saw its ballot counted; the host and guest saw the same first commitment. [Verify the resulting testnet split](#check-the-recorded-stellar-result).
+
 Bring a game and your coding agent. Let a guest take a bot’s next decision without giving them the whole game state, wallet access or a permanent seat. Try a controller swap, run a multiplayer room, operate a release and independently check a real Stellar payment. Ordinary play is free and needs no wallet or model account.
 
 **Start with the game, not the blockchain.** The game chooses what a controller sees, validates its move and acknowledges the effect. The optional certificate pays two creators only if a Soroban contract verifies the tally against the commitments. It buys certification, not a vote.
@@ -79,8 +81,8 @@ From this source root run `node entry/build.mjs`, then use `node entry/start.mjs
 ## What to evaluate
 
 - **Working product:** reproduce the controller handoff, multiplayer turns, rollback and independent receipt check above.
-- **Innovation:** one revocable game decision feeds a proof-gated creator payment. The room invite grants no spending rights.
+- **Innovation:** [SoroDOOM](https://stellar.org/frontier/projects/sorodoom/) replays a game from chain data and [ZKP Pong](https://stellar.org/frontier/projects/zkp-pong/) proves a match followed the rules. Bagle proves a narrower hidden tally before paying creators, while the game keeps authority. [Quarterly Ascension](https://stellar.org/frontier/projects/quarterly-ascension/) pays for agent actions on testnet. Bagle’s separate **local** sponsorship path routes credit to a room, meters a decision and enforces Stop: late output cannot act and outstanding amounts are reconciled. This is not a live inference claim.
 - **Market fit:** a fresh coding agent using the package built a rescue-lead election. A guest changed a tie into a win; revocation restored the bot result. Offline dependency setup required the locked tree. This is an integration observation, not human demand or a comparative benchmark.
-- **Code quality:** inspect the public seams and negative cases with `node --test kit/ledger.test.mjs kit/receipt.test.mjs platform/renderers/receipt.test.mjs`. Managed hosting, paid inference, mobile/native engines and commercial qualification are not demonstrated.
+- **Code quality:** `node --test kit/ledger.test.mjs kit/receipt.test.mjs platform/room/beacon/replay.test.mjs platform/releases/releases.test.mjs platform/releases/trusted-preview.test.mjs` checks negative receipts, room protocol replay, tenant boundaries, build pins and recovery. Run `node entry/check.mjs` twice after native setup and compare both Beacon artifact IDs under Build and rollback. This checks deterministic identities of the same trusted inputs, not arbitrary build reproducibility or isolation of hostile code. Managed hosting, paid inference, mobile/native engines and commercial qualification are not demonstrated.
 
 The underlying school game predates this integration. See [its notice](examples/detention/NOTICE), [the contract attribution](contracts/verdict/NOTICE) and [source notices](NOTICE). Original contributions are MIT-licensed in this candidate; third-party terms remain in force.

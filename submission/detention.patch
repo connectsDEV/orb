@@ -1,0 +1,1362 @@
+diff --git a/examples/detention/LICENSE b/examples/detention/LICENSE
+new file mode 100644
+index 0000000000000000000000000000000000000000..8e360f098344db0f88a611423351a3abbb8a3a93
+--- /dev/null
++++ b/examples/detention/LICENSE
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2026 brianzilla
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/examples/detention/NOTICE b/examples/detention/NOTICE
+new file mode 100644
+index 0000000000000000000000000000000000000000..a1acd54a400c181c9cf43cc742ae37aa7d28e948
+--- /dev/null
++++ b/examples/detention/NOTICE
+@@ -0,0 +1,19 @@
++Detention, Please! · After the Bell — Bagle contest edition
++
++Original game by brianzilla for MozQuest, © 2026 brianzilla. The author's
++original code, art and sound are covered by the accompanying MIT license.
++The three bundled fonts retain their own SIL Open Font Licenses; see
++school/licenses/atkinson-OFL.txt and school/licenses/bricolage-OFL.txt.
++
++Private upstream version: 2be9dd3becc15a25397bc567fcdb9bb695228110
++2026-12-28 21:04:49 +13:00. The original game predates this integration.
++Source selection: git archive --format=tar <version> -- school pack-school.ts
++checks/round.cjs checks/ballots.test.cjs checks/results.test.cjs checks/meetings.test.cjs
++SHA-256 of the unmodified archive:
++a101778157f67e93e0976c2e00c89bbce0d306c3922e76b7da923dd6c945db91
++
++Orbit edition changes: optional one-ballot controller for Rue at the first
++meeting, a pause before the final ballot, local and certificate controls,
++scoped guest views and conformance checks. The original standalone path
++requires neither a Bagle host nor a wallet. This snapshot is not a release
++or acceptance of the separate upstream game.
+diff --git a/examples/detention/checks/guest.test.cjs b/examples/detention/checks/guest.test.cjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6196cc3ab06a4598629ccf4cd57f02e619d55136
+--- /dev/null
++++ b/examples/detention/checks/guest.test.cjs
+@@ -0,0 +1,236 @@
++const assert = require('node:assert/strict');
++const fs = require('node:fs');
++const http = require('node:http');
++const { once } = require('node:events');
++const path = require('node:path');
++const test = require('node:test');
++const vm = require('node:vm');
++const { act, action, advance, take, waitUntil, walkTo } = require('./round.cjs');
++
++function school() {
++  let now = 100_000;
++  const game = vm.createContext({ Date: { now: () => now } });
++  for (const file of ['plan.js', 'walk.js', 'chores.js', 'workshop.js',
++    'art.js', 'lab.js', 'greenhouse.js', 'library.js', 'music.js', 'bell.js']) {
++    const filename = path.resolve(__dirname, '../school', file);
++    vm.runInContext(fs.readFileSync(filename, 'utf8'), game, { filename });
++  }
++  const { Bell, Campus } = game;
++  const seat = name => Campus.seats.findIndex(pupil => pupil?.name === name);
++  const chimes = Campus.stations.find(({ id }) => id === 'chimes');
++  const open = (guestSeat = 1) => Bell.open({ side: 'class', seed: 13, seconds: 150, guestSeat });
++  return { open, chimes, seat, setTime: value => { now = value; }, clock: () => now };
++}
++
++function firstBell(round) {
++  waitUntil(round, 12);
++  return take(round, 'ring', 'bell');
++}
++
++function reportChimes(round, chimes) {
++  walkTo(round, 1450, 1100);
++  advance(round, ({ emergency }) => emergency?.station === chimes.id, 35);
++  act(round, 'go', { x: chimes.x, y: chimes.y });
++  advance(round, view => action(view, 'report', chimes.id));
++  return take(round, 'report', chimes.id);
++}
++
++const listen = round => act(round, 'speak', { kind: 'pass', target: 0 });
++const point = (hearing, target) => ({ type: 'point', hearing, target });
++const proposal = ({ id, revision }, target) => ({ hearing: id, revision, target, submissionId: 'proposal' });
++const firstSix = [1, 2, 3, 5, 6, 7];
++
++function assertPaused(round, before) {
++  const { id } = before.meeting;
++  for (const action of [point(id, 0), { type: 'go', x: 10, y: 10 },
++    { type: 'ring', station: 'bell' }, { type: 'speak', hearing: id, kind: 'pass', target: 0 },
++    { type: 'question', hearing: id, claim: 0 }, { type: 'continue', hearing: id, phase: before.phase }]) {
++    assert.ok(round.act(action), `allowed ${action.type} during ${before.phase}`);
++  }
++  round.tick(500, { x: 1, y: 1 });
++  assert.deepEqual(round.view(), before, `${before.phase} must hold discussion, clocks and school state`);
++}
++
++function assertBallotsPrivate(view) {
++  assert.equal(view.meeting.outcome, null);
++  assert.ok(!view.hearings.some(({ id }) => id === view.meeting.id));
++  for (const key of ['points', 'baseline', 'submissionId', 'votes', 'counts', 'prankster']) {
++    assert.ok(!Object.hasOwn(view.meeting, key), `open hearing disclosed ${key}`);
++  }
++  assert.ok(Object.isFrozen(view.meeting.lines));
++  assert.ok(view.meeting.lines.every(Object.isFrozen));
++}
++
++test('the first hearing grants only Rue a one-shot ballot and holds the final ballot through sealing', () => {
++  const { open, clock, setTime } = school();
++  for (const otherSeat of [0, 2, 4, '1', false]) assert.throws(() => open(otherSeat), { name: 'RangeError' });
++  const round = open();
++  const other = open();
++  assert.equal(round.guestSubmissionId(), null);
++  const discussion = firstBell(round).meeting;
++  assert.equal(round.tryGuestPoint(proposal(discussion, 0)), false);
++  const gate = listen(round);
++  const { meeting } = gate;
++  const staleRematch = listenAfterBell(other);
++  assert.equal(gate.phase, 'guest');
++  assert.equal(meeting.chosen, false);
++  assert.equal(meeting.id, discussion.id);
++  assert.ok(Number.isSafeInteger(meeting.revision) && meeting.revision > discussion.revision);
++  assert.equal(meeting.deadlineMs, clock() + 20_000);
++  assertBallotsPrivate(gate);
++  assertPaused(round, gate);
++  assert.equal(round.lockedPoints(meeting.id), null);
++  assert.equal(round.openFinalVote(meeting.id), false);
++
++  for (const invalid of [null, proposal(discussion, 0), proposal(staleRematch, 0),
++    proposal(meeting, 1), proposal(meeting, '0'), proposal(meeting, 8), proposal(meeting, 2.5),
++    { ...proposal(meeting, 0), submissionId: '' }]) {
++    assert.equal(round.tryGuestPoint(invalid), false);
++    assert.deepEqual(round.view(), gate);
++  }
++  assert.equal(other.tryGuestPoint(proposal(staleRematch, null)), true, 'an early revocation can keep the bot ballot');
++  setTime(meeting.deadlineMs - 1);
++  const accepted = proposal(meeting, 0);
++  assert.equal(round.tryGuestPoint(accepted), true);
++  const sealing = round.view();
++  assert.equal(sealing.phase, 'sealing');
++  assert.equal(sealing.meeting.lines, meeting.lines);
++  assertBallotsPrivate(sealing);
++  assertPaused(round, sealing);
++  assert.equal(round.lockedPoints(staleRematch.id), null);
++  assert.equal(round.openFinalVote(staleRematch.id), false);
++  assert.equal(round.guestSubmissionId(staleRematch.id), null);
++  assert.equal(round.guestSubmissionId(meeting.id), accepted.submissionId);
++  assert.equal(round.tryGuestPoint(accepted), false);
++  assert.equal(round.tryGuestPoint({ ...proposal(sealing.meeting, null), submissionId: 'fallback' }), false);
++  const points = round.lockedPoints(meeting.id);
++  assert.ok(Object.isFrozen(points));
++  assert.equal(points.length, 6);
++  assert.equal(points[0], 0);
++  assert.throws(() => { 'use strict'; points[0] = 7; }, TypeError);
++
++  setTime(meeting.deadlineMs + 5000);
++  assert.equal(round.openFinalVote(meeting.id), true);
++  assert.equal(round.openFinalVote(meeting.id), false);
++  assert.equal(round.lockedPoints(meeting.id), null);
++  assert.equal(round.guestSubmissionId(meeting.id), accepted.submissionId);
++  assertBallotsPrivate(round.view());
++  const tally = act(round, point(meeting.id, 0)).meeting.outcome;
++  assert.deepEqual(Array.from(points), firstSix.map(seat => tally.points[seat]));
++});
++
++function listenAfterBell(round) {
++  firstBell(round);
++  return listen(round).meeting;
++}
++
++test('deadline rejects a guest point, explicit fallback preserves the local vote, and later hearings stay native', () => {
++  const { open, chimes, setTime } = school();
++  const native = open(null);
++  const nativeMeeting = listenAfterBell(native);
++  assert.equal(native.view().phase, 'vote');
++  const expected = act(native, point(nativeMeeting.id, 0)).meeting.outcome;
++  const round = open();
++  const meeting = listenAfterBell(round);
++  const gate = round.view();
++  setTime(meeting.deadlineMs);
++  assertPaused(round, gate);
++  assert.equal(round.tryGuestPoint(proposal(meeting, 2)), false);
++  assert.equal(round.view().phase, 'guest');
++  assert.equal(round.guestSubmissionId(meeting.id), null);
++  const fallback = { ...proposal(meeting, null), submissionId: `local-${meeting.id}` };
++  assert.equal(round.tryGuestPoint(fallback), true);
++  assert.equal(round.guestSubmissionId(meeting.id), fallback.submissionId);
++  assert.deepEqual(Array.from(round.lockedPoints(meeting.id)), firstSix.map(seat => expected.points[seat]));
++  assert.equal(round.openFinalVote(meeting.id), true);
++  assert.deepEqual(act(round, point(meeting.id, 0)).meeting.outcome, expected);
++  assert.equal(act(round, 'continue').phase, 'return');
++  assert.equal(act(round, 'continue').phase, 'roam');
++  assert.equal(round.guestSubmissionId(meeting.id), null);
++
++  waitUntil(round, 26);
++  act(round, 'go', { x: chimes.x, y: chimes.y });
++  advance(round, view => action(view, 'report', chimes.id), 8);
++  const second = take(round, 'report', chimes.id).meeting;
++  assert.notEqual(second.id, meeting.id);
++  assert.equal(listen(round).phase, 'vote');
++  assert.equal(round.tryGuestPoint(fallback), false);
++  assert.equal(round.tryGuestPoint(proposal(second, 2)), false);
++  assert.equal(round.lockedPoints(second.id), null);
++  assert.equal(round.openFinalVote(second.id), false);
++  assert.equal(act(round, point(second.id, 0)).phase, 'tally');
++});
++
++test('a Chimes guest replacement changes the native tally and its pending ID reconciles without reapplying', async t => {
++  const { open, chimes, seat, clock } = school();
++  const [jo, kit, rue] = ['Jo', 'Kit', 'Rue'].map(seat);
++  const native = open(null);
++  reportChimes(native, chimes);
++  act(native, 'speak', { kind: 'accuse', target: kit });
++  const baseline = act(native, 'point', { target: jo }).meeting.outcome;
++  assert.equal(baseline.detention, jo);
++  assert.equal(baseline.counts[jo], 4);
++  const original = baseline.points[rue];
++  const replacement = original === 0 ? jo : 0;
++
++  const round = open();
++  reportChimes(round, chimes);
++  const gate = act(round, 'speak', { kind: 'accuse', target: kit });
++  assert.equal(gate.phase, 'guest');
++  const { meeting } = gate;
++  const { createKit } = await import('../../../kit/server.mjs');
++  const { browserTab } = await import('../../../kit/browser-fixture.mjs');
++  const { createRoom, joinSeat } = await import('../../../kit/client.mjs');
++  const integration = createKit({ clock });
++  const server = http.createServer(async (req, res) => {
++    if (!await integration.handle(req, res)) res.writeHead(404).end();
++  });
++  server.listen(0, '127.0.0.1');
++  await once(server, 'listening');
++  t.after(async () => {
++    await integration.close();
++    server.closeAllConnections();
++    await new Promise(resolve => server.close(resolve));
++  });
++  browserTab(t, `http://127.0.0.1:${server.address().port}/`);
++  const room = await createRoom({ gameId: 'detention', rules: 'plurality-7-v1' });
++  const lease = await room.offer({ seat: rue, controller: 'guest' });
++  const guest = await joinSeat({ invite: lease.invite });
++  const choices = ['skip', 'seat-2', 'seat-3', 'seat-4', 'seat-5', 'seat-6', 'seat-7'];
++  const observations = Array.from(meeting.lines, line => line.text);
++  const decision = room.decide({ lease, meetingId: String(meeting.id), revision: meeting.revision,
++    choices, observations, ttlMs: meeting.deadlineMs - clock() });
++  let view;
++  for (let attempt = 0; attempt < 20; attempt++) {
++    view = await guest.view();
++    if (view.choices) break;
++  }
++  assert.deepEqual(view.choices, choices);
++  assert.deepEqual(view.observations, observations);
++  assert.equal(view.meetingId, String(meeting.id));
++  assert.equal(view.revision, meeting.revision);
++  assert.ok(!Object.hasOwn(view, 'points'));
++  const { submissionId } = await guest.propose(view, replacement === 0 ? 'skip' : `seat-${replacement}`);
++  const received = await decision;
++  assert.equal(received.submissionId, submissionId);
++  const effect = { hearing: Number(received.meetingId), revision: received.revision, submissionId,
++    target: received.choiceId === 'skip' ? 0 : Number(received.choiceId.slice(5)) };
++  assert.equal(round.tryGuestPoint(effect), true);
++  assert.deepEqual(Array.from(round.lockedPoints(meeting.id)),
++    firstSix.map(seat => seat === rue ? replacement : baseline.points[seat]));
++  assert.ok(round.act(point(meeting.id, original)), 'cannot resolve before opening the final vote');
++
++  const pending = await room.pending(lease);
++  assert.equal(pending.submissionId, round.guestSubmissionId(meeting.id));
++  await room.acknowledge(pending.submissionId, true);
++  assert.equal((await guest.view()).status, 'accepted');
++  assert.equal(round.tryGuestPoint(effect), false);
++  assert.equal(round.tryGuestPoint(proposal({ ...meeting, revision: round.view().meeting.revision }, null)), false);
++  assert.equal(round.openFinalVote(meeting.id), true);
++  const { outcome } = act(round, point(meeting.id, original)).meeting;
++  assert.equal(outcome.points[rue], replacement);
++  assert.equal(outcome.points[4], original);
++  assert.equal(outcome.detention, replacement === 0 ? null : jo);
++  assert.equal(outcome.counts[replacement], 4);
++  assert.equal(outcome.counts[original], 3);
++});
+diff --git a/examples/detention/school/arrival.css b/examples/detention/school/arrival.css
+index 370a4485f6b0d41905102350c9dcd00a56b54500..0ddb2b5c971d2b46b07335587a4e4cf0cf82473a 100644
+--- a/examples/detention/school/arrival.css
++++ b/examples/detention/school/arrival.css
+@@ -243,6 +243,77 @@ body:not([data-screen="lobby"]) #lobby {
+   background: #e8e7d8;
+   box-shadow: none;
+ }
++.guest-pass {
++  margin-block: 0.8rem;
++  padding: 0.8rem;
++  border: 1px solid #42695f;
++  border-radius: 6px;
++  background: #eef5e8;
++  overflow-wrap: anywhere;
++}
++.guest-pass h2 {
++  font-size: 1.12rem;
++}
++.guest-pass p {
++  margin-block: 0.3rem;
++}
++.guest-pass select {
++  max-width: 100%;
++}
++.guest-pass input[readonly] {
++  width: 100%;
++  font: 0.9rem monospace;
++}
++.guest-pass a,
++.guest-card a {
++  color: #15545a;
++  text-underline-offset: 0.18em;
++}
++body[data-screen="guest"] #top {
++  display: none;
++}
++#guest-screen {
++  position: absolute;
++  inset: 0;
++  overflow: auto;
++  padding: max(20px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
++    max(20px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
++  background: #29454d;
++}
++.guest-card {
++  max-width: 41rem;
++  margin: 0 auto;
++}
++#guest-ballot fieldset {
++  min-width: 0;
++  margin: 0.7rem 0;
++  padding: 0.6rem;
++}
++#guest-choices {
++  display: grid;
++  grid-template-columns: repeat(auto-fit, minmax(min(8rem, 100%), 1fr));
++  gap: 0.35rem;
++}
++#guest-choices label {
++  display: flex;
++  align-items: center;
++  gap: 0.3rem;
++  min-height: 44px;
++  padding-inline: 0.45rem;
++  border: 1px solid #42695f;
++  border-radius: 4px;
++  background: var(--paper);
++}
++#guest-discussion {
++  max-height: 14rem;
++  overflow: auto;
++  padding-inline-start: 1.7rem;
++}
++.guest-pass dd {
++  margin: 0 0 0.4rem;
++  font-family: monospace;
++  overflow-wrap: anywhere;
++}
+ .arrival-progress {
+   padding-block-start: 0.4rem;
+   color: #34515a;
+diff --git a/examples/detention/school/bell.js b/examples/detention/school/bell.js
+index 1fcef56dc58343740e750cc09332a425650928d2..b76de36b6b0d1d6a33abf696f877cb315c4323a5 100644
+--- a/examples/detention/school/bell.js
++++ b/examples/detention/school/bell.js
+@@ -17,6 +17,8 @@ globalThis.Bell = (() => {
+   const LATE_GAME_WINDOW = 5;
+   const FIRST_BELL = 12;
+   const BELL_REST = 20;
++  const GUEST_SEAT = 1;
++  const GUEST_TIMEOUT_MS = 20_000;
+   const HUMAN_SPEED = 205;
+   const EMPTY = Object.freeze([]);
+   const RING = Object.freeze([
+@@ -70,7 +72,9 @@ globalThis.Bell = (() => {
+     return out;
+   }
+ 
+-  function open({ side, seconds, seed }) {
++  function open({ side, seconds, seed, guestSeat = null }) {
++    if (guestSeat !== null && guestSeat !== GUEST_SEAT)
++      throw new RangeError("Only Rue's seat can be offered to a guest.");
+     // Giving each concern a different stream keeps the hidden deal out of public ordering.
+     const role = generator(seed, 1);
+     const npcPrankster = PUPIL_IDS[Math.floor(role() * PUPIL_IDS.length)];
+@@ -193,6 +197,7 @@ globalThis.Bell = (() => {
+     const incidentNotes = new WeakMap();
+     let pendingConflict = null;
+     let bellAt = FIRST_BELL;
++    let guestAvailable = guestSeat !== null;
+     let meeting;
+     let meetingView = null;
+     let hearings = EMPTY;
+@@ -997,6 +1002,8 @@ globalThis.Bell = (() => {
+         : Object.freeze(meeting.lines.map(({ disclosed }) => disclosed));
+       meetingView = Object.freeze({
+         id: meeting.id,
++        ...(meeting.guest ? { revision: ++meeting.guest.revision } : {}),
++        ...(phase === "guest" ? { deadlineMs: meeting.guest.deadlineMs } : {}),
+         caller: meeting.caller,
+         reason: meeting.reason,
+         room: meeting.room,
+@@ -1058,6 +1065,7 @@ globalThis.Bell = (() => {
+         claims: EMPTY,
+         questioned: false,
+         points: null,
++        guest: guestAvailable ? { revision: 0, submissionId: null } : null,
+       };
+       message = "";
+       receipt = null;
+@@ -1334,9 +1342,57 @@ globalThis.Bell = (() => {
+             );
+         }
+       }
+-      meeting.points = Object.fromEntries(meeting.order.map((actor) => [actor.id, ballot(actor)]));
++      const points = Object.fromEntries(meeting.order.map((actor) => [actor.id, ballot(actor)]));
++      if (meeting.guest) {
++        guestAvailable = false;
++        meeting.guest.baseline = points;
++        meeting.guest.deadlineMs = Date.now() + GUEST_TIMEOUT_MS;
++        phase = "guest";
++      } else {
++        meeting.points = points;
++        phase = "vote";
++      }
++      publishMeeting();
++    }
++
++    // The room authenticates the controller; the game owns the one-shot effect.
++    function tryGuestPoint(proposal) {
++      if (phase !== "guest" || !proposal || typeof proposal !== "object") return false;
++      const { hearing, revision, submissionId, target } = proposal;
++      const guest = meeting.guest;
++      if (hearing !== meeting.id || revision !== guest.revision ||
++          typeof submissionId !== "string" || !submissionId)
++        return false;
++      // Only the host can explicitly keep the original ballot, including after expiry.
++      if (target !== null &&
++          (Date.now() >= guest.deadlineMs ||
++            (target !== 0 && (target === GUEST_SEAT || !IDS.includes(target)))))
++        return false;
++
++      const points = guest.baseline;
++      if (target !== null) points[GUEST_SEAT] = target;
++      meeting.points = Object.freeze(points);
++      guest.baseline = null;
++      guest.submissionId = submissionId;
++      phase = "sealing";
++      publishMeeting();
++      return true;
++    }
++
++    function guestSubmissionId(hearing) {
++      return meeting && meeting.id === hearing ? meeting.guest?.submissionId ?? null : null;
++    }
++
++    function lockedPoints(hearing) {
++      if (phase !== "sealing" || hearing !== meeting.id) return null;
++      return Object.freeze(PUPIL_IDS.map((id) => meeting.points[id]));
++    }
++
++    function openFinalVote(hearing) {
++      if (phase !== "sealing" || hearing !== meeting.id) return false;
+       phase = "vote";
+       publishMeeting();
++      return true;
+     }
+ 
+     function ballot(actor) {
+@@ -1721,7 +1777,7 @@ globalThis.Bell = (() => {
+       return "That action is unavailable.";
+     }
+ 
+-    return Object.freeze({ view, tick, act });
++    return Object.freeze({ view, tick, act, tryGuestPoint, guestSubmissionId, lockedPoints, openFinalVote });
+   }
+ 
+   function verdict(points) {
+diff --git a/examples/detention/school/guest.js b/examples/detention/school/guest.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1aa2055726a708abeb4db1d8001eaf12f9d7754
+--- /dev/null
++++ b/examples/detention/school/guest.js
+@@ -0,0 +1,525 @@
++globalThis.DetentionGuest = (() => {
++  "use strict";
++
++  const hosted = location.protocol === "http:" && location.hostname === "127.0.0.1" && location.pathname === "/detention/";
++  const invite = hosted && location.hash.startsWith("#bagle=") ? location.hash : "";
++  const isGuest = Boolean(invite || (hosted && location.hash === "#guest"));
++  const gameId = "detention", rules = "plurality-7-v1", guestSeat = 1;
++  const firstSeats = [1, 2, 3, 5, 6, 7];
++  const $ = (id) => document.getElementById(id);
++   const name = (seat) => seat === 4 ? "Host player" : seat ? Campus.seats[seat].name : "Skip";
++  const choiceId = (seat) => seat ? `seat-${seat}` : "skip";
++  const point = (choice) => choice === "skip" ? 0 : /^seat-[1-7]$/.test(choice) ? Number(choice[5]) : NaN;
++  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
++  const attempt = (request) => request.catch(() => undefined);
++  const hash = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
++  const commitment = (value) => typeof value === "string" && /^(0|[1-9][0-9]{0,76})$/.test(value);
++  const modeName = { free: "Free", local: "Local proof", testnet: "Testnet certificate" };
++  const fallback = {
++    revoked: "Rue was returned to the bot. Her original local ballot counted.",
++    disconnected: "The guest disconnected. Rue’s original local ballot counted.",
++    timeout: "The guest’s time expired. Rue’s original local ballot counted.",
++    "game-rejected": "The game rejected the guest ballot. Rue’s original local ballot counted.",
++    unavailable: "The guest decision could not be confirmed. Rue’s original local ballot counted.",
++  };
++  let kit, previousRoom;
++
++  function element(tag, text) {
++    const item = document.createElement(tag);
++    if (text !== undefined) item.textContent = text;
++    return item;
++  }
++  function link(text, href, example) {
++    const item = element("a", text);
++    item.href = href;
++    if (example) {
++      item.target = "_blank";
++      item.rel = "noopener noreferrer";
++    }
++    return item;
++  }
++  function control(text, id, run, disabled = false) {
++    const button = element("button", text);
++    button.type = "button";
++    button.id = id;
++    button.disabled = disabled;
++    button.addEventListener("click", run);
++    return button;
++  }
++  function references(rows) {
++    return rows.flatMap(([label, value]) => [element("dt", label), element("dd", value)]);
++  }
++  function signerUrl(value) {
++    if (typeof value !== "string") return null;
++    const url = new URL(value, location.origin);
++    return url.origin === location.origin && url.pathname === "/bagle/sign" && !url.search &&
++      /^#bagle-sign=[0-9a-f]{64}$/.test(url.hash) ? url.href : null;
++  }
++  async function bounded(request, ms = 1000) {
++    let timer;
++    try {
++      return await Promise.race([attempt(request), new Promise((resolve) => { timer = setTimeout(resolve, ms); })]);
++    } finally {
++      clearTimeout(timer);
++    }
++  }
++
++  function hostRound(room, lease, mode) {
++    let closed = false;
++    let hearing, reopenFinal, seal, sealHash, signing, supporter, download;
++     let controller = "Local bot · waiting for a guest to claim Rue’s seat";
++     let stage = "invite", detail = "", revoked = false, revokeRequest;
++     let claimed = false, disconnected = false;
++ 
++     async function watchInvite() {
++       while (!closed && stage === "invite" && !revoked && !disconnected) {
++         await pause(500);
++         if (closed || stage !== "invite" || revoked || revokeRequest) continue;
++         const status = await attempt(room.status(lease));
++         if (!status || closed || stage !== "invite" || revokeRequest || revoked) continue;
++         if (status.reason === "disconnected") {
++           disconnected = true;
++           controller = "Guest left · Rue’s original local ballot will count";
++         } else if (status.claimed && !claimed) {
++           claimed = true;
++           controller = "Guest joined · Rue’s ballot is reserved";
++         } else continue;
++         render();
++       }
++     }
++     void watchInvite();
++
++    function render() {
++      const panel = $("guest-host-panel");
++      if (!panel || closed) return;
++      const panelKind = panel.dataset.panel;
++      const label = hearing === undefined ? "Rue’s guest meeting" : `Meeting ${hearing} · Rue`;
++      panel.replaceChildren(element("h2", `${label} · ${modeName[mode]}`));
++      if (panelKind === "result" && hearing === undefined) {
++        panel.append(element("p", "The round ended before Rue’s guest ballot opened."));
++        return;
++      }
++      const status = element("p", controller);
++      status.id = "guest-controller";
++      status.setAttribute("role", "status");
++      panel.append(status);
++      if (stage === "invite" || stage === "waiting") {
++         if (claimed && !disconnected && !revoked && !revokeRequest) {
++           panel.append(control("Return seat to bot", "return-guest", revoke));
++         } else if (!disconnected && !revoked && !revokeRequest) {
++          const label = element("label", "Guest link · single use on this computer");
++          const input = element("input");
++          input.id = "guest-invite";
++          input.spellcheck = false;
++          input.value = lease.invite;
++          input.readOnly = true;
++          label.htmlFor = input.id;
++          const actions = element("div");
++          actions.className = "buttons";
++          actions.append(link("Open guest tab", lease.invite, true), control("Copy guest link", "copy-guest", async () => {
++            try {
++              await navigator.clipboard.writeText(lease.invite);
++              if (input.isConnected) status.textContent = "Guest link copied.";
++            } catch {
++              if (input.isConnected) {
++                input.focus();
++                input.select();
++                status.textContent = "Use your browser’s Copy command to copy the selected link.";
++              }
++            }
++          }), control("Return seat to bot", "return-guest", revoke));
++          panel.append(label, input, actions);
++        }
++        if (stage === "waiting") panel.append(element("p", "The guest has 20 seconds. If they leave, time expires, or you return the seat to the bot, Rue’s original local ballot counts."));
++        else panel.append(element("p", "Use the Map to walk to the Hall Bell. Ring it after its cooldown, then finish discussion. The guest controls only Rue’s ballot, not movement or private notes."));
++      }
++      if (detail) {
++        const note = element("p", detail);
++        note.id = "guest-host-status";
++        note.setAttribute("role", "status");
++        panel.append(note);
++      }
++      if (seal && (stage !== "uncertified" || sealHash)) {
++        const record = element("dl");
++        record.append(...references([["Context", seal.context], ["Rue’s seat-1 commitment", seal.commitments[0]]]));
++        if (sealHash) record.append(...references([["Stellar testnet seal transaction", sealHash]]));
++        record.id = "guest-host-reference";
++        panel.append(record);
++      }
++      const actions = element("div");
++      actions.className = "buttons";
++      if (stage === "anchoring") {
++        const signer = link("Open host signing tab", signing, true);
++        signer.id = "guest-seal-sign";
++        actions.append(signer);
++      }
++      if (panelKind === "sealing" && (stage === "anchoring" || stage === "uncertified")) {
++        actions.append(control("Continue without certification", "guest-abandon", abandon));
++      }
++      if (supporter) {
++        const buyer = link("Open supporter checkout", supporter, true);
++        buyer.id = "guest-supporter";
++        actions.append(buyer);
++      }
++      if (download) {
++        const file = link("Download local proof", download);
++        file.download = "detention-verdict.json";
++        file.id = "guest-proof-download";
++        actions.append(file);
++      }
++      if (actions.childElementCount) panel.append(actions);
++    }
++    function set(next, message) {
++      stage = next;
++      detail = message;
++      render();
++    }
++    async function revoke() {
++      if (closed || revoked || revokeRequest || !["invite", "waiting"].includes(stage)) return;
++      detail = "Returning Rue’s seat to the bot…";
++      revokeRequest = attempt(room.revoke(lease));
++      render();
++      if (await revokeRequest) {
++        revoked = true;
++        if (["invite", "waiting"].includes(stage)) {
++          controller = "Local bot · Rue’s original ballot will count";
++          detail = "Guest link revoked.";
++        }
++      } else if (["invite", "waiting"].includes(stage)) {
++        detail = "The room did not confirm revocation. A ballot already sent may still be counted.";
++      }
++      revokeRequest = undefined;
++      render();
++    }
++    async function acknowledge(table, proposal) {
++      // Reconcile the acknowledged effect, never reapply the point to Bell.
++      const id = proposal.submissionId;
++      const accepted = table.guestSubmissionId(hearing) === id;
++      const expected = accepted ? "accepted" : "rejected";
++      const matches = (entry) => entry?.submissionId === id && entry.status === expected;
++      if (matches(await bounded(room.acknowledge(id, accepted)))) return true;
++      const current = await bounded(room.status(lease));
++      if (matches(current)) return true;
++      if (current?.status === "pending" && current.submissionId === id) {
++        return matches(await bounded(room.acknowledge(id, accepted))) || matches(await bounded(room.status(lease)));
++      }
++      return false;
++    }
++    async function meeting(table, view, refresh) {
++      hearing = view.id;
++      const meetingId = String(hearing);
++      const { revision, deadlineMs } = view;
++      reopenFinal = () => {
++        if (!closed && table.openFinalVote(hearing)) refresh();
++      };
++      set("waiting", "The school clock is paused until the first six ballots lock.");
++      const ttlMs = deadlineMs - Date.now();
++       let proposal, reason = revoked ? "revoked" : disconnected ? "disconnected" : "timeout", recorded = true;
++       if (!revoked && !disconnected && ttlMs > 0) {
++        const choices = Campus.seats.flatMap((seat, id) => seat && id !== guestSeat ? [choiceId(id)] : []);
++        choices.push("skip");
++        const observations = view.lines.slice(-128).map(({ seat, text }) => `${name(seat)}: ${text}`.slice(0, 512));
++        proposal = await bounded(room.decide({ lease, meetingId, revision, ttlMs, choices, observations }), ttlMs);
++        if (!proposal) {
++          // If delivery failed, read the pending proposal; never launch another decision.
++          if (proposal === undefined && Date.now() < deadlineMs) {
++            proposal = await bounded(room.pending(lease), Math.max(0, deadlineMs - Date.now()));
++          }
++          if (!proposal) {
++            const status = await bounded(room.status(lease));
++            if (!status || status.status === "waiting" || status.status === "pending") {
++              // Bell’s real-time cutoff is authoritative. Retire a still-open
++              // lease or reject its late effect before using the local ballot.
++              proposal = await bounded(room.pending(lease));
++              if (!proposal) {
++                recorded = Boolean(await bounded(room.revoke(lease)));
++                if (!recorded) proposal = await bounded(room.pending(lease));
++              }
++            }
++            reason = status?.reason ?? (revoked ? "revoked" : Date.now() >= deadlineMs ? "timeout" : "unavailable");
++          }
++        }
++      }
++      if (revokeRequest) await bounded(revokeRequest);
++      if (closed) return;
++      let counted = false;
++      if (revoked) reason = "revoked";
++      else if (proposal?.meetingId === meetingId && proposal.revision === revision && proposal.seat === guestSeat && proposal.generation === lease.generation) {
++        counted = table.tryGuestPoint({ hearing, revision, submissionId: proposal.submissionId, target: point(proposal.choiceId) });
++        reason = Date.now() >= deadlineMs ? "timeout" : "game-rejected";
++      }
++      if (!counted && !table.tryGuestPoint({ hearing, revision, submissionId: `local-${hearing}`, target: null })) return;
++      controller = counted ? "Guest ballot counted." : fallback[reason] ?? fallback.unavailable;
++      set("sealing", "The first six choices are fixed. The final ballot is still closed.");
++      refresh();
++      if (proposal) recorded = await acknowledge(table, proposal);
++      if (closed) return;
++      if (mode === "free") {
++        set("locked", recorded ? "Six ballots locked by the game · no proof requested."
++          : "Six ballots locked by the game. The room could not confirm the decision; no ballot was replaced after locking.");
++        reopenFinal();
++        return;
++      }
++      if (!recorded) {
++        set("uncertified", "Not certified. The room could not reconcile the ballot effect. The game’s six choices will not change.");
++        return;
++      }
++      const points = table.lockedPoints(hearing);
++      if (!points) return;
++      set("sealing", "Creating commitments for the first six ballots…");
++      try {
++        const ready = await room.seal({ meetingId, points: Object.fromEntries(firstSeats.map((seat, i) => [seat, points[i]])) });
++        if (closed) return;
++        if (!hash(ready.context) || !Array.isArray(ready.commitments) ||
++            ready.commitments.length !== firstSeats.length || !ready.commitments.every(commitment)) {
++          throw new Error("Invalid seal reference");
++        }
++        seal = ready;
++        if (mode === "local") {
++          set("locked", "Six locked · local commitments only. No ledger anchor or payment.");
++          reopenFinal();
++          return;
++        }
++        signing = signerUrl(seal.signerUrl);
++        if (!signing) throw new Error("Missing host signing link");
++        set("anchoring", "Waiting for the host to sign the seal and for Stellar testnet to confirm it. The final ballot stays closed.");
++        await confirm(meetingId);
++      } catch {
++        if (!closed) set("uncertified", "Not certified. The six-ballot seal could not be prepared. The game’s choices will not change.");
++      }
++    }
++    async function confirm(meetingId) {
++      while (!closed && stage === "anchoring") {
++        await pause(1500);
++        if (closed || stage !== "anchoring") return;
++        let result;
++        try {
++          result = await room.confirmSeal({ meetingId });
++        } catch (error) {
++          if (closed || stage !== "anchoring") return;
++          if ([401, 403, 404, 409].includes(error.status)) {
++            set("uncertified", "Not certified. The seal is no longer available for this meeting.");
++            return;
++          }
++          const unavailable = "Seal confirmation is unavailable. You can wait or continue without certification.";
++          if (detail !== unavailable) set("anchoring", unavailable);
++          continue;
++        }
++        if (closed || stage !== "anchoring") return;
++        if (result.confirmed === true && hash(result.hash)) {
++          sealHash = result.hash;
++          set("locked", "Six locked · confirmed on Stellar testnet before your final ballot.");
++          reopenFinal();
++          return;
++        }
++      }
++    }
++    function abandon() {
++      if (closed || !["anchoring", "uncertified"].includes(stage)) return;
++      set("uncertified", "Not certified. The final ballot proceeds without certification.");
++      void attempt(room.abandon({ meetingId: String(hearing) }));
++      reopenFinal();
++    }
++    async function prove({ id, outcome }) {
++      if (closed || id !== hearing || !outcome || stage !== "locked" || mode === "free") return;
++      const meetingId = String(id);
++      set("proving", "Proving the game’s final result against the six locked ballots…");
++      try {
++        const proof = await room.prove({ meetingId, finalChoice: choiceId(outcome.points[4]), outcome: outcome.detention ?? 0 });
++        if (closed) return;
++        if (mode === "testnet") {
++          supporter = signerUrl(proof.supporterUrl);
++          if (!supporter) throw new Error("Missing supporter checkout link");
++          set("proved", "Proof ready. A supporter can buy the testnet certificate. No payment or certification has been confirmed here.");
++          return;
++        }
++        const record = { format: "bagle/verdict/v1", networkPassphrase: "local", contractId: "local", gameId,
++          roomId: room.roomId, meetingId, rules, proof: proof.proof, publicSignals: proof.publicSignals };
++        download = URL.createObjectURL(new Blob([JSON.stringify(record, null, 2) + "\n"], { type: "application/json" }));
++        set("proved", "Local proof ready · no payment or ledger record. The proof checks the tally, not whether the host’s inputs were truthful.");
++      } catch {
++        if (!closed) set("uncertified", "Not certified. The proof could not be prepared. The game’s result stands.");
++      }
++    }
++    return { render, meeting, prove, applies: (id) => hearing === undefined || id === hearing, async close() {
++      closed = true;
++      if (download) URL.revokeObjectURL(download);
++      $("guest-host-panel")?.replaceChildren();
++      await room.close();
++    } };
++  }
++
++  async function open(mode) {
++    if (previousRoom) await previousRoom.close();
++    const room = await kit.createRoom({ gameId, rules, mode });
++    previousRoom = room;
++    try {
++      return hostRound(room, await room.offer({ seat: guestSeat, controller: "guest" }), mode);
++    } catch (error) {
++      await attempt(room.close());
++      throw error;
++    }
++  }
++
++  async function setup() {
++    if (!hosted) return;
++    try {
++      const capabilities = fetch("/bagle/v1/capabilities").then(async (response) => response.ok ? response.json() : null);
++      const [client, modes] = await Promise.all([import("/bagle/client.mjs"), capabilities]);
++      kit = client;
++      const options = $("guest-mode").options;
++      options[1].disabled = modes?.local !== true;
++      options[2].disabled = modes?.testnet !== true;
++      $("guest-capabilities").textContent = [
++        modes?.local === true ? "" : "Local proof needs the matching prover and parameters.",
++        modes?.testnet === true ? "" : "Testnet certificate needs the prover and a configured, owner-authorized testnet checkout.",
++      ].filter(Boolean).join(" ");
++      $("guest-setup").hidden = false;
++      $("host-guest").disabled = false;
++    } catch {
++      // Standalone play does not depend on a room service.
++      $("guest-setup").hidden = false;
++      $("guest-setup-status").textContent = "Guest rooms are unavailable. You can still enter school offline.";
++    }
++  }
++
++  async function runGuest() {
++    history.replaceState(history.state, "", location.pathname + location.search + "#guest");
++    document.body.dataset.screen = "guest";
++    $("guest-screen").hidden = false;
++    const title = $("guest-title"), status = $("guest-status"), error = $("guest-error");
++    const form = $("guest-ballot"), leave = $("guest-disconnect"), lock = $("guest-lock");
++    const choices = $("guest-choices"), discussion = $("guest-discussion");
++    let guest, shown, active, attempted, stopped = false, firstReference;
++    const turn = (view) => `${view.generation}:${view.turn}`;
++    function page(key, heading, text) {
++      if (shown === key) return;
++      shown = key;
++      title.textContent = heading;
++      status.textContent = text;
++      form.hidden = active === undefined;
++      leave.hidden = key === "pending" || key === "accepted" || key === "closed";
++      title.focus({ preventScroll: true });
++    }
++    function finish(heading, text) {
++      stopped = true;
++      active = undefined;
++      page("closed", heading, text);
++      leave.hidden = true;
++      $("guest-home").hidden = false;
++    }
++    try {
++      const client = await import("/bagle/client.mjs");
++       guest = await client.joinSeat({ invite });
++    } catch {
++      finish("Guest seat unavailable", "This invite may already be claimed, expired, or closed. Ask the host for a fresh room invite.");
++      return;
++    }
++    leave.hidden = false;
++    leave.addEventListener("click", async () => {
++      leave.disabled = true;
++      try {
++        await guest.disconnect();
++        finish("You left Rue’s seat", "The guest lease closed. Rue’s bot takes back an uncast ballot.");
++      } catch {
++        if (!stopped) {
++          error.textContent = "The room did not confirm that you left. Check the connection and try again.";
++          leave.disabled = false;
++        }
++      }
++    });
++    form.addEventListener("change", () => { lock.disabled = false; });
++    form.addEventListener("submit", async (event) => {
++      event.preventDefault();
++      const view = active;
++      if (!view || leave.disabled) return;
++      if (view.deadline <= Date.now()) {
++        active = undefined;
++        page("expired", "Time expired", "The school’s decision window closed before this ballot could be sent.");
++        return;
++      }
++      const choice = new FormData(form).get("choice");
++      if (!view.choices.includes(choice)) return;
++      attempted = turn(view);
++      active = undefined;
++      page("pending", "Ballot sent", "The game is checking your ballot. Don’t send it again.");
++      try {
++        await guest.propose(view, choice);
++      } catch {
++        if (!stopped && shown === "pending") error.textContent = "Delivery wasn’t confirmed. Waiting for the room’s decision; your ballot won’t be resent.";
++      }
++    });
++    while (!stopped) {
++      try {
++        const view = await guest.view();
++        if (stopped) return;
++        if (view.status === "accepted") {
++          active = undefined;
++          error.textContent = "";
++          page("accepted", "Guest ballot counted", "The school counted your one ballot. The final ballot belongs to the host player.");
++          if (commitment(view.commitment) && hash(view.context)) {
++            firstReference ??= { submissionId: view.submissionId, commitment: view.commitment, context: view.context };
++            const consistent = firstReference.submissionId === view.submissionId && firstReference.commitment === view.commitment && firstReference.context === view.context;
++            const anchored = hash(view.sealHash);
++            const evidence = [
++              ["Accepted submission", firstReference.submissionId], ["Context", firstReference.context],
++              ["Rue’s seat-1 commitment", firstReference.commitment],
++            ];
++            if (anchored && consistent) evidence.push(["Stellar testnet seal transaction", view.sealHash]);
++            const anchor = !consistent ? "Commitment mismatch. Do not use this as evidence that your ballot was sealed."
++              : anchored ? "The room checked that this same seat-1 commitment is in the confirmed Stellar testnet seal. Compare the reference and hash with the host’s."
++              : "The room associated this commitment with your accepted ballot. No Stellar seal has been confirmed for it.";
++            if ($("guest-anchor").textContent !== anchor || $("guest-evidence").lastElementChild?.textContent !== evidence.at(-1)[1]) {
++              $("guest-anchor").textContent = anchor;
++              $("guest-evidence").replaceChildren(...references(evidence));
++            }
++            $("guest-reference").hidden = false;
++          }
++        } else if (view.status === "rejected") {
++          error.textContent = "";
++          if (shown === "accepted") {
++            finish("Guest meeting closed", "The game counted your ballot before the room closed.");
++          } else {
++             if (view.reason === "disconnected")
++               finish("Ballot status unknown", "The room or guest lease closed before confirmation. Check with the host; don’t send another ballot.");
++             else finish("Ballot not counted", fallback[view.reason] ?? "The guest seat is no longer available.");
++          }
++        } else if (view.status === "pending" || (Array.isArray(view.choices) && attempted === turn(view))) {
++          active = undefined;
++          page("pending", "Ballot sent", "Waiting for the game to check your ballot. It cannot be sent twice.");
++        } else if (Array.isArray(view.choices) && view.deadline > Date.now()) {
++          if (shown !== turn(view)) {
++            active = view;
++            lock.disabled = true;
++            error.textContent = "";
++            discussion.replaceChildren(...view.observations.map((text) => element("li", text)));
++            choices.replaceChildren(...view.choices.map((choice) => {
++              const label = element("label"), input = element("input");
++              input.type = "radio";
++              input.name = "choice";
++              input.value = choice;
++              label.append(input, name(point(choice)));
++              return label;
++            }));
++            page(turn(view), "Cast Rue’s ballot", "You have one ballot: choose another pupil or Skip. If the time runs out or you leave, Rue’s original local ballot counts.");
++          }
++        } else {
++          active = undefined;
++          error.textContent = "";
++          page("idle", "Waiting for Rue’s ballot", "The host rings the bell and ends discussion. You’ll have up to 20 seconds to vote; a missed ballot goes back to Rue’s local bot.");
++        }
++      } catch {
++        if (!stopped) error.textContent = "Can’t reach the room. Checking again…";
++      }
++      if (!stopped) await pause(500);
++    }
++  }
++  if (hosted) {
++    addEventListener("hashchange", () => {
++      if (location.hash.startsWith("#bagle=") || (isGuest && !location.hash)) location.reload();
++    });
++  }
++  if (isGuest) void runGuest();
++
++  return { isGuest, setup, open };
++})();
+diff --git a/examples/detention/school/index.html b/examples/detention/school/index.html
+index e70161a82930eeedb876e3cc35c9b53df353f3f0..2100651a3c9412cb4dd570746c928907b9bab8f3 100644
+--- a/examples/detention/school/index.html
++++ b/examples/detention/school/index.html
+@@ -168,6 +168,19 @@
+             <a class="arrival-reload" href="">Reload page</a>
+           </div>
+           <noscript><p>Enable JavaScript, then reload to enter school.</p></noscript>
++          <section class="guest-pass" id="guest-setup" aria-labelledby="guest-setup-title" hidden>
++            <h2 id="guest-setup-title">Play one ballot with a guest</h2>
++            <p>Give Rue’s next ballot to someone on this computer. They won’t see your role or private notes.</p>
++            <label for="guest-mode">Meeting mode</label>
++            <select id="guest-mode" aria-describedby="guest-capabilities">
++              <option value="free">Free</option>
++              <option value="local" disabled>Local proof</option>
++              <option value="testnet" disabled>Testnet certificate</option>
++            </select>
++            <button type="button" id="host-guest" data-command="host-guest" disabled>Host guest meeting</button>
++            <p class="hint" id="guest-capabilities"></p>
++            <p class="caution" id="guest-setup-status" role="status"></p>
++          </section>
+           <figure class="arrival-photo">
+             <figcaption>
+               <b>Class photo</b>
+@@ -203,6 +216,31 @@
+           <kbd>N</kbd> Notes
+         </div>
+       </section>
++      <section id="guest-screen" aria-labelledby="guest-title" hidden>
++        <div class="arrival-pass guest-card">
++          <p class="arrival-stamp">After the Bell <span>Rue · Guest seat</span></p>
++          <h1 id="guest-title" tabindex="-1">Joining Rue’s seat…</h1>
++          <p id="guest-status" role="status"></p>
++          <form id="guest-ballot" hidden>
++            <details><summary>Read public discussion</summary><ol id="guest-discussion"></ol></details>
++            <fieldset>
++              <legend>Who should go to detention?</legend>
++              <div id="guest-choices"></div>
++            </fieldset>
++            <button class="action" id="guest-lock" type="submit" disabled>Lock guest ballot</button>
++          </form>
++          <section id="guest-reference" class="guest-pass" aria-labelledby="guest-reference-title" hidden>
++            <h2 id="guest-reference-title">Ballot commitment</h2>
++            <p id="guest-anchor"></p>
++            <dl id="guest-evidence"></dl>
++          </section>
++          <p class="caution" id="guest-error" role="status"></p>
++          <div class="buttons">
++            <button type="button" id="guest-disconnect" hidden>Leave guest seat</button>
++            <a href="/detention/" id="guest-home" hidden>Return to school lobby</a>
++          </div>
++        </div>
++      </section>
+       <span class="sr" aria-live="polite" id="speak"></span>
+     </main>
+     <dialog id="window" aria-labelledby="window-title">
+@@ -236,6 +274,7 @@
+     <script src="view.js"></script>
+     <script src="moves.js"></script>
+     <script src="notebook.js"></script>
++    <script src="guest.js"></script>
+     <script src="play.js"></script>
+   </body>
+ </html>
+diff --git a/examples/detention/school/play.js b/examples/detention/school/play.js
+index 7634d0291f79d3716b5f614334d972df43381e8a..a380ccc9fbfb4c69af9d5507227ef7dbce40e3b2 100644
+--- a/examples/detention/school/play.js
++++ b/examples/detention/school/play.js
+@@ -1,5 +1,6 @@
+ (() => {
+   "use strict";
++  if (DetentionGuest.isGuest) return;
+   const $ = (id) => document.getElementById(id);
+   const world = $("world"),
+     modal = $("window"),
+@@ -29,6 +30,13 @@
+   let motion = !preference.matches,
+     sound = false,
+     soundUnavailable = false;
++  let guestRound = null,
++    guestMode = null,
++    roleSlipRematch = false,
++    openingGuestRoom = false;
++  const guestPanel = (kind = "room") => guestRound
++    ? `<section id="guest-host-panel" class="guest-pass" data-panel="${kind}" aria-label="Rue’s guest meeting"></section>`
++    : "";
+   let table = null,
+     view = null,
+     destination = null,
+@@ -137,6 +145,7 @@
+     plain("window-tag", tag);
+     // Only local, typed engine values and preset choices enter the interface.
+     content.innerHTML = body;
++    guestRound?.render();
+     paintPortraits(content);
+     if (!modal.open) modal.showModal();
+     modal.scrollTop = 0;
+@@ -162,6 +171,8 @@
+     lastAvailability = "";
+   }
+   function welcome(setup = false) {
++    void closeGuestRoom();
++    guestMode = null;
+     table = null;
+     view = null;
+     destination = null;
+@@ -218,13 +229,54 @@
+       : "Map (M) lets you cut the lights or trigger a false alarm. Try a paper plane near a worker.";
+     return `<p>${lead}</p><p>${alternative}</p>`;
+   }
+-  function deal() {
++  function closeGuestRoom() {
++    const old = guestRound;
++    guestRound = null;
++    if (!old) return Promise.resolve();
++    return old.close().catch(() => {
++      plain("guest-setup-status", "The previous room did not confirm closure. A new guest room will check again before opening.");
++    });
++  }
++  async function hostGuestMeeting(mode, rematch, trigger) {
++    if (openingGuestRoom) return;
++    openingGuestRoom = true;
++    trigger.disabled = true;
++    startButton.disabled = true;
++    plain("guest-setup-status", "");
++    const priorPage = busy;
++    let opened;
++    try {
++      await closeGuestRoom();
++      opened = await DetentionGuest.open(mode);
++      if (busy !== priorPage || (rematch && view?.phase !== "end")) {
++        await opened.close();
++        return;
++      }
++      guestRound = opened;
++      guestMode = mode;
++      deal(rematch);
++      roleSlip();
++      playSound("paper");
++    } catch {
++      const error = rematch && content.querySelector("[data-guest-rematch-error]");
++      if (error) {
++        error.textContent =
++          "Couldn’t open a fresh guest room. Try again or change setup to play offline.";
++      } else plain("guest-setup-status", "Couldn’t open a guest room in this mode. Try another mode or enter school offline.");
++    } finally {
++      openingGuestRoom = false;
++      trigger.disabled = false;
++      startButton.disabled = false;
++    }
++  }
++  function deal(rematch = false) {
++    roleSlipRematch = rematch;
+     Foley.clear();
+     view = null;
+     destination = null;
+     clearHall();
+     for (const id of ["heads-up", "score", "location", "pause-game"]) $(id).hidden = true;
+-    table = Bell.open({ side: side(), seconds: Number($("duration").value), seed: newSeed() });
++    table = Bell.open({ side: side(), seconds: Number($("duration").value), seed: newSeed(), guestSeat: guestRound ? 1 : null });
+   }
+   function roleSlip() {
+     const round = table.view();
+@@ -238,7 +290,7 @@
+       </div>
+       <section class="role-card"><h3>One possible first move</h3>${firstMove(round)}</section>
+       <div class="buttons">${button("ready", "Ready · start round", "action")}${button("credits", "Settings")}${button("lobby", "Back to lobby")}</div>
+-      <p class="hint role-wait">The round waits until you’re ready.</p>`,
++      <p class="hint role-wait">The round waits until you’re ready.</p>${guestPanel()}`,
+     );
+   }
+   function beginRound(rematch) {
+@@ -350,7 +402,7 @@
+       "pause",
+       "Round paused",
+       "Take a breather",
+-      `<p><strong>${roleName(view)}.</strong> ${roundObjective(view)}</p><p class="note">${view.remaining === null ? "Untimed round" : clock(Math.ceil(view.remaining)) + " until Open House"} · ${view.ready} of 5 ready</p>${button("resume", "Resume", "action")}<div class="buttons">${button("help", "Rules")}${button("notes", "Notes")}${button("motion", motion ? "Motion on" : "Motion off")}${button("sound-toggle", soundLabel())}</div>${button("leave", "Leave round")}`,
++      `<p><strong>${roleName(view)}.</strong> ${roundObjective(view)}</p><p class="note">${view.remaining === null ? "Untimed round" : clock(Math.ceil(view.remaining)) + " until Open House"} · ${view.ready} of 5 ready</p>${button("resume", "Resume", "action")}<div class="buttons">${button("help", "Rules")}${button("notes", "Notes")}${button("motion", motion ? "Motion on" : "Motion off")}${button("sound-toggle", soundLabel())}</div>${button("leave", "Leave round")}${guestPanel()}`,
+     );
+   }
+   function help() {
+@@ -365,7 +417,7 @@
+       <li><strong>Map sabotage.</strong> The Prankster can cut everyone’s sight or sound a false fire alarm from anywhere. Restore lights in Science or reset the alarm in the hall. Neither calls a meeting. The person at the reset might be helping.</li>
+       <li><strong>Paper plane.</strong> Distract someone preparing nearby instead of playing a room prank. Both share a cooldown. Clear a plane early or wait five seconds. You can still walk, report and vote.</li>
+       <li><strong>Call a meeting.</strong> Report damage up close or ring the hall bell. Discuss, then choose a pupil or Skip and lock your vote. A tie or leading Skip resumes the round. Check Notes (N); being nearby isn’t proof.</li></ol>
+-      <p class="hint">Esc pauses while you walk or lets you leave uncommitted work. The six other pupils are local bots.</p><div class="buttons">${button("resume", view ? "Resume" : "Got it", "action")}${button("credits", "Credits & controls")}</div>`,
++      <p class="hint">Esc pauses while you walk or lets you leave uncommitted work. ${guestRound ? "The other pupils are local bots during play. The guest can cast only Rue’s first ballot." : "The six other pupils are local bots."}</p><div class="buttons">${button("resume", view ? "Resume" : "Got it", "action")}${button("credits", "Credits & controls")}</div>`,
+     );
+   }
+   function credits() {
+@@ -643,6 +695,7 @@
+   function hearing() {
+     selected = null;
+     statement = "ask";
++    const guest = guestRound?.applies(view.meeting.id);
+     show(
+       "hearing",
+       `Meeting ${view.hearings.length + 1} · clock paused`,
+@@ -663,9 +716,9 @@
+             ${button("submit", "Ask…", "action")}
+           </div>
+         </details>
+-        ${button("pass", "Listen · go to Vote", "action")}
++        ${button("pass", guest ? "Listen · open Rue’s ballot" : "Listen · go to Vote", "action")}
+       </div>
+-      ${hearingTools()}<p class="caution" data-hearing-error role="status"></p>`,
++      ${guest ? guestPanel() : ""}${hearingTools()}<p class="caution" data-hearing-error role="status"></p>`,
+       true,
+     );
+     bindHearingTools();
+@@ -685,9 +738,16 @@
+     for (let i = firstNew; i < chat.childElementCount; i++) paintPortraits(chat.children[i]);
+     return firstNew;
+   }
++  function guestGate(waiting) {
++    show(waiting ? "guest" : "sealing", `Meeting ${view.hearings.length + 1} · clock paused`,
++      waiting ? "Awaiting Rue’s ballot" : "Locking the first six ballots",
++      `${hearingIncident(true)}${guestPanel("sealing")}${hearingTools(true)}`, true);
++    bindHearingTools();
++  }
+   function ballot() {
+     selected = null;
+-    const botsLocked = others.filter((id) => view.meeting.participation[id]).length;
++    const guest = guestRound?.applies(view.meeting.id);
++    const locked = others.filter((id) => view.meeting.participation[id]).length;
+     show(
+       "vote",
+       `Meeting ${view.hearings.length + 1} · clock paused`,
+@@ -701,8 +761,8 @@
+           <button type="button" data-command="lock" class="action">Lock ballot</button>
+         </div>
+       </section>
+-      <p class="hearing-participation"><strong>${botsLocked} of ${others.length} local bots locked</strong> · Choices stay hidden until all seven lock.</p>
+-      ${hearingTools(true)}<p class="caution" data-hearing-error role="status"></p>`,
++      <p class="hearing-participation"><strong>${locked} of ${others.length} ${guest ? "other ballots" : "local bots"} locked</strong> · Choices stay hidden until all seven lock.</p>
++      ${guest ? guestPanel() : ""}${hearingTools(true)}<p class="caution" data-hearing-error role="status"></p>`,
+       true,
+     );
+     bindHearingTools();
+@@ -741,8 +801,10 @@
+   }
+   function lockBallot(event) {
+     if (busy !== "vote" || view.phase !== "vote" || selected === null || view.meeting.participation[you]) return;
+-    if (send({ type: "point", hearing: view.meeting.id, target: selected }))
++    if (send({ type: "point", hearing: view.meeting.id, target: selected })) {
+       rememberEntrance(event, true);
++      if (view.meeting?.outcome) void guestRound?.prove(view.meeting);
++    }
+   }
+   function hearingResult() {
+     const { meeting } = view;
+@@ -757,7 +819,7 @@
+       returning ? "return" : "tally",
+       `Meeting ${view.hearings.length} · clock paused`,
+       returning ? "Back to work" : "The tally",
+-      `${hearingSource(meeting)}<p class="ballot-locked"><strong>Ballot locked: ${names(points[you])}</strong> · ${[you, ...others].filter((id) => meeting.participation[id]).length} of ${others.length + 1} counted</p><p class="note hearing-verdict"><strong>${reason}</strong></p>${detail}<p class="caution" data-hearing-error role="status"></p>`,
++      `${hearingSource(meeting)}<p class="ballot-locked"><strong>Ballot locked: ${names(points[you])}</strong> · ${[you, ...others].filter((id) => meeting.participation[id]).length} of ${others.length + 1} counted</p><p class="note hearing-verdict"><strong>${reason}</strong></p>${guestRound?.applies(meeting.id) ? guestPanel() : ""}${detail}<p class="caution" data-hearing-error role="status"></p>`,
+       true,
+     );
+   }
+@@ -774,7 +836,7 @@
+     const initial = alternatives.find(({ detention }) => detention !== out.detention) ?? alternatives[0];
+     return `<section class="result-compare" aria-labelledby="result-compare-title">
+       <h3 id="result-compare-title">Try a different vote</h3>
+-      <p class="hint">You voted <strong>${names(actual)}</strong>. Only your ballot changes; the six bot votes stay sealed as cast.</p>
++      <p class="hint">You voted <strong>${names(actual)}</strong>. Only your ballot changes; the other six votes stay sealed as cast.</p>
+       <label for="alter">Vote instead for</label>
+       <select id="alter">${list(alternatives, ({ target }) => `<option value="${target}"${target === initial.target ? " selected" : ""}>${names(target)}</option>`)}</select>
+       <p id="change" role="status" aria-atomic="true">${comparedVerdict(out, initial)}</p>
+@@ -835,6 +897,7 @@
+         <div class="result-culprit" data-result-culprit>${portrait(out.prankster, out.detention === out.prankster ? "caught" : "happy")}<div><span>Prankster</span><strong>${names(out.prankster)}</strong></div></div>
+       </section>
+       <div class="result-actions">${button("again", "Play again", "action")}${button("lobby", "Change setup")}</div>
++      ${guestMode ? `<p class="caution" data-guest-rematch-error role="status"></p>${guestPanel("result")}` : ""}
+       ${lastBallot ? ballotComparison(out) : ""}
+       <section class="result-next" aria-labelledby="result-next-title"><h3 id="result-next-title">Try next round</h3>${nextMove(out)}</section>
+       <details class="result-record"><summary>Read the round record</summary></details>`,
+@@ -852,6 +915,13 @@
+         hearing();
+         playSound(action === "ring" ? "bell" : "call");
+         break;
++      case "guest":
++        guestGate(true);
++        void guestRound.meeting(table, view.meeting, refresh);
++        break;
++      case "sealing":
++        guestGate(false);
++        break;
+       case "vote":
+         ballot();
+         playSound("paper");
+@@ -1100,7 +1170,7 @@
+     else if (busy === "credits" && table && !view) {
+       roleSlip();
+       content.querySelector("[data-command=credits]").focus();
+-    } else if (!["hearing", "vote", "tally", "return", "end"].includes(busy)) hide(true);
++    } else if (!["hearing", "guest", "sealing", "vote", "tally", "return", "end"].includes(busy)) hide(true);
+   }
+   modal.addEventListener("cancel", (e) => {
+     e.preventDefault();
+@@ -1233,6 +1303,10 @@
+     }
+     const page = busy;
+     switch (d.command ?? b.id) {
++      case "host-guest":
++        if (document.hidden || startButton.disabled || table || busy) return;
++        void hostGuestMeeting($("guest-mode").value, false, b);
++        break;
+       case "start":
+         if (document.hidden || startButton.disabled || table || busy) return;
+         deal();
+@@ -1241,10 +1315,14 @@
+         break;
+       case "ready":
+       case "again": {
+-        const rematch = d.command === "again";
+-        if (document.hidden || busy !== (rematch ? "end" : "role")) return;
+-        if (rematch) deal();
+-        beginRound(rematch);
++        const replay = d.command === "again";
++        if (document.hidden || busy !== (replay ? "end" : "role") || openingGuestRoom) return;
++        if (replay && guestMode) {
++          void hostGuestMeeting(guestMode, true, b);
++          return;
++        }
++        if (replay) deal();
++        beginRound(replay || roleSlipRematch);
+         playSound("select");
+         break;
+       }
+@@ -1464,6 +1542,7 @@
+       SchoolView.prepare();
+       SchoolView.render(null, null, 0, 0, motion, false);
+       if (!Arrival.ready()) return;
++      void DetentionGuest.setup();
+     } catch (error) {
+       Arrival.failed();
+       console.error("Could not prepare the school", error);
