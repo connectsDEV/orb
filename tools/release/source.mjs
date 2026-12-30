@@ -103,6 +103,7 @@ function readRevision(ref, profile) {
     Object.assign(entry, { bytes, digest });
   }
   if (position !== blobs.length) throw new Error('Unexpected committed blob data');
+  profile?.checkSource?.(selected);
   return { revision, selected, hasShip };
 }
 

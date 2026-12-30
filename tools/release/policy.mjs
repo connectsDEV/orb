@@ -75,6 +75,7 @@ export function select(path, kit) {
         path.startsWith('entry/') || path.startsWith('submission/') ||
         path === 'docs/buidl-draft.md' || path === 'docs/submission-checklist.md' ||
         path === 'tools/release/combined-policy.mjs' || path === 'tools/release/combined.test.mjs' ||
+        path === 'tools/release/export-fixture.mjs' || path === 'tools/release/submission.test.mjs' ||
         path === 'docs/adr/0001-public-harness-interface.md' ||
         path === 'docs/room-v2.md' || path === 'docs/beacon-v2.json' ||
         path.startsWith('platform/') ||

@@ -1,5 +1,5 @@
 import { kitPaths, kitRoots, kitToolPaths, liveReceipt } from './kit-policy.mjs';
-import { review } from './policy.mjs';
+import { review, sha256 } from './policy.mjs';
 
 // This is a private, local profile. Live receipts and unrelated projects are
 // never selected. Keep names explicit: a new file is not reviewed by proximity.
@@ -12,7 +12,7 @@ const source = `
 .gitattributes
 docs/adr/0001-public-harness-interface.md docs/beacon-v2.json docs/room-v2.md
 evidence/stellar-synthetic.json evidence/synthetic.json
-tools/release/combined.test.mjs
+tools/release/combined.test.mjs tools/release/export-fixture.mjs
 contracts/fleet/Cargo.lock contracts/fleet/Cargo.toml contracts/fleet/rust-toolchain.toml contracts/fleet/src/badge.rs contracts/fleet/src/factory.rs contracts/fleet/src/lib.rs
 contracts/market/Cargo.lock contracts/market/Cargo.toml contracts/market/rust-toolchain.toml contracts/market/fixtures/offline.rs contracts/market/src/clearing.rs contracts/market/src/delivery.rs contracts/market/src/lib.rs contracts/market/src/project.rs contracts/market/src/types.rs contracts/market/tests/acceptance.rs contracts/market/tests/qualified_bridge.rs
 contracts/metering-host/Cargo.lock contracts/metering-host/Cargo.toml contracts/metering-host/README.md contracts/metering-host/rust-toolchain.toml contracts/metering-host/src/main.rs contracts/metering-host/tests/protocol.rs
@@ -124,6 +124,13 @@ export const submission = {
     // Exact pinned receipt contains opaque XDR. Verify it with the separate
     // release pins and context before emitting any files.
     if (path !== this.receipt) combined.inspect(path, bytes, digest);
+  },
+  checkSource(selected) {
+    const game = selected.filter(entry => entry.path.startsWith('examples/detention/'))
+      .map(({ path, digest }) => [path, digest]);
+    if (sha256(JSON.stringify(game)) !== '4d38bb1c294ce0373e8ec6f59da606bc8407bd5c31f6ba4e28ba66e36775ce64') {
+      throw new Error('examples/detention: changed reviewed Detention snapshot');
+    }
   },
   destination(path) {
     if (path === '.gitattributes' || (path.startsWith('tools/release/') && path !== 'tools/release/kit-pack.mjs')) return null;
