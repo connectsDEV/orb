@@ -3,6 +3,7 @@
   "network": "offline",
   "routed": {
     "campaignId": "preflight-campaign",
+    "comparisonCampaignId": "preflight-comparison-campaign",
     "comparisonRoomId": "preflight-comparison",
     "serviceRouteId": "0",
     "comparisonRouteId": "1",

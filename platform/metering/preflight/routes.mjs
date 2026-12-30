@@ -76,7 +76,7 @@ export function checkRoutes({ after }, { projectId, roomId }, plan, auditPins, r
   const routes = [
     { routeId: serviceRouteId, sponsorId: sponsorA, source: xdr.sourceA, gameId, campaignId, roomId,
       treasury: xdr.treasury, treasuryRouteId: xdr.treasuryRouteId, limitStroops: serviceDepositStroops },
-    { routeId: comparisonRouteId, sponsorId: sponsorB, source: xdr.sourceB, gameId, campaignId, roomId: comparisonRoomId,
+    { routeId: comparisonRouteId, sponsorId: sponsorB, source: xdr.sourceB, gameId, campaignId: routed.comparisonCampaignId, roomId: comparisonRoomId,
       treasury: xdr.otherTreasury, treasuryRouteId: xdr.otherTreasuryRouteId, limitStroops: comparisonDepositStroops },
   ];
   const request = { routeId: serviceRouteId, releaseId: xdr.releaseId, amountStroops: releaseStroops };
@@ -91,7 +91,7 @@ export function checkRoutes({ after }, { projectId, roomId }, plan, auditPins, r
     routes, releases: [request], captures: [...captures, closing].map(routeDigest), opening: routeDigest(opening) };
   const approvedDigest = routeDigest(approval);
   using book = openSponsorRoutes({ path, approval, approvedDigest }, { creator, operator, sponsors });
-  const scope = route => ({ projectId, gameId, campaignId, roomId: route.roomId });
+  const scope = route => ({ projectId, gameId, campaignId: route.campaignId, roomId: route.roomId });
   assert.throws(() => book.issue(creator, serviceRouteId), /Sponsor consent/);
   for (const { routeId, sponsorId } of routes) book.issue(sponsors.get(sponsorId), routeId);
   assert.throws(() => book.read(sponsor, comparisonRouteId), /authority/);

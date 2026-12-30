@@ -25,7 +25,7 @@ const hashes = paths => Object.fromEntries(paths.map(path => [path, sha256(file(
 // fields. Reject unknown bytes before parsing; never echo unreviewed input.
 export function reviewedPlan(bytes) {
   const text = new TextDecoder('utf8', { fatal: true }).decode(bytes).replaceAll('\r\n', '\n');
-  if (sha256(text) !== '94593f1b2ca500fecbc3347a513cc025623eedfb0e60ee3a7f575527236f7a84') {
+  if (sha256(text) !== '7cba30f6661331b943e3832b3c72356a9d9fe3f81e2b9b5cb2164ca5ed4bd134') {
     throw new Error('Unreviewed offline plan.');
   }
   return JSON.parse(text);
