@@ -114,14 +114,21 @@ test('ledger comparison accepts independent key permutations but not reordered h
   const entry = (data, lastModifiedLedgerSeq) => new xdr.LedgerEntry({data, lastModifiedLedgerSeq, ext:xdr.LedgerEntryExt.v0()});
   const state = data => xdr.LedgerEntryChange.ledgerEntryState(entry(data, 9));
   const update = data => xdr.LedgerEntryChange.ledgerEntryUpdated(entry(data, 11));
-  const [before, after, debit, credit] = [state(instance), update(instance), state(account), update(account)];
+  const instanceState = state(instance), instanceUpdate = update(instance);
+  const accountState = state(account), accountUpdate = update(account);
+  const removed = xdr.LedgerEntryChange.ledgerEntryRemoved(
+    xdr.LedgerKey.contractData(new xdr.LedgerKeyContractData(instance.value)));
   const operation = xdr.TransactionMeta.fromXDR(record.metaXdr, 'base64').value.operations[0];
   const observed = changes => withNodeTiming(record, 42n, {operations:[new xdr.OperationMetaV2({...operation, changes})]});
-  const original = observed([before, after, debit, credit]);
-  assert.equal(sameDeployment(observed([debit, credit, before, after]), original), true);
-  for (const changes of [[after, before, debit, credit], [debit, before, after], [debit, credit, before, after, after],
-    [debit, credit, before, update(account)], [debit, credit, before, xdr.LedgerEntryChange.ledgerEntryUpdated(entry(instance, 12))]]) {
-    assert.equal(sameDeployment(observed(changes), original), false);
+  const accounts = [accountState, accountUpdate];
+  for (const last of [instanceUpdate, removed]) {
+    const original = observed([instanceState, last, ...accounts]);
+    assert.equal(sameDeployment(observed([...accounts, instanceState, last]), original), true);
+    for (const changes of [[last, instanceState, ...accounts], [accountState, instanceState, last],
+      [...accounts, instanceState, last, last], [...accounts, instanceState, accountUpdate],
+      [...accounts, instanceState, xdr.LedgerEntryChange.ledgerEntryUpdated(entry(instance, 12))]]) {
+      assert.equal(sameDeployment(observed(changes), original), false);
+    }
   }
 });
 

@@ -340,9 +340,9 @@ function orderedOperation(operation) {
   if (changes.length < 2) return operation;
   const keyed = [];
   for (const change of changes) {
-    const data = change.value.data;
+    const data = change.type === 'ledgerEntryRemoved' ? change.value : change.value.data;
     let key;
-    switch (data?.type) {
+    switch (data.type) {
       case 'account': key = xdr.LedgerKey.account(new xdr.LedgerKeyAccount(data.value)); break;
       case 'contractData': key = xdr.LedgerKey.contractData(new xdr.LedgerKeyContractData(data.value)); break;
       case 'ttl': key = xdr.LedgerKey.ttl(new xdr.LedgerKeyTtl(data.value)); break;
