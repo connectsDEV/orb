@@ -72,7 +72,8 @@ export function select(path, kit) {
   } else {
     if (paths.has(path) || synthetic.has(path)) return true;
     if (path === 'AGENTS.md' || path.startsWith('.agents/') || path.startsWith('artifacts/') ||
-        path.startsWith('entry/') ||
+        path.startsWith('entry/') || path.startsWith('submission/') ||
+        path === 'docs/buidl-draft.md' || path === 'docs/submission-checklist.md' ||
         path === 'tools/release/combined-policy.mjs' || path === 'tools/release/combined.test.mjs' ||
         path === 'docs/adr/0001-public-harness-interface.md' ||
         path === 'docs/room-v2.md' || path === 'docs/beacon-v2.json' ||
