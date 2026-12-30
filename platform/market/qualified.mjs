@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { createTournament, pins, rules, verifyServicePlay, verifyStandings } from '@bagle/tournament';
-import { verifySlotBook } from './index.mjs';
+import { assertQualifiedWasm, verifySlotBook } from './index.mjs';
 
 const from = 120, until = 140, expires = 135;
 const times = { bid: 108, clear: 110, dispatch: from, interrupt: 124, reconcile: 141 };
@@ -21,14 +21,22 @@ function offerFor(marketId, index) {
 }
 
 function reserveInput({ marketId, permits }) {
-  const offers = permits.map(({ offer, qualification, id }) => ({ id: offer.inventory, ask: offer.ask,
-    expires: offer.expires, rights: hash(['qualified reservation right', qualification, id, offer]) }));
+  const offers = permits.map(permit => ({ id: permit.offer.inventory, ask: permit.offer.ask,
+    expires: permit.offer.expires, rights: hash(['qualified reservation right', permit]) }));
+  const direct = { price: offers[0].ask, expires };
+  const benchmark = { ...direct, right: offers[0].rights };
   const requests = requestInputs.map(([id, max], buyer) => {
     const bid = { id, buyer, max, expires: 133, bundledIn: null };
-    return { ...bid, intent: hash(['qualified buyer intent', marketId, terms, bid]) };
+    return { ...bid, intent: hash(['qualified buyer intent', marketId, terms, bid, benchmark]) };
   });
-  return { op: 'reserve', terms, offers, requests, direct: { price: offers[0].ask, expires },
+  return { op: 'reserve', terms, offers, requests, direct,
     observations: oracleValues.map(value => ({ value, at: 102 })) };
+}
+
+function comparisonFor(evidence, input, direct) {
+  const [offer] = input.offers;
+  return { quoteId: direct.id, inventory: offer.id, right: offer.rights,
+    policyDigest: evidence.permits[0].qualification.entry.pin.digest };
 }
 
 function denialInputs(input) {
@@ -75,7 +83,8 @@ function sample(service, event) {
 
 function expectedSettlement(id, permit, report, at, metric = verifyServicePlay(permit, report)) {
   assert(report.service.order === id, 'Service order substituted');
-  assert(['completed', 'timeout'].includes(metric.status), 'Disputed or revoked service must stay reserved');
+  assert(['completed', 'timeout', 'revoked'].includes(metric.status), 'Disputed or uncertain service must stay reserved');
+  if (metric.status === 'revoked') assert(report.leg.handoffs.length === 1, 'Withdrawal without verified fallback');
   const log = metric.measured ? [sample(report.service, report.leg.effects.findLast(e => e.seatId === 'L').submissionId)] : [];
   return { op: 'reconcile', id, confirmation: hash(['restricted service meter', permit.id, report]),
     outcome: metric.measured ? 'Delivered' : 'Unavailable', log, at };
@@ -99,14 +108,42 @@ async function withBook(openHost, evidence, transact) {
       book.steps.push({ command, reply });
       return reply;
     }
-    return { ...evidence, book, plays: await transact(step, state) };
+    return { ...evidence, book, comparator: comparisonFor(evidence, input, host.direct), plays: await transact(step, state) };
   });
 }
 
 const op = (op, id, at) => ({ op, id, at });
 
+async function exerciseStop(openHost, reason) {
+  const entrants = await competition([grant => {
+    if (grant.service && grant.kind === 'decision' && grant.turn === 2) {
+      if (reason === 'revoked') entrants.ports[0].revoke();
+      else entrants.cup.dispute(entrants.entries[0]);
+      return new Promise(() => {});
+    }
+    return grant.id;
+  }]);
+  return withBook(openHost, entrants.evidence, async (step, state) => {
+    const permit = selected(entrants.evidence, order(state, 44).allocation);
+    await step(op('cancel', 22, 111));
+    entrants.cup.checkService(permit);
+    const dispatched = await step(op('dispatch', 44, from));
+    const booking = reservation(entrants.evidence, dispatched.state, 44, from);
+    const report = await entrants.cup.playService(permit, booking);
+    assert.throws(() => entrants.cup.checkService(permit), /eligible/);
+    await step(op('interrupt', 44, 124));
+    const recovered = await step({ op: 'state' });
+    assert.equal(order(recovered.state, 44).status, 'Unknown');
+    const metric = verifyServicePlay(permit, report);
+    assert.equal(metric.status, reason);
+    if (reason === 'revoked') await step(expectedSettlement(44, permit, report, 125, metric));
+    return [{ id: 44, report }];
+  });
+}
+
 /** Exercise trusted local fixture principals only. openHost creates a fresh Wasm host session. */
 export async function runQualifiedExercise({ openHost, wasm }) {
+  assertQualifiedWasm(wasm);
   const live = await competition([accepted, grant => grant.service && grant.kind === 'decision' ? new Promise(() => {}) : grant.id]);
   const delivered = await withBook(openHost, live.evidence, async step => {
     for (const id of [44, 22]) {
@@ -150,22 +187,8 @@ export async function runQualifiedExercise({ openHost, wasm }) {
     return [];
   });
 
-  const disputed = await competition([grant => {
-    if (grant.service && grant.kind === 'decision') disputed.cup.dispute(disputed.entries[0]);
-    return grant.id;
-  }]);
-  const frozen = await withBook(openHost, disputed.evidence, async (step, state) => {
-    const permit = selected(disputed.evidence, order(state, 44).allocation);
-    await step(op('cancel', 22, 111));
-    disputed.cup.checkService(permit);
-    const dispatched = await step(op('dispatch', 44, from));
-    const booking = reservation(disputed.evidence, dispatched.state, 44, from);
-    const report = await disputed.cup.playService(permit, booking);
-    assert.throws(() => disputed.cup.checkService(permit), /eligible/);
-    await step(op('interrupt', 44, 124));
-    await step({ op: 'state' });
-    return [{ id: 44, report }];
-  });
+  const withdrawn = await exerciseStop(openHost, 'revoked');
+  const frozen = await exerciseStop(openHost, 'disputed');
 
   const denials = [];
   for (const [expected, command] of denialInputs(reserveInput(delivered))) {
@@ -173,7 +196,7 @@ export async function runQualifiedExercise({ openHost, wasm }) {
     assert.equal(denial, expected);
     denials.push({ command, denial });
   }
-  const evidence = { schema: 'bagle-qualified-slots/v1', delivered, released, frozen, denials };
+  const evidence = { schema: 'bagle-qualified-slots/v1', delivered, released, withdrawn, frozen, denials };
   return { evidence, summary: verifyQualifiedCapture(evidence, { wasm }) };
 }
 
@@ -186,10 +209,9 @@ function checkBook(scenario, wasm) {
   assert.notEqual(permits[0].id, permits[1].id);
   for (const [i, permit] of permits.entries()) {
     assert(typeof permit.id === 'string' && permit.id.length);
-    assert.deepEqual(permit.qualification, report.qualifications[i]);
-    assert.deepEqual(permit.rules, rules);
-    assert.deepEqual(permit.offer, { ...offerFor(marketId, i), role: 'L', opponent: 'free-hold',
-      responseMs: rules.decisionMs, decisionCap: rules.turnsPerLeg });
+    assert.deepEqual(permit, { kind: 'service', id: permit.id, qualification: report.qualifications[i], rules,
+      scope: 'one local Beacon seat for one leg; no spend', offer: { ...offerFor(marketId, i), role: 'L',
+        opponent: 'free-hold', responseMs: rules.decisionMs, decisionCap: rules.turnsPerLeg } }, 'Service consent differs');
   }
   const input = reserveInput(scenario);
   assert.deepEqual(book.policy.service, { ...terms, from, until, rate: 1 });
@@ -199,6 +221,7 @@ function checkBook(scenario, wasm) {
   assert.deepEqual(book.states.bids.inventories.map(inv => inv.rights), input.offers.map(o => o.rights));
   assert.deepEqual(book.requests, input.requests.map(r => ({ ...r, units: 1 })));
   assert.deepEqual(book.direct, { ...input.direct, units: 1, terms: book.policy.service, id: 1, provider: book.actors.direct.address });
+  assert.deepEqual(scenario.comparator, comparisonFor(scenario, input, book.direct), 'Direct comparator right differs');
   assert.deepEqual(book.observations.map(({ source, ...o }) => o), input.observations);
   return verifySlotBook(book, wasm);
 }
@@ -221,16 +244,18 @@ function checkPlays(scenario, ids) {
 /** Check JSON, separately remeasure gameplay and reconcile all units with the exact Wasm capture. */
 export function verifyQualifiedCapture(capture, { wasm } = {}) {
   assert.equal(capture.schema, 'bagle-qualified-slots/v1');
-  const { delivered, released, frozen } = capture;
-  const scenarios = [delivered, released, frozen];
-  assert.equal(new Set(scenarios.map(s => s.marketId)).size, 3);
-  assert.equal(new Set(scenarios.map(s => s.report.tournamentId)).size, 3);
-  const [paid, unused, dispute] = scenarios.map(scenario => checkBook(scenario, wasm));
+  const { delivered, released, withdrawn, frozen } = capture;
+  const scenarios = [delivered, released, withdrawn, frozen];
+  assert.equal(new Set(scenarios.map(s => s.marketId)).size, scenarios.length);
+  assert.equal(new Set(scenarios.map(s => s.report.tournamentId)).size, scenarios.length);
+  const [paid, unused, revoked, dispute] = scenarios.map(scenario => checkBook(scenario, wasm));
   const [onTime, missed] = checkPlays(delivered, [44, 22]);
   checkPlays(released, []);
+  const [withdrawal] = checkPlays(withdrawn, [44]);
   const [contested] = checkPlays(frozen, [44]);
   assert.equal(onTime.metric.status, 'completed');
   assert.equal(missed.metric.status, 'timeout');
+  assert.equal(withdrawal.metric.status, 'revoked');
   assert.equal(contested.metric.status, 'disputed');
   const meter = expectedSettlement(44, onTime.permit, onTime.report, 126, onTime.metric);
   const unavailable = expectedSettlement(22, missed.permit, missed.report, 141, missed.metric);
@@ -240,21 +265,31 @@ export function verifyQualifiedCapture(capture, { wasm } = {}) {
     op('expire', 22, 140), unavailable, unavailable,
   ]);
   assert.deepEqual(released.book.steps.map(step => step.command), [op('cancel', 44, 111), op('dispatch', 22, 133), op('expire', 22, 133)]);
-  assert.deepEqual(frozen.book.steps.map(step => step.command), [op('cancel', 22, 111), op('dispatch', 44, 120),
-    op('interrupt', 44, 124), { op: 'state' }]);
+  const stop = [op('cancel', 22, 111), op('dispatch', 44, 120), op('interrupt', 44, 124), { op: 'state' }];
+  const withdrawalReceipt = expectedSettlement(44, withdrawal.permit, withdrawal.report, 125, withdrawal.metric);
+  assert.deepEqual(withdrawn.book.steps.map(step => step.command), [...stop, withdrawalReceipt]);
+  assert.deepEqual(frozen.book.steps.map(step => step.command), stop);
   assert.deepEqual(capture.denials, denialInputs(reserveInput(delivered)).map(([denial, command]) => ({ command, denial })));
 
-  const charged = order(paid, 44).receipt;
+  const { receipt: charged, allocation } = order(paid, 44);
   const returned = order(paid, 22).receipt;
+  const withdrawnReceipt = order(revoked, 44).receipt;
   assert.equal(order(paid, 33).status, 'Unfilled');
+  assert.deepEqual(delivered.comparator, {
+    quoteId: allocation.direct, inventory: allocation.inventory, right: paid.inventories.find(i => i.id === allocation.inventory).rights,
+    policyDigest: onTime.permit.qualification.entry.pin.digest,
+  }, 'Direct comparison must be for the delivered qualified policy');
   assert.equal(charged.charged, charged.directCost, 'Direct comparison must be price-matched');
   assert.equal(returned.charged, 0);
+  assert.equal(withdrawnReceipt.charged, 0);
+  assert.equal(revoked.exposure.held, 0);
   assert.equal(unused.exposure.held, 0);
   assert.equal(dispute.exposure.held, order(dispute, 44).allocation.price);
   return { tier: 'controlled-local-wasm', unit: 'nonredeemable', measured: charged.measured,
     availability: { completed: charged.measured, committed: delivered.book.awards.length },
-    responses: [onTime.metric, missed.metric, contested.metric], creatorCost: paid.exposure.paid,
+    responses: [onTime.metric, missed.metric, contested.metric, withdrawal.metric], creatorCost: paid.exposure.paid,
     supplierEarnings: paid.exposure.earned, directCost: charged.directCost, directSupplierEarnings: charged.directCost,
-    returnedAfterMiss: returned.returned, returnedUnused: order(unused, 44).receipt.returned + order(unused, 22).receipt.returned,
+    returnedAfterMiss: returned.returned, returnedAfterWithdrawal: withdrawnReceipt.returned,
+    returnedUnused: order(unused, 44).receipt.returned + order(unused, 22).receipt.returned,
     frozenForDispute: dispute.exposure.held, marketOutcome: 'held-for-owner' };
 }

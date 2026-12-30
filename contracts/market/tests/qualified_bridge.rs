@@ -10,6 +10,7 @@ use std::io::{self, BufRead, Write};
 use std::{env, fs};
 
 const PROTOCOL: u32 = 30;
+const WASM_SHA256: &str = "16ec607ed69ac55951c84f546ecb383dee098e8f8aa68180af75c6bebb03bb33";
 const INVENTORY_IDS: [u64; 2] = [10, 20];
 const ORDER_IDS: [u64; 3] = [44, 33, 22];
 const DIRECT_ID: u64 = 1;
@@ -102,6 +103,9 @@ impl Host {
             opens: 100, closes: 110, max_age: 8, tolerance_bps: 500, market_cap: 600, ends_ledger: 600,
         };
         let wasm_sha256 = hex(&env.crypto().sha256(&Bytes::from_slice(&env, wasm)).to_bytes());
+        if wasm_sha256 != WASM_SHA256 {
+            return Err(invalid("Wasm does not match the reviewed qualified-slot artifact"));
+        }
         env.register_at(&journal, wasm, (policy.clone(),));
         env.register_at(&market, wasm, (policy.clone(),));
         let host = Self {

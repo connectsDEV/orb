@@ -235,7 +235,19 @@ function settle(input, book, order, status, confirmation, outcome, measured, at)
     directCost: integer(measured * input.direct.price, 0), at };
 }
 
-function checkHost(capture, wasm) {
+const approvedSlotWasmSha256 = '16ec607ed69ac55951c84f546ecb383dee098e8f8aa68180af75c6bebb03bb33';
+const wasmDigest = bytes => createHash('sha256').update(bytes).digest('hex');
+
+function requireSlotWasmDigest(digest) {
+  assert.equal(digest, approvedSlotWasmSha256, 'Executable digest differs from the owner-approved qualified market Wasm');
+}
+
+export function assertQualifiedWasm(wasm) {
+  assert(wasm instanceof Uint8Array, 'Qualified slots require the approved Wasm executable');
+  requireSlotWasmDigest(wasmDigest(wasm));
+}
+
+function checkHost(capture, wasm, qualified = false) {
   assert.equal(capture.protocol, 30);
   assert.equal(capture.network, network, 'Not the fictional local market network');
   assert.equal(hex32(capture.scope), scope, 'Capture project scope differs');
@@ -246,7 +258,9 @@ function checkHost(capture, wasm) {
   } else {
     assert.equal(capture.mode, 'wasm', 'Native capture is not Wasm evidence');
     assert.deepEqual([...wasm.subarray(0, 8)], [0, 97, 115, 109, 1, 0, 0, 0], 'Not a Wasm module');
-    assert.equal(hex32(capture.wasmSha256), createHash('sha256').update(wasm).digest('hex'), 'Executable digest differs');
+    const digest = wasmDigest(wasm);
+    if (qualified) requireSlotWasmDigest(digest);
+    assert.equal(hex32(capture.wasmSha256), digest, 'Executable digest differs');
   }
 }
 
@@ -270,8 +284,8 @@ export function verifyCapacityCapture(capture, { wasm } = {}) {
 /** Replay one qualified-slot book. Eligibility and playable evidence are checked by the qualified operator. */
 export function verifySlotBook(capture, wasm) {
   assert.equal(capture.schema, 'bagle-qualified-book/v1');
-  assert(wasm, 'Qualified slots require the exact executable');
-  checkHost(capture, wasm);
+  assert(wasm instanceof Uint8Array, 'Qualified slots require the approved Wasm executable');
+  checkHost(capture, wasm, true);
   terms(capture);
   assert(capture.offers.every(offer => offer.units === 1) && capture.requests.every(request => request.units === 1),
     'Slots are indivisible');
