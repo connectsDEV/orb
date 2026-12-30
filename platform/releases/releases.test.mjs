@@ -401,6 +401,7 @@ for (const [description, settings, code = 'unreviewed_dependency'] of [
   ['an executable navigation target', { html: '<a href=" Java&#9;Script:run()">Play</a>' }],
   ['a nested browsing context', { html: '<iframe src="other.html"></iframe>' }],
   ['an embedded object', { html: '<object data="other.html"></object>' }],
+  ['a declarative SVG attribute change', { html: '<svg><a><set attributeName="href" to="next.html"/></a></svg>' }],
   ['an automatic document redirect', { html: '<meta http-equiv="Refresh" content="0;url=other.html">' }],
   ['an import map', { html: '<script type="importmap">{"imports":{}}</script>' }],
   ['a base URL', { html: '<base href="/"><title>Closure</title>' }],

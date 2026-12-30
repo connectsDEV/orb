@@ -7,6 +7,7 @@ const jsPath = /\.m?js$/;
 const htmlPath = /\.html?$/;
 const htmlNamespace = 'http://www.w3.org/1999/xhtml';
 const embeddedDocuments = new Set(['iframe', 'frame', 'object', 'embed']);
+const svgAnimations = new Set(['animate', 'animateMotion', 'animateTransform', 'animateColor', 'set']);
 const navigationAttributes = new Set(['href', 'action', 'formaction']);
 const classicScriptTypes = new Set(['', 'text/javascript', 'application/javascript', 'text/ecmascript', 'application/ecmascript']);
 const dataScriptTypes = new Set(['application/json', 'application/ld+json']);
@@ -106,6 +107,7 @@ function walkHtml(source, load, importFromInline) {
     // The module graph cannot account for a second document or code in attributes.
     if (node.tagName) {
       reviewed(node.tagName !== 'base' && !embeddedDocuments.has(node.tagName));
+      if (node.namespaceURI === 'http://www.w3.org/2000/svg') reviewed(!svgAnimations.has(node.tagName));
       for (const { name, value } of node.attrs) {
         reviewed(!name.startsWith('on'));
         if (navigationAttributes.has(name)) {
