@@ -175,8 +175,7 @@ function checkResult(evidence, parsed) {
   const {events, changes} = meta.operations[0];
   requireThat(hex(success.value) === sha256(new xdr.InvokeHostFunctionSuccessPreImage({returnValue, events}).toXDR()),
     'operation events or return value do not match successful result');
-  requireThat(!meta.events.some(({event}) => event.contractId && event.type.name === 'contract'),
-    'unexpected transaction-level contract event');
+  checkNetworkFees(meta.events, transaction.source, BigInt(parsed.body.fee), result.feeCharged);
   return {events, changes, returnValue};
 }
 
@@ -186,6 +185,17 @@ function matchEvent(event, contract, topics, value) {
   const body = event?.body.v0;
   return event?.type.name === 'contract' && eventContract(event) === contract && body?.topics.length === topics.length &&
     topics.every((topic, index) => equal(topic, body.topics[index])) && equal(value, body.data);
+}
+
+// Protocol 30 records network fees outside the operation event commitment.
+// Kit transactions have one source, no fee bump and the base inclusion bid.
+function checkNetworkFees(events, source, bid, charged) {
+  const topics = [symbol('fee'), address(source)];
+  const [debit, refund] = events;
+  requireThat(events.length === (charged === bid ? 1 : 2) &&
+    debit.stage.name === 'transactionEventStageBeforeAllTxs' && matchEvent(debit.event, xlmSac, topics, i128(bid)) &&
+    (!refund || (refund.stage.name === 'transactionEventStageAfterAllTxs' &&
+      matchEvent(refund.event, xlmSac, topics, i128(charged - bid)))), 'wrong transaction-level fee events');
 }
 
 export function validateConfirmed(evidence, pins, expected) {

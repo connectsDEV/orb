@@ -54,13 +54,17 @@ function transaction(signer, func, authorization, settings = {}) {
   return tx;
 }
 
-function evidence(tx, ledger, events, {committedEvents = events, changes = [], returnValue = xdr.ScVal.scvVoid()} = {}) {
+function evidence(tx, ledger, events, {committedEvents = events, changes = [], returnValue = xdr.ScVal.scvVoid(), feeCharged = 100n} = {}) {
   const success = hash(new xdr.InvokeHostFunctionSuccessPreImage({returnValue, events:committedEvents}).toXDR());
-  const result = new xdr.TransactionResult({feeCharged:100n, ext:xdr.TransactionResultExt.v0(),
+  const result = new xdr.TransactionResult({feeCharged, ext:xdr.TransactionResultExt.v0(),
     result:xdr.TransactionResultResult.txSuccess([xdr.OperationResult.opInner(xdr.OperationResultTr.invokeHostFunction(
       xdr.InvokeHostFunctionResult.invokeHostFunctionSuccess(success)))])});
+  const fee = (stage, amount) => new xdr.TransactionEvent({stage,
+    event:event(xlmSac, [sym('fee'), addr(tx.source)], i128(amount))});
+  const fees = [fee(xdr.TransactionEventStage.transactionEventStageBeforeAllTxs, BigInt(tx.fee))];
+  if (feeCharged < BigInt(tx.fee)) fees.push(fee(xdr.TransactionEventStage.transactionEventStageAfterAllTxs, feeCharged - BigInt(tx.fee)));
   const meta = xdr.TransactionMeta.v4(new xdr.TransactionMetaV4({ext, txChangesBefore:[], txChangesAfter:[],
-    operations:[new xdr.OperationMetaV2({ext, events, changes})], events:[], diagnosticEvents:[],
+    operations:[new xdr.OperationMetaV2({ext, events, changes})], events:fees, diagnosticEvents:[],
     sorobanMeta:new xdr.SorobanTransactionMetaV2({ext:xdr.SorobanTransactionMetaExt.v0(), returnValue}),
   }));
   return {hash:hex(tx.hash()), ledger, applicationOrder:1, envelopeXdr:b64(tx.toEnvelope()), resultXdr:b64(result), metaXdr:b64(meta)};

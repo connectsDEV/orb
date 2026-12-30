@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { Networks, xdr } from '@stellar/stellar-sdk';
+import { Address, Networks, nativeToScVal, xdr } from '@stellar/stellar-sdk';
 import { checkDeployment, corroborateLedger, invocationArgs, parseRelease, rpcClient, transactionEvidence,
   validateConfirmed, validateDeployment, validateInvocation, xlmSac } from './ledger.mjs';
-import { b64, deployment, envelope, evidence, firstSix, meeting, participants, proof, rpcEvents, rpcTransaction,
+import { b64, deployment, envelope, event, evidence, firstSix, meeting, participants, proof, rpcEvents, rpcTransaction,
   source, transaction } from './ledger-fixture.mjs';
 
 test('release metadata is separate, bounded and does not accept URLs or shared payout identities', () => {
@@ -29,6 +29,30 @@ test('seal preparation is scoped to exactly one ordinary authorized invocation',
     pins, expected), /one ordinary/);
   assert.throws(() => validateInvocation(b64(prepared.toEnvelope()), pins, {...expected, context:'ff'.repeat(32)}), /invocation/);
   assert.throws(() => invocationArgs(pins, {...expected, firstSix:['ff'.repeat(32), ...firstSix.slice(1)]}), /noncanonical/);
+});
+
+test('only native source fees and exact refunds may accompany a confirmed split', () => {
+  const parties = participants();
+  const {pins} = parties;
+  const {expected, signer, func, authorization, events} = meeting(parties, 'certify');
+  const tx = transaction(signer, func, authorization);
+  const record = evidence(tx, 13, events);
+  const noRefund = evidence(tx, 13, events, {feeCharged:BigInt(tx.fee)});
+  const check = receipt => validateConfirmed(receipt, pins, expected).transfers;
+  assert.deepEqual(check(noRefund), check(record));
+  const meta = xdr.TransactionMeta.fromXDR(record.metaXdr, 'base64').value;
+  const [debit, refund] = meta.events;
+  const changed = (contract, payer, amount) => new xdr.TransactionEvent({stage:debit.stage,
+    event:event(contract, [xdr.ScVal.scvSymbol('fee'), Address.fromString(payer).toScVal()], nativeToScVal(amount, {type:'i128'}))});
+  const bid = BigInt(tx.fee);
+  for (const fees of [[], [debit], [refund, debit], [debit, refund, refund], [debit, debit],
+    [changed(pins.contractId, tx.source, bid), refund], [changed(xlmSac, pins.artist, bid), refund],
+    [changed(xlmSac, tx.source, bid + 1n), refund], [debit, new xdr.TransactionEvent({stage:refund.stage, event:events[0]})],
+    [debit, new xdr.TransactionEvent({stage:refund.stage, event:changed(xlmSac, tx.source, 101n - bid).event})]]) {
+    const altered = new xdr.TransactionMetaV4({ext:meta.ext, txChangesBefore:meta.txChangesBefore, txChangesAfter:meta.txChangesAfter,
+      operations:meta.operations, events:fees, diagnosticEvents:meta.diagnosticEvents, sorobanMeta:meta.sorobanMeta});
+    assert.throws(() => check({...record, metaXdr:b64(xdr.TransactionMeta.v4(altered))}), /fee events/);
+  }
 });
 
 test('certification binds proof and exact payer-authorized atomic split', () => {
