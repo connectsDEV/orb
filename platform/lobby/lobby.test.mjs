@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { listenLobby } from '@bagle/lobby';
 import { createLobbyClient, partyInviteQr } from '@bagle/lobby/client';
@@ -41,6 +46,266 @@ async function open(t, options = {}, launch = openLobbyDemo) {
   }
   return { ...lobby, request, call, create, invite, enter, ready, state, loseReply, tick: ms => { at += ms; } };
 }
+
+async function restartable(t) {
+  const storageDirectory = await mkdtemp(join(tmpdir(), 'bagle-lobby-restart-'));
+  let child, exited;
+  async function stop() {
+    if (!child) return;
+    child.kill('SIGKILL');
+    await exited;
+    child = null;
+  }
+  t.after(async () => {
+    await stop();
+    await rm(storageDirectory, { recursive: true, force: true });
+  });
+  return async (elapsed, fault) => {
+    await stop();
+    const entry = `
+      import { openLobbyDemo } from ${JSON.stringify(new URL('./local.mjs', import.meta.url).href)};
+      const { at, fault = {}, ...options } = JSON.parse(process.argv[1]);
+      let lookupFailures = fault.lookupFailures ?? 0;
+      let listening = false;
+      const stopAtSubmit = (data, reply) => {
+        process.send({ submissionId: data.submissionId, status: reply.result.status });
+        return new Promise(() => {});
+      };
+      const lobby = await openLobbyDemo({ ...options, clock: () => at,
+        wrapGameExchange: fault.interruptSubmit === 'before-report' ? exchange => request => {
+          const reply = exchange(request);
+          return listening && request.op === 'submit' ? stopAtSubmit(request.data, reply) : reply;
+        } : undefined,
+        wrapExchange: exchange => (request, signal) => {
+          const { op, data } = request;
+          if (op === 'lookup' && lookupFailures > 0) {
+            lookupFailures--;
+            throw new Error('Local game lookup is temporarily unavailable');
+          }
+          if (op === 'membership' && data.change === fault.failMembership) throw new Error('Local game channel is unavailable');
+          if (op === 'submit' && fault.forbidSubmit) {
+            process.send({ unexpectedSubmit: data.submissionId });
+            throw new Error('A recovery client must not send a choice');
+          }
+          const reply = exchange(request, signal);
+          if (!listening) return reply;
+          if (op === 'submit' && fault.interruptSubmit === 'after-report') return stopAtSubmit(data, reply);
+          if (op === 'membership' && data.change === fault.interruptMembership) {
+            process.send('interrupted');
+            return new Promise(() => {});
+          }
+          return reply;
+        },
+      });
+      listening = true;
+      process.send(lobby.url);
+    `;
+    return open(t, {}, async options => {
+      const { clock, ...settings } = options;
+      child = spawn(process.execPath, ['--input-type=module', '--eval', entry, JSON.stringify({
+        ...settings, storageDirectory, at: clock() + elapsed, fault,
+      })], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+      const unexpectedSubmissions = [];
+      child.on('message', message => {
+        if (message?.unexpectedSubmit) unexpectedSubmissions.push(message.unexpectedSubmit);
+      });
+      exited = once(child, 'exit');
+      const url = await Promise.race([
+        once(child, 'message').then(([value]) => value),
+        exited.then(([code]) => { throw new Error(`Lobby exited before listening (${code})`); }),
+      ]);
+      return { url, close: stop, unexpectedSubmissions, interrupted: () => once(child, 'message').then(([message]) => message) };
+    });
+  };
+}
+
+test('process loss preserves a private game and scoped bearers without readmitting anyone', { timeout: 10_000 }, async t => {
+  const replacement = await restartable(t);
+  const before = await replacement(0);
+  const host = await before.create('Ada');
+  const seat = await before.invite(host.session, 'player');
+  const admission = { name: 'Bo', code: seat.code, attempt: newAttempt() };
+  const guest = await before.call('join', admission);
+  const spectator = await before.enter('Cy', await before.invite(host.session, 'spectator'));
+  const expiring = await before.invite(host.session, 'spectator');
+  await before.ready(host.session);
+  await before.ready(guest.session);
+  await before.call('start', {}, host.session);
+  const { action, state } = await before.call('action', { choice: 'push', turn: 1 }, guest.session);
+  assert.equal(action.status, 'applied');
+  assert.equal(state.room.game.private.intent.choice, 'push');
+  assert.equal((await before.state(spectator.session)).room.game, null);
+  await before.call('disconnect', {}, guest.session);
+
+  const after = await replacement(2000);
+  const retry = await after.call('join', admission);
+  assert.equal(retry.session, guest.session);
+  assert.equal(retry.state.you.connected, false);
+  assert.equal(retry.state.you.id, guest.state.you.id);
+  assert.deepEqual(await after.call('join', { ...admission, attempt: newAttempt() }, null, 409), { error: 'invite_used' });
+  assert.deepEqual(await after.call('join', { ...admission, name: 'Different' }, null, 409), { error: 'conflict' });
+  const resumed = (await after.call('resume', {}, guest.session)).state;
+  assert.equal(resumed.room.id, host.state.room.id);
+  assert.deepEqual(resumed.room.members.map(member => member.name), ['Ada', 'Bo', 'Cy']);
+  assert.equal(resumed.you.id, guest.state.you.id);
+  assert.equal(resumed.you.generation, state.you.generation);
+  assert.deepEqual(resumed.room.game.private.intent, state.room.game.private.intent);
+  assert.deepEqual((await after.call('action', { choice: 'push', turn: 1 }, guest.session)).action, action);
+  assert.equal((await after.state(host.session)).room.game.private.intent, null);
+  assert.deepEqual(Object.keys((await after.state(spectator.session)).room.game), ['public']);
+  await after.call('kick', { memberId: guest.state.you.id }, host.session);
+  await after.call('disconnect', {}, spectator.session);
+
+  const later = await replacement(10_000);
+  assert.deepEqual(await later.call('resume', {}, guest.session, 401), { error: 'revoked' });
+  assert.deepEqual(await later.call('join', admission, null, 401), { error: 'revoked' });
+  assert.deepEqual(await later.call('resume', {}, spectator.session, 401), { error: 'expired' });
+  assert.deepEqual(await later.call('join', { name: 'Late', code: expiring.code }, null, 410), { error: 'invite_expired' });
+  assert.deepEqual((await later.state(host.session)).room.members.map(member => member.name), ['Ada']);
+
+  const afterIdle = await replacement(104_000); // Host last polled at +10 s, then missed idle and grace.
+  assert.deepEqual(await afterIdle.call('resume', {}, host.session, 401), { error: 'expired' });
+  assert.notEqual((await afterIdle.create('Fresh')).state.room.id, host.state.room.id);
+});
+
+test('a restored party admission stays scoped and host succession invalidates old lobby invitations', { timeout: 10_000 }, async t => {
+  const replacement = await restartable(t);
+  const before = await replacement(0);
+  const host = await before.create('Ada');
+  const guest = await before.enter('Bo', await before.invite(host.session, 'player'));
+  const stale = await before.invite(host.session, 'spectator');
+  const party = await before.call('party-create', { name: 'Cy' });
+  const { invite } = await before.call('party-invite', {}, party.session);
+  await before.call('disconnect', {}, host.session);
+
+  const after = await replacement(4000);
+  assert.equal((await after.state(guest.session)).you.isHost, true);
+  assert.deepEqual(await after.call('resume', {}, host.session, 401), { error: 'expired' });
+  assert.deepEqual(await after.call('join', { name: 'Late', code: stale.code }, null, 404), { error: 'invite_invalid' });
+  const admission = { name: 'Dee', code: invite.code, attempt: newAttempt() };
+  const joined = await after.call('party-join', admission);
+  assert.equal(joined.state.party.id, party.state.party.id);
+  assert.equal(joined.state.room, null);
+  await after.call('party-match', { optIn: true }, party.session);
+
+  const placed = await replacement(4001);
+  const restored = await placed.call('party-join', admission);
+  assert.equal(restored.session, joined.session);
+  assert.equal(restored.state.party.youId, joined.state.party.youId);
+  assert.deepEqual(restored.state.room.members.map(member => member.name), ['Cy', 'Dee']);
+  assert.deepEqual(await placed.call('party-join', { ...admission, attempt: newAttempt() }, null, 409), { error: 'invite_used' });
+});
+
+test('crashes during admission and revocation cannot reopen the consumed authority', { timeout: 10_000 }, async t => {
+  const replacement = await restartable(t);
+  const before = await replacement(0);
+  const host = await before.create('Ada');
+  const invite = await before.invite(host.session, 'player');
+  const admission = { name: 'Bo', code: invite.code, attempt: newAttempt() };
+
+  const joining = await replacement(1, { interruptMembership: 'join' });
+  const joinCut = joining.interrupted();
+  const joinLost = assert.rejects(joining.request('join', admission));
+  assert.equal(await joinCut, 'interrupted');
+
+  const afterJoin = await replacement(2, { failMembership: 'join' });
+  await joinLost;
+  assert.deepEqual(await afterJoin.call('join', admission, null, 409), { error: 'admission_failed' });
+  assert.deepEqual(await afterJoin.call('join', { ...admission, attempt: newAttempt() }, null, 409), { error: 'invite_used' });
+  assert.deepEqual((await afterJoin.state(host.session)).room.members.map(member => member.name), ['Ada']);
+  const failedInvite = await afterJoin.invite(host.session, 'player');
+  const failed = { name: 'Cy', code: failedInvite.code, attempt: newAttempt() };
+  assert.deepEqual(await afterJoin.call('join', failed, null, 409), { error: 'admission_failed' });
+  assert.deepEqual(await afterJoin.call('join', failed, null, 409), { error: 'admission_failed' });
+
+  const revoking = await replacement(3, { interruptMembership: 'leave' });
+  assert.deepEqual(await revoking.call('join', failed, null, 409), { error: 'admission_failed' });
+  const guest = await revoking.enter('Cy', await revoking.invite(host.session, 'player'));
+  const revokeCut = revoking.interrupted();
+  const revokeLost = assert.rejects(revoking.request('kick', { memberId: guest.state.you.id }, host.session));
+  assert.equal(await revokeCut, 'interrupted');
+
+  const afterRevoke = await replacement(4);
+  await revokeLost;
+  assert.deepEqual(await afterRevoke.call('resume', {}, guest.session, 401), { error: 'revoked' });
+  assert.deepEqual((await afterRevoke.state(host.session)).room.members.map(member => member.name), ['Ada']);
+});
+
+for (const { interruptSubmit, reopenAt, outcome } of [
+  { interruptSubmit: 'before-report', reopenAt: 1000, outcome: 'applied' },
+  { interruptSubmit: 'before-report', reopenAt: 3000, outcome: 'rejected' },
+  { interruptSubmit: 'after-report', reopenAt: 3000, outcome: 'applied' },
+]) {
+  test(`process replacement ${interruptSubmit} recovers the original ${outcome} receipt without resending`, { timeout: 10_000 }, async t => {
+    const replacement = await restartable(t);
+    const before = await replacement(0, { interruptSubmit });
+    const host = await before.create('Ada');
+    const guest = await before.enter('Bo', await before.invite(host.session, 'player'));
+    await before.ready(host.session);
+    await before.ready(guest.session);
+    await before.call('start', {}, host.session);
+    assert.deepEqual(await before.call('action', { choice: 'not-a-choice', turn: 1 }, guest.session, 422),
+      { error: 'illegal_choice' });
+
+    const cut = before.interrupted();
+    const lost = assert.rejects(before.request('action', { choice: 'push', turn: 1 }, guest.session));
+    const pending = await cut;
+    assert.equal(pending.status, 'proposed');
+
+    const after = await replacement(reopenAt, { lookupFailures: 3, forbidSubmit: true });
+    await lost;
+    let state = await after.state(guest.session);
+    assert.equal(state.you.receipt, null);
+    assert.equal(state.you.canAct, false);
+    for (let retry = 0; retry < 8 && !state.you.receipt; retry++) state = await after.state(guest.session);
+    assert.deepEqual(state.you.receipt, { submissionId: pending.submissionId, status: outcome, turn: 1 });
+    assert.equal(state.you.id, guest.state.you.id);
+    assert.equal(state.room.game.private.intent?.submissionId ?? null, reopenAt < 3000 ? pending.submissionId : null);
+    assert.equal((await after.state(host.session)).room.game.private.intent, null);
+    assert.deepEqual(after.unexpectedSubmissions, []);
+
+    const later = await replacement(3001, { forbidSubmit: true });
+    const continued = await later.state(guest.session);
+    assert.equal(continued.room.game.public.turn, 2);
+    assert.equal(continued.room.game.public.position, outcome === 'applied' ? 5 : 4);
+    assert.equal(continued.you.canAct, true);
+    assert.deepEqual(later.unexpectedSubmissions, []);
+  });
+}
+
+test('live durable Beacon commits before lookup even when a kick and the deadline come first', async t => {
+  const storageDirectory = await mkdtemp(join(tmpdir(), 'bagle-lobby-live-'));
+  let lobby, dispatches = 0, lookupUnavailable = true;
+  t.after(async () => {
+    await lobby?.close();
+    await rm(storageDirectory, { recursive: true, force: true });
+  });
+  lobby = await open(t, {
+    storageDirectory,
+    wrapExchange: exchange => (request, signal) => {
+      if (request.op === 'submit') dispatches++;
+      if (request.op === 'lookup' && lookupUnavailable) throw new Error('Local game lookup is temporarily unavailable');
+      return exchange(request, signal);
+    },
+  });
+  const host = await lobby.create('Ada');
+  const guest = await lobby.enter('Bo', await lobby.invite(host.session, 'player'));
+  await lobby.ready(host.session);
+  await lobby.ready(guest.session);
+  await lobby.call('start', {}, host.session);
+
+  const result = await lobby.call('action', { turn: 1, choice: 'push' }, guest.session);
+  assert.equal(result.action.status, 'proposed');
+  assert.equal(result.state.room.game.private.intent.submissionId, result.action.submissionId);
+  assert.equal(result.state.you.receipt, null);
+  await lobby.call('kick', { memberId: guest.state.you.id }, host.session);
+  lobby.tick(3000);
+  assert.equal((await lobby.state(host.session)).room.game.public.position, 5);
+  lookupUnavailable = false;
+  assert.equal((await lobby.state(host.session)).you.receipt, null);
+  assert.deepEqual(await lobby.call('resume', {}, guest.session, 401), { error: 'revoked' });
+  assert.equal(dispatches, 1);
+});
 
 const record = properties => ({ type: 'object', properties, required: Object.keys(properties), additionalProperties: false });
 const text = { type: 'string', maxLength: 100 };

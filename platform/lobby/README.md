@@ -20,7 +20,7 @@ node --test platform/lobby/lobby.test.mjs
 node platform/lobby/browser-check.mjs
 ```
 
-The pre-lobby Beacon runs the same lane, legal actions, three-second turns, hidden opposing intents and revocable generations. Its replay provisions peers in the driver using public room commands; it does not offer a ready room, match queue or an invitation for an unscripted human. Use the replay to compare the game rules and observations, not as a measured participant time or evidence of a human trial. For a time-to-player workflow comparison, separately time an equivalent manual integration with the public room primitives and record its actual edits; do not count “not available” as zero. Stop the lobby with Ctrl+C; rooms and credentials are kept in memory and do not survive shutdown.
+The pre-lobby Beacon runs the same lane, legal actions, three-second turns, hidden opposing intents and revocable generations. Its replay provisions peers in the driver using public room commands; it does not offer a ready room, match queue or an invitation for an unscripted human. Use the replay to compare the game rules and observations, not as a measured participant time or evidence of a human trial. For a time-to-player workflow comparison, separately time an equivalent manual integration with the public room primitives and record its actual edits; do not count “not available” as zero. Stop the lobby with Ctrl+C; by default rooms and credentials are kept in memory and do not survive shutdown.
 
 ### Exact integration edits
 
@@ -121,6 +121,27 @@ A `proposed` action is pending, not success. The lobby retries lookup, never sub
 For uncertain replies, a structured caller may include a fresh `attemptId` from `crypto.randomUUID()` alongside `revision` and `choice`. It is the Room idempotency key and appears only on that controller's matching receipt. Never associate an unknown attempt by revision alone. `pending_effect` blocks the new attempt; it is not a proposal.
 
 To use the same lobby headlessly, execute the admission and ready/start commands below. The public console test submits `{"choice":{"task":"calibrate","setting":4},"revision":1}` and observes one applied submission. After the decision advances, replaying that body returns `409 {"error":"stale"}` rather than a second effect. The local run uses no paid services or external dependencies. The consumer files to add or edit are the entry point, same-origin page assets, and renderer above; the binding and game rules remain creator code. Record setup duration and browser acceptance from the independent consumer run, not the fixture. Loopback only, in-memory sessions and bounded event history are not a hosted deployment or guaranteed event delivery.
+
+### Keep a local lobby across process replacement
+
+Without storage, `listenLobby` still runs in memory. To opt in, create a private directory on a local disk and add one option to the server integration above:
+
+```diff
+ const lobby = await listenLobby({
++  storageDirectory: process.env.BAGLE_LOBBY_STORAGE,
+```
+
+Set `BAGLE_LOBBY_STORAGE` to that directory before starting the server; the Beacon demo (`node platform/lobby/local.mjs`) reads that variable too. Use one writer and the same game binding, seats and lobby policy when reopening it. Keep the lobby database, Room database and its fingerprint sidecar, and the game's own files together. The directory is sensitive: it includes recoverable session credentials and game state. Restrict it to the trusted operator; do not serve it as assets, check it into source control or copy it into diagnostics.
+
+The game's `definition.exchange({ scope, startedAt, … })` factory must reopen its own durable state by `scope.roomId` on each call, including the original game clock seed if it uses one. Implement the Room binding's `checkpoint` and `restore` operations and durably journal game changes, fences and submission outcomes before acknowledging them. Restore the identified Room cut while retaining later durable game effects for `lookup`; do not create a fresh game or replay a choice to reconstruct state. The [Beacon example](demo.mjs) opens one game store per room and reloads its clock seed. The lobby will not start serving a saved room that its Room or game binding cannot restore.
+
+On replacement, connect to the **newly printed loopback URL**, send the original bearer using `Authorization`, and read `/api/state`. If the member had disconnected and is still in grace, `POST /api/resume` with `{}` returns the same member and seat generation. The restart does not renew idle or grace deadlines. A browser's old-origin tab storage does not move to a new port; for this local recipe use a trusted headless client that retains the bearer privately. A still-valid invite code may be entered at the new URL; the old link's URL does not redirect.
+
+A committed admission retried with the original attempt and normalized fields returns the same bearer and member. A fresh attempt cannot reuse a consumed code. An interrupted or failed Room admission that was reserved but never published returns `409 {"error":"admission_failed"}` rather than admitting again. Start a new attempt with a fresh invitation if one is required. Expired invitations, stale offers, and expired or revoked members do not recover. Game projections are read from the reopened game; the old carrier's private event window and the in-memory inspection timeline are not replayed.
+
+An interrupted action is reconciled through the original submission and the game's lookup operation, never by resending a choice. A seat can remain pending if lookup is temporarily unavailable; later polls can return its original receipt. Beacon does not delay a live effect for its receipt lookup. A proposal interrupted before the game committed its effect is settled by Beacon's rules and can be rejected if the decision deadline passed.
+
+Verify with `node --test --test-name-pattern "process loss|restored party|crashes during|process replacement|live durable Beacon" platform/lobby/lobby.test.mjs`. The tests use disposable local stores, real replacement Node processes, and public HTTP calls. They cover failures before and after Beacon commits an effect, delayed lookup during live play, directed visibility, grace and revocation, duplicate/stale admission, and party membership. This is one local writer, not hosted failover, cross-device admission, or a browser session migration.
 
 ### Lobby and seat policy
 

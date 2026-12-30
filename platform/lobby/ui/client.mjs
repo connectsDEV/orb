@@ -213,6 +213,7 @@ const errorMessages = {
   invite_invalid: 'That invite was not found. Check the code or ask the host for a new one.',
   invite_expired: 'That invite expired. Ask the host for a new one.',
   invite_used: 'That invite was already used. Ask the host for a new one.',
+  admission_failed: 'That entry attempt could not be completed. Start a new attempt with a fresh invite if needed.',
   revoked: 'Your room access was revoked. This session cannot regain the seat.',
   expired: 'Your room session expired. A new admission is required.',
   unauthenticated: 'This room session is no longer recognized. A new admission is required.',
