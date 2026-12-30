@@ -47,6 +47,70 @@ tsc --noEmit --strict --module nodenext platform/room/entities-consumer.mts
 
 Those are local checks with no new runtime dependencies or paid services; the second command uses an existing TypeScript compiler. Creator changes are the binding, the game-specific projection schemas, the checks when offering and applying choices, and replacing the client view. The helper does not run a simulation, persist game state, provide network interpolation, or erase data a former controller already saw; it controls future projections from the game.
 
+## Smooth remote motion without moving game authority
+
+The private **`@bagle/room` 0.2.0** source package adds `@bagle/room/motion` (JavaScript and TypeScript declarations). It uses `bagle/room/v2` as-is. The host and loopback checks use **Node 26.13.1 or later**. The track is browser-safe and renderer-independent; this is not a paired Three.js package qualification.
+
+For an existing courier game, leave physics and the pickup rule in the game. Add a game-owned counter to its public position schema and increment it at each teleport and controller change, not just when the viewer receives a projection:
+
+```diff
+ // Game-owned state and projection
+-const drone = { position: spawn, controller: null };
++const drone = { position: spawn, controller: null, motionSegment: 0 };
+-schemas.public = object({ drone: positionSchema, crates: integer });
++schemas.public = object({ drone: object({ segment: integer, state: positionSchema }), crates: integer });
+-publicState.drone = drone.position;
++publicState.drone = { segment: drone.motionSegment, state: drone.position };
+
+ function teleport(destination) {
+   drone.position = destination;
++  drone.motionSegment++;
+ }
+ function changeController(next) {
+   drone.controller = next;
++  drone.motionSegment++;
+ }
+
+ // Client module and mesh setup:
++import { createDroneView, sendSteering, sendPickup } from './motion-consumer.mjs';
++const view = createDroneView(mesh);
++
++// After join or resume:
+-mesh.position.set(projection.public.drone.x, 0, projection.public.drone.z);
++view.receive(reply, projection.public);
++
++// Repeat view.receive(delivery, delivery.result.value.public) for each projection
++// push, or view.receive(reply, reply.result.public) for a fresh snapshot.
++// Call view.render() each animation frame; dispose the view with the mesh.
++
++// At your input send cadence, using the held grant and a recent reply's epoch/tick:
++await sendSteering(peer, grant, anchor, nextFrame++, { x: steerX, z: steerZ });
++
++// Only on the distinct pickup gesture, using the current decision revision:
++await sendPickup(peer, grant, projection.revision, pickupKey, { itemId: 'crate' });
+```
+
+[`motion-consumer.mts`](../motion-consumer.mts) shows the exact client functions. Use one track per visible entity within a Room membership. Bind it to that member's projection replies or pushes; never mix metadata from different members. Give a respawned object a new stable ID and dispose its predecessor's track when it disappears from the projection. A resumed membership can keep its track: the higher carrier epoch clears interpolation history, just as a changed game segment does. Use a new track when joining a different membership. Render in server time with a small presentation delay, not frame numbers or the local wall clock directly. The sample client anchors that delay to local receipt time.
+
+Set a game-specific `schemas.input` and `maxInputAgeMs`. Only send continuous state in `input`: increment `frame` for each sample, start a new counter on a new carrier, and use a fresh server-issued `sampleTick`. Pace sends rather than queuing them on every render. The Room keeps the newest accepted sample for the live grant and epoch until it expires or is replaced; the game applies it through `advance` and still validates it at consumption. Keep pickup under `schemas.choice`, `submit`, `advance`, and `lookup`; the game checks reach and availability and records the effect before acknowledging it. Retry the same pickup request with its original key, revision and choice. An exact retry receives the same receipt, not a second effect; conflicting reuse of a key is refused.
+
+The [courier scenario](../motion.test.mjs) uses the public package interfaces and real Node loopback. It checks that a newer steering sample moves the drone, a delayed sample gets `stale`, a pickup flag in steering gets `illegal_choice`, and one discrete pickup settles `applied`. Resent pickup requests cannot collect it again. It delivers real public projections late or skips them and checks convergence against a fresh snapshot, including a missed teleport frame, a seat handoff, and reconnect. Run from the repository root:
+
+```sh
+node --test platform/room/motion.test.mjs
+tsc --noEmit --strict --module nodenext platform/room/motion-consumer.mts
+```
+
+To check the packed interface, follow the offline unpack steps below up through `tar`, then run:
+
+```powershell
+Copy-Item platform/room/motion.test.mjs,platform/room/motion-consumer.mts $work
+node --test "$work/motion.test.mjs"
+tsc --noEmit --strict --module nodenext "$work/motion-consumer.mts"
+```
+
+Manual changes are the public position schema and discontinuity counter, routing steering to `input` and pickup to `action`, and wiring projection receipt and drawing to the view. There are no new runtime dependencies or service costs. The track holds only the last two distinct snapshot times, ignores old deliveries, and clamps to the latest confirmed state when updates stop. It does not extrapolate, predict, roll back, or replace collision or physics rules. The game owns the validity and persistence of the pickup. Local setup time depends on whether Node and a TypeScript compiler are already available; the checks do not install either.
+
 ## Run from the repository root
 
 Use Node 26.13.1 or later:

@@ -8,6 +8,7 @@
     ".": { "types": "./client.d.mts", "default": "./client.mjs" },
     "./client": { "types": "./client.d.mts", "default": "./client.mjs" },
     "./entities": { "types": "./entities.d.mts", "default": "./entities.mjs" },
+    "./motion": { "types": "./motion.d.mts", "default": "./motion.mjs" },
     "./node": { "types": "./node.d.mts", "node": "./node.mjs" },
     "./beacon": { "node": "./beacon/index.mjs" }
   },
@@ -16,6 +17,8 @@
     "client.d.mts",
     "entities.mjs",
     "entities.d.mts",
+    "motion.mjs",
+    "motion.d.mts",
     "node.mjs",
     "node.d.mts",
     "protocol.mjs",
