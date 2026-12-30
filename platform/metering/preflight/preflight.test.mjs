@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { checkPackage, inspectPackage } from './index.mjs';
+import { checkPackage, inspectPackage, reviewedPlan } from './index.mjs';
 import { reconcile } from '../../service-evidence/reconcile.mjs';
+
+test('rejects substituted scope and extra private fields without reflecting their values', () => {
+  const plan = inspectPackage().local.parameters;
+  const encode = value => Buffer.from(JSON.stringify(value, null, 2) + '\n');
+  assert.deepEqual(reviewedPlan(encode(plan)), plan);
+  for (const changed of [{ ...plan, network: 'mainnet' }, { ...plan, service: { ...plan.service, prompt: 'sensitive' } }]) {
+    assert.throws(() => reviewedPlan(encode(changed)), { message: 'Unreviewed offline plan.' });
+  }
+});
 
 test('inspection separates the local byte closure from missing live inputs', () => {
   const report = inspectPackage();

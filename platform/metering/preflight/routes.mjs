@@ -77,7 +77,7 @@ export function checkRoutes({ after }, { projectId, roomId }, plan, auditPins, r
     { routeId: serviceRouteId, sponsorId: sponsorA, source: xdr.sourceA, gameId, campaignId, roomId,
       treasury: xdr.treasury, treasuryRouteId: xdr.treasuryRouteId, limitStroops: serviceDepositStroops },
     { routeId: comparisonRouteId, sponsorId: sponsorB, source: xdr.sourceB, gameId, campaignId, roomId: comparisonRoomId,
-      treasury: xdr.treasury, treasuryRouteId: xdr.treasuryRouteId, limitStroops: comparisonDepositStroops },
+      treasury: xdr.otherTreasury, treasuryRouteId: xdr.otherTreasuryRouteId, limitStroops: comparisonDepositStroops },
   ];
   const request = { routeId: serviceRouteId, releaseId: xdr.releaseId, amountStroops: releaseStroops };
   const first = xdr.deposit(90, xdr.sourceA, xdr.w(serviceRouteId), serviceDepositStroops);

@@ -21,6 +21,16 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const file = path => readFileSync(new URL(path, root));
 const hashes = paths => Object.fromEntries(paths.map(path => [path, sha256(file(path))]));
 
+// Only the reviewed offline parameter set may be disclosed, including nested
+// fields. Reject unknown bytes before parsing; never echo unreviewed input.
+export function reviewedPlan(bytes) {
+  const text = new TextDecoder('utf8', { fatal: true }).decode(bytes).replaceAll('\r\n', '\n');
+  if (sha256(text) !== '94593f1b2ca500fecbc3347a513cc025623eedfb0e60ee3a7f575527236f7a84') {
+    throw new Error('Unreviewed offline plan.');
+  }
+  return JSON.parse(text);
+}
+
 /** Inventory the current local bytes. Neither hashes nor fixture results confer authority. */
 export function inspectPackage() {
   const parameters = file(parameterFile);
@@ -32,7 +42,7 @@ export function inspectPackage() {
     schema: 'bagle/sponsored-run-preflight/v1', status: 'live-blocked',
     local: { source: 'synthetic-offline', revision, revisionKind: 'preparation-base-not-candidate', executableHash, sources,
       executable: { entry, sha256: sources[entry], nodeVersion: process.version }, dependencyLocks, configuration,
-      parameters: JSON.parse(parameters), parameterHash: sha256(parameters),
+      parameters: reviewedPlan(parameters), parameterHash: sha256(parameters),
       endpoints: [], protocol: 'fixture XDR and synthetic-not-mpp in-process room metering' },
     exposure: { externalAssets: '0', fees: '0', usd: '0' },
     live: { ready: false, mayDispatch: false, supportedEndpoints: [], blockers: [
