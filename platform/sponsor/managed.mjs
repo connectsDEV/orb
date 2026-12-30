@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
-import { exact, hexId, insist, same, scopeKeys, validUsd } from './accounting.mjs';
-import { digest } from './index.mjs';
+import { costs, distinctPrincipals, fixture, isHash, openOfflineDispatch, token } from '../offline-dispatch.mjs';
+import { exact, hexId, insist, opaque, same, scopeKeys, validUsd } from './accounting.mjs';
+import { digest, openSponsorship } from './index.mjs';
 import { reconcile } from './reconcile.mjs';
 
 // Retain original decimal strings from the restricted export, never JS floats.
@@ -17,10 +18,78 @@ const meters = ['input', 'cache_read', 'cache_write', 'output'];
 const rowFields = ['id', 'request_group_id', 'attempt_count', 'attempt_position', 'source', 'status', 'deployment_paid',
   'provider', 'model', 'billing_meters', 'pricing_breakdown', 'cost'];
 
+const quoteKeys = ['scope', 'allocationId', 'provider', 'model', 'capUsd', 'feeUsd', 'meterCapsUsd'];
+export const MANAGED_DISPATCH_VERSION = 'bagle/managed-inference/dispatch/v1';
+const consents = ['creator', 'payer', 'recipient'];
+const roles = ['owner', 'operator', 'auditor', ...consents];
+const usdOnly = value => costs(value) && value.assetStroops === '0' && value.feeStroops === '0';
+
+function validAction(action, policy) {
+  if (!exact(action, ['adapterId', 'payer', 'recipient', 'obligation', 'quote', 'sponsorshipDigest', 'costs']) ||
+      !policy.adapters.includes(action.adapterId) || action.payer !== policy.payer || action.recipient !== policy.recipient ||
+      !isHash(action.sponsorshipDigest) || !usdOnly(action.costs)) return false;
+  const { quote } = action;
+  if (!exact(quote, quoteKeys) || !exact(quote.scope, scopeKeys) || !scopeKeys.every(key => opaque(quote.scope[key])) ||
+      !hexId(quote.allocationId) || action.obligation !== quote.allocationId || !opaque(quote.provider) || !opaque(quote.model) ||
+      !exact(quote.meterCapsUsd, meters)) return false;
+  // The allocation-wide cap includes the separate fee. Never round a fractional micro down.
+  const cap = units(quote.capUsd);
+  const maximum = meters.reduce((sum, name) => sum + units(quote.meterCapsUsd[name]), units(quote.feeUsd));
+  const micro = scale / 1_000_000n;
+  return maximum > 0n && maximum <= cap && BigInt(action.costs.usdMicros) === (cap + micro - 1n) / micro;
+}
+
+const profile = {
+  version: MANAGED_DISPATCH_VERSION, label: 'Offline managed inference', digest,
+  requestMismatch: 'request differs from the reviewed managed allocation',
+  stopped: 'managed inference stopped', consentRequired: 'creator, payer and recipient consent required',
+  validPolicy: p => exact(p, ['version', 'source', 'network', 'exercise', 'revision', 'executableHash',
+    'payer', 'recipient', 'adapters', 'ceilings']) && p.exercise === 'managed-inference' &&
+    token(p.revision) && isHash(p.executableHash) && fixture(p.payer) && fixture(p.recipient) &&
+    p.payer !== p.recipient && usdOnly(p.ceilings),
+  principals(actors, check) {
+    check(exact(actors, roles) && distinctPrincipals(roles.map(role => actors[role])), 'separate fixture principals required');
+    return { ...actors };
+  },
+  validGrant: (grant, policy) => grant.actions.length === 1 && grant.revision === policy.revision &&
+    grant.executableHash === policy.executableHash && validAction(grant.actions[0], policy) &&
+    grant.parameterHash === digest(grant.actions[0]),
+  claimScope: () => '',
+  canConsent: (actor, actors) => consents.some(role => actors[role] === actor),
+  consentRole: (actor, actors) => consents.find(role => actors[role] === actor),
+  stopScope(actor, actors, authorize) { authorize(actor, 'owner', 'operator', ...consents); },
+};
+
+/** One synthetic hosted attempt per allocation. Only a reserved request can reach the fixture. */
+export function openManagedDispatch(config, principals, clock = Date.now) {
+  const { operator } = principals;
+  const book = openOfflineDispatch(config, principals, clock, profile);
+  function openAllocation(actor, request, sponsorship, hooks) {
+    const pinned = structuredClone(request);
+    const { quote, sponsorshipDigest } = pinned.action;
+    const { approval, approvedDigest } = sponsorship;
+    const { services, funding, otari, scope } = approval;
+    const { completeSynthetic } = hooks;
+    insist(actor === operator && hooks.operator === operator && typeof completeSynthetic === 'function' &&
+      sponsorshipDigest === approvedDigest && !services.agentService && !services.bundledCompute &&
+      quote.allocationId === funding.pins.releaseId && same(quote.scope, scope, scopeKeys) &&
+      quote.provider === otari.provider && quote.model === otari.servedModel &&
+      units(quote.feeUsd) === (services.bagleFee ? BigInt(services.bagleFee.quantity) * units(services.bagleFee.rate) : 0n),
+    'Managed request differs from sponsorship.');
+    return openSponsorship(sponsorship, { ...hooks, completeSynthetic(body, signal) {
+      // Commit unknown before handing off. A gateway reply is not independent payer evidence.
+      book.dispatch(actor, pinned);
+      return completeSynthetic(body, signal);
+    } });
+  }
+  const { approve, revoke, consent, reserve, read, stop, close } = book;
+  return Object.freeze({ approve, revoke, consent, reserve, read, stop, close, [Symbol.dispose]: close, openAllocation });
+}
+
 /** One complete, controlled operator cut. No statement collection, authorization or dispatch. */
 export function compareManaged({ charges, effects, quote, usage, statement }, { quotePin, statementPin }) {
   const core = reconcile(charges, effects);
-  insist(exact(quote, ['scope', 'allocationId', 'provider', 'model', 'capUsd', 'feeUsd', 'meterCapsUsd']) &&
+  insist(exact(quote, quoteKeys) &&
     exact(quote.meterCapsUsd, meters) && digest(quote) === quotePin &&
     exact(quote.scope, scopeKeys) && same(quote.scope, charges.scope, scopeKeys) && quote.allocationId === charges.allocationId &&
     quote.provider === charges.provider && quote.model === charges.servedModel, 'Wrong managed quote.');

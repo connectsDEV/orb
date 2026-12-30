@@ -4,6 +4,12 @@ Ordinary rooms use `@bagle/room` and `@bagle/room/node` and never import this fo
 
 This adapter is for controlled synthetic tests only, with real network, USD, asset and fee exposure all zero. It cannot request a real authorization, return a signed voucher or prepare an executable chain operation. Its synthetic channel storage is distinguishable from, and cannot be reopened as, the historical operator's live channel store. Run the module from this repository with its locked `tools/stellar` dependencies. This is not a standalone distribution or a grant for external operation.
 
+## Reserve a managed quote offline
+
+`openManagedDispatch` from `@bagle/sponsor/managed` rehearses one synthetic hosted text attempt per allocation. Keep one operator-owned SQLite path for all adapters under the same pinned `managed-inference` policy. Use distinct owner, operator, creator, payer, recipient and auditor principals. The owner approves a single action binding the adapter, payer, recipient, allocation ID as obligation, exact sponsorship digest and quote. Pin the revision and executable hash in the policy and grant; the parameter hash is `digest(action)`. Use zero asset and fee stroops and round the all-in quote cap **up** to whole USD micros. The meter caps plus separate fee must fit.
+
+Obtain separate creator, payer and recipient consent before `reserve`. Use `openAllocation(operator, request, sponsorship, hooks)` in place of `openSponsorship` for this rehearsal. The synthetic provider sees a request only after the durable reservation becomes unknown. Stop, expiry or replay blocks dispatch. Even a successful comparison below does not release the hold: independent payer reconciliation is not enabled. Never replace the journal to retry. This is not a live provider adapter or an invoice.
+
 ## Compare hosted Otari charges offline
 
 `compareManaged({ charges, effects, quote, usage, statement }, { quotePin, statementPin })` from `@bagle/sponsor/managed` checks a **controlled, redacted fixture**, not an invoice or payment instruction. Use `read(operator)` and `readEffects(operator)` from the same adapter. Pin the approved quote and independently obtained statement with `digest` before comparison. The quote binds the scope, allocation, provider, model, total USD cap, cumulative `meterCapsUsd` for input, cache read, cache write and output, and separate fee per measured attempt. A bundled agent service is ineligible. The optional fee must match the previously declared Bagle fee.

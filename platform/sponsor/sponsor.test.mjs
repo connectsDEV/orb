@@ -13,7 +13,7 @@ import { SCHEMA, SOURCE } from './accounting.mjs';
 import { digest, openSponsorship } from '@bagle/sponsor';
 import { offerSponsoredHandback } from '@bagle/sponsor/handoff';
 import { reconcile } from '@bagle/sponsor/reconcile';
-import { compareManaged } from '@bagle/sponsor/managed';
+import { compareManaged, openManagedDispatch, MANAGED_DISPATCH_VERSION } from '@bagle/sponsor/managed';
 import { fixtureRoom } from './room-fixture.mjs';
 
 const provider = 'synthetic-model-fixture';
@@ -28,12 +28,12 @@ const reached = (gate, attempt, phase) => Promise.race([
   attempt.then(({ status }) => assert.fail(`Attempt ended during ${phase}: ${status}`)),
 ]);
 
-async function setup(t, { settlement = 'separate', gateway, authorizeFixture = async intent => intent, wrapClient,
-  transformCaptures, durableRoom, agentService = { quantity: '1', rate: '0.15' } } = {}) {
+async function setup(t, { settlement = 'separate', gateway, authorizeFixture = async intent => intent, wrapClient, openAdapter = openSponsorship,
+  transformCaptures, durableRoom, operator = {}, agentService = { quantity: '1', rate: '0.15' } } = {}) {
   const room = await fixtureRoom(t, { durable: durableRoom });
   let left = await room.seat('player-left', 'L');
   const right = await room.seat('player-right', 'R');
-  const operator = {}, sponsor = {}, players = [{}, {}];
+  const sponsor = {}, players = [{}, {}];
   const actors = new Map([[players[0], left], [players[1], right]]);
   const launch = mkdtempSync(join(tmpdir(), 'bagle-sponsor-fixture-'));
   const directory = process.platform === 'win32' ? join(parse(launch).root, `bagle-sponsor-fixture-${randomUUID()}`) : join(launch, 'operator');
@@ -79,7 +79,7 @@ async function setup(t, { settlement = 'separate', gateway, authorizeFixture = a
       return gateway ? gateway(calls.length, signal) : complete(calls.length);
     }, authorizeFixture,
   };
-  const open = options => openSponsorship({ directory, approval: plan.approval, approvedDigest: plan.approvedDigest, ...options }, hooks);
+  const open = options => openAdapter({ directory, approval: plan.approval, approvedDigest: plan.approvedDigest, ...options }, hooks);
   adapter = open();
   function credit() { return adapter.credit(operator, plan.captures['deposit-a'], plan.captures['deposit-b']); }
   function observe(kind) { return adapter.observe(operator, kind, plan.captures[kind]); }
@@ -122,6 +122,64 @@ async function setup(t, { settlement = 'separate', gateway, authorizeFixture = a
     read: (actor = operator) => adapter.read(actor), effects: (actor = operator) => adapter.readEffects(actor),
   };
 }
+
+test('managed attempts reserve the whole quote across adapters before the provider and retain unknown exposure', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'managed-book-'));
+  const actors = { owner: {}, creator: {}, operator: {}, payer: {}, recipient: {}, auditor: {} };
+  const candidate = { revision: 'build-1', executableHash: 'aa'.repeat(32) };
+  const parties = { payer: 'fixture:operator-balance', recipient: 'fixture:hosted-provider' };
+  const costs = usdMicros => ({ assetStroops: '0', feeStroops: '0', usdMicros });
+  const policy = { version: MANAGED_DISPATCH_VERSION, source: SOURCE, network: 'offline', exercise: 'managed-inference',
+    ...candidate, ...parties, adapters: ['first', 'second'], ceilings: costs('20479') };
+  const open = adapterId => openManagedDispatch({ adapterId, path: join(root, 'book.sqlite'), policy,
+    policyDigest: digest(policy) }, actors);
+  const first = open('first');
+  let second = open('second');
+  t.after(() => { first.close(); second.close(); rmSync(root, { recursive: true, force: true }); });
+  function approve(book, action, overrides = {}) {
+    const grant = { version: policy.version, policyDigest: digest(policy), grantId: randomUUID(), ownerDecision: 'fixture:owner',
+      issuedAt: 1, expiresAt: Number.MAX_SAFE_INTEGER, ...candidate, parameterHash: digest(action), actions: [action], ...overrides };
+    const grantDigest = book.approve(actors.owner, { grant, approvedDigest: digest(grant) });
+    const request = { grantDigest, ...candidate, parameterHash: grant.parameterHash, action };
+    for (const role of ['creator', 'payer', 'recipient']) book.consent(actors[role], request);
+    return request;
+  }
+  let action, request, phaseAtGateway;
+  const f = await setup(t, { operator: actors.operator, agentService: null, openAdapter(config, hooks) {
+    const { approval } = config;
+    const quote = { scope: approval.scope, allocationId: approval.funding.pins.releaseId, provider, model: approval.otari.servedModel,
+      capUsd: '0.0102391', feeUsd: '0.01',
+      meterCapsUsd: { input: '0.00004', cache_read: '0.000004', cache_write: '0.000005', output: '0.00019' } };
+    action = { ...parties, adapterId: 'first', quote, obligation: quote.allocationId,
+      sponsorshipDigest: config.approvedDigest, costs: costs('10240') };
+    assert.throws(() => approve(first, { ...action, costs: costs('10239') }), /invalid fixture grant/);
+    assert.throws(() => approve(first, action, { executableHash: 'bb'.repeat(32) }), /invalid fixture grant/);
+    request = approve(first, action);
+    for (const swap of [{ payer: parties.recipient }, { recipient: parties.payer }, { quote: { ...quote, capUsd: '1' } }]) {
+      assert.throws(() => first.reserve(actors.operator, { ...request, action: { ...action, ...swap } }), /reviewed/);
+    }
+    assert.equal(first.reserve(actors.operator, request).phase, 'reserved');
+    return first.openAllocation(actors.operator, request, config, hooks);
+  }, gateway() {
+    phaseAtGateway = second.read(actors.auditor, action.obligation).phase;
+    throw new Error('lost reply');
+  } });
+  f.activate();
+  await f.run(await f.reserve());
+  assert.equal(f.calls.length, 1);
+  assert.equal(phaseAtGateway, 'unknown');
+  second.close();
+  second = open('second');
+  const held = second.read(actors.auditor, action.obligation);
+  assert.equal(held.phase, 'unknown');
+  assert.deepEqual(held.costs, costs('10240'));
+  const retry = approve(second, { ...action, adapterId: 'second' });
+  assert.throws(() => second.reserve(actors.operator, retry), /already claimed/);
+  const other = 'cd'.repeat(16);
+  const fresh = approve(second, { ...action, adapterId: 'second', obligation: other, quote: { ...action.quote, allocationId: other } });
+  assert.throws(() => second.reserve(actors.operator, fresh), /aggregate/);
+  assert.equal(second.read(actors.auditor, other), null);
+});
 
 test('managed evidence compares only separately billed hosted costs, never the token tariff or estimated gateway total', async t => {
   const f = await setup(t, { agentService: null, gateway: i => complete(i, '1', { gatewayCost: estimated, providerCost: reported }) });
