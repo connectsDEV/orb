@@ -88,6 +88,45 @@ async function openEvent(desk, version = '1.0.0', duration = 90) {
   return artifact;
 }
 
+test('separate consents, two orders and a late result reconcile without a third charge or delivery', async t => {
+  const desk = await setup(t);
+  const { app, creator, operator, player, other } = desk;
+  const sponsor = await session(app, 'sponsor', 'alpha');
+  await openEvent(desk);
+  await ok(creator('incident'));
+  assert.equal((await creator('approve')).status, 403);
+  assert.equal((await sponsor('measure')).status, 403);
+  assert.equal((await operator('purchases', event)).status, 403);
+  const { state: { sales } } = await ok(creator('purchases', event));
+  assert.equal(sales.revenueStroops, '110000');
+  assert.equal(sales.inventory.afterRetries, 2);
+  assert.equal((await creator('purchases', event)).status, 409);
+  assert.equal((await other()).state.sales, undefined);
+  const paired = (await ok(sponsor('approve'))).state;
+  for (const key of ['sales', 'events', 'audit', 'releases']) assert.equal(paired[key], undefined);
+  assert.equal(paired.incident.report.roles, undefined);
+  assert.equal((await operator('measure')).status, 409);
+  assert.equal((await ok(player('approve'))).state.incident.report, undefined);
+  const { state: { incident } } = await ok(operator('measure'));
+  assert.equal(incident.phase, 'interrupted');
+  assert.equal(incident.report.charges.heldStroops, '6');
+  assert.equal(incident.report.attempts[1].costs.providerReportedUsd, null);
+  assert.equal((await operator('resolve')).status, 409);
+  await ok(sponsor('revoke'));
+  await ok(operator('resolve'));
+  assert.equal((await operator('measure')).status, 409);
+  const { path, sha256 } = await app.exportAccounts('alpha');
+  const cli = fileURLToPath(new URL('./accounts.mjs', import.meta.url));
+  const result = JSON.parse(execFileSync(process.execPath, [cli, path, sha256]));
+  assert.deepEqual(result.service.game, { accepted: 1, rejected: 0, unknown: 0, notSubmitted: 1 });
+  assert.equal(result.service.attempts[1].effect.late, true);
+  assert.deepEqual(result.service.charges, (await sponsor()).state.incident.report.charges);
+  assert.equal(result.service.charges.paidStroops, '35');
+  assert.equal(result.service.charges.returnedStroops, '65');
+  assert.equal(result.sales.grantCount, 2);
+  assert.throws(() => execFileSync(process.execPath, [cli, path, '0'.repeat(64)], { stdio: 'pipe' }));
+});
+
 test('a second build cannot consume the other revision until the first is active', async t => {
   const { creator } = await setup(t);
   const first = await ok(creator('build', { version: '1.0.1' }));

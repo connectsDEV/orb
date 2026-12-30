@@ -222,6 +222,86 @@ function inventory() {
   for (const row of state.saves.toReversed()) block.append(p(`${time(row.at)} · r${row.revision} · ${row.source} · ${row.score} points`, 'line'));
 }
 
+function revenue() {
+  const block = section('revenue', 'Season receipts', true);
+  const sales = state.sales;
+  block.append(p('Controlled checkout · simulated XLM stroops. Separate fixture buyer, not guest inventory or live revenue.', 'hint'));
+  if (!sales) {
+    block.append(p('No receipts. A creator can run two individually approved cosmetic orders for one scheduled season.'));
+    if (state.role === 'creator' && !state.suspended) {
+      for (const event of state.events) block.append(button(`Run two orders · ${event.seasonId}`, 'purchases', { eventId: event.eventId }));
+    }
+    return;
+  }
+  block.append(el('h3', `${sales.projectId} / ${sales.seasonId} · ${sales.itemId}`),
+    metrics({ 'Gross · checkout': sales.revenueStroops, 'Archive fees': sales.feesStroops, 'Charges': sales.chargeCount,
+      'Inventory grants': sales.grantCount, 'After retries': sales.inventory.afterRetries,
+      ...Object.fromEntries(sales.split.map(row => [`${title(row.role)} split`, row.stroops])) }));
+  for (const { orderId, receiptId, grant, verification } of sales.orders) {
+    block.append(p(`Order ${orderId} · ${verification.initial} → ${verification.recovered} · ${verification.source}`, 'line'),
+      el('code', `Receipt ${receiptId}`), p(`Inventory +${grant.quantity} · revision ${grant.revision} · duplicate retry refused`));
+  }
+  block.append(p(`Separate original proof · ${sales.proof.source} · ${sales.proof.status}. No purchase binding, ledger verification or payout.`, 'note'));
+}
+
+function costDetails(attempt) {
+  const { costs, effect, increments } = attempt;
+  const detail = el('details', undefined, 'line');
+  detail.append(el('summary', `${attempt.decisionId} · ${effect.status}${effect.late ? ' (late)' : ''} · ${attempt.providerId} / ${attempt.servedModel}`),
+    p(`Seat ${attempt.seatId} · generation ${attempt.generation} · ${attempt.requestGroupId} / ${attempt.requestGenerationId}`),
+    el('code', `Attempt ${attempt.attemptId}`), el('code', `Submission ${effect.submissionId ?? 'none'}`),
+    metrics({ 'Reserved · stroops': costs.reservationStroops, 'Catalog USD': costs.catalogEstimateUsd ?? 'Incomplete',
+      'Reported USD': costs.providerReportedUsd ?? 'Incomplete', 'Invoice USD': 'Unknown', 'Recovered USD': 'Unknown', 'Unrecovered USD': 'Unknown' }));
+  for (const step of increments) detail.append(p(`${step.sequence}. ${step.chunkId} · ${step.phase} · ${step.incrementStroops ?? '—'} measured · ${step.cumulativeStroops ?? '—'} cumulative stroops`),
+    el('code', step.stepId));
+  const lines = [...costs.catalog, ...costs.reported, ...costs.gateway, costs.providerActual, costs.other,
+    ...costs.tariffs.flatMap(row => row.lines), ...costs.otherCosts];
+  for (const line of lines) {
+    const value = line.amount ?? line.lineCost ?? 'Unknown';
+    detail.append(p(`${line.meter ?? line.kind} · ${line.quantity ?? '—'} ${line.unit} × ${line.rate ?? '—'} → ${value} ${line.currency} · ${line.payer} · ${line.provenance}`, 'line'));
+  }
+  return detail;
+}
+
+function incident() {
+  if (state.role === 'creator') {
+    const block = section('costs', 'Service exercise', true);
+    block.append(p('Use separate sponsor, player and operator tabs. The creator cannot approve costs or dispatch.'));
+    if (!state.hasIncident && !state.suspended) block.append(button('Prepare service room', 'incident'));
+    return;
+  }
+  if (!state.incident && state.role !== 'sponsor') return;
+  const block = section('costs', 'Service budget', true);
+  if (!state.incident) return block.append(p('No service room. Ask the creator to prepare one, then refresh.'));
+  const { terms, phase, report } = state.incident;
+  const offer = terms[0];
+  const operator = state.role === 'operator';
+  block.append(p('Simulated stroops · separate controlled room. No live invoice, payment or conversion.', 'hint'),
+    el('code', `${offer.projectId} / room ${offer.roomId}`),
+    p(`${offer.providerId} / ${offer.servedModel} · ${offer.activity} · route ${offer.route} · ${offer.tariff}`),
+    metrics({ 'Room cap': offer.capStroops, 'Seat': offer.seatId, 'Status': phase,
+      ...Object.fromEntries(terms.map(o => [`${o.decisionId} maximum`, o.maximumLiabilityStroops])) }),
+    p(`Sponsor: ${terms.every(o => o.consent.sponsor) ? 'approved' : 'waiting'} · Player: ${terms.every(o => o.consent.player) ? 'approved' : 'waiting'}`));
+  if (phase === 'interrupted') block.append(p('Stale delivery. Measurement is not an accepted action. Stop before recovery; do not resend.', 'warning'));
+  const ready = phase === 'offered' && !state.suspended;
+  block.append(actions(
+    ready && !operator && !terms.every(o => o.consent[state.role]) && button(state.role === 'sponsor' ? 'Fund and consent' : 'Consent to both decisions', 'approve'),
+    ready && operator && terms.every(o => o.funded && o.consent.player && o.consent.sponsor) && button('Run metered incident', 'measure'),
+    ['offered', 'interrupted'].includes(phase) && button('Stop service', 'revoke', {}, 'stop'),
+    operator && phase === 'stopped' && button('Recover service without resend', 'resolve')));
+  if (!report) return;
+  const { charges, attempts } = report;
+  const accepted = attempts.filter(row => row.effect.status === 'accepted').length;
+  block.append(el('h3', 'Allocation journal · simulated stroops'),
+    metrics({ Funded: charges.fundedStroops, Held: charges.heldStroops, Measured: charges.measuredStroops,
+      Authorized: charges.authorizedStroops, Signed: charges.signedStroops ?? 'Not signed',
+      Settled: charges.paidStroops ?? 'Pending', Returned: charges.returnedStroops ?? 'Pending',
+      Fees: charges.feeStroops ?? 'Unknown', Unrecovered: charges.unrecoveredStroops ?? 'Unknown',
+      'Confirmed effects': accepted, 'Settled / accepted': accepted && charges.paidStroops !== null ? `${charges.paidStroops} / ${accepted}` : 'Unavailable' }),
+    p('Expand a decision for source lines. Catalog and gateway figures are estimates, not additional charges. Missing amounts are not zero.'),
+    ...attempts.map(costDetails));
+}
+
 function render() {
   const focus = document.activeElement.dataset.focus;
   const sectionId = document.activeElement.closest('section')?.id;
@@ -240,8 +320,12 @@ function render() {
   desk.append(hero);
   if (state.releases) releases();
   if (state.role === 'creator') content();
-  events();
-  inventory();
+  if (state.role !== 'sponsor') {
+    events();
+    inventory();
+  }
+  if (state.releases) revenue();
+  incident();
   if (state.audit) {
     const log = section('audit', 'Intervention log', state.role === 'operator');
     if (!state.audit.length) log.append(p('No interventions yet.'));

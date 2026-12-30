@@ -58,6 +58,7 @@ button { font-weight: 670; cursor: pointer; border-color: transparent; backgroun
 button.quiet { background: #edf5f0; color: #174d41; border-color: #a4bcb0 }
 button.stop { background: #a13713 }
 button:hover { filter: brightness(.9) }
+summary { cursor: pointer; font-weight: 670; padding-block: .65rem }
 button:disabled { cursor: not-allowed; background: #e4eae6; color: #55645b }
 .warning, .note { border-radius: .6rem; padding: .85rem; font-weight: 620 }
 .warning { background: #fff1db; color: #89340a }

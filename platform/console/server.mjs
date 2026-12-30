@@ -35,7 +35,7 @@ export async function listenConsole() {
   function allow(code, role, names) {
     requireStudio();
     const request = pending.get(code);
-    check(request && request.until > Date.now() && ['creator', 'operator', 'player'].includes(role) &&
+    check(request && request.until > Date.now() && ['creator', 'operator', 'player', 'sponsor'].includes(role) &&
       names.length && new Set(names).size === names.length && names.every(name => projects.has(name)), 'forbidden');
     pending.delete(code);
     const until = Math.min(Date.now() + lifetime, restartAt);
@@ -106,6 +106,13 @@ export async function listenConsole() {
     url = `http://127.0.0.1:${server.address().port}`;
   } catch (error) { await close(); throw error; }
   return { url, allow, close,
+    async exportAccounts(name) {
+      check(projects.has(name));
+      const bytes = JSON.stringify(await projects.get(name).accounts());
+      const path = join(mkdtempSync(join(directory, 'accounts-')), 'accounts.json');
+      writeFileSync(path, bytes, { mode: 0o600, flag: 'wx', flush: true });
+      return { path, sha256: createHash('sha256').update(bytes).digest('hex') };
+    },
     async exportCut(name, eventId) {
       check(projects.has(name));
       const cut = await projects.get(name).cut(eventId);
@@ -123,7 +130,7 @@ export async function listenConsole() {
 
 if (import.meta.main) {
   const app = await listenConsole();
-  console.log(`${app.url}\nallow <tab code> creator|operator|player alpha [beta]  ·  export <project> <event>  ·  quit`);
+  console.log(`${app.url}\nallow <tab code> creator|operator|player|sponsor alpha [beta]  ·  export <project> <event>  ·  accounts <project>  ·  quit`);
   const terminal = createInterface({ input: process.stdin });
   try {
     for await (const line of terminal) {
@@ -132,6 +139,7 @@ if (import.meta.main) {
         if (verb === 'quit') break;
         if (verb === 'allow') console.log(`Approved until ${new Date(app.allow(first, second, rest)).toISOString()}.`);
         else if (verb === 'export' && !rest.length) console.log(JSON.stringify(await app.exportCut(first, second)));
+        else if (verb === 'accounts' && !second) console.log(JSON.stringify(await app.exportAccounts(first)));
         else console.error('Unknown command.');
       } catch (error) {
         console.error(error.code === 'restart_required' ? 'Studio expired. Export evidence, quit and restart.' :

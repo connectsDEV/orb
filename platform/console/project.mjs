@@ -5,6 +5,8 @@ import { createRoomHost, listenLoopback } from '../room/node.mjs';
 import { check, fields, int } from '../room/protocol.mjs';
 import { beacon, beaconDefinition } from '../room/beacon/index.mjs';
 import { createMatch, gameFactory } from './match.mjs';
+import { openIncident } from './incident.mjs';
+import { runPurchaseExercise, reconcilePurchases } from './purchases.mjs';
 
 const cosmetics = ['crest', 'banner', 'lantern'];
 const permissions = {
@@ -12,12 +14,13 @@ const permissions = {
     build: ['version'], preview: ['artifact'], stage: ['artifact'], promote: ['artifact'], rollback: ['artifact'], retire: ['artifact'],
     publish: ['artifact', 'version', 'price', 'cosmetic', 'points'], feature: ['version'],
     schedule: ['seasonId', 'eventId', 'duration'], activate: ['eventId'], cancel: ['eventId'], suspend: [], resume: [],
-    grant: ['grantId', 'itemId', 'quantity'],
+    grant: ['grantId', 'itemId', 'quantity'], purchases: ['eventId'], incident: [],
   },
   operator: { open: ['eventId'], complete: ['eventId'], dispatch: ['eventId'], stop: ['eventId'],
-    investigate: ['eventId'], recover: ['eventId'], handback: ['eventId'] },
+    investigate: ['eventId'], recover: ['eventId'], handback: ['eventId'], measure: [], resolve: [], revoke: [] },
+  sponsor: { approve: [], revoke: [] },
   player: { join: ['eventId'], play: ['eventId', 'turn', 'choice'], return: [], delegate: ['eventId'],
-    consent: ['eventId', 'generation', 'revision'], stop: ['eventId'] },
+    consent: ['eventId', 'generation', 'revision'], stop: ['eventId'], approve: [], revoke: [] },
 };
 const slug = value => typeof value === 'string' && /^[a-z][a-z0-9-]{0,31}$/.test(value);
 const iso = ms => new Date(ms).toISOString();
@@ -59,7 +62,7 @@ export async function openProject(name, studio, storePath, requireStudio) {
   const { creator } = season;
   const eventIds = new Set(), matches = new Map(), catalog = new Map(), audit = [], saves = [];
   const inspect = eventId => creator.inspectEvent(projectId, admin, eventId);
-  let guest, featured, suspended = false, tail = Promise.resolve();
+  let guest, featured, incident, purchases, sales, suspended = false, tail = Promise.resolve();
   const authenticated = () => guest && guest.expiresAtMs > now;
   const save = () => authenticated() ? players.readPlayer(projectId, guest.sessionToken) : undefined;
   const stats = seasonId => authenticated() ? season.players.readStats(projectId, guest.sessionToken, seasonId) : null;
@@ -75,17 +78,20 @@ export async function openProject(name, studio, storePath, requireStudio) {
   }
 
   async function view({ role, projects }) {
+    const base = { project: name, projects, role, suspended, sampledAt: Date.now() };
+    if (incident && role !== 'creator') base.incident = incident.view(role);
+    if (role === 'sponsor') return base;
     const events = [];
     for (const id of eventIds) {
       const event = inspect(id);
       const match = matches.get(id);
       events.push({ ...event, stats: stats(event.seasonId), room: match && await match.view(role) });
     }
-    const common = { project: name, projects, role, events, suspended, clock: now, sampledAt: Date.now() };
+    const common = { ...base, events, clock: now };
     if (role === 'player') return { ...common, hasPlayer: !!guest, save: save() };
     const releases = await command('status');
     const visible = role === 'creator' ? audit : audit.filter(entry => entry.action !== 'grant');
-    return { ...common, releases, audit: visible.slice(-60).reverse(), activeUsers: active()?.joined ? 1 : 0,
+    return { ...common, releases, sales, hasIncident: !!incident, audit: visible.slice(-60).reverse(), activeUsers: active()?.joined ? 1 : 0,
       ...(role === 'creator' && { saves, hasPlayer: !!guest, catalog: [...catalog.values()], featured, versions: available(releases), cosmetics }) };
   }
 
@@ -118,6 +124,23 @@ export async function openProject(name, studio, storePath, requireStudio) {
     const { eventId, seasonId, version, artifact, cosmetic, points, price, duration } = data;
     switch (action) {
       case 'build': case 'preview': case 'stage': case 'promote': case 'rollback': case 'retire': return release(action, data);
+      case 'purchases': {
+        blocked();
+        check(!purchases && eventIds.has(eventId), 'conflict');
+        purchases = await runPurchaseExercise({ projectId: name, seasonId: inspect(eventId).seasonId });
+        sales = { ...reconcilePurchases(purchases), orders: purchases.orders.map(({ orderId, receiptId, verification, grant }) =>
+          ({ orderId, receiptId, verification, grant })) };
+        break;
+      }
+      case 'incident':
+        blocked();
+        check(!incident, 'conflict');
+        incident = await openIncident();
+        break;
+      case 'approve': case 'measure': case 'resolve': case 'revoke':
+        check(incident, 'unavailable');
+        if (action === 'approve' || action === 'measure') blocked();
+        return incident.act(action, role);
       case 'publish': {
         check(slug(version) && cosmetics.includes(cosmetic) && int(price) && price <= 1_000_000 && int(points, 1) && points <= 1000);
         check((await command('status')).active === artifact, 'unavailable');
@@ -208,7 +231,7 @@ export async function openProject(name, studio, storePath, requireStudio) {
       const { role } = session;
       requireStudio();
       check(session.until > Date.now(), 'expired');
-      if (role !== 'player') host.requireRole(projectId, role === 'creator' ? admin : operator,
+      if (role === 'creator' || role === 'operator') host.requireRole(projectId, role === 'creator' ? admin : operator,
         role === 'creator' ? 'project-administrator' : 'operator');
       if (action === 'state') { check(fields(input, [])); return { state: await view(session) }; }
       check(typeof action === 'string' && Object.hasOwn(permissions[role], action), 'forbidden');
@@ -234,6 +257,10 @@ export async function openProject(name, studio, storePath, requireStudio) {
         return { result, state: null, warning: error.code === 'restart_required' ? 'restart_required' : 'telemetry_unavailable' };
       }
     }),
+    accounts: () => serial(() => {
+      check(incident && purchases, 'unavailable');
+      return { project: name, purchases, ...incident.cut() };
+    }),
     cut: eventId => serial(() => {
       const match = matches.get(eventId);
       check(match, 'unavailable');
@@ -241,7 +268,7 @@ export async function openProject(name, studio, storePath, requireStudio) {
     }),
     async close() {
       await tail;
-      try { await Promise.all([...matches.values()].map(match => match.dispose())); }
+      try { await Promise.all([incident?.dispose(), ...[...matches.values()].map(match => match.dispose())]); }
       finally {
         await loopback.close();
         await roomHost.shutdown();
