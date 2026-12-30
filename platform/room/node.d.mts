@@ -1,4 +1,4 @@
-import type { Authority, Delivery, Offer, Outcome, RoomClient, Scope, Selection, Submission, SubmissionStatus } from './client.mjs';
+import type { Authority, Delivery, Offer, Outcome, Projection, RoomClient, Scope, Selection, Submission, SubmissionStatus } from './client.mjs';
 export { ROOM_VERSION } from './client.mjs';
 
 type ScalarSchema = { type: 'null' | 'boolean' } |
@@ -62,6 +62,8 @@ export type Evidence = Scope & Authority & Submission & Readonly<{ memberId: str
 export interface RoomHost {
   /** Parse one bounded JSON message without silently discarding duplicate keys. */
   decodeJson(text: string): unknown;
+  /** Sensitive: identifies the projection permissions used to filter event replay. Never log or transmit. */
+  permissionKey(projection: Projection): string;
   /** Issues a single-use admission bound to the authenticated participant principal. */
   admit(scope: Scope, principal: string, expiresAtMs: number): string;
   advance(scope: Scope): Promise<void>;
@@ -108,7 +110,8 @@ export type CredentialContext = ConnectionContext & (
 export function connectLocal<Public = unknown, Private = unknown, Choice = unknown, Input = unknown, Events extends object = {}>(
   host: RoomHost, context: CredentialContext, onEvent?: (message: Delivery<Public, Private, Choice, Events>) => void,
 ): RoomClient<Public, Private, Choice, Input, Events>;
-export function listenLoopback(host: RoomHost): Promise<Readonly<{
+/** includeProjection ends each poll with the projection that authorized the batch. */
+export function listenLoopback(host: RoomHost, options?: { includeProjection?: boolean }): Promise<Readonly<{
   url: string;
   credential(context: CredentialContext): string;
   /** Trusted unscoped host only. The synchronous callback runs once, after scope allocation and before game setup. */

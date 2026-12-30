@@ -6,7 +6,7 @@ import {
   outcomeValid, requestValid, scopeEqual, scopeValid,
 } from './protocol.mjs';
 import { createRoomClient } from './client.mjs';
-import { Room, envelope, newState } from './room.mjs';
+import { Room, envelope, guardOf, newState } from './room.mjs';
 import { bindingId, gameDefinition } from './definition.mjs';
 import { openStore } from './store.mjs';
 
@@ -99,6 +99,7 @@ export function createRoomHost({ filename = ':memory:', clock = Date.now, graceM
 
   const host = Object.freeze({
     decodeJson: decode,
+    permissionKey: guardOf,
     admit(scope, principal, expiresAtMs) {
       const room = existing(scope);
       check(room.ready && !room.state.closed, 'closed');
@@ -270,11 +271,11 @@ export function createRoomHost({ filename = ':memory:', clock = Date.now, graceM
         await room.order(async () => deliver(await room.command(connection, request)));
       });
     },
-    poll(connection, deliver) {
+    poll(connection, deliver, includeProjection) {
       return carrierOrder(connection, () => {
         check(connection.scope && connection.memberId, 'forbidden');
         const room = existing(connection.scope);
-        return room.order(async () => deliver(await room.poll(connection)));
+        return room.order(async () => deliver(await room.poll(connection, includeProjection)));
       });
     },
     disconnect(connection) {
@@ -324,7 +325,7 @@ export function connectLocal(host, context, onEvent) {
 // Transport-private authentication. An HTTP request carries one JSON command; the
 // paired NDJSON response ends with the reply, preceded only by authorized catch-up.
 // GET /events polls the same delivery stream. Neither endpoint accepts a principal.
-export async function listenLoopback(host) {
+export async function listenLoopback(host, { includeProjection = false } = {}) {
   const control = controls.get(host);
   check(control);
   const sessions = new Map();
@@ -361,7 +362,7 @@ export async function listenLoopback(host) {
       if (method === 'POST' && path === '/command') {
         const text = await body(req);
         await control.command(connection, text, deliver);
-      } else if (method === 'GET' && path === '/events') await control.poll(connection, deliver);
+      } else if (method === 'GET' && path === '/events') await control.poll(connection, deliver, includeProjection);
       else throw new RoomError('malformed');
     } catch (error) {
       if (!res.destroyed) send(res, 400, [control.error(error)]);

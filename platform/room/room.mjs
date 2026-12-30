@@ -7,7 +7,7 @@ import {
 const historyLimit = 128;
 const binding = (seatId, generation) => ({ seatId, generation });
 const selection = ({ gameId, definitionVersion }) => ({ gameId, definitionVersion });
-const guardOf = ({ authority, revision, deadlineMs, private: observation, choices }) =>
+export const guardOf = ({ authority, revision, deadlineMs, private: observation, choices }) =>
   canonical([authority, revision, deadlineMs, observation, choices]);
 const sameOffer = (offer, memberId, time) => offer.memberId === memberId && time < offer.expiresAtMs;
 const memberState = (principal) => ({ principal, authority: null, epoch: 0, sequence: 0, lastSeen: 0,
@@ -722,16 +722,23 @@ export class Room {
     return {};
   }
 
-  async poll(connection) {
+  async poll(connection, includeProjection = false) {
     const memberId = this.requireConnection(connection);
     await this.settleClock();
     this.requireConnection(connection);
     const member = this.state.members.get(memberId);
     const live = this.members.get(memberId);
     member.lastSeen = this.time;
-    if (live.pending.length) await this.project(memberId, member);
+    const projection = includeProjection || live.pending.length ? await this.project(memberId, member) : null;
     const events = [];
-    for (const event of live.pending) if (this.deliverable(memberId, event)) events.push(this.eventDelivery(memberId, event));
+    for (const event of live.pending) {
+      if (includeProjection && event.name === 'projection') continue;
+      if (this.deliverable(memberId, event)) events.push(this.eventDelivery(memberId, event));
+    }
+    // This projection is the exact permission cut used to filter this batch.
+    if (includeProjection) events.push(this.eventDelivery(memberId, {
+      name: 'projection', value: projection, authority: member.authority, guard: live.permissions,
+    }));
     live.pending.length = 0;
     this.store.outbox?.clear(memberId);
     this.save();

@@ -13,12 +13,6 @@ const deliveryFor = (member, { seatId, generation }) => {
   const delivery = member.delivery;
   return delivery?.seatId === seatId && delivery.generation === generation ? delivery : null;
 };
-// Room compares the structured permission cut, not the public view or object key order.
-const eventGuard = ({ authority, revision, deadlineMs, private: observation, choices }) => authority &&
-  JSON.stringify([authority, revision, deadlineMs, observation, choices], (_, value) =>
-    value && typeof value === 'object' && !Array.isArray(value)
-      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
-      : value);
 const credential = () => randomBytes(32).toString('base64url');
 const invitePattern = /^[A-Z2-7]{12}$/;
 const codeAlphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -237,7 +231,7 @@ export async function listenLobby({
     try {
       const { result } = await client.request('resume', { ...selection, memberId: member.id, after: member.cursor }, room.scope);
       member.authority = result.projection.authority;
-      if (incoming) eventWindow(member, eventGuard(result.projection), incoming);
+      if (incoming) eventWindow(member, member.authority && sdkHost.permissionKey(result.projection), incoming);
       incoming = null;
       member.client = client;
       member.graceUntil = null;
@@ -369,20 +363,20 @@ export async function listenLobby({
       phase = delayed?.phase ?? 'lobby';
       if (delayed && active) game = { public: delayed.public };
     } else if (active && phase !== 'lobby') {
-      let { result, serverTimeMs } = await member.client.request('snapshot', {});
-      let events;
+      let result, serverTimeMs, events;
       if (!legacyTurns && eventNames.size) {
-        const incoming = result.authority ? (await member.client.poll()).filter(isGameEvent) : [];
-        if (member.delivery || incoming.length) {
-          const before = eventGuard(result);
-          if (member.delivery?.guard !== before) member.delivery = null;
-          // Poll does not return a projection and may advance the Room clock.
-          // Never associate its events with a different permission cut.
-          ({ result, serverTimeMs } = await member.client.request('snapshot', {}));
-          const after = eventGuard(result);
-          events = eventWindow(member, after, before === after ? incoming : null);
+        const incoming = await member.client.poll();
+        const cut = incoming.pop();
+        if (cut?.result.name === 'projection') {
+          result = cut.result.value;
+          serverTimeMs = cut.serverTimeMs;
+          events = eventWindow(member, result.authority && sdkHost.permissionKey(result), incoming.filter(isGameEvent));
+        } else {
+          // A cursor gap invalidates the batch. Recover only the current view.
+          member.delivery = null;
         }
       }
+      if (!result) ({ result, serverTimeMs } = await member.client.request('snapshot', {}));
       ({ authority } = result);
       game = { public: result.public };
       if (authority) {
@@ -641,7 +635,7 @@ export async function listenLobby({
   }
 
   try {
-    carrier = await listenLoopback(sdkHost);
+    carrier = await listenLoopback(sdkHost, { includeProjection: !legacyTurns && eventNames.size > 0 });
     server = createServer(handle);
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
