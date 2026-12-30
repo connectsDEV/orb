@@ -397,6 +397,11 @@ for (const [description, settings, code = 'unreviewed_dependency'] of [
   ['an embedded document with its own script', {
     html: '<iframe srcdoc="&lt;script src=omitted.js&gt;&lt;/script&gt;"></iframe>',
   }],
+  ['an inline event handler in a template', { html: '<template><button onclick="run()">Play</button></template>' }],
+  ['an executable navigation target', { html: '<a href=" Java&#9;Script:run()">Play</a>' }],
+  ['a nested browsing context', { html: '<iframe src="other.html"></iframe>' }],
+  ['an embedded object', { html: '<object data="other.html"></object>' }],
+  ['an automatic document redirect', { html: '<meta http-equiv="Refresh" content="0;url=other.html">' }],
   ['an import map', { html: '<script type="importmap">{"imports":{}}</script>' }],
   ['a base URL', { html: '<base href="/"><title>Closure</title>' }],
   ['a script loader with an unreviewed module type', {

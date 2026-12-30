@@ -6,6 +6,8 @@ import { ReleaseError, requireThat } from '../../kit/release-policy.mjs';
 const jsPath = /\.m?js$/;
 const htmlPath = /\.html?$/;
 const htmlNamespace = 'http://www.w3.org/1999/xhtml';
+const embeddedDocuments = new Set(['iframe', 'frame', 'object', 'embed']);
+const navigationAttributes = new Set(['href', 'action', 'formaction']);
 const classicScriptTypes = new Set(['', 'text/javascript', 'application/javascript', 'text/ecmascript', 'application/ecmascript']);
 const dataScriptTypes = new Set(['application/json', 'application/ld+json']);
 const utf8 = new TextDecoder('utf-8', { fatal: true });
@@ -101,6 +103,17 @@ function walkHtml(source, load, importFromInline) {
   while (pending.length) {
     const node = pending.pop();
     const attr = name => node.attrs.find(item => item.name === name && !item.namespace)?.value;
+    // The module graph cannot account for a second document or code in attributes.
+    if (node.tagName) {
+      reviewed(node.tagName !== 'base' && !embeddedDocuments.has(node.tagName));
+      for (const { name, value } of node.attrs) {
+        reviewed(!name.startsWith('on'));
+        if (navigationAttributes.has(name)) {
+          reviewed(!/^[\u0000-\u0020]*javascript:/i.test(value.replace(/[\t\n\r]/g, '')));
+        }
+      }
+      if (node.tagName === 'meta') reviewed(attr('http-equiv')?.trim().toLowerCase() !== 'refresh');
+    }
     if (node.tagName === 'script') {
       reviewed(node.namespaceURI === htmlNamespace && attr('language') === undefined &&
         attr('for') === undefined && attr('event') === undefined);
@@ -121,8 +134,6 @@ function walkHtml(source, load, importFromInline) {
       const as = attr('as')?.toLowerCase();
       if (rel.includes('modulepreload') || (rel.includes('preload') && as === 'script')) load(attr('href'), 'script');
       if (rel.includes('stylesheet') || (rel.includes('preload') && as === 'style')) load(attr('href'), 'stylesheet');
-    } else {
-      reviewed(node.tagName !== 'base' && !(node.tagName === 'iframe' && attr('srcdoc') !== undefined));
     }
     if (node.content) pending.push(node.content); // parse5 stores template descendants separately.
     if (node.childNodes) for (const child of node.childNodes) pending.push(child);
