@@ -49,6 +49,30 @@ directory for each package. This check does not install or run the package,
 test a binding, build a native binary, deploy, check a ledger or grant rights.
 Do not publish any output.
 
+## Upgrade and remove the private web helpers
+
+In a full private checkout with the approved history and `tar`, set
+`BAGLE_HELPER_LIFECYCLE=1` for `node tools/release/helper-lifecycle.mjs` only
+after approval. This is an offline rehearsal, not a command for an exported ZIP.
+It packs Room and Lobby from `9d3ab1f9` (0.1.0) and `6c2d1390` (0.2.0) and
+prints each tarball's SHA-256. It installs the old pair alongside a separate
+practice policy in a temporary consumer, replaces both helpers together, then
+removes just those helpers. No lifecycle scripts, game or listener are needed.
+
+For a project using the same reviewed private tarballs, stop its host and save
+the existing manifest and lock first. From the project directory:
+
+```sh
+npm install --offline --ignore-scripts --no-audit --no-fund ./bagle-room-0.2.0.tgz ./bagle-lobby-0.2.0.tgz
+```
+
+Keep both tarballs with the updated lock. The Room protocol stays at v2, but
+0.1.0 does not export `@bagle/room/motion`. Update imports before using new
+helpers. To remove them, detach their imports and host startup code, then run
+`npm uninstall --offline --ignore-scripts --no-audit --no-fund @bagle/room @bagle/lobby`.
+Check the manifest and lock diff and run the project's own checks. Package
+replacement does not migrate running rooms, stored state or application code.
+
 ## Review inventory changes
 
 Add new platform source files by exact tracked path in `platform-policy.mjs`.
