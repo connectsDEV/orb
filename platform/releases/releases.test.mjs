@@ -330,7 +330,9 @@ test('reviewed builds accept exact cyclic modules and a pinned server package wi
       <link rel="modulepreload" href="/ui/start.mjs">
       <script type="module">import './ui/start.mjs';</script>
       <script src="./classic.js"></script>`,
-    server: `import '@fixture/runtime'; export const boot = () => import('./second.mjs');`,
+    server: `import '@fixture/runtime'; export const boot = () => import('./second.mjs');
+      const label = { process: 'process.env', env: 'import.meta.env' };
+      export const metadata = [label.process, label.env, import.meta.url];`,
     serverFiles: { 'server/second.mjs': 'export { boot } from "./game.mjs";' },
     publicFiles: {
       'ui/start.mjs': `export { other } from './other.mjs';
@@ -392,6 +394,16 @@ for (const [description, settings, code = 'unreviewed_dependency'] of [
   ['a CommonJS load of a pinned name', {
     server: 'module["require"]("@fixture/runtime");', dependencies: { '@fixture/runtime': 'opaque bytes' },
   }],
+  ['a server environment read', { server: 'export const read = () => process.env.VALUE;' }],
+  ['a shadowed process parameter', { server: 'export const read = process => process.env;' }],
+  ['a process handle passed to another function', { server: 'inspect(process);' }],
+  ['an inline global process read', { html: '<script>globalThis.process?.env.VALUE</script>' }],
+  ['a computed global process read', { server: 'global[`process`].env.VALUE;' }],
+  ['a destructured process handle', { server: 'const { process: runtime } = globalThis;' }],
+  ['a public bundler environment read', { publicFiles: { 'ui.mjs': 'export const env = import.meta.env;' } }],
+  ['a computed bundler environment read', { server: 'export const value = import.meta["env"].VALUE;' }],
+  ['a dynamic module metadata key', { server: 'export const read = key => import.meta[key];' }],
+  ['a destructured bundler environment', { html: '<script type="module">const {env: config} = import.meta;</script>' }],
   ['a destructured CommonJS loader', { server: 'const { require: load } = module; load("omitted");' }],
   ['a reassigned CommonJS loader', { server: 'let load; ({ ["require"]: load } = globalThis); load("omitted");' }],
   ['an embedded document with its own script', {

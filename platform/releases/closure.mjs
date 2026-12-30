@@ -29,10 +29,15 @@ function staticString(node) {
   return null;
 }
 
-function checkLoaderProperty(owner, key, computed) {
-  if (owner?.type !== 'Identifier' || !['module', 'globalThis', 'global'].includes(owner.name)) return;
+const restrictedIdentifier = node => node.type === 'Identifier' && (node.name === 'require' || node.name === 'process');
+
+function checkHostProperty(owner, key, computed) {
+  const metadata = owner?.type === 'MetaProperty' && owner.meta.name === 'import';
+  const global = owner?.type === 'Identifier' && ['globalThis', 'global'].includes(owner.name);
+  const commonJs = owner?.type === 'Identifier' && owner.name === 'module';
+  if (!metadata && !global && !commonJs) return;
   const name = computed || key.type === 'Literal' ? staticString(key) : key.name;
-  reviewed(typeof name === 'string' && name !== 'require');
+  reviewed(typeof name === 'string' && (metadata ? name !== 'env' : name !== 'require' && (!global || name !== 'process')));
 }
 
 function walkScript(source, sourceType, edge) {
@@ -61,7 +66,7 @@ function walkScript(source, sourceType, edge) {
         edge(staticString(node.source));
         break;
       case 'MemberExpression':
-        checkLoaderProperty(node.object, node.property, node.computed);
+        checkHostProperty(node.object, node.property, node.computed);
         break;
       case 'VariableDeclarator':
       case 'AssignmentExpression':
@@ -69,7 +74,7 @@ function walkScript(source, sourceType, edge) {
         const pattern = node.id ?? node.left;
         if (pattern.type === 'ObjectPattern') {
           for (const property of pattern.properties) {
-            if (property.key) checkLoaderProperty(node.init ?? node.right, property.key, property.computed);
+            if (property.key) checkHostProperty(node.init ?? node.right, property.key, property.computed);
           }
         }
         break;
@@ -81,12 +86,12 @@ function walkScript(source, sourceType, edge) {
       if (Array.isArray(child)) {
         for (const item of child) {
           if (!item?.type) continue;
-          reviewed(item.type !== 'Identifier' || item.name !== 'require');
+          reviewed(!restrictedIdentifier(item));
           pending.push(item);
         }
       } else if (child.type) {
-        // Reject references to the CommonJS loader, not ordinary object keys or properties.
-        if (child.type === 'Identifier' && child.name === 'require') {
+        // Reject host capability references, not ordinary object keys or properties.
+        if (restrictedIdentifier(child)) {
           reviewed((key === 'property' && !node.computed) || (key === 'key' && !node.computed));
         }
         pending.push(child);
