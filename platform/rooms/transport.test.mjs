@@ -17,7 +17,7 @@ const wire = (op, data = {}, scopeAt = scope) => ({ scope: scopeAt, op, data });
 const link = (identity = grant) => carrier({ grant: identity, memberId: null, epoch: 0, authority: null, lastFrame: -1 }, scope);
 
 // Exercise real SQLite state, with an adapter for the storage call shape. This is not workerd.
-function localStorage(db, beforeCommit) {
+function localStorage(db, fault) {
   return {
     sql: { exec: (statement, ...params) => {
       if (!params.length && /CREATE TABLE IF NOT EXISTS/.test(statement)) {
@@ -35,8 +35,15 @@ function localStorage(db, beforeCommit) {
     } },
     transactionSync(work) {
       db.exec('BEGIN IMMEDIATE');
-      try { const result = work(); beforeCommit?.(); db.exec('COMMIT'); return result; }
-      catch (error) { db.exec('ROLLBACK'); throw error; }
+      let result;
+      try {
+        result = work();
+        fault('commit');
+        db.exec('COMMIT');
+      } catch (error) { db.exec('ROLLBACK'); throw error; }
+      // The write is durable even when the storage layer loses its acknowledgment.
+      fault('acknowledgment');
+      return result;
     },
     async getAlarm() { return db.prepare('SELECT deadline FROM local_alarm').get()?.deadline ?? null; },
     async setAlarm(deadline) { db.prepare('INSERT INTO local_alarm VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET deadline = excluded.deadline').run(deadline); },
@@ -48,18 +55,19 @@ function harness(t) {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
   db.exec(`${gameSchema} CREATE TABLE local_alarm (id INTEGER PRIMARY KEY, deadline INTEGER NOT NULL) STRICT;`);
-  let failCommit = false;
-  const storage = localStorage(db, () => {
-    if (!failCommit) return;
-    failCommit = false;
-    throw new Error('Injected SQLite commit failure');
+  let failure;
+  const storage = localStorage(db, phase => {
+    if (phase !== failure) return;
+    failure = undefined;
+    throw new Error(`Injected SQLite ${phase} failure`);
   });
   let time = startMs;
   const clock = () => time;
   const dispatched = [];
   return {
     at: offset => { time = startMs + offset; },
-    failNextCommit: () => { failCommit = true; },
+    failNextCommit: (phase = 'commit') => { failure = phase; },
+    terminalStatus: id => db.prepare('SELECT status FROM submissions WHERE submission_id=?').get(id).status,
     failDelivery() {
       const before = db.prepare('SELECT ordinal FROM room_delivery_outbox ORDER BY ordinal').all();
       db.exec(`CREATE TEMP TRIGGER reject_delivery BEFORE INSERT ON room_delivery_outbox
@@ -263,9 +271,9 @@ test('a rolled-back poll poisons the carrier and preserves its undelivered RPC f
   assert.deepEqual((await awake.poll(replacement)).filter(reply => reply.result.name !== 'projection'), []);
 });
 
-for (const failure of ['insert', 'commit']) {
+for (const failure of ['insert', 'commit', 'acknowledgment']) {
 test(`terminal receipt and confirmation recover together after failed ${failure} without resubmission`, async t => {
-  const { adapter, failNextCommit, failDelivery, dispatched } = harness(t);
+  const { adapter, failNextCommit, failDelivery, dispatched, terminalStatus } = harness(t);
   const room = adapter();
   await room.create(beacon);
   const ada = link();
@@ -274,12 +282,12 @@ test(`terminal receipt and confirmation recover together after failed ${failure}
   const action = { ...lease, revision, choice: 'hold', key: 'terminal-rollback' };
   const { epoch, sequence, result: { submissionId } } = await command(room, ada, 'action', action);
 
-  // Abort between the receipt update and delivery, or just before commit.
-  const verifyRollback = failure === 'insert' ? failDelivery() : failNextCommit();
+  const verifyRollback = failure === 'insert' ? failDelivery() : failNextCommit(failure);
   await assert.rejects(() => room.order(() => room.fixture({ submissionId })), { code: 'unavailable' });
   await assert.rejects(() => room.order(() => room.fixture({ submissionId })), { code: 'unavailable' });
 
   verifyRollback?.(submissionId);
+  assert.equal(terminalStatus(submissionId), failure === 'acknowledgment' ? 'applied' : 'proposed');
   const recovered = adapter();
   await recovered.start();
   const replacement = link();
