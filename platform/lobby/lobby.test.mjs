@@ -45,7 +45,7 @@ const text = { type: 'string', maxLength: 100 };
 const calibrate = { task: 'calibrate', setting: 4 };
 const verify = { task: 'verify', setting: 8 };
 
-function openConsole({ hidePrivateAt, ...options }) {
+function openConsole({ hidePrivateAt, notifications, ...options }) {
   return listenLobby({
     ...options,
     room,
@@ -102,6 +102,9 @@ function openConsole({ hidePrivateAt, ...options }) {
           advance() {
             const events = queued;
             queued = [];
+            for (const value of notifications?.splice(0) ?? []) {
+              events.push({ ...holders.get('south'), name: 'setting', value });
+            }
             return { events };
           },
         };
@@ -160,6 +163,26 @@ test('headless lobby plays a structured choice once and exposes ordered events o
   assert.equal(replacement.you.receipt, null);
   tick(7000);
   assert.deepEqual(await call('action', { revision: 2, choice: verify }, spectator.session, 409), { error: 'stale' });
+});
+
+test('a fresh projection after overflow permits new directed events during reconnect grace', async t => {
+  const notifications = [];
+  const { call, create, invite, enter, ready, state, tick } = await open(t, { notifications }, openConsole);
+  const host = await create('Ada');
+  const guest = await enter('Bo', await invite(host.session, 'player'));
+  await ready(host.session);
+  await ready(guest.session);
+  await call('start', {}, host.session);
+  notifications.push(...Array.from({ length: 129 }, (_, i) => i));
+  tick(1);
+  const current = await state(guest.session);
+  assert.equal(current.room.game.events.at(-1).value, 128);
+  await call('disconnect', {}, guest.session);
+  notifications.push(130);
+  tick(1);
+  await state(host.session);
+  const resumed = (await call('resume', {}, guest.session)).state;
+  assert.equal(resumed.room.game.events.at(-1).value, 130);
 });
 
 test('same-generation permission loss clears cached structured events on poll and resume', async t => {

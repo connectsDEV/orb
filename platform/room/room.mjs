@@ -736,9 +736,17 @@ export class Room {
       if (this.deliverable(memberId, event)) events.push(this.eventDelivery(memberId, event));
     }
     // This projection is the exact permission cut used to filter this batch.
-    if (includeProjection) events.push(this.eventDelivery(memberId, {
-      name: 'projection', value: projection, authority: member.authority, guard: live.permissions,
-    }));
+    if (includeProjection) {
+      const cut = this.eventDelivery(memberId, {
+        name: 'projection', value: projection, authority: member.authority, guard: live.permissions,
+      });
+      events.push(cut);
+      if (live.gap) {
+        live.replayFloor = cut.sequence;
+        live.gap = false;
+      }
+      live.projection = canonical(projection);
+    }
     live.pending.length = 0;
     this.store.outbox?.clear(memberId);
     this.save();

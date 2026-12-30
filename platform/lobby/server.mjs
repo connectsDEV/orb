@@ -108,7 +108,9 @@ export async function listenLobby({
     } : onEvent,
   });
 
-  function eventWindow(member, guard, incoming) {
+  const projectedPoll = !legacyTurns && eventNames.size > 0;
+  function eventWindow(member, projection, incoming) {
+    const guard = projection.authority && sdkHost.permissionKey(projection);
     if (member.delivery?.guard !== guard) member.delivery = null;
     if (guard && incoming?.length) {
       const { events } = member.delivery ?? (member.delivery = { guard, events: [] });
@@ -225,13 +227,13 @@ export async function listenLobby({
   async function resume(room, member) {
     // RoomClient invokes callbacks before returning the resume projection. Room
     // already checked these contiguous pushes against that exact projection.
-    let incoming = !legacyTurns && eventNames.size ? [] : null;
+    let incoming = projectedPoll ? [] : null;
     const client = roomClient('participant', member.principal, room.scope, member,
       incoming ? event => { if (incoming && isGameEvent(event)) incoming.push(event); } : undefined);
     try {
       const { result } = await client.request('resume', { ...selection, memberId: member.id, after: member.cursor }, room.scope);
       member.authority = result.projection.authority;
-      if (incoming) eventWindow(member, member.authority && sdkHost.permissionKey(result.projection), incoming);
+      if (incoming) eventWindow(member, result.projection, incoming);
       incoming = null;
       member.client = client;
       member.graceUntil = null;
@@ -364,13 +366,13 @@ export async function listenLobby({
       if (delayed && active) game = { public: delayed.public };
     } else if (active && phase !== 'lobby') {
       let result, serverTimeMs, events;
-      if (!legacyTurns && eventNames.size) {
+      if (projectedPoll) {
         const incoming = await member.client.poll();
         const cut = incoming.pop();
         if (cut?.result.name === 'projection') {
           result = cut.result.value;
           serverTimeMs = cut.serverTimeMs;
-          events = eventWindow(member, result.authority && sdkHost.permissionKey(result), incoming.filter(isGameEvent));
+          events = eventWindow(member, result, incoming.filter(isGameEvent));
         } else {
           // A cursor gap invalidates the batch. Recover only the current view.
           member.delivery = null;
@@ -635,7 +637,7 @@ export async function listenLobby({
   }
 
   try {
-    carrier = await listenLoopback(sdkHost, { includeProjection: !legacyTurns && eventNames.size > 0 });
+    carrier = await listenLoopback(sdkHost, { includeProjection: projectedPoll });
     server = createServer(handle);
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
