@@ -491,8 +491,9 @@ async function portableAchievement(directory) {
     const { result: { submissionId } } = await client.request('action', {
       ...authority, revision: projection.revision, key: 'pass', choice: 'pass',
     });
+    assert(pending && pending === submissionId, 'The game did not receive this pass.');
     scored = true;
-    assert.equal((await roomHost.acknowledge(match.scope, submissionId, 'applied')).status, 'applied');
+    assert.equal((await roomHost.acknowledge(match.scope, pending, 'applied')).status, 'applied');
     const score = matches.recordScore(match.scope, submissionId, 1);
     assert.deepEqual(score, { status: 'recorded', points: 3 });
     assert.throws(() => source.consent(player.sessionToken, request), { code: 'not_earned' });

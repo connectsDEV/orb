@@ -50,7 +50,9 @@ function wDeposits(directory) {
       { routeId: south.routeId, amountStroops: '500', digest: routeDigest(deposits[1]) },
     ], releases: [] };
   const path = join(directory, 'routes.sqlite');
-  using book = openSponsorRoutes({ path, approval, approvedDigest: routeDigest(approval) }, { creator, operator, sponsors });
+  // Reviewed synthetic bindings; a changed fixture must not approve itself.
+  using book = openSponsorRoutes({ path, approval,
+    approvedDigest: 'cd6f27b05a129bdbc445552f810ad211530fcf5801e051a17ca07b8d90837c3a' }, { creator, operator, sponsors });
   const refs = routes.map(route => book.issue(sponsors.get(route.sponsorId), route.routeId));
   assert.notEqual(refs[0].address, refs[1].address);
   assert.ok(refs.every(({ address, kind }, i) => address.startsWith('W') && address === f.w(routes[i].routeId) && kind === 'deposit-reference'));
@@ -59,7 +61,8 @@ function wDeposits(directory) {
   const tagMismatch = refusal(() => book.credit(operator, scope(north), wrongTag), /does not match/);
   for (const [i, route] of routes.entries()) book.credit(operator, scope(route), deposits[i]);
   const replay = refusal(() => book.credit(operator, scope(north), deposits[0]), /Replayed transaction or event coordinates/);
-  const report = auditSponsorRoutes({ manifest, approvedDigest: routeDigest(manifest), opening, closing, captures: deposits,
+  const report = auditSponsorRoutes({ manifest, approvedDigest: '8742cd6396b27c8b64f1f27c92637b36faec85a1d329bf034958b82b6629bc4b',
+    opening, closing, captures: deposits,
     allocations: book.auditCut(operator) });
   assert.equal(report.matches, true, 'W deposit route allocations and pool must match the reviewed synthetic XDR');
   assert.equal(report.pool.unattributedStroops, '0');

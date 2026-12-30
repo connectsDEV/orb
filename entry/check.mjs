@@ -7,6 +7,7 @@ const groups = new Map([
   ['treasury', 'Sponsor treasury'], ['services', 'Metering and markets'], ['policy', 'Deposits, approval and fleet'],
 ]);
 const root = resolve(import.meta.dirname, '..');
+const nativeGroups = new Set(['services', 'policy']);
 const inputs = ['POLICY_TEST_WASM', 'FLEET_TEST_WASM', 'BADGE_V1_TEST_WASM', 'BADGE_V2_TEST_WASM',
   'VERDICT_TEST_WASM', 'METERING_HOST', 'MARKET_TEST_WASM', 'MARKET_ACCEPTANCE_HOST', 'QUALIFIED_MARKET_HOST'];
 
@@ -22,7 +23,7 @@ async function loadBuild() {
 
 function exercise(id) {
   return new Promise((accept, reject) => {
-    const child = fork(import.meta.filename, [id], { cwd: root, stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
+    const child = fork(import.meta.filename, [id], { cwd: root, execArgv: [], stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
     let rows;
     child.once('message', value => { rows = value; });
     child.once('error', reject);
@@ -36,7 +37,7 @@ function exercise(id) {
 export async function checkAll(report, native = true) {
   let passed = true;
   for (const [id, title] of groups) {
-    if (!native && ['services', 'policy'].includes(id)) {
+    if (!native && nativeGroups.has(id)) {
       report({ title, state: 'Needs --proofs' });
       passed = false;
       continue;
@@ -57,7 +58,7 @@ export async function checkAll(report, native = true) {
 if (import.meta.main) {
   const id = process.argv[2];
   if (process.send && groups.has(id)) {
-    if (id === 'services' || id === 'policy') await loadBuild();
+    if (nativeGroups.has(id)) await loadBuild();
     const { run } = await import(`./${id}.mjs`);
     const rows = await run();
     process.send(rows.map(({ title, outcome, refusal, limitation }) => {

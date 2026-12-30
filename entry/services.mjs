@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 import { assertQualifiedWasm, verifyCapacityCapture } from '../platform/market/index.mjs';
 import { runQualifiedExercise } from '../platform/market/qualified.mjs';
 import { openHost } from '../platform/market/qualified-run.mjs';
-import { fingerprint, reconcile } from '../platform/service-evidence/reconcile.mjs';
+import { reconcile } from '../platform/service-evidence/reconcile.mjs';
 
 const execute = promisify(execFile);
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -30,16 +30,25 @@ async function streamingMpp(directory, meteringHost, channelWasm) {
   const output = join(directory, 'mpp');
   await mkdir(output);
   const options = processOptions(directory);
-  await execute(process.execPath, ['--permission', '--allow-child-process', `--allow-fs-read=${root}`,
+  const { stdout } = await execute(process.execPath, ['--test-reporter=tap', '--permission', '--allow-child-process', `--allow-fs-read=${root}`,
     `--allow-fs-read=${directory}`, `--allow-fs-write=${directory}`, sdkExercise, '--isolated-100', output], {
     ...options, env: { ...options.env, BAGLE_METERING_HOST: meteringHost, BAGLE_CHANNEL_WASM: channelWasm },
   });
+  const pins = new Map();
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line.startsWith('# {"name":')) continue;
+    const { name, observationsSha256 } = JSON.parse(line.slice(2));
+    assert(!pins.has(name), 'Duplicate metering diagnostic');
+    pins.set(name, observationsSha256);
+  }
   async function readPhase(name) {
     const report = await readJson(join(output, `${name}.report.json`));
     const observations = await readJson(join(output, `${name}.observations.json`));
-    return reconcile(report, observations, fingerprint(observations));
+    assert.match(pins.get(name) ?? '', /^[a-f0-9]{64}$/, `Missing diagnostic for ${name}`);
+    return reconcile(report, observations, pins.get(name));
   }
-  const [held, pending, closed] = await Promise.all([readPhase('held'), readPhase('pending'), readPhase('closed')]);
+  const [held, pending, measured, closed] = await Promise.all(['held', 'pending', 'measured', 'closed'].map(readPhase));
+  assert.equal(measured.charges.heldStroops, '7');
   const { charges, game, attempts } = closed;
   const [accepted, rejected, late] = attempts;
   const amounts = accepted.increments.map(row => row.cumulativeStroops);
