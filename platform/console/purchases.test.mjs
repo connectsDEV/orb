@@ -42,6 +42,10 @@ test('repeatable cosmetic: two independent approvals, receipt recoveries and dur
     ['a retry that added inventory', cut => { cut.inventory.afterRetries++; }, /inventory differs/],
     ['a payout inferred from the original proof', cut => { cut.proof.payout = 'settled'; }, /original local proof/],
     ['an altered public split', cut => { cut.catalog.split[0].stroops = '30001'; }, /split differs/],
+    ['a redirected stroop with an unchanged total', cut => {
+      cut.catalog.split[0].stroops = '30001';
+      cut.catalog.split[1].stroops = '24999';
+    }, /split differs/],
     ['unredacted nested data', cut => { cut.orders[0].approval.credential = 'not-redacted'; }, /unexpected or missing fields/],
   ]) {
     await t.test(`rejects ${name}`, () => {

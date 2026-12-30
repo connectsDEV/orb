@@ -9,6 +9,7 @@ export function reconcileAccounts(bytes, pin) {
     fingerprint(cut) === pin && cut.project === cut.purchases.projectId);
   const sales = reconcilePurchases(cut.purchases);
   const service = reconcile(cut.report, cut.observations, fingerprint(cut.observations));
+  check(service.projectId === cut.project);
   return { sales, service };
 }
 

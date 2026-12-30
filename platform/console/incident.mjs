@@ -3,10 +3,10 @@ import { exercise, first, next, second } from '../service-evidence/exercise.mjs'
 
 // One disposable allocation per desk project. The controlled host supplies the
 // fixture observations; the browser never submits usage, price or effect data.
-export async function openIncident() {
+export async function openIncident(projectId) {
   let dispose;
   let f;
-  try { f = await exercise({ after(cleanup) { dispose = cleanup; } }, null, { fund: false }); }
+  try { f = await exercise({ after(cleanup) { dispose = cleanup; } }, null, { fund: false, projectId }); }
   catch (error) { await dispose?.(); throw error; }
   const { operator, sponsor, observer } = f.roles;
   const offers = actor => [first, second].map(request => f.service.offer(actor, request.grantId));
@@ -32,11 +32,11 @@ export async function openIncident() {
     pending = await f.measure(second);
   }
   async function recover() {
-    check(phase === 'stopped' && pending, 'pending_effect');
+    check(phase === 'stopped', 'pending_effect');
     await f.restart();
-    const { approvalDigest, allocationId, charges } = f.service.read(operator);
-    check(charges.heldStroops === '0', 'pending_effect');
-    if (!f.service.read(operator).attempts.at(-1).effect.late) {
+    const { approvalDigest, allocationId, charges, attempts } = f.service.read(operator);
+    check(charges.heldStroops === '0' && (pending || attempts.length === 0), 'pending_effect');
+    if (pending && !attempts.at(-1).effect.late) {
       check(await f.service.deliver(operator, pending, 'push') === 'late', 'pending_effect');
     }
     const scope = { approvalDigest, allocationId };
@@ -62,7 +62,7 @@ export async function openIncident() {
       if (action === 'revoke') {
         check(['offered', 'interrupted'].includes(phase), 'closed');
         f.service.stop(actor);
-        phase = phase === 'offered' ? 'cancelled' : 'stopped';
+        phase = offers(actor)[0].funded ? 'stopped' : 'cancelled';
         return;
       }
       check(action === 'approve' && phase === 'offered', 'closed');

@@ -5,8 +5,6 @@ import { createRoomHost, listenLoopback } from '../room/node.mjs';
 import { check, fields, int } from '../room/protocol.mjs';
 import { beacon, beaconDefinition } from '../room/beacon/index.mjs';
 import { createMatch, gameFactory } from './match.mjs';
-import { openIncident } from './incident.mjs';
-import { runPurchaseExercise, reconcilePurchases } from './purchases.mjs';
 
 const cosmetics = ['crest', 'banner', 'lantern'];
 const permissions = {
@@ -127,6 +125,7 @@ export async function openProject(name, studio, storePath, requireStudio) {
       case 'purchases': {
         blocked();
         check(!purchases && eventIds.has(eventId), 'conflict');
+        const { runPurchaseExercise, reconcilePurchases } = await import('./purchases.mjs');
         purchases = await runPurchaseExercise({ projectId: name, seasonId: inspect(eventId).seasonId });
         sales = { ...reconcilePurchases(purchases), orders: purchases.orders.map(({ orderId, receiptId, verification, grant }) =>
           ({ orderId, receiptId, verification, grant })) };
@@ -135,7 +134,7 @@ export async function openProject(name, studio, storePath, requireStudio) {
       case 'incident':
         blocked();
         check(!incident, 'conflict');
-        incident = await openIncident();
+        incident = await (await import('./incident.mjs')).openIncident(name);
         break;
       case 'approve': case 'measure': case 'resolve': case 'revoke':
         check(incident, 'unavailable');

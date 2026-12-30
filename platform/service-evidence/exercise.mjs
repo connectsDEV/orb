@@ -31,7 +31,8 @@ export function delta({ stepId, chunkId, maximumPromptTokens: promptTokens, maxi
     reportedChargesUsd, gatewayEstimateUsd: start ? '0.19' : null, choice: start ? null : 'push' };
 }
 
-export async function exercise(t, sdk, { fund = true } = {}) {
+export async function exercise(t, sdk, { fund = true, projectId = beaconBuild.projectId } = {}) {
+  const build = { ...beaconBuild, projectId };
   const directory = mkdtempSync(join(tmpdir(), 'bagle-service-'));
   const f = { roles: Object.fromEntries(['owner', 'creator', 'sponsor', 'player', 'operator', 'provider', 'signer', 'observer', 'auditor']
     .map(role => [role, Object.freeze({})])) };
@@ -53,14 +54,14 @@ export async function exercise(t, sdk, { fund = true } = {}) {
     writeFileSync(`${filename}.fingerprint`, randomBytes(32), { flag: 'wx', mode: 0o600 });
   }
   function openRoom() {
-    host = createRoomHost({ filename, clock, games: [beaconDefinition(({ scope }) => {
+    host = createRoomHost({ filename, clock, games: [{ ...beaconDefinition(({ scope }) => {
       game = createBeaconGame({ scope, startMs: 10_000, clock, label: () => 'Left', store: openBeaconGameStore(join(directory, 'game.sqlite')) });
       return request => game.exchange(request, { reportedOnly: true });
-    })] });
-    client = connectLocal(host, { ...beaconBuild, role: 'participant', principal: 'fixture-left' });
+    }), projectId }] });
+    client = connectLocal(host, { ...build, role: 'participant', principal: 'fixture-left' });
   }
   openRoom();
-  const admin = connectLocal(host, { ...beaconBuild, role: 'host', principal: 'fixture-host' });
+  const admin = connectLocal(host, { ...build, role: 'host', principal: 'fixture-host' });
   ({ scope } = await admin.request('create', beacon));
   const admission = host.admit(scope, 'fixture-left', now + 5000);
   const { result: { memberId } } = await client.request('join', { ...beacon, admission }, scope);

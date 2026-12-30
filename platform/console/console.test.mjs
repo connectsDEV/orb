@@ -88,6 +88,21 @@ async function openEvent(desk, version = '1.0.0', duration = 90) {
   return artifact;
 }
 
+test('revoking an unused funded offer returns the full allocation to its own project', async t => {
+  const { app, creator, player, operator } = await setup(t);
+  const sponsor = await session(app, 'sponsor', 'alpha');
+  await ok(creator('incident'));
+  await ok(sponsor('approve'));
+  await ok(player('revoke'));
+  const { state: { incident: { report } } } = await ok(operator('resolve'));
+  assert.equal(report.projectId, 'alpha');
+  assert.equal(report.charges.paidStroops, '0');
+  assert.equal(report.charges.returnedStroops, '100');
+  assert.deepEqual(report.attempts, []);
+  assert.equal((await operator('measure')).status, 409);
+  assert.equal((await operator('resolve')).status, 409);
+});
+
 test('separate consents, two orders and a late result reconcile without a third charge or delivery', async t => {
   const desk = await setup(t);
   const { app, creator, operator, player, other } = desk;

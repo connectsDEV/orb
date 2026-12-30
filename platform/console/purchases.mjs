@@ -15,7 +15,8 @@ const proofFile = new URL('../../kit/evidence/local.json', import.meta.url);
 const proofEvidence = Object.freeze({ profile: rules, version: 1, manifestDigest, digest: exampleDigest,
   context: proofContext, status: 'valid', source: 'kit/evidence/local.json', ledgerInclusion: 'not checked',
   payout: 'not established', purchaseBinding: 'none' });
-const splitRoles = ['author', 'artist'];
+const splitAmounts = { author: '30000', artist: '25000' };
+const splitRoles = Object.keys(splitAmounts);
 const scope = value => typeof value === 'string' && /^[a-z][a-z0-9-]{0,31}$/.test(value);
 const hex = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
@@ -52,6 +53,7 @@ export function reconcilePurchases(cut) {
   for (const [i, leg] of catalog.split.entries()) {
     fields(leg, ['role', 'stroops']);
     requireThat(leg.role === splitRoles[i], 'wrong split role');
+    requireThat(leg.stroops === splitAmounts[leg.role], 'split differs from approved terms');
     splitTotal += amount(leg.stroops);
   }
   requireThat(splitTotal === price, 'split differs from catalog price');
@@ -173,9 +175,8 @@ export async function runPurchaseExercise({ projectId = 'alpha', seasonId = 'win
     const bind = open();
     checkout.pinRelease(actors.owner, { projectId: localProject, buildId: selector.buildId, buildDigest: 'a4'.repeat(32),
       release: pins, maxPriceStroops: '150000', maxFeeStroops: 200, aggregateFeeStroops: Number(totalFeeCap), expiresAt: 1400, events: [] });
-    const terms = checkout.pinProduct(actors.creator, selector, { kind: 'ordinary', recipients: [
-      { address: pins.author, stroops: '30000' }, { address: pins.artist, stroops: '25000' },
-    ] });
+    const terms = checkout.pinProduct(actors.creator, selector, { kind: 'ordinary',
+      recipients: splitRoles.map(role => ({ address: pins[role], stroops: splitAmounts[role] })) });
     for (const role of splitRoles) checkout.acceptSplit(actors[role], selector, terms.pin);
     let cosmetic = bind(actors.creator, selector);
     const quantity = () => players.readPlayer(localProject, sessionToken).inventory[itemId] ?? 0;
