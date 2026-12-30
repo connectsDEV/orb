@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   Account, BASE_FEE, Contract, Keypair, Networks, StrKey, TransactionBuilder, rpc, xdr,
 } from '@stellar/stellar-sdk';
- import { checkDeployment, invocationArgs, recipients as payouts, rpcClient, transactionEvidence,
+ import { checkDeployment, invocationArgs, recipients as payouts, rpcClient, sameDeployment, transactionEvidence,
    validateConfirmed, validateInvocation, validateRelease } from './ledger.mjs';
 import { buildReceipt } from './receipt.mjs';
 import { contextFor, rules, sha256 } from './proof.mjs';
@@ -471,7 +471,7 @@ function openCheckout({ storePath, pins: suppliedPins, rpcUrl = endpoint, maxFee
     try { signed = checkedEnvelope(order, offer, body.signedXdr); }
     catch { throw new CheckoutError(400, 'The signed envelope does not match the quoted transaction and signer.'); }
     const installed = await deployment();
-    requireThat(JSON.stringify(installed) === order.deployment, 409, 'Deployment evidence changed after quotation.');
+    requireThat(sameDeployment(installed, JSON.parse(order.deployment)), 409, 'Deployment evidence changed after quotation.');
     const observed = await reconcile(order, offer);
     if (observed.status !== 'prepared') return showOrder(observed, offer);
     requireThat(signable(offer) && clock() < order.expires_at, 409, 'The prepared transaction is no longer authorized.');

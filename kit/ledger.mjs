@@ -333,6 +333,23 @@ function retained(result, ledger) {
     result.oldestLedger <= ledger && ledger <= result.latestLedger;
 }
 
+// RPC nodes report their own timings in diagnosticEvents. Keep the original
+// bytes for audit, but never let those timings decide whether a payment ran.
+function ledgerEffects(encoded) {
+  const meta = arm(decode(xdr.TransactionMeta, encoded), 'v4');
+  return new xdr.TransactionMetaV4({...meta, diagnosticEvents:[]});
+}
+
+function sameMetadata(observed, recorded) {
+  return observed === recorded || ledgerEffects(observed).equals(ledgerEffects(recorded));
+}
+
+export function sameDeployment(observed, recorded) {
+  exact(recorded, transactionFields);
+  return transactionFields.every(field => field === 'metaXdr'
+    ? sameMetadata(observed[field], recorded[field]) : observed[field] === recorded[field]);
+}
+
 async function corroborateTransaction(request, evidence) {
   const result = await request('getTransaction', {hash:evidence.hash});
   if (!result) return false;
@@ -343,10 +360,10 @@ async function corroborateTransaction(request, evidence) {
   requireThat(result.status === 'SUCCESS' && result.feeBump !== true, 'RPC transaction differs from receipt');
   const pairs = [[result.txHash, evidence.hash], [result.ledger, evidence.ledger],
     [result.applicationOrder, evidence.applicationOrder], [result.feeBump, false],
-    [result.envelopeXdr, evidence.envelopeXdr], [result.resultXdr, evidence.resultXdr],
-    [result.resultMetaXdr, evidence.metaXdr]];
-  requireThat(pairs.every(([found, expected]) => found == null || found === expected), 'RPC transaction differs from receipt');
-  return pairs.every(([found]) => found != null);
+    [result.envelopeXdr, evidence.envelopeXdr], [result.resultXdr, evidence.resultXdr]];
+  requireThat(pairs.every(([found, expected]) => found == null || found === expected) &&
+    (result.resultMetaXdr == null || sameMetadata(result.resultMetaXdr, evidence.metaXdr)), 'RPC transaction differs from receipt');
+  return result.resultMetaXdr != null && pairs.every(([found]) => found != null);
 }
 
 async function corroborateEvents(request, evidence, events) {

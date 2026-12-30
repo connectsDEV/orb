@@ -148,6 +148,15 @@ function deployment(parties) {
   return {record, instance, code, ledgerEntries};
 }
 
+export function withNodeTiming(record, nanoseconds, change = {}) {
+  const meta = xdr.TransactionMeta.fromXDR(record.metaXdr, 'base64').value;
+  const metric = new xdr.ContractEvent({ext, contractId:null, type:xdr.ContractEventType.diagnostic,
+    body:xdr.ContractEventBody.v0(new xdr.ContractEventV0({topics:[sym('core_metrics'), sym('invoke_time_nsecs')],
+      data:xdr.ScVal.scvU64(nanoseconds)}))});
+  const diagnosticEvents = [new xdr.DiagnosticEvent({inSuccessfulContractCall:true, event:metric})];
+  return {...record, metaXdr:b64(xdr.TransactionMeta.v4(new xdr.TransactionMetaV4({...meta, diagnosticEvents, ...change})))};
+}
+
 function rpcTransaction({hash:txHash, metaXdr:resultMetaXdr, ...rest}) {
   return {status:'SUCCESS', txHash, feeBump:false, resultMetaXdr, ...rest};
 }

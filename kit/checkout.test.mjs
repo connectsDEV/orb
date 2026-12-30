@@ -6,7 +6,7 @@ import { Readable } from 'node:stream';
 import test from 'node:test';
 import { Address, Keypair, Networks, SorobanDataBuilder, TransactionBuilder, nativeToScVal, xdr } from '@stellar/stellar-sdk';
 import { createCheckout } from './checkout.mjs';
-import { deployment, event, evidence, participants, rpcTransaction } from './ledger-fixture.mjs';
+import { deployment, event, evidence, participants, rpcTransaction, withNodeTiming } from './ledger-fixture.mjs';
 import { xlmSac } from './ledger.mjs';
 import { available, contextFor, prove, seal, sha256 } from './proof.mjs';
 
@@ -86,7 +86,7 @@ async function harness(t, options = {}) {
       case 'getLatestLedger': return { id: anchorHash, sequence: state.ledger, closeTime: state.closeTime };
       case 'getTransaction': {
         const { hash } = params;
-        if (hash === pins.deployHash && state.deployed) return rpcTransaction(installed.record);
+        if (hash === pins.deployHash && state.deployed) return rpcTransaction(state.deployment ?? installed.record);
         return state.observations.get(hash) ?? { status: 'NOT_FOUND', txHash: hash, latestLedger: state.ledger,
           latestLedgerCloseTime: state.closeTime, oldestLedger: state.oldest };
       }
@@ -134,7 +134,7 @@ async function harness(t, options = {}) {
   const poll = (capability, order, target = checkout) => http(target, 'GET', `/orders/${order.orderId}`, capability);
   const sealEvent = values => event(pins.contractId, [symbol('sealed'), bytes(context)],
     xdr.ScVal.scvVec(values.map(value => bytes(BigInt(value).toString(16).padStart(64, '0')))));
-  return { ...parties, checkout, context, state, commitments, offer, open, calls, quote, poll, submit, sealEvent, recipients };
+  return { ...parties, installed, checkout, context, state, commitments, offer, open, calls, quote, poll, submit, sealEvent, recipients };
 }
 
 async function prepare(f, capability) {
@@ -201,6 +201,21 @@ test('changed transaction, wrong signer, fee bump and a different offer cannot s
   assert.equal((await f.submit(another, order, signed.toXdr())).status, 404);
   assert.equal((await f.poll(another, order)).status, 404);
   assert.equal(f.state.submitted.length, 0);
+});
+
+test('a different RPC timing permits dispatch, but a changed deployment position does not', async t => {
+  const f = await harness(t);
+  const capability = await f.offer();
+  f.state.deployment = withNodeTiming(f.installed.record, 7010133n);
+  const order = await prepare(f, capability);
+  const signed = sign(order, f.host).toXdr();
+  const anotherNode = withNodeTiming(f.installed.record, 7419849n);
+  f.state.deployment = { ...anotherNode, applicationOrder: anotherNode.applicationOrder + 1 };
+  assert.equal((await f.submit(capability, order, signed)).status, 409);
+  assert.equal(f.state.submitted.length, 0);
+  f.state.deployment = anotherNode;
+  assert.equal((await f.submit(capability, order, signed)).value.status, 'unconfirmed');
+  assert.deepEqual(f.state.submitted, [signed]);
 });
 
 test('competing quotes share a durable order and competing submissions make exactly one send', async t => {

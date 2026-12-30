@@ -4,7 +4,7 @@ import { Address, Networks, nativeToScVal, xdr } from '@stellar/stellar-sdk';
 import { checkDeployment, corroborateLedger, invocationArgs, parseRelease, rpcClient, transactionEvidence,
   validateConfirmed, validateDeployment, validateInvocation, xlmSac } from './ledger.mjs';
 import { b64, deployment, envelope, event, evidence, firstSix, meeting, participants, proof, rpcEvents, rpcTransaction,
-  source, transaction } from './ledger-fixture.mjs';
+  source, transaction, withNodeTiming } from './ledger-fixture.mjs';
 
 test('release metadata is separate, bounded and does not accept URLs or shared payout identities', () => {
   const {pins} = participants();
@@ -127,6 +127,13 @@ test('RPC retention gaps stay unavailable, but retained omissions and conflictin
   };
   const check = rpc => corroborateLedger(rpc, pins, records, seal.events, certify.events);
   assert.equal(await check(request), true);
+  const fromNode = change => (method, params) => method === 'getTransaction' && params.hash === records.seal.hash
+    ? rpcTransaction(withNodeTiming(records.seal, 7419849n, change)) : request(method, params);
+  assert.equal(await check(fromNode()), true);
+  await assert.rejects(check(fromNode({events:[]})), /transaction differs/);
+  await assert.rejects(check(fromNode({operations:[]})), /transaction differs/);
+  await assert.rejects(check((method, params) => method === 'getTransaction'
+    ? {...request(method, params), resultMetaXdr:'AAAA'} : request(method, params)));
   const missing = oldestLedger => (method, params) => method === 'getTransaction' && params.hash === records.seal.hash
     ? {status:'NOT_FOUND', oldestLedger, latestLedger:14} : request(method, params);
   assert.equal(await check(missing(13)), false);
