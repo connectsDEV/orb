@@ -66,16 +66,15 @@ function harness(t) {
   const dispatched = [];
   return {
     at: offset => { time = startMs + offset; },
-    failNextCommit: (phase = 'commit') => { failure = phase; },
-    terminalStatus: id => db.prepare('SELECT status FROM submissions WHERE submission_id=?').get(id).status,
+    failNextTransactionAt: phase => { failure = phase; },
+    submissionStatus: id => db.prepare('SELECT status FROM submissions WHERE submission_id=?').get(id).status,
     failDelivery() {
       const before = db.prepare('SELECT ordinal FROM room_delivery_outbox ORDER BY ordinal').all();
       db.exec(`CREATE TEMP TRIGGER reject_delivery BEFORE INSERT ON room_delivery_outbox
         WHEN EXISTS (SELECT 1 FROM submissions WHERE status = 'applied')
         BEGIN SELECT RAISE(ABORT, 'Rejected delivery'); END;`);
-      return id => {
+      return () => {
         db.exec('DROP TRIGGER reject_delivery');
-        assert.equal(db.prepare('SELECT status FROM submissions WHERE submission_id=?').get(id).status, 'proposed');
         assert.deepEqual(db.prepare('SELECT ordinal FROM room_delivery_outbox ORDER BY ordinal').all(), before);
       };
     },
@@ -89,8 +88,10 @@ function harness(t) {
           if (request.op === 'submit') dispatched.push(request.data.submissionId);
           return game.exchange(request);
         }), clock, nextWake: () => null,
-          control: ({ submissionId }, room) => submissionId
-            ? room.acknowledge(submissionId, game.report(submissionId)) : room.settleClock(true) };
+          control(data, room) {
+            if (data === 'effects') return game.effects();
+            return data.submissionId ? room.acknowledge(data.submissionId, game.report(data.submissionId)) : room.settleClock(true);
+          } };
       },
     }),
   };
@@ -243,7 +244,7 @@ test('a regenerated projection does not displace a full outbox of undelivered of
 });
 
 test('a rolled-back poll poisons the carrier and preserves its undelivered RPC for a fresh resume', async t => {
-  const { adapter, failNextCommit } = harness(t);
+  const { adapter, failNextTransactionAt } = harness(t);
   const room = adapter();
   await room.create(beacon);
   const ada = link();
@@ -253,7 +254,7 @@ test('a rolled-back poll poisons the carrier and preserves its undelivered RPC f
   await room.fixture({ submissionId });
   await room.fixture({});
   const cursor = await command(room, ada, 'snapshot');
-  failNextCommit();
+  failNextTransactionAt('commit');
   await assert.rejects(() => room.order(() => room.poll(ada)), { code: 'unavailable' });
   await assert.rejects(() => room.order(() => room.poll(ada)), { code: 'unavailable' });
   await assert.rejects(() => room.command(ada, wire('snapshot')), { code: 'unavailable' });
@@ -273,7 +274,7 @@ test('a rolled-back poll poisons the carrier and preserves its undelivered RPC f
 
 for (const failure of ['insert', 'commit', 'acknowledgment']) {
 test(`terminal receipt and confirmation recover together after failed ${failure} without resubmission`, async t => {
-  const { adapter, failNextCommit, failDelivery, dispatched, terminalStatus } = harness(t);
+  const { adapter, failNextTransactionAt, failDelivery, dispatched, submissionStatus } = harness(t);
   const room = adapter();
   await room.create(beacon);
   const ada = link();
@@ -282,12 +283,12 @@ test(`terminal receipt and confirmation recover together after failed ${failure}
   const action = { ...lease, revision, choice: 'hold', key: 'terminal-rollback' };
   const { epoch, sequence, result: { submissionId } } = await command(room, ada, 'action', action);
 
-  const verifyRollback = failure === 'insert' ? failDelivery() : failNextCommit(failure);
+  const verifyRollback = failure === 'insert' ? failDelivery() : failNextTransactionAt(failure);
   await assert.rejects(() => room.order(() => room.fixture({ submissionId })), { code: 'unavailable' });
   await assert.rejects(() => room.order(() => room.fixture({ submissionId })), { code: 'unavailable' });
 
-  verifyRollback?.(submissionId);
-  assert.equal(terminalStatus(submissionId), failure === 'acknowledgment' ? 'applied' : 'proposed');
+  verifyRollback?.();
+  assert.equal(submissionStatus(submissionId), failure === 'acknowledgment' ? 'applied' : 'proposed');
   const recovered = adapter();
   await recovered.start();
   const replacement = link();
@@ -301,6 +302,7 @@ test(`terminal receipt and confirmation recover together after failed ${failure}
   await recovered.fixture({ submissionId });
   assert.deepEqual((await recovered.poll(replacement)).filter(reply => reply.result.name !== 'projection'), []);
   assert.deepEqual(dispatched, [submissionId]);
+  assert.deepEqual(await recovered.fixture('effects'), [[submissionId, `Ada:${lease.generation}`]]);
 });
 }
 

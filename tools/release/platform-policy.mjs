@@ -111,7 +111,7 @@ export const platform = {
     // The URL scanner ends at ')' inside roomName(a). Pin the complete fixture,
     // not just the recognized prefix of its two URL templates.
     if (path === 'platform/rooms/transport.test.mjs' &&
-        digest !== '245a5f143dfb072ab2c6c3e84e734aec51338f796805998c8d6adce5d593ef94') {
+        digest !== 'ba1d71ddf318bb3645c7f2b2faac891bb9469fb4aa1910cecd8355f8e3471ea4') {
       throw new Error(`${path}: changed reviewed transport fixture`);
     }
     if (path.startsWith('examples/crew/')) review(path, bytes, digest, false);
