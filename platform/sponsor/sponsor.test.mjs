@@ -154,12 +154,30 @@ test('managed evidence compares only separately billed hosted costs, never the t
   assert.equal(compare(shifted, quote, { ...statement, rows: [{ ...statement.rows[0], usageRow: shifted }] }).reason, 'over-meter-cap');
   assert.equal(compare({ ...row, deployment_paid: false }).reason, 'not-hosted');
   assert.equal(compare({ ...row, attempt_count: 2 }).reason, 'unsupported-group');
+  assert.equal(compare({ ...row, status: 'pending' }).reason, 'late-or-unconfirmed');
+  assert.equal(compare({ ...row, pricing_breakdown: row.pricing_breakdown.slice(1) }).reason, 'incomplete-pricing');
+  assert.equal(compare(row, quote, { ...statement, rows: [] }).reason, 'incomplete-group');
   assert.equal(compare({ ...row, cost: null }).reason, 'unpriced-or-unsupported');
   assert.equal(compare({ ...row, billing_meters: { ...row.billing_meters, tools: {} } }).reason, 'unpriced-or-unsupported');
   assert.equal(compare(row, quote, { ...statement, rows: [{ ...statement.rows[0], payer: 'subscription' }] }).reason, 'not-paid-from-balance');
   assert.throws(() => compare({ ...row, pricing_breakdown: [...row.pricing_breakdown, row.pricing_breakdown[0]] }), /Duplicate/);
   assert.throws(() => compare(row, quote, { ...statement, rows: [{ ...statement.rows[0], receiptId: 'cd'.repeat(16) }] }), /Payer/);
   assert.throws(() => compare(row, { ...quote, feeUsd: '0.009' }), /Separate fee/);
+
+  const bundled = await setup(t, { gateway: i => complete(i, '1', { providerCost: reported }) });
+  bundled.activate();
+  await bundled.run(await bundled.reserve());
+  const included = bundled.read();
+  const [attempt] = included.attempts;
+  const terms = { ...quote, scope: included.scope, allocationId: included.allocationId };
+  const usageRow = { ...row, request_group_id: attempt.requestGroupId };
+  const bill = { ...statement, allocationId: included.allocationId,
+    rows: [{ receiptId: attempt.receiptId, generationId: attempt.requestGenerationId, payer: 'operator-balance', usageRow }] };
+  const held = compareManaged({ charges: included, effects: bundled.effects(), quote: terms, usage: [usageRow], statement: bill },
+    { quotePin: digest(terms), statementPin: digest(bill) });
+  assert.equal(held.reason, 'compute-already-included');
+  assert.equal(held.comparisonUsd, null);
+  assert.equal(held.collectibleUsd, null);
 });
 
 test('equal deposits credit their own campaigns once; roles and exact grants cannot be substituted', async t => {
