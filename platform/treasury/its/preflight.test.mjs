@@ -1,0 +1,240 @@
+import { strict as assert } from 'node:assert';
+import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
+import test from 'node:test';
+import { verifyItsSnapshot } from './preflight.mjs';
+
+const { Address, Networks, StrKey, nativeToScVal, xdr } =
+  createRequire(new URL('../../../tools/stellar/package.json', import.meta.url))('@stellar/stellar-sdk');
+const { parseAbi, encodeFunctionData, encodeFunctionResult, keccak256, stringToHex } =
+  createRequire(new URL('../../../kit/package.json', import.meta.url))('viem');
+const now = 1_800_000_300;
+const ledger = 800;
+const minLedger = 100;
+const blockHash = `0x${'a7'.repeat(32)}`;
+const blockRef = { blockHash, requireCanonical: true };
+const slot = '0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc';
+const tokenId = `0x${'ee'.repeat(32)}`;
+const rawWasm = Buffer.from('0061736d01000000', 'hex');
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+const b64 = value => value.toXDR('base64');
+const addr = n => `0x${n.repeat(20)}`;
+const contract = n => StrKey.encodeContract(Buffer.alloc(32, n));
+const sym = xdr.ScVal.scvSymbol;
+const vec = xdr.ScVal.scvVec;
+const i128 = value => nativeToScVal(value, { type: 'i128' });
+const { persistent, temporary } = xdr.ContractDataDurability;
+const operation = { direction: 'forward', stellarAmount: '7', sepoliaAmount: '70' };
+
+function header(sequence, closeTime) {
+  const nullHash = Buffer.alloc(32);
+  const value = new xdr.LedgerHeader({ ledgerSeq: sequence, ledgerVersion: 27,
+    scpValue: new xdr.StellarValue({ txSetHash: nullHash, closeTime: BigInt(closeTime), upgrades: [],
+      ext: xdr.StellarValueExt.stellarValueBasic() }),
+    totalCoins: 0n, feePool: 0n, inflationSeq: 0, idPool: 0n, baseFee: 100, baseReserve: 100,
+    maxTxSetSize: 100, previousLedgerHash: nullHash, txSetResultHash: nullHash, bucketListHash: nullHash,
+    skipList: [nullHash, nullHash, nullHash, nullHash], ext: xdr.LedgerHeaderExt.v0() });
+  return { sequence, hash: sha256(value.toXDR()), encoded: b64(value) };
+}
+
+function map(values, key = sym) {
+  return Object.keys(values).sort().map(name => new xdr.ScMapEntry({ key: key(name), val: values[name] }));
+}
+
+function fixture({ observedWasm, reviewedWasm, stellarService, observedStellarChain, trustedChain, stellarLimit = 100n,
+  stellarOut = 20n, sepoliaLimit = 1000n, sepoliaIn = 150n, stellarAt = now - 5, sepoliaAt = now - 8 } = {}) {
+  const reset = header(minLedger, now - 10_000);
+  const latest = header(ledger, stellarAt);
+  const review = { operatorKind: 'stellar-js-sdk', abi: 'axelar-its-v2.1.1', expiresAt: now + 30,
+    hub: `axelar1${'q'.repeat(38)}`,
+    stellar: { chain: 'stellar-2026-q1-2', service: stellarService ?? contract(1), gateway: contract(2),
+      token: contract(3), manager: contract(4), managerType: 2, tokenId, endpoint: 'https://stellar.example/rpc',
+      wasmSha256: reviewedWasm ?? sha256(rawWasm), reset: { sequence: minLedger, hash: reset.hash },
+      flowLimit: '100', maxAmount: '9' },
+    sepolia: { chain: 'ethereum-sepolia', service: addr('11'), implementation: addr('22'), gateway: addr('33'),
+      token: addr('44'), manager: addr('55'), managerType: 4, tokenId, endpoint: 'https://sepolia.example/rpc',
+      proxyCodeSha256: sha256(Buffer.from('6001', 'hex')), implementationCodeSha256: sha256(Buffer.from('6002', 'hex')),
+      tokenCodeSha256: sha256(Buffer.from('6003', 'hex')), flowLimit: '1000', maxAmount: '90' } };
+  const { stellar: s, sepolia: e } = review;
+  let id = 0;
+  const rpc = (method, params, result) => ({
+    request: { jsonrpc: '2.0', id: ++id, method, params }, response: { jsonrpc: '2.0', id, result },
+  });
+  const stAddress = address => Address.fromString(address).toScVal();
+  const x = xdr.ScVal.scvLedgerKeyContractInstance();
+  const status = xdr.ScVal.scvVoid();
+  const storage = map({ ChainName: xdr.ScVal.scvString(observedStellarChain ?? s.chain), Gateway: stAddress(s.gateway),
+    ItsHubAddress: xdr.ScVal.scvString(review.hub) }, name => vec([sym(name)]));
+  const instance = (hash, storage) => xdr.ScVal.scvContractInstance(new xdr.ScContractInstance({
+    executable: xdr.ContractExecutable.contractExecutableWasm(Buffer.from(hash, 'hex')), storage,
+  }));
+  const entry = (key, data) => ({ key: b64(key), xdr: b64(data), lastModifiedLedgerSeq: ledger - 1,
+    liveUntilLedgerSeq: ledger + 300 });
+  const contractEntry = (contract, key, val, durability = persistent) => {
+    const value = new xdr.ContractDataEntry({ ext: xdr.ExtensionPoint.v0(),
+      contract: Address.fromString(contract).toScAddress(), key, val, durability });
+    return entry(xdr.LedgerKey.contractData(new xdr.LedgerKeyContractData(value)), xdr.LedgerEntryData.contractData(value));
+  };
+  const wasmHash = Buffer.from(s.wasmSha256, 'hex');
+  const wasm = entry(xdr.LedgerKey.contractCode(new xdr.LedgerKeyContractCode({ hash: wasmHash })),
+    xdr.LedgerEntryData.contractCode(new xdr.ContractCodeEntry({
+      ext: xdr.ContractCodeEntryExt.v0(), hash: wasmHash, code: rawWasm,
+    })));
+  const stTokenId = xdr.ScVal.scvBytes(Buffer.from(tokenId.slice(2), 'hex'));
+  const epoch = xdr.ScVal.scvU64(BigInt(Math.floor(stellarAt / 21_600)));
+  const config = contractEntry(s.service, vec([sym('TokenIdConfig'), stTokenId]), xdr.ScVal.scvMap(map({
+    token_address: stAddress(s.token), token_manager: stAddress(s.manager), token_manager_type: xdr.ScVal.scvU32(2),
+  })));
+  const flowLimit = contractEntry(s.service, vec([sym('FlowLimit'), stTokenId]), i128(stellarLimit));
+  const out = contractEntry(s.service, vec([sym('FlowOut'), stTokenId, epoch]), i128(stellarOut), temporary);
+  const missingIn = contractEntry(s.service, vec([sym('FlowIn'), stTokenId, epoch]), i128(0n), temporary);
+  const service = contractEntry(s.service, x, instance(observedWasm ?? s.wasmSha256, storage));
+  const trusted = contractEntry(s.service, vec([sym('TrustedChain'), xdr.ScVal.scvString(e.chain)]), status);
+  const manager = contractEntry(s.manager, x, instance(s.wasmSha256, null));
+  const token = contractEntry(s.token, x, xdr.ScVal.scvContractInstance(new xdr.ScContractInstance({
+    executable: xdr.ContractExecutable.contractExecutableStellarAsset(), storage: null,
+  })));
+  const keys = [service, wasm, config, flowLimit, out, missingIn, trusted, manager, token].map(row => row.key);
+  const call = (signature, name, to, args, result) => {
+    const abi = parseAbi([signature]);
+    return rpc('eth_call', [{ to, data: encodeFunctionData({ abi, functionName: name, args }) }, { ...blockRef }],
+      encodeFunctionResult({ abi, functionName: name, result }));
+  };
+  const view = (name, type, result, to = e.manager) => call(`function ${name}() view returns (${type})`, name, to, [], result);
+  const tokenView = (name, result) => call(`function ${name}(bytes32 tokenId) view returns (address)`, name, e.service, [tokenId], result);
+  const trust = (chain, result) => call('function trustedAddress(string chain) view returns (string)',
+    'trustedAddress', e.service, [chain], result);
+  const capture = { stellar: { endpoint: s.endpoint, resetHeaderXdr: reset.encoded,
+    network: rpc('getNetwork', [], { passphrase: Networks.TESTNET }),
+    latest: rpc('getLatestLedger', [], { sequence: ledger, id: latest.hash, headerXdr: latest.encoded, closeTime: `${stellarAt}` }),
+    entries: rpc('getLedgerEntries', { keys, xdrFormat: 'base64' },
+      { latestLedger: ledger, entries: [service, wasm, config, flowLimit, out, trusted, manager, token] }) },
+  sepolia: { endpoint: e.endpoint, chainId: rpc('eth_chainId', [], '0xaa36a7'),
+    block: rpc('eth_getBlockByNumber', ['latest', false], { hash: blockHash, number: '0xb322', timestamp: `0x${sepoliaAt.toString(16)}` }),
+    implementationSlot: rpc('eth_getStorageAt', [e.service, slot, { ...blockRef }], `0x${'00'.repeat(12)}${e.implementation.slice(2)}`),
+    proxyCode: rpc('eth_getCode', [e.service, { ...blockRef }], '0x6001'),
+    implementationCode: rpc('eth_getCode', [e.implementation, { ...blockRef }], '0x6002'),
+    tokenCode: rpc('eth_getCode', [e.token, { ...blockRef }], '0x6003'),
+    calls: { chainNameHash: view('chainNameHash', 'bytes32', keccak256(stringToHex(e.chain)), e.service),
+      trustedChain: trust(trustedChain ?? s.chain, 'hub'), hub: trust('axelar', review.hub),
+      gateway: view('gateway', 'address', e.gateway, e.service), registeredToken: tokenView('registeredTokenAddress', e.token),
+      deployedManager: tokenView('deployedTokenManager', e.manager), managerTokenId: view('interchainTokenId', 'bytes32', tokenId),
+      managerService: view('interchainTokenService', 'address', e.service), managerToken: view('tokenAddress', 'address', e.token),
+      managerType: view('implementationType', 'uint256', 4n), flowLimit: view('flowLimit', 'uint256', sepoliaLimit),
+      flowIn: view('flowInAmount', 'uint256', sepoliaIn), flowOut: view('flowOutAmount', 'uint256', 200n) } } };
+  return { review, capture, rows: { service, wasm, flowLimit, manager, trusted } };
+}
+
+const verify = ({ review, capture }, action = operation) => verifyItsSnapshot(review, capture, action, { now });
+function held(run, reason, action) {
+  assert.deepEqual(verify(run, action), { status: 'held', reason });
+}
+
+// Only synthetic receipts positively exercise the verifier; none are network observations.
+test('validates both directions against independently supplied pins, not delivery', () => {
+  const run = fixture();
+  for (const direction of ['forward', 'reverse']) {
+    assert.deepEqual(verify(run, { ...operation, direction }), {
+      status: 'verified-deployment-snapshot', tokenId, direction,
+      stellar: { ledger, hash: run.capture.stellar.latest.response.result.id, flowLimit: '100' },
+      sepolia: { block: '0xb322', hash: blockHash, flowLimit: '1000' },
+    });
+  }
+});
+
+test('holds the documented catalog vs live Stellar service WASM conflict', () => {
+  held(fixture({ stellarService: 'CC7LAC4S7KAPIM26WKWFSOXWLNLSG7EXTC2EVY2H2UPKSTX3Z2A7M5YP',
+    reviewedWasm: '827225d8911a0034b6059f6279453b8d6a09a9510b061026bdcbdbe19f918d0d',
+    observedWasm: 'efab35c2a267bd2b80f089068a2a8769687fea53af0648034d5469ab36266f3b' }),
+  'its-stellar-service-wasm-mismatch');
+});
+
+test('rejects both documented AXE IDs as a single pair even when both contracts exist', () => {
+  const run = fixture();
+  run.review.stellar.tokenId = '0x1600ee6a7b3810f8a277226b0f3a54cc9f92eb2e0456fc64578a78762ab7f838';
+  run.review.sepolia.tokenId = '0x7ad51200f49ebfc24aeaf79490ed545f1d803e1cf4ba8fb09db88640b9781cb0';
+  held(run, 'its-token-id-mismatch');
+});
+
+test('does not accept operator kinds without the documented Stellar SDK path', () => {
+  const run = fixture();
+  run.review.operatorKind = 'stellar-cli';
+  held(run, 'unsupported-its-operator');
+});
+
+test('holds missing or archived TTL and a substituted LedgerEntryData value', () => {
+  for (const ttl of [undefined, 0, ledger, ledger - 1]) {
+    const run = fixture();
+    run.rows.manager.liveUntilLedgerSeq = ttl;
+    held(run, 'its-stellar-entry-not-live');
+  }
+  const missingServiceTtl = fixture();
+  delete missingServiceTtl.rows.service.liveUntilLedgerSeq;
+  held(missingServiceTtl, 'its-stellar-entry-not-live');
+  const wrongValue = fixture();
+  wrongValue.rows.service.xdr = wrongValue.rows.manager.xdr;
+  held(wrongValue, 'invalid-its-stellar-entry-key');
+  const noncanonical = fixture();
+  noncanonical.rows.service.xdr += '\n';
+  held(noncanonical, 'invalid-its-stellar-entry-xdr');
+});
+
+test('checks code bytes in addition to the service executable and proxy slot address', () => {
+  const stellar = fixture();
+  const wasm = xdr.LedgerEntryData.fromXDR(stellar.rows.wasm.xdr, 'base64').value;
+  stellar.rows.wasm.xdr = b64(xdr.LedgerEntryData.contractCode(new xdr.ContractCodeEntry({ ...wasm, code: Buffer.from('not-wasm') })));
+  held(stellar, 'its-stellar-service-code-mismatch');
+  const wrongSlot = fixture();
+  wrongSlot.capture.sepolia.implementationSlot.response.result = `0x${'ff'.repeat(12)}${'22'.repeat(20)}`;
+  held(wrongSlot, 'its-sepolia-implementation-mismatch');
+  for (const key of ['proxyCode', 'implementationCode']) {
+    const changedRuntime = fixture();
+    changedRuntime.capture.sepolia[key].response.result = '0x6003';
+    held(changedRuntime, 'its-sepolia-service-code-mismatch');
+  }
+  const missingAsset = fixture();
+  missingAsset.capture.sepolia.tokenCode.response.result = '0x';
+  held(missingAsset, 'its-sepolia-token-code-mismatch');
+});
+
+test('requires reviewed reset, exact chain names, and receipts from a single cut of each chain', () => {
+  const reset = fixture();
+  reset.review.stellar.reset.hash = '11'.repeat(32);
+  held(reset, 'its-stellar-reset-mismatch');
+  held(fixture({ observedStellarChain: 'stellar-2026-q1-3' }), 'its-stellar-reset-mismatch');
+  held(fixture({ trustedChain: 'Stellar-2026-q1-2' }), 'invalid-its-eth_call-receipt');
+  const untrusted = fixture();
+  untrusted.capture.stellar.entries.response.result.entries = untrusted.capture.stellar.entries.response.result.entries
+    .filter(row => row !== untrusted.rows.trusted);
+  held(untrusted, 'its-stellar-chain-untrusted');
+  const ledgerCut = fixture();
+  ledgerCut.capture.stellar.entries.response.result.latestLedger++;
+  held(ledgerCut, 'its-stellar-ledger-cut-mismatch');
+  const blockCut = fixture();
+  blockCut.capture.sepolia.calls.flowLimit.request.params[1].blockHash = `0x${'19'.repeat(32)}`;
+  held(blockCut, 'invalid-its-eth_call-receipt');
+  const manager = fixture();
+  manager.capture.sepolia.calls.managerType.response.result = `0x${'0'.repeat(63)}2`;
+  held(manager, 'its-sepolia-registration-mismatch');
+  const token = fixture();
+  token.capture.sepolia.calls.managerTokenId.response.result = `0x${'f0'.repeat(32)}`;
+  held(token, 'its-sepolia-registration-mismatch');
+});
+
+test('cannot turn missing, unbounded, changed, exhausted or stale flow observations into a pass', () => {
+  const missing = fixture();
+  missing.capture.stellar.entries.response.result.entries = missing.capture.stellar.entries.response.result.entries
+    .filter(row => row !== missing.rows.flowLimit);
+  held(missing, 'its-stellar-flow-limit-mismatch');
+  const missingEvm = fixture();
+  delete missingEvm.capture.sepolia.calls.flowLimit;
+  held(missingEvm, 'invalid-its-eth_call-receipt');
+  held(fixture({ stellarLimit: 0n }), 'its-stellar-flow-limit-mismatch');
+  held(fixture({ sepoliaLimit: 0n }), 'its-sepolia-flow-limit-mismatch');
+  held(fixture({ stellarLimit: 99n }), 'its-stellar-flow-limit-mismatch');
+  held(fixture({ stellarOut: 94n }), 'its-stellar-flow-capacity');
+  held(fixture({ sepoliaIn: 1_131n }), 'its-sepolia-flow-capacity');
+  held(fixture({ stellarAt: now - 301 }), 'stale-its-stellar-ledger');
+  held(fixture({ sepoliaAt: now + 1 }), 'stale-its-sepolia-block');
+  held(fixture(), 'its-operation-outside-review', { ...operation, stellarAmount: '10' });
+});
