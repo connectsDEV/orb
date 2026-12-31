@@ -120,23 +120,39 @@ test('a crossed native response interrupts the race rather than retiring the wro
   assert.deepEqual(ch.calls, ['setup', 'advance', 'advance']);
 });
 
-test('a proposed item is reconciled once after physics, not on enqueue or at every tick', async t => {
-  const ch = await channel(t, ({ seq, op }) => ({ seq, result: op === 'read' ?
-    { tactical: false, phase: 'racing', standings: [], decisionId: 'pickup', chargeId: 'pickup', deadlineMs: null } : true }));
+test('two proposed items are reconciled after the next empty motion cut, not on enqueue or every tick', async t => {
+  const motion = Promise.withResolvers();
+  const physics = Promise.withResolvers();
+  const ch = await channel(t, async ({ seq, op, args }) => {
+    if (op === 'advance' && args[0] === 1) {
+      motion.resolve(args[1]);
+      await physics.promise;
+    }
+    return { seq, result: op === 'read' ?
+      { tactical: false, phase: 'racing', standings: [], decisionId: 'pickup', chargeId: 'pickup', deadlineMs: null } : true };
+  });
   const { engine } = ch.race;
   await ch.race.start();
-  const send = (op, data, id = op) => engine.request(message(op, data, id), ch.options.signal);
-  const authority = { seatId: 'host', generation: 1 };
-  const memberId = 'driver';
-  await send('membership', { change: 'claim', memberId, authority });
-  await send('project', { memberId, authority, tick: 0, serverTimeMs: Date.now() });
-  await send('submit', { ...authority, memberId, submissionId: 'item', revision: 1,
-    decisionId: 'pickup', deadlineMs: null, choice: { useItem: 'pickup' } });
-  assert.deepEqual(ch.lookups, []);
-  for (const tick of [1, 2]) {
-    await send('advance', { tick, serverTimeMs: Date.now(), frames: [] }, `race-${tick}`);
-    assert.deepEqual(ch.lookups, [{ target: scope, id: 'item' }]);
+  const send = (op, data, id) => engine.request(message(op, data, `${op}-${id}`), ch.options.signal);
+  const seats = ['host', 'guest'];
+  for (const seatId of seats) {
+    const authority = { seatId, generation: 1 };
+    const memberId = `driver-${seatId}`;
+    await send('membership', { change: 'claim', memberId, authority }, seatId);
+    await send('project', { memberId, authority, tick: 0, serverTimeMs: Date.now() }, seatId);
+    await send('submit', { ...authority, memberId, submissionId: seatId, revision: 1,
+      decisionId: 'pickup', deadlineMs: null, choice: { useItem: 'pickup' } }, seatId);
   }
+  const advance = tick => send('advance', { tick, serverTimeMs: Date.now(), frames: [] }, tick);
+  const first = advance(1);
+  assert.deepEqual(await motion.promise, {});
+  assert.deepEqual(ch.lookups, []);
+  physics.resolve();
+  await first;
+  const expected = seats.map(id => ({ target: scope, id }));
+  assert.deepEqual(ch.lookups, expected);
+  await advance(2);
+  assert.deepEqual(ch.lookups, expected);
 });
 
 test('a pending native enqueue cannot be overtaken by lookup or replayed after authority loss', async t => {

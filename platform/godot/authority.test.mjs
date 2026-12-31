@@ -79,7 +79,7 @@ test('a live-only process fences takeover until exit and never reopens a memory-
   const contender = open();
   const grant = broker.issueGrant();
   let session;
-  const remote = connectSidecar({ url: 'wss://sidecar.invalid/game', assignment: grant,
+  const remote = connectSidecar({ url, assignment: grant,
     WebSocket: memoryWebSocket(broker.accept), engine: { attached(id) { session = id; },
       request: req => reply(req, cut), close() {} } });
   await remote.ready;
@@ -94,6 +94,10 @@ test('a live-only process fences takeover until exit and never reopens a memory-
     assert.throws(() => broker.sealLiveProcess({ ...grant, ...wrong }, session, exit.promise), code('forbidden'));
   }
   assert.throws(() => broker.sealLiveProcess(grant, session, exit.promise), code('conflict'));
+  const requests = [command('lookup', { submissionId: 'original' }), command('lookup', { submissionId: 'guest' }),
+    command('advance', { tick: 5, serverTimeMs: 500, frames: [] })];
+  const replies = await Promise.all(requests.map(request => broker.exchange(request)));
+  assert.deepEqual(replies.map(r => r.messageId), requests.map(r => r.messageId));
   assert.throws(() => contender.recoverOwner(grant.epoch), code('conflict'));
   assert(broker.ready);
   broker.freeze();

@@ -118,6 +118,37 @@ export function openAuthorityBroker({ filename, scope, profile, clock = Date.now
     return work(connection.lifetime.signal, { assertCurrent, persist });
   }
 
+  function exchange(connection, request, signal) {
+    const row = current(connection);
+    requireThat(!connection.pending && !signal?.aborted, 'unavailable');
+    if (request.op === 'restore') {
+      if (row.phase !== 'await_restore' || !matches(request.data, cutValid, cutOf(row))) {
+        fence(connection, true);
+        throw fail();
+      }
+    } else {
+      requireThat(row.phase === 'ready' || (row.phase === 'recovering' && request.op !== 'submit' &&
+        (request.op !== 'advance' || request.data.frames?.length === 0)), 'unavailable');
+    }
+    if (request.op === 'submit') {
+      requireThat(row.cut !== null, 'unavailable');
+      requireThat(id(request.data.submissionId) && reserve.run(request.data.submissionId, row.epoch, row.session).changes === 1, 'pending_effect');
+    }
+    return new Promise((resolve, reject) => {
+      const cancel = () => fence(connection);
+      const timeout = setTimeout(cancel, callMs);
+      function finish(settle, value) {
+        clearTimeout(timeout);
+        signal?.removeEventListener('abort', cancel);
+        connection.pending = undefined;
+        settle(value);
+      }
+      connection.pending = { request, resolve: value => finish(resolve, value), reject: error => finish(reject, error) };
+      signal?.addEventListener('abort', cancel, { once: true });
+      try { send(connection, 'request', { request }); } catch { cancel(); }
+    });
+  }
+
   return Object.freeze({
     get status() { return closed ? 'closed' : read.get().phase; },
     get epoch() { return closed ? null : read.get().epoch; },
@@ -225,34 +256,12 @@ export function openAuthorityBroker({ filename, scope, profile, clock = Date.now
     exchange(request, signal) {
       requireThat(!closed && requestValid(request, scope), 'forbidden');
       const connection = active;
-      const row = current(connection);
-      requireThat(!connection.pending && !signal?.aborted, 'unavailable');
-      if (request.op === 'restore') {
-        if (row.phase !== 'await_restore' || !matches(request.data, cutValid, cutOf(row))) {
-          fence(connection, true);
-          throw fail();
-        }
-      } else {
-        requireThat(row.phase === 'ready' || (row.phase === 'recovering' && request.op !== 'submit' &&
-          (request.op !== 'advance' || request.data.frames?.length === 0)), 'unavailable');
-      }
-      if (request.op === 'submit') {
-        requireThat(row.cut !== null, 'unavailable');
-        requireThat(id(request.data.submissionId) && reserve.run(request.data.submissionId, row.epoch, row.session).changes === 1, 'pending_effect');
-      }
-      return new Promise((resolve, reject) => {
-        const cancel = () => fence(connection);
-        const timeout = setTimeout(cancel, callMs);
-        function finish(settle, value) {
-          clearTimeout(timeout);
-          signal?.removeEventListener('abort', cancel);
-          connection.pending = undefined;
-          settle(value);
-        }
-        connection.pending = { request, resolve: value => finish(resolve, value), reject: error => finish(reject, error) };
-        signal?.addEventListener('abort', cancel, { once: true });
-        try { send(connection, 'request', { request }); } catch { cancel(); }
-      });
+      if (!connection?.liveProcess) return exchange(connection, request, signal);
+      // Host receipt reads release Room ordering. Keep this single-flight pipe
+      // ordered even when several lookups and the next tick arrive together.
+      const reply = connection.liveProcess.then(() => exchange(connection, request, signal));
+      connection.liveProcess = reply.catch(() => {});
+      return reply;
     },
     // A memory-only simulation cannot restore a checkpoint in a second process.
     // Seal before starting physics. The seal survives broker crashes and is never
@@ -266,7 +275,7 @@ export function openAuthorityBroker({ filename, scope, profile, clock = Date.now
           const insert = db.prepare('INSERT OR IGNORE INTO live_process VALUES (1, ?)');
           requireThat(insert.run(connection.epoch).changes === 1, 'conflict');
         });
-        connection.liveProcess = true;
+        connection.liveProcess = Promise.resolve();
         exited.then(() => {
           if (closed) return;
           if (!connection.closed) fence(connection);
