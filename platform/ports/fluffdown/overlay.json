@@ -1,0 +1,23 @@
+{
+  "repository": "mihirvasudev/fluffdown",
+  "revision": "f5a2045b2bfa30dc55bdad6c6f787d05d465d112",
+  "inputs": [
+    { "path": "LICENSE", "blob": "4f2dfbe46a6c0f3ccb0875637df57362a6fc39f2", "role": "notice" },
+    { "path": "README.md", "blob": "5cda5f8c7ece13b0c097c64279fc6f10f7f6d70d", "role": "notice" },
+    { "path": "package-lock.json", "blob": "036db92ba0b9a685b03ee1eb627aa150c94a954a", "role": "lock" },
+    { "path": "package.json", "blob": "fe5acc77b252a865c029aa1b2c3b7e136948d33b", "role": "lock" },
+    { "path": "shared/arena.js", "blob": "023623c5dea9f10b90a8b990edf3f4c35da27f75", "role": "source" },
+    { "path": "shared/arenafriend.js", "blob": "ca2ddfb42837562a3d165640fe9d34945ff01222", "role": "source" },
+    { "path": "src/net.js", "blob": "faa5584accab4f174c32dd8a42ffad455cfbd871", "role": "source" },
+    { "path": "test/games.test.js", "blob": "414a3b2feee0f0fb0707f2174714315f456a147a", "role": "source" },
+    { "path": "vite.config.js", "blob": "34ca9d3a7acd15e088f7acc01a392157f7fe87a5", "role": "source" }
+  ],
+  "edits": [
+    { "path": "shared/arena.js", "offset": 251, "remove": 0, "insert": "import { closeCompanionControl, finishCompanionTick, stepCompanionControl } from '../bagle-adapter.mjs';\n" },
+    { "path": "shared/arena.js", "offset": 529, "remove": 0, "insert": ", companionStep" },
+    { "path": "shared/arena.js", "offset": 26456, "remove": 0, "insert": "closeCompanionControl(this); " },
+    { "path": "shared/arena.js", "offset": 71290, "remove": 0, "insert": "    finishCompanionTick(this);\n" },
+    { "path": "shared/arena.js", "offset": 111144, "remove": 0, "insert": "\n    if (stepCompanionControl(this, p, o, dt, companionStep) > 0) return;\n    " },
+    { "path": "shared/arenafriend.js", "offset": 4517, "remove": 0, "insert": "export function companionStep(p, o, side, dt, open) {\n  if (!(dt > 0) || Math.abs(at(p, o)) > 0.42 || Math.hypot(p.x - o.x, p.z - o.z) < POST.near) return 0;\n  const yaw = o.yaw + side * 0.33;\n  const x = o.x - Math.sin(yaw) * 4.2, z = o.z - Math.cos(yaw) * 4.2;\n  if (blocked(x, z, BODY + 0.05, open) || !clear(p.x, p.z, x, z, open, 0.3)) return 0;\n  const f = mind(p, o), moved = run(p, f, x, z, POST.run, dt, open);\n  if (moved > 0) follow(f, o, dt);\n  return moved;\n}\n" }
+  ]
+}
