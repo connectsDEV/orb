@@ -15,6 +15,109 @@
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/SOverlay.h"
 #include "Widgets/Text/STextBlock.h"
+#include <initializer_list>
+
+namespace
+{
+bool Same(const FString& A, const FString& B) { return A.Equals(B, ESearchCase::CaseSensitive); }
+
+bool SameChoices(const TArray<FString>& A, const TArray<FString>& B)
+{
+    if (A.Num() != B.Num()) return false;
+    for (int32 I = 0; I < A.Num(); ++I) if (!Same(A[I], B[I])) return false;
+    return true;
+}
+
+bool HasFields(const TSharedPtr<FJsonObject>& Object, std::initializer_list<const TCHAR*> Fields)
+{
+    if (!Object || Object->Values.Num() != int32(Fields.size())) return false;
+    for (const auto& Entry : Object->Values)
+    {
+        bool bFound = false;
+        for (const auto* Field : Fields) if (Same(Entry.Key, Field)) { bFound = true; break; }
+        if (!bFound) return false;
+    }
+    return true;
+}
+
+bool BoundedInteger(const TSharedPtr<FJsonObject>& Object, const TCHAR* Key, int32 Min, int32 Max, int32& Out)
+{
+    const auto Value = Object->TryGetField(Key);
+    if (!Value || Value->Type != EJson::Number) return false;
+    const double Number = Value->AsNumber();
+    if (!(Number >= Min && Number <= Max) || Number != int32(Number)) return false;
+    Out = int32(Number);
+    return true;
+}
+
+bool BoundedString(const TSharedPtr<FJsonObject>& Object, const TCHAR* Key, int32 Max, FString& Out)
+{
+    const auto Value = Object->TryGetField(Key);
+    if (!Value || Value->Type != EJson::String) return false;
+    Out = Value->AsString();
+    return Out.Len() <= Max;
+}
+
+bool ReadBoard(const FString& Json, FText& Board)
+{
+    TSharedPtr<FJsonObject> Object;
+    int32 Cell, Turn, ResolvedTurn;
+    FString Left, Right, Winner;
+    if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Object) ||
+        !HasFields(Object, {TEXT("position"), TEXT("turn"), TEXT("resolvedTurn"), TEXT("L"), TEXT("R"), TEXT("winner")}) ||
+        !BoundedInteger(Object, TEXT("position"), 0, 8, Cell) ||
+        !BoundedInteger(Object, TEXT("turn"), 1, 15, Turn) ||
+        !BoundedInteger(Object, TEXT("resolvedTurn"), 0, 15, ResolvedTurn) ||
+        !BoundedString(Object, TEXT("L"), 64, Left) || !BoundedString(Object, TEXT("R"), 64, Right)) return false;
+    const auto Result = Object->TryGetField(TEXT("winner"));
+    if (!Result) return false;
+    if (Result->Type == EJson::Null) Winner = TEXT("in play");
+    else if (!BoundedString(Object, TEXT("winner"), 3, Winner) ||
+        !(Same(Winner, TEXT("L")) || Same(Winner, TEXT("R")) || Same(Winner, TEXT("tie")))) return false;
+
+    FString Lane;
+    for (int32 I = 0; I < 9; ++I) Lane += I == Cell ? TEXT("[ * ] ") : TEXT("[   ] ");
+    Board = FText::FromString(FString::Printf(TEXT("%s\nCell %d / turn %d / resolved %d\nL: %s    R: %s\nWinner: %s"),
+        *Lane, Cell, Turn, ResolvedTurn, *Left, *Right, *Winner));
+    return true;
+}
+
+bool ReadPrivate(const FString& Json, FString& RecordedIntent)
+{
+    RecordedIntent.Reset();
+    if (Same(Json, TEXT("null"))) return true;
+    TSharedPtr<FJsonObject> Object;
+    int32 Distance;
+    if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Object) ||
+        !HasFields(Object, {TEXT("distanceToHome"), TEXT("intent")}) ||
+        !BoundedInteger(Object, TEXT("distanceToHome"), 0, 8, Distance)) return false;
+    const auto Intent = Object->TryGetField(TEXT("intent"));
+    if (!Intent) return false;
+    if (Intent->Type == EJson::Null) return true;
+    if (Intent->Type != EJson::Object) return false;
+    const auto& Record = Intent->AsObject();
+    FString Choice, Status, SubmissionId;
+    if (!HasFields(Record, {TEXT("submissionId"), TEXT("choice"), TEXT("status")}) ||
+        !BoundedString(Record, TEXT("submissionId"), 256, SubmissionId) || SubmissionId.IsEmpty() ||
+        !BoundedString(Record, TEXT("choice"), 4, Choice) || !(Same(Choice, TEXT("push")) || Same(Choice, TEXT("hold"))) ||
+        !BoundedString(Record, TEXT("status"), 7, Status) || !Same(Status, TEXT("applied"))) return false;
+    RecordedIntent = TEXT("   Your recorded intent: ") + Choice;
+    return true;
+}
+
+bool ReadChoices(const TArray<FString>& Choices, int32& Push, int32& Hold)
+{
+    Push = Hold = INDEX_NONE;
+    if (Choices.Num() > 2) return false;
+    for (int32 I = 0; I < Choices.Num(); ++I)
+    {
+        if (Same(Choices[I], TEXT("\"push\"")) && Push == INDEX_NONE) Push = I;
+        else if (Same(Choices[I], TEXT("\"hold\"")) && Hold == INDEX_NONE) Hold = I;
+        else return false;
+    }
+    return true;
+}
+}
 
 ABeaconSampleHUD::ABeaconSampleHUD()
 {
@@ -68,12 +171,17 @@ void ABeaconSampleHUD::BeginPlay()
                     [SNew(STextBlock).Text_Lambda([this] { return FText::FromString(Room->GetStatus()); })]
                     + SVerticalBox::Slot().AutoHeight().Padding(3)
                     [SNew(STextBlock).Text_Lambda([this] { return FText::FromString(ActionStatus); })]
-                    + SVerticalBox::Slot().AutoHeight().Padding(3)[SNew(STextBlock).Text_Lambda([this] { return Board; })]
+                    + SVerticalBox::Slot().AutoHeight().Padding(3)
+                    [SNew(STextBlock).Text_Lambda([this]
+                    {
+                        if (!Room->Projection().bAvailable) return FText::FromString(TEXT("Board unavailable"));
+                        return IsCurrentProjectionValid() ? Board : FText::FromString(TEXT("Invalid or updating Beacon projection"));
+                    })]
                     + SVerticalBox::Slot().AutoHeight().Padding(3)
                     [SNew(STextBlock).Text_Lambda([this]
                     {
                         const auto& View = Room->Projection();
-                        if (!View.bAvailable) return FText::GetEmpty();
+                        if (!IsCurrentProjectionValid()) return FText::GetEmpty();
                         if (View.SeatId.IsEmpty()) return FText::FromString(TEXT("Spectating"));
                         return FText::FromString(FString::Printf(TEXT("Your seat: %s #%lld%s"), *View.SeatId, View.Generation, *Intent));
                     })]
@@ -135,9 +243,9 @@ bool ABeaconSampleHUD::Allows(EButton Button) const
     if (Phase != EBagleRoomPhase::Joined) return false;
     switch (Button)
     {
-    case EButton::Claim: return Room->Projection().SeatId.IsEmpty() && !Room->Offers().IsEmpty();
-    case EButton::Push: return PushIndex != INDEX_NONE && Room->CanAct(RenderedTicket);
-    case EButton::Hold: return HoldIndex != INDEX_NONE && Room->CanAct(RenderedTicket);
+    case EButton::Claim: return IsCurrentProjectionValid() && Room->Projection().SeatId.IsEmpty() && !Room->Offers().IsEmpty();
+    case EButton::Push: return PushIndex != INDEX_NONE && IsCurrentProjectionValid() && Room->CanAct(RenderedTicket);
+    case EButton::Hold: return HoldIndex != INDEX_NONE && IsCurrentProjectionValid() && Room->CanAct(RenderedTicket);
     case EButton::Revoke: return !Room->Projection().SeatId.IsEmpty();
     case EButton::Leave: return true;
     default: return false;
@@ -196,69 +304,44 @@ void ABeaconSampleHUD::Tick(float DeltaSeconds)
     DrawProjection();
 }
 
+bool ABeaconSampleHUD::IsCurrentProjectionValid() const
+{
+    const auto& View = Room->Projection();
+    return View.bAvailable && bPublicValid && bPrivateValid && bChoicesValid &&
+        (View.SeatId.IsEmpty() || Same(View.SeatId, TEXT("L")) || Same(View.SeatId, TEXT("R"))) &&
+        Same(LastPublic, View.PublicJson) && Same(LastPrivate, View.PrivateJson) && SameChoices(LastChoices, View.Choices);
+}
+
 void ABeaconSampleHUD::DrawProjection()
 {
     const auto& View = Room->Projection();
     if (!View.bAvailable)
     {
-        bBoardValid = false;
         LastPublic.Reset();
-        Board = FText::FromString(TEXT("Board unavailable"));
+        LastPrivate.Reset();
+        LastChoices.Reset();
+        Intent.Reset();
+        Board = FText::GetEmpty();
+        bPublicValid = bPrivateValid = false;
+        bChoicesValid = true;
+        RenderedTicket = 0;
+        PushIndex = HoldIndex = INDEX_NONE;
+        return;
     }
-    else if (!LastPublic.Equals(View.PublicJson, ESearchCase::CaseSensitive))
+    if (!Same(LastPublic, View.PublicJson))
     {
         LastPublic = View.PublicJson;
-        TSharedPtr<FJsonObject> Public;
-        double Cell, Turn, ResolvedTurn;
-        FString Left, Right, Winner;
-        bBoardValid = FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(LastPublic), Public) && Public.IsValid() &&
-            Public->Values.Num() == 6 && Public->TryGetNumberField(TEXT("position"), Cell) && Cell >= 0 && Cell <= 8 && Cell == int32(Cell) &&
-            Public->TryGetNumberField(TEXT("turn"), Turn) && Turn >= 1 && Turn <= 15 && Turn == int32(Turn) &&
-            Public->TryGetNumberField(TEXT("resolvedTurn"), ResolvedTurn) && ResolvedTurn >= 0 && ResolvedTurn <= Turn && ResolvedTurn == int32(ResolvedTurn) &&
-            Public->TryGetStringField(TEXT("L"), Left) && Public->TryGetStringField(TEXT("R"), Right);
-        if (bBoardValid)
-        {
-            const auto Result = Public->TryGetField(TEXT("winner"));
-            if (!Result) bBoardValid = false;
-            else if (Result->Type == EJson::Null) Winner = TEXT("in play");
-            else if (Result->Type == EJson::String)
-            {
-                Winner = Result->AsString();
-                bBoardValid = Winner.Equals(TEXT("L"), ESearchCase::CaseSensitive) || Winner.Equals(TEXT("R"), ESearchCase::CaseSensitive) ||
-                    Winner.Equals(TEXT("tie"), ESearchCase::CaseSensitive);
-            }
-            else bBoardValid = false;
-        }
-        if (bBoardValid)
-        {
-            FString Lane;
-            for (int32 I = 0; I < 9; ++I) Lane += I == int32(Cell) ? TEXT("[ * ] ") : TEXT("[   ] ");
-            Board = FText::FromString(FString::Printf(TEXT("%s\nCell %d / turn %d / resolved %d\nL: %s    R: %s\nWinner: %s"),
-                *Lane, int32(Cell), int32(Turn), int32(ResolvedTurn), *Left, *Right, *Winner));
-        }
-        else Board = FText::FromString(TEXT("Invalid Beacon board"));
+        bPublicValid = ReadBoard(LastPublic, Board);
     }
-    if (!LastPrivate.Equals(View.PrivateJson, ESearchCase::CaseSensitive))
+    if (!Same(LastPrivate, View.PrivateJson))
     {
         LastPrivate = View.PrivateJson;
-        Intent.Reset();
-        TSharedPtr<FJsonObject> Private;
-        if (FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(LastPrivate), Private) && Private)
-        {
-            const TSharedPtr<FJsonObject>* OwnIntent = nullptr;
-            FString Choice;
-            if (Private->TryGetObjectField(TEXT("intent"), OwnIntent) && OwnIntent && OwnIntent->IsValid() &&
-                (*OwnIntent)->TryGetStringField(TEXT("choice"), Choice) &&
-                (Choice.Equals(TEXT("push"), ESearchCase::CaseSensitive) || Choice.Equals(TEXT("hold"), ESearchCase::CaseSensitive)))
-                Intent = TEXT("   Your recorded intent: ") + Choice;
-        }
+        bPrivateValid = ReadPrivate(LastPrivate, Intent);
     }
-    RenderedTicket = bBoardValid ? View.DecisionTicket : 0;
-    PushIndex = HoldIndex = INDEX_NONE;
-    if (RenderedTicket)
-        for (int32 I = 0; I < View.Choices.Num(); ++I)
-        {
-            if (View.Choices[I].Equals(TEXT("\"push\""), ESearchCase::CaseSensitive)) PushIndex = I;
-            if (View.Choices[I].Equals(TEXT("\"hold\""), ESearchCase::CaseSensitive)) HoldIndex = I;
-        }
+    if (!SameChoices(LastChoices, View.Choices))
+    {
+        LastChoices = View.Choices;
+        bChoicesValid = ReadChoices(LastChoices, PushIndex, HoldIndex);
+    }
+    RenderedTicket = IsCurrentProjectionValid() ? View.DecisionTicket : 0;
 }

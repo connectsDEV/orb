@@ -29,9 +29,9 @@ struct Cursor
 
     bool Accept(Delivery Mode, std::int64_t NewEpoch, std::int64_t NewSequence)
     {
-        if (NewEpoch <= 0 || NewSequence <= 0 ||
+        if (NewSequence <= Sequence ||
             (Mode == Delivery::NewConnection ? NewEpoch <= Epoch :
-                NewEpoch != Epoch || NewSequence <= Sequence ||
+                Epoch == 0 || NewEpoch != Epoch ||
                 (Mode == Delivery::Next && NewSequence != Sequence + 1))) return false;
         Epoch = NewEpoch;
         Sequence = NewSequence;

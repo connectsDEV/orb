@@ -142,6 +142,17 @@ bool ReadReceipt(const FObject& O, FBagleRoomReceipt& Receipt, bool bTerminal)
             (!bTerminal && Same(Receipt.Status, TEXT("proposed"))));
 }
 
+struct FDecisionIdentity
+{
+    FString Seat;
+    int64 Generation, Revision;
+
+    bool Matches(const FBagleRoomProjection& View) const
+    {
+        return Same(Seat, View.SeatId) && Generation == View.Generation && Revision == View.Revision;
+    }
+};
+
 struct FDelivery
 {
     TOptional<FView> View;
@@ -163,7 +174,7 @@ struct FDelivery
 struct FBagleRoomSession
 {
     EBagleRoomPhase Phase = EBagleRoomPhase::Disconnected;
-    FString Endpoint, Member, Status = TEXT("Disconnected"), PendingOffer;
+    FString Endpoint, Member, Status = TEXT("Disconnected");
     FBagleRoomBinding Binding;
     TUniquePtr<FBagleRoomSocket> Socket;
     Bagle::RequestGate Requests;
@@ -173,8 +184,8 @@ struct FBagleRoomSession
     FView View;
     TArray<FBagleRoomOffer> Offers;
     TArray<FBagleRoomReceipt> Receipts;
-    FString BlockedSeat;
-    int64 BlockedGeneration = 0, BlockedRevision = 0;
+    TOptional<FBagleRoomOffer> PendingOffer;
+    TOptional<FDecisionIdentity> BlockedDecision;
     int64 ServerTime = -1;
     double ClockAnchor = 0, Sent = 0, NextPoll = 0;
     bool bObserve = false, bRefresh = false;
@@ -206,7 +217,7 @@ struct FBagleRoomSession
     {
         Member.Reset();
         Cursor = {};
-        BlockedSeat.Reset();
+        BlockedDecision.Reset();
     }
 
     void Lose(const TCHAR* Reason)
@@ -217,6 +228,7 @@ struct FBagleRoomSession
         Phase = EBagleRoomPhase::Disconnected;
         Requests.Abandon();
         Command = ECommand::None;
+        PendingOffer.Reset();
         bObserve = bRefresh = false;
         ServerTime = -1;
         ClearView();
@@ -251,8 +263,11 @@ struct FBagleRoomSession
         auto& Fresh = NewView.State;
         const bool bSameSeat = Same(Old.SeatId, Fresh.SeatId) && Old.Generation == Fresh.Generation;
         if (!bSameSeat) Receipts.Reset();
-        const bool bBlocked = Same(BlockedSeat, Fresh.SeatId) && BlockedGeneration == Fresh.Generation && BlockedRevision == Fresh.Revision;
-        if (bBlocked) { Fresh.Choices.Reset(); NewView.Choices.Reset(); }
+        if (BlockedDecision.IsSet() && BlockedDecision.GetValue().Matches(Fresh))
+        {
+            Fresh.Choices.Reset();
+            NewView.Choices.Reset();
+        }
         bool bSameChoices = Old.Choices.Num() == Fresh.Choices.Num();
         for (int32 I = 0; bSameChoices && I < Old.Choices.Num(); ++I) bSameChoices = Same(Old.Choices[I], Fresh.Choices[I]);
         if (Fresh.Choices.IsEmpty()) Decisions.Consume();
@@ -353,6 +368,7 @@ struct FBagleRoomSession
         }
         Requests.Complete(Id);
         Command = ECommand::None;
+        PendingOffer.Reset();
         NextPoll = FPlatformTime::Seconds() + PollIntervalSeconds;
         return true;
     }
@@ -392,8 +408,8 @@ struct FBagleRoomSession
         {
             FString Seat;
             int64 Generation;
-            if (!Authority(R, Seat, Generation)) return false;
-            Offers.RemoveAll([&](const auto& Offer) { return Same(Offer.OfferId, PendingOffer); });
+            if (!PendingOffer.IsSet() || !Authority(R, Seat, Generation) || !Same(Seat, PendingOffer.GetValue().SeatId)) return false;
+            Offers.Reset(); // Claim invalidates all outstanding offers to this member.
             bRefresh = true;
             Status = TEXT("Seat claimed; refreshing authority");
             return true;
@@ -432,8 +448,8 @@ struct FBagleRoomSession
             Lose(*FailureStatus);
             return;
         }
-        if (Completed == ECommand::Claim && Same(Error, TEXT("expired")))
-            Offers.RemoveAll([&](const auto& Offer) { return Same(Offer.OfferId, PendingOffer); });
+        if (Completed == ECommand::Claim && PendingOffer.IsSet() && Same(Error, TEXT("expired")))
+            Offers.RemoveAll([&](const auto& Offer) { return Same(Offer.OfferId, PendingOffer.GetValue().OfferId); });
         if (Joined() && (Same(Error, TEXT("revoked")) || Same(Error, TEXT("stale")) || Completed == ECommand::Revoke))
         {
             ClearView();
@@ -537,12 +553,14 @@ bool UBagleRoomClient::Snapshot() { return Session->Joined() && Session->Send(EC
 bool UBagleRoomClient::Claim(const FString& OfferId)
 {
     auto& S = *Session;
-    if (!S.Joined() || !S.View.State.SeatId.IsEmpty() || !S.Offers.ContainsByPredicate([&](const auto& Offer)
-        { return Same(OfferId, Offer.OfferId) && Offer.ExpiresAtMs > S.Now(); })) return false;
+    if (!S.Joined() || !S.View.State.SeatId.IsEmpty()) return false;
+    const auto* Target = S.Offers.FindByPredicate([&](const auto& Offer)
+        { return Same(OfferId, Offer.OfferId) && Offer.ExpiresAtMs > S.Now(); });
+    if (!Target) return false;
     auto Data = New();
-    Data->SetStringField(TEXT("offerId"), OfferId);
+    Data->SetStringField(TEXT("offerId"), Target->OfferId);
     if (!S.Send(ECommand::Claim, Data)) return false;
-    S.PendingOffer = OfferId;
+    S.PendingOffer.Emplace(*Target);
     return true;
 }
 
@@ -558,9 +576,7 @@ bool UBagleRoomClient::Action(int64 DecisionTicket, int32 ChoiceIndex)
     Data->SetStringField(TEXT("key"), FGuid::NewGuid().ToString(EGuidFormats::Digits));
     Data->SetField(TEXT("choice"), S.View.Choices[ChoiceIndex]);
     if (!S.Send(ECommand::Action, Data)) return false;
-    S.BlockedSeat = View.SeatId;
-    S.BlockedGeneration = View.Generation;
-    S.BlockedRevision = View.Revision;
+    S.BlockedDecision.Emplace(FDecisionIdentity{View.SeatId, View.Generation, View.Revision});
     S.Decisions.Consume();
     S.View.Choices.Reset();
     View.Choices.Reset();

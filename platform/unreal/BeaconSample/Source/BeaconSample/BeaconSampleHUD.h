@@ -25,13 +25,15 @@ private:
     bool Allows(EButton Button) const;
     FReply Press(EButton Button);
     void DrawProjection();
+    bool IsCurrentProjectionValid() const;
 
     UPROPERTY() TObjectPtr<UBagleRoomClient> Room;
     TSharedPtr<SWidget> Panel;
     TSharedPtr<SEditableTextBox> Endpoint, Credential, Project, Build, Match, Admission;
     FString ActionStatus, LastPublic, LastPrivate, Intent;
+    TArray<FString> LastChoices;
     FText Board;
-    bool bObserveSent = false, bBoardValid = false;
+    bool bObserveSent = false, bPublicValid = false, bPrivateValid = false, bChoicesValid = true;
     int64 RenderedTicket = 0;
     int32 PushIndex = INDEX_NONE, HoldIndex = INDEX_NONE;
 };

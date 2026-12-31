@@ -34,12 +34,12 @@ inline FValue Value(const FObject& Object, const TCHAR* Key)
 }
 inline FObject Object(const FValue& V) { return V && V->Type == EJson::Object ? V->AsObject() : nullptr; }
 inline FObject Object(const FObject& O, const TCHAR* Key) { return Object(Value(O, Key)); }
-inline bool String(const FObject& Object, const TCHAR* Key, FString& Out, bool bAllowEmpty = false)
+inline bool String(const FObject& Object, const TCHAR* Key, FString& Out)
 {
     const FValue V = Value(Object, Key);
     if (!V || V->Type != EJson::String) return false;
     Out = V->AsString();
-    return bAllowEmpty || !Out.IsEmpty();
+    return !Out.IsEmpty();
 }
 inline bool Is(const FObject& Object, const TCHAR* Key, const FString& Expected)
 {
