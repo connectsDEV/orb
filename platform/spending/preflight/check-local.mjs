@@ -10,13 +10,15 @@ const stellarSha256 = '2f44f55ac029e0ccf3100bac8ee9388d60a1c47c11002a6d59c148ebd
 // Independently reviewed local outputs in #141, correction 4. Never derive
 // the expected digest from input bytes or the operator's JSON bundle.
 const testnetSha256 = 'f051d3b327856925a006b919db7955acd3200499fbae3cbc2d0cc267fc6f0dcf';
-const toolchain = '1.97.1-x86_64-pc-windows-msvc';
+const rustVersion = '1.97.1';
+const toolchain = `${rustVersion}-x86_64-pc-windows-msvc`;
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const digestFile = path => createHash('sha256').update(readFileSync(path)).digest('hex');
 
 function run(command, args, { cwd, env, label, capture = false }) {
   const child = spawnSync(command, args, { cwd, env, shell: false, windowsHide: true,
-    encoding: 'utf8', stdio: ['ignore', capture ? 'pipe' : 'inherit', 'inherit'] });
+    encoding: 'utf8', stdio: ['ignore', capture ? 'pipe' : 'inherit', 'pipe'] });
+  if (child.stderr) process.stderr.write(child.stderr);
   if (child.error) throw new Error(`${label} could not start.`, { cause: child.error });
   if (child.status !== 0) throw new Error(`${label} failed (${child.signal ?? child.status}).`);
   return child.stdout;
@@ -42,6 +44,7 @@ const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !bu
 const systemPath = Object.entries(process.env).find(([key]) => key.toUpperCase() === 'PATH')?.[1] ?? '';
 env.PATH = systemPath;
 env.CARGO_NET_OFFLINE = 'true';
+env.STELLAR_NO_UPDATE_CHECK = '1';
 const query = (command, args, label) => run(command, args, { cwd: root, env, label, capture: true }).trim();
 if (!/^stellar 30\.0\.1(?:\s|$)/.test(query(stellar, ['--version'], 'Stellar CLI version'))) {
   throw new Error('Expected the reviewed Stellar CLI 30.0.1.');
@@ -58,9 +61,9 @@ env.CARGO = cargo;
 env.RUSTC = rustc;
 env.RUSTC_WRAPPER = '';
 env.RUSTC_WORKSPACE_WRAPPER = '';
-if (!/^cargo 1\.97\.1(?:\s|$)/.test(query(cargo, ['--version'], 'Cargo version')) ||
-    !/^rustc 1\.97\.1(?:\s|$)/.test(query(rustc, ['--version'], 'rustc version'))) {
-  throw new Error('Expected matching Cargo and rustc 1.97.1.');
+for (const [name, program] of [['cargo', cargo], ['rustc', rustc]]) {
+  const [reported, version] = query(program, ['--version'], `${name} version`).split(/\s+/);
+  if (reported !== name || version !== rustVersion) throw new Error(`Expected ${name} ${rustVersion}.`);
 }
 
 const requested = resolve(destination);
