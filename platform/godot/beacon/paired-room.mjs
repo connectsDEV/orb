@@ -36,7 +36,7 @@ export function pairedAdmissions(admit) {
       if (!admissions.has(name)) admissions.set(name, admit(name));
       return { admission: admissions.get(name) };
     },
-    beginJoin(name, request) {
+    beginJoin(name, request, registered) {
       // Let Room emit its version/selection refusal *before* reserving an
       // admission. The public protocol rejects these without consuming it.
       if (request.version !== ROOM_VERSION || request.data?.gameId !== beacon.gameId ||
@@ -50,6 +50,7 @@ export function pairedAdmissions(admit) {
       return memberId => {
         requireThat(members.get(name) === null, 'unavailable');
         members.set(name, memberId);
+        registered(memberId);
       };
     },
     clear() { members.clear(); admissions.clear(); },

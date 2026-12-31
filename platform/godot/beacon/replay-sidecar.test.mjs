@@ -205,9 +205,7 @@ test('the paired gateway keeps a single admission through refused and interrupte
     const gateway = room.connect('Dee', undefined, ({ url, token }) => createPlayerGateway({
       url, scope, authorize: () => token,
       beginJoin(_connection, request) {
-        const commit = participants.beginJoin('Dee', request);
-        if (!commit) return;
-        return memberId => { commit(memberId); registered.resolve(memberId); };
+        return participants.beginJoin('Dee', request, registered.resolve);
       },
     }));
     const player = await authenticatedPlayer(t, gateway);
@@ -223,7 +221,15 @@ test('the paired gateway keeps a single admission through refused and interrupte
     ]) {
       const rejected = await join({ ...beacon, admission, definitionVersion }, version);
       const [event] = await rejected.reply;
-      assert.equal(JSON.parse(event.data).messages[0].error, code);
+      const response = JSON.parse(event.data);
+      const { messageId } = response.messages[0];
+      assert.match(messageId, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+      assert.deepEqual(response, {
+        id: 'join', messages: [{
+          version: ROOM_VERSION, messageId, tick: 0, serverTimeMs: startMs,
+          ...(code === 'unsupported_game' ? { scope } : {}), error: code,
+        }],
+      });
       rejected.player.close();
       await rejected.closed;
       assert.equal(participants.invitation('Dee').admission, admission);

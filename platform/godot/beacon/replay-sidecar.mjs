@@ -78,12 +78,7 @@ export async function openSidecarBeacon(options, gameFactory = originalGame, tra
         beginJoin(connection, request) {
           const principal = invitations.get(connection);
           if (!principal) return;
-          const commit = transport.pairedPlayer.beginJoin(principal, request);
-          if (!commit) return;
-          return memberId => {
-            commit(memberId);
-            local.label(memberId, principal);
-          };
+          return transport.pairedPlayer.beginJoin(principal, request, memberId => local.label(memberId, principal));
         },
       });
       const handle = randomBytes(32).toString('base64url');
