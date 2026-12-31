@@ -156,6 +156,15 @@ test('the fixed peer accepts the full native frame budget and holds one context 
   assert.deepEqual(await pipe.closed, [0, null]);
 });
 
+test('the fixed peer refuses whitespace inside tokens even with stdin open', { timeout: 10_000 }, async t => {
+  for (const [token, split] of [['"seatGeneration":1', '"seatGeneration":1 2'], ['"authorization":null', '"authorization":n\tull']]) {
+    const pipe = openPipe(t);
+    pipe.send(encodeCommand(pipe.command('first', 1, null)).replace(token, split));
+    assert.equal((await pipe.replies.next()).done, true, split);
+    assert.deepEqual(await pipe.closed, [1, null], split);
+  }
+});
+
 test('the fixed peer rejects malformed commands before reporting work', { timeout: 10_000 }, async t => {
   const probes = [
     ['duplicate key', (frame) => frame.replace('{', '{"action":"first",')],

@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import { join, parse, resolve, sep } from 'node:path';
 
@@ -45,4 +47,21 @@ export async function artifactRoot(input) {
     await requirePlainPath(current, true);
   }
   return root;
+}
+
+// The caller validates the immutable tree, exact inventory and all parent paths.
+// Check every reviewed leaf and size before streaming any large file.
+export async function verifyArtifactBytes(root, files) {
+  let totalBytes = 0;
+  for (const { file, bytes } of files) {
+    const info = await requirePlainPath(join(root, file), false);
+    if (info.size !== bytes) throw new Error('Artifact size mismatch.');
+    totalBytes += bytes;
+  }
+  for (const { file, sha256 } of files) {
+    const hash = createHash('sha256');
+    for await (const chunk of createReadStream(join(root, file))) hash.update(chunk);
+    if (hash.digest('hex') !== sha256) throw new Error('Artifact digest mismatch.');
+  }
+  return totalBytes;
 }

@@ -53,11 +53,12 @@ export async function* readFrames(stream, { commands = false, onBytes } = {}) {
     if (end === -1) continue;
     const frame = (fragments.length === 1 ? part : Buffer.concat(fragments, bytes)).toString('latin1');
     if (/[^\t\x20-\x7e]|\\/.test(frame)) throw new Error('Invalid worker frame.');
-    // Native commands allow only horizontal whitespace outside strings. The
-    // native writer emits compact replies. Re-encoding rejects duplicates,
-    // escapes and noncanonical numbers before a command or reply can qualify.
+    // Parse first: stripping whitespace may not repair a malformed JSON token.
+    const value = JSON.parse(frame);
+    // Native commands allow horizontal whitespace outside strings, while the
+    // native writer emits compact replies. Re-encoding rejects duplicates and
+    // noncanonical numbers before a command or reply can qualify.
     const compact = commands ? frame.replace(/"[^"]*"|[ \t]+/g, token => token.startsWith('"') ? token : '') : frame;
-    const value = JSON.parse(compact);
     if (JSON.stringify(value) !== compact) throw new Error('Invalid worker frame.');
     if (commands) checkCommand(value);
     fragments = [];

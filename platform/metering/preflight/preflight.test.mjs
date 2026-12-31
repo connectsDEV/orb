@@ -104,7 +104,8 @@ test('inspection separates the local byte closure from missing live inputs', () 
   assert.equal(report.status, 'live-blocked');
   assert.equal(report.live.mayDispatch, false);
   assert.equal(report.nativeAdapter.mayRun, false);
-  assert.equal(report.nativeAdapter.compiledReceipt.sha256, 'ac00d7803ba42933d619271bb57a827f2e93f68f00ec60ad9f211da160d40c0a');
+  assert.deepEqual(report.nativeAdapter.compiledReceipt,
+    { file: 'manifest.json', sha256: 'ac00d7803ba42933d619271bb57a827f2e93f68f00ec60ad9f211da160d40c0a' });
   assert.deepEqual(report.live.supportedEndpoints, []);
   assert.ok(report.live.blockers.some(({ id, missing }) => id === 'provider' && /incremental usage/.test(missing)));
   assert.ok(report.live.blockers.some(({ id, missing }) => id === 'consent-and-authority' && /separate provider-cost and testnet decisions/.test(missing)));
