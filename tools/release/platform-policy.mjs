@@ -11,10 +11,6 @@ const tools = [...kitToolPaths, 'tools/release/combined-policy.mjs',
 const additional = `
 tools/release/PLATFORM.md evidence/synthetic.json evidence/stellar-synthetic.json
 platform/achievement/README.md
-platform/bindings/bindings.mjs platform/bindings/install.mjs platform/bindings/switch.mjs
-platform/bindings/phaser/demo.mjs platform/bindings/phaser/index.mjs platform/bindings/phaser/package.json
-platform/bindings/react/binding.test.mjs platform/bindings/react/demo.mjs platform/bindings/react/index.d.mts platform/bindings/react/index.mjs platform/bindings/react/package.json
-platform/bindings/three/demo.mjs platform/bindings/three/index.mjs platform/bindings/three/package.json platform/bindings/three/three.test.mjs
 platform/cf/cloudflare.config.ts platform/cf/package-lock.json platform/cf/package.json platform/cf/project.mjs platform/cf/wrangler.config.ts
 platform/console/README.md
 platform/deploy/README.md platform/deploy/authority.test.mjs platform/deploy/bundle.mjs platform/deploy/cli.mjs platform/deploy/deploy.test.mjs platform/deploy/index.mjs platform/deploy/participant.mjs platform/deploy/peer.mjs platform/deploy/rehearse.mjs platform/deploy/simulation.mjs platform/deploy/tls.mjs
@@ -26,22 +22,19 @@ platform/godot/authority.mjs platform/godot/authority.test.mjs platform/godot/be
 platform/godot/beacon/player.gd platform/godot/beacon/player.tscn platform/godot/beacon/replay-sidecar.mjs platform/godot/beacon/replay-sidecar.test.mjs
 platform/godot/beacon/strict_json_test.gd platform/godot/beacon/wss.test.mjs platform/godot/export_presets.cfg platform/godot/json-lines.mjs platform/godot/loopback-wss.mjs
 platform/godot/package.json platform/godot/player-gateway.mjs platform/godot/project.godot platform/godot/sidecar.mjs platform/godot/test-carriers.mjs platform/godot/wire.mjs
-platform/identity/README.md platform/install-web.mjs platform/inventory/README.md platform/lobby/README.md platform/lobby/browser-check.mjs
+platform/identity/README.md platform/inventory/README.md platform/lobby/README.md platform/lobby/browser-check.mjs
 platform/lap-rule/circuit.go platform/lap-rule/consumer.test.mjs platform/lap-rule/go.mod platform/lap-rule/go.sum platform/lap-rule/lap_rule_test.go platform/lap-rule/main.go platform/lap-rule/verify-lap.mjs
 platform/metering/preflight/cpu.json platform/metering/preflight/index.mjs platform/metering/preflight/plan.json platform/metering/preflight/preflight.test.mjs platform/metering/preflight/routes.mjs platform/metering/preflight/service.mjs
 platform/local-artifacts.mjs platform/metering/preflight/staging.mjs
 platform/metering/preflight/worker-child.mjs platform/metering/preflight/worker-protocol.mjs platform/metering/preflight/worker-protocol.test.mjs platform/metering/preflight/worker-wire.mjs
 platform/policy-example/cli.mjs platform/policy-example/package.json platform/policy-example/policy.test.mjs
-platform/practice/README.md platform/practice/game.mjs platform/practice/game.test.mjs platform/practice/last-light.mjs
+platform/practice/README.md
 platform/profiles/README.md platform/profiles/consumer.test.mjs platform/profiles/index.mjs platform/profiles/package.json platform/profiles/plurality.mjs platform/profiles/scope.mjs platform/profiles/verifier.mjs platform/profiles/verify-resource.mjs
 platform/releases/beacon-trial.test.mjs platform/renderers/install.mjs
 platform/resource-rule/circuit.go platform/resource-rule/go.mod platform/resource-rule/go.sum platform/resource-rule/main.go platform/resource-rule/resource_rule_test.go
 platform/room/beacon/README.md
 platform/room/dotnet/Beacon.Conformance.csproj platform/room/dotnet/BeaconGame.cs platform/room/dotnet/NativeBeacon.cs platform/room/dotnet/NuGet.Config platform/room/dotnet/Program.cs platform/room/dotnet/packages.lock.json platform/room/dotnet/replay.mjs
-platform/room/entities-consumer.mts platform/room/entities.d.mts platform/room/entities.mjs platform/room/entities.test.mjs
 platform/room/input-browser-host.mjs platform/room/input-browser.html platform/room/input-browser.mjs platform/room/input-browser.test.mjs
-platform/room/input-consumer.mts platform/room/input.d.mts platform/room/input.mjs platform/room/input.test.mjs
-platform/room/motion-consumer.mts platform/room/motion.d.mts platform/room/motion.mjs platform/room/motion.test.mjs
 platform/rooms/README.md platform/rooms/address.mjs platform/rooms/beacon-worker.mjs platform/rooms/build.mjs platform/rooms/client-entry.mjs platform/rooms/client.d.mts platform/rooms/client.mjs
 platform/rooms/conformance.mjs platform/rooms/durable-room.mjs platform/rooms/local-control.mjs platform/rooms/package-lock.json platform/rooms/package.json platform/rooms/physical.mjs
 platform/rooms/recoverable-game.mjs platform/rooms/recoverable-game.test.mjs
@@ -51,7 +44,7 @@ platform/sponsor/README.md
 platform/tenants/README.md platform/tenants/index.mjs platform/tenants/tenants.test.mjs
 platform/treasury/award/preflight.test.mjs platform/treasury/cctp/preflight.test.mjs platform/treasury/its/its.test.mjs platform/treasury/oft/preflight.test.mjs
 platform/wallet/browser.mjs platform/wallet/capture.mjs platform/wallet/check-artifacts.mjs platform/wallet/client.mjs platform/wallet/index.html platform/wallet/snapshot-events.mjs platform/wallet/wallet.test.mjs
-platform/web.test.mjs platform/web/check.mjs platform/web/game.mjs platform/web/host.mjs platform/web/index.html platform/web/package.json platform/web/play.mjs
+platform/web.test.mjs
 `.trim().split(/\s+/u);
 
 // Tracked internal notes and research are not developer/package documentation.
@@ -70,8 +63,6 @@ const funding = [
 ].map(domain => https + domain);
 const controlOrigins = suffix => ['console', 'identity', 'signer', 'operator'].map(name => https + name + '.' + suffix);
 const approvedUrls = new Map([
-  ['docs/room-v2.md', [http + '127.0.0.1:PORT']],
-  ['platform/bindings/install.mjs', [registry]],
   ['platform/cf/package-lock.json', funding],
   ['platform/deploy/bundle.mjs', [...controlOrigins('platform.test'), https + 'live.${suffix', https + 'preview.${suffix']],
   ['platform/deploy/peer.mjs', [wss + '127.0.0.1:${port']],

@@ -13,7 +13,7 @@ const refused = (result, reason) => {
 };
 
 test('combined archive is reproducible and local-only, with the runnable entry rather than the Ship project', async t => {
-  const { root, put, run, commit } = await workspace(t, combined.required);
+  const { root, put, run, commit, original } = await workspace(t, combined.required);
   const excluded = ['AGENTS.md', '.agents/plan.md', 'games/ship/server.mjs', 'platform/wallet/local.env', 'artifacts/build.wasm'];
   for (const path of excluded) await put(path, 'Unreviewed, must not ship');
   const revision = commit();
@@ -33,6 +33,20 @@ test('combined archive is reproducible and local-only, with the runnable entry r
   for (const path of ['entry/start.mjs', 'entry/index.html', 'entry/README.md', 'kit/mcp.mjs',
     'examples/detention/school/guest.js', 'platform/renderers/package-lock.json', 'platform/console/server.mjs',
     'docs/beacon-v2.json', 'contracts/policy/src/fips204-sigver.json']) assert.ok(paths.includes(path), path);
+  // The Room guide ships both installers. Their packed modules must work
+  // without reaching back into the private checkout.
+  for (const path of ['platform/install-web.mjs', 'platform/bindings/install.mjs', 'platform/web/host.mjs',
+    'platform/bindings/phaser/demo.mjs', 'platform/bindings/react/demo.mjs', 'platform/bindings/three/demo.mjs']) {
+    assert.ok(paths.includes(path), path);
+  }
+  for (const name of ['room', 'lobby', 'practice', 'bindings/react', 'bindings/phaser', 'bindings/three']) {
+    const dir = `platform/${name}/`;
+    const pkg = JSON.parse(await original(`${dir}package.json`));
+    for (const file of pkg.files) {
+      const path = dir + file;
+      assert.ok(file.endsWith('/') ? paths.some(item => item.startsWith(path)) : paths.includes(path), path);
+    }
+  }
   for (const path of [...excluded, liveReceipt]) assert.ok(!paths.includes(path), path);
   refused(run('verify-kit', revision, one), /modified/);
   await writeFile(join(one, 'bagle-source.zip.sha256'), 'wrong digest');

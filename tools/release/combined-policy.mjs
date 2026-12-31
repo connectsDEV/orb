@@ -19,6 +19,15 @@ contracts/metering-host/Cargo.lock contracts/metering-host/Cargo.toml contracts/
 contracts/policy/Cargo.lock contracts/policy/Cargo.toml contracts/policy/rust-toolchain.toml contracts/policy/src/fips204-sigver.json contracts/policy/src/hybrid.rs contracts/policy/src/lib.rs contracts/policy/src/test.rs contracts/policy/src/test_hybrid.rs
 contracts/receiver/Cargo.lock contracts/receiver/Cargo.toml contracts/receiver/rust-toolchain.toml contracts/receiver/src/lib.rs contracts/receiver/src/test.rs
 platform/achievement/achievement.test.mjs platform/achievement/index.mjs platform/achievement/package.json platform/achievement/race-worker.mjs
+platform/bindings/bindings.mjs platform/bindings/install.mjs platform/bindings/switch.mjs
+platform/bindings/phaser/demo.mjs platform/bindings/phaser/index.mjs platform/bindings/phaser/package.json
+platform/bindings/react/binding.test.mjs platform/bindings/react/demo.mjs platform/bindings/react/index.d.mts platform/bindings/react/index.mjs platform/bindings/react/package.json
+platform/bindings/three/demo.mjs platform/bindings/three/index.mjs platform/bindings/three/package.json platform/bindings/three/three.test.mjs
+platform/install-web.mjs platform/web/check.mjs platform/web/game.mjs platform/web/host.mjs platform/web/index.html platform/web/package.json platform/web/play.mjs
+platform/practice/game.mjs platform/practice/game.test.mjs platform/practice/last-light.mjs
+platform/room/entities-consumer.mts platform/room/entities.d.mts platform/room/entities.mjs platform/room/entities.test.mjs
+platform/room/input-consumer.mts platform/room/input.d.mts platform/room/input.mjs platform/room/input.test.mjs
+platform/room/motion-consumer.mts platform/room/motion.d.mts platform/room/motion.mjs platform/room/motion.test.mjs
 platform/checkout/checkout.test.mjs platform/checkout/fixture.mjs platform/checkout/history.test.mjs platform/checkout/proof.test.mjs
 platform/console/accounts.mjs platform/console/console.test.mjs platform/console/desk.css platform/console/desk.mjs platform/console/incident.mjs platform/console/index.html platform/console/match.mjs platform/console/project.mjs platform/console/purchases.mjs platform/console/purchases.test.mjs platform/console/server.mjs
 platform/contributors/contributors.test.mjs platform/contributors/index.mjs platform/contributors/package.json platform/contributors/reserve-worker.mjs
@@ -60,6 +69,8 @@ const vectors = 'contracts/policy/src/fips204-sigver.json';
 const urls = new Map([
   [vectors, [acvp + 'prompt.json', acvp + 'expectedResults.json']],
   ['entry/start.mjs', [loopbackAddress]],
+  ['docs/room-v2.md', [http + '127.0.0.1:PORT']],
+  ['platform/bindings/install.mjs', [https + 'registry.npmjs.org/']],
   ['submission/detention.patch', [loopbackAddress]],
   ['submission/README.md', ['sorodoom', 'zkp-pong', 'quarterly-ascension'].map(name => https + 'stellar.org/frontier/projects/' + name + '/')],
   ['platform/console/server.mjs', [requestHost, loopbackAddress]],
