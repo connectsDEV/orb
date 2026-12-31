@@ -94,6 +94,7 @@ platform/contributors/README.md platform/fleet/audit/README.md platform/market/R
 platform/kart/README.md platform/kart/LICENSE.upstream platform/kart/kart-controls.patch platform/kart/native-input.gd
 platform/kart/room-input.mjs platform/kart/room-input.test.mjs platform/kart/verify-source.py
 platform/ports/README.md platform/ports/lease.mjs platform/ports/lease.test.mjs platform/ports/overlay.mjs platform/ports/overlay.test.mjs
+platform/rooms/conditional-process.test.mjs platform/rooms/conditional-process-fixture.mjs platform/rooms/conditional-process.md
 platform/releases/README.md platform/renderers/README.md platform/routes/README.md platform/spending/README.md
 platform/spending/preflight/README.md platform/tournament/README.md platform/treasury/README.md platform/wallet/README.md
 platform/wallet/check-artifacts.test.mjs

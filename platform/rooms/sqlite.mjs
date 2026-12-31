@@ -2,6 +2,39 @@ import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { roomJournal, roomSchema } from '../room/journal.mjs';
 import { RoomError, check, fields } from '../room/protocol.mjs';
 
+// Local conditional storage: one object per database with a committed CAS
+// before returning the next version. This is not the room's workspace journal.
+export function openLocalConditionalStorage(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS conditional_object (
+    id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL, value TEXT NOT NULL
+  ) STRICT`);
+  const read = db.prepare('SELECT version, value FROM conditional_object WHERE id = 1');
+  const readVersion = db.prepare('SELECT version FROM conditional_object WHERE id = 1');
+  const insert = db.prepare('INSERT INTO conditional_object VALUES (1, 1, ?) ON CONFLICT DO NOTHING RETURNING version');
+  const update = db.prepare(`UPDATE conditional_object SET version = version + 1, value = ?
+    WHERE id = 1 AND CAST(version AS TEXT) = ? RETURNING version`);
+  const version = row => row ? String(row.version) : null;
+  return {
+    read() {
+      const row = read.get();
+      return row ? { version: version(row), value: row.value } : null;
+    },
+    readVersion: () => version(readVersion.get()),
+    compareAndSwap(expected, value) {
+      db.exec('BEGIN IMMEDIATE');
+      let row;
+      try {
+        row = expected === null ? insert.get(value) : update.get(value, expected);
+        db.exec('COMMIT');
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+      return version(row);
+    },
+  };
+}
+
 function ensureSchema(sql) {
   sql.exec(roomSchema);
   sql.exec(`CREATE TABLE IF NOT EXISTS room_fingerprint (id INTEGER PRIMARY KEY CHECK (id = 1), key TEXT NOT NULL) STRICT;

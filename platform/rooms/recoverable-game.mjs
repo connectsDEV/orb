@@ -21,7 +21,7 @@ const schema = `
     message_id TEXT PRIMARY KEY, request TEXT NOT NULL, reply TEXT NOT NULL
   ) STRICT;`;
 
-// An advance is a read for this build: it has no timed turns, frames or events.
+// An advance is a read for this replay profile: no timed turns, input or events.
 const mutation = new Set(['membership', 'submit', 'checkpoint']);
 const member = ({ memberId, authority }) => id(memberId) && (authority === null || authorityValid(authority));
 const validFrame = frame => fields(frame, ['seatId','generation','epoch','frame','sampleTick','expiresAtMs','value']) &&
@@ -54,16 +54,19 @@ const validResult = {
   advance: result => fields(result, ['events']) && Array.isArray(result.events) && result.events.length === 0,
 };
 
+function isBellwakeB(definition) {
+  return definition.gameId === 'bellwake' && definition.buildId === 'bellwake-2' && definition.definitionVersion === '2';
+}
+
 function gameBinding(definition, scope, stamp) {
-  check(scopeValid(scope) && scope.projectId === definition.projectId && scope.buildId === definition.buildId &&
-    definition.gameId === 'bellwake' && definition.buildId === 'bellwake-2' && definition.definitionVersion === '2' && id(stamp),
-  'unsupported_game');
+  check(scopeValid(scope) && scope.projectId === definition.projectId && scope.buildId === definition.buildId && id(stamp),
+    'unsupported_game');
   return canonical({ scope, stamp });
 }
 
-// Only the pinned Bellwake B exchange may be rebuilt this way: deterministic,
-// synchronous, in-memory and without a clock, start gate or external side effects.
-function bellwakeExchange(definition, scope) {
+// Replay requires a trusted deterministic, synchronous exchange with no clock,
+// start gate or external side effects. The wire checks do not establish those properties.
+function replayExchange(definition, scope) {
   const choiceValid = schemaCheck(definition.schemas.choice);
   const game = definition.exchange({ scope });
   const receipts = new Map();
@@ -104,6 +107,7 @@ function bellwakeExchange(definition, scope) {
 // SQLite remains the synchronous storage path used by DurableRoom. The trusted
 // caller pins the executable artifact in stamp, not merely the public schema.
 export function openRecoverableGame({ definition, scope, stamp, storage }) {
+  check(isBellwakeB(definition), 'unsupported_game');
   const binding = gameBinding(definition, scope, stamp);
   scope = Object.freeze({ ...scope });
   check(typeof storage.writeAlarmSync === 'function', 'unsupported_game');
@@ -121,7 +125,7 @@ export function openRecoverableGame({ definition, scope, stamp, storage }) {
   const saved = head();
   check(saved?.binding === binding, 'unsupported_game');
   check(int(saved.sequence), 'unavailable');
-  const { validate, invoke, submission, remember, receipts } = bellwakeExchange(definition, scope);
+  const { validate, invoke, submission, remember, receipts } = replayExchange(definition, scope);
   let sequence = 0;
   let poisoned = false;
 
@@ -231,9 +235,9 @@ export function openRecoverableGame({ definition, scope, stamp, storage }) {
   };
 }
 
-function restoreBellwakeLog(definition, scope, { entries, acknowledged }) {
+function restoreReplayLog(definition, scope, { entries, acknowledged }) {
   check(Array.isArray(entries) && Array.isArray(acknowledged), 'unavailable');
-  const exchange = bellwakeExchange(definition, scope);
+  const exchange = replayExchange(definition, scope);
   const { validate, invoke, submission, remember, receipts, submissions } = exchange;
   for (const text of entries) {
     const request = decode(text);
@@ -297,6 +301,7 @@ function conditionalVersion(storage, version) {
 // version. It returns a fresh, never-reused version or null on mismatch. Any
 // operation may reject, including a successful CAS whose acknowledgment was lost.
 export async function openConditionalGame({ definition, scope, stamp, storage }) {
+  check(isBellwakeB(definition), 'unsupported_game');
   const binding = gameBinding(definition, scope, stamp);
   scope = Object.freeze({ ...scope });
   const saved = await readConditionalObject(storage);
@@ -312,7 +317,7 @@ export async function openConditionalGame({ definition, scope, stamp, storage })
   }
 
   const { validate, invoke, submission, submissions, priorReply, applyMutation, pending, terminal } =
-    await storageCall(() => restoreBellwakeLog(definition, scope, journal));
+    await storageCall(() => restoreReplayLog(definition, scope, journal));
 
   let poisoned = false;
   let tail = Promise.resolve();
@@ -442,7 +447,7 @@ function roomWorkspace(db, cut, fail, change) {
     storage,
     openJournal(...args) {
       const journal = openDurableJournal(...args);
-      // Bellwake advance has no effect. Carry the clock in memory until
+      // Advance has no effect in this profile. Carry the clock in memory until
       // another durable change (or the next takeover) needs the room image.
       return { ...journal, step(room) { ({ tick, time } = room); } };
     },
@@ -467,10 +472,12 @@ function roomRequest(value, scope, operations) {
   return request;
 }
 
-// A trusted Node host acquires a bounded Bellwake B room explicitly. All
-// mutations stage privately; each durable cut uses a single CAS before
-// any result is returned. This is not a lease, socket or payment API.
-export async function openConditionalRoom({ definition, scope, stamp, storage, clock = Date.now }) {
+// A trusted Node host acquires a bounded room explicitly. Non-Bellwake callers
+// must attest the same replay restrictions, and stamp the exact executable.
+// Mutations stage privately and commit via CAS before the caller receives a result.
+export async function openConditionalRoom({ definition, scope, stamp, storage, clock = Date.now, replayProfile }) {
+  check(replayProfile === 'deterministic-no-ticks-v1' || (replayProfile === undefined && isBellwakeB(definition)),
+    'unsupported_game');
   const binding = gameBinding(definition, scope, stamp);
   scope = Object.freeze({ ...scope });
   check(typeof clock === 'function');
@@ -491,7 +498,7 @@ export async function openConditionalRoom({ definition, scope, stamp, storage, c
     check(cut.room !== null || (cut.wake === null && cut.entries?.length === 0 && cut.acknowledged?.length === 0),
       'unavailable');
   }
-  const log = await storageCall(() => restoreBellwakeLog(definition, scope, cut));
+  const log = await storageCall(() => restoreReplayLog(definition, scope, cut));
   const db = new DatabaseSync(':memory:');
   const sockets = new Map();
   let dirty = false, broken = false, disposed = false;

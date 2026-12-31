@@ -85,7 +85,7 @@ outage, write latency or cost.
 
 `openConditionalRoom` in `recoverable-game.mjs` uses the same trusted
 conditional storage interface, with a **fresh object per room**. Pass the
-unchanged Bellwake B definition, exact room scope and reviewed artifact stamp.
+reviewed game definition, exact room scope and reviewed artifact stamp.
 Do not point it at a game-only object or a SQLite room from another host.
 Use a consistent wall clock across acquiring hosts. The caller authenticates
 grants before passing them to `connect` or `hostCommand`; `create` and `admit`
@@ -114,9 +114,15 @@ key and payload. Receiving an event exactly once is not guaranteed; the
 adapter does not recover an initial join reply if the participant has no
 member ID.
 
-The adapter is limited to a short, deterministic Bellwake B match with at
-most 32 local participant connections and a 2 MiB committed object. Use a
-fresh object for this format; there is no log compaction or migration.
+The adapter supports short matches with at most 32 local participant connections
+and a 2 MiB committed object. For a reviewed definition other than Bellwake B,
+the trusted host must explicitly select `replayProfile: 'deterministic-no-ticks-v1'`
+and stamp the exact executable. That profile requires a synchronous,
+deterministic in-memory exchange, with no time-dependent decisions, start
+gate, private projection, effects on advance, or external side effects. Each
+accepted submit must be reconstructible from the committed log and answer a
+terminal lookup. Use a fresh object for this format; there is no log
+compaction or migration.
 Clock-only `pulse()` calls produce no object write; the volatile tick is not
 a durable delivery cursor. Continuous input,
 external game acknowledgments, hibernation, drain/activate, timed leases,

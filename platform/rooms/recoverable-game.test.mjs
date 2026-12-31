@@ -11,6 +11,7 @@ import { gameDefinition } from '../room/definition.mjs';
 import { ROOM_VERSION } from '../room/protocol.mjs';
 import { carrier, DurableRoom } from './durable-room.mjs';
 import { openConditionalGame, openConditionalRoom, openRecoverableGame } from './recoverable-game.mjs';
+import { openLocalConditionalStorage } from './sqlite.mjs';
 
 // Raw git show bytes at a14caed0036ccab4b1c30dba3a113e847153fd9d:.agents/context/bellwake/build-b/.
 const hashes = {
@@ -274,35 +275,22 @@ async function conditionalRooms(t) {
     databases.push(db);
     return db;
   };
-  const observer = database();
-  observer.exec('CREATE TABLE object (id INTEGER PRIMARY KEY, version INTEGER NOT NULL, value TEXT NOT NULL) STRICT');
+  const observer = openLocalConditionalStorage(database());
   let time = startMs;
   return {
     advance(ms) { time += ms; },
-    writes: () => observer.prepare('SELECT version FROM object').get()?.version ?? 0,
+    writes: () => Number(observer.readVersion()),
     async open(fault = () => {}) {
-      const db = database();
+      const local = openLocalConditionalStorage(database());
       const room = await openConditionalRoom({ definition, scope, stamp: artifactStamp(definition), clock: () => time,
         storage: {
-          async read() {
-            await fault('read');
-            const row = db.prepare('SELECT version, value FROM object WHERE id = 1').get();
-            return row ? { ...row, version: String(row.version) } : null;
-          },
-          async readVersion() {
-            await fault('read');
-            const row = db.prepare('SELECT version FROM object WHERE id = 1').get();
-            return row ? String(row.version) : null;
-          },
+          async read() { await fault('read'); return local.read(); },
+          async readVersion() { await fault('read'); return local.readVersion(); },
           async compareAndSwap(expected, value) {
             await fault('before');
-            const row = expected === null
-              ? db.prepare('INSERT INTO object VALUES (1, 1, ?) ON CONFLICT DO NOTHING RETURNING version').get(value)
-              : db.prepare('UPDATE object SET version = version + 1, value = ? WHERE id = 1 AND version = ? RETURNING version')
-                .get(value, Number(expected));
-            if (!row) return null;
-            await fault('after');
-            return String(row.version);
+            const version = local.compareAndSwap(expected, value);
+            if (version !== null) await fault('after');
+            return version;
           },
         },
       });
