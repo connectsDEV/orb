@@ -4,6 +4,7 @@ import { basename } from 'node:path';
 
 export const selections = Object.freeze({
   'kart-party': 'Hum2a/kart-party@18bf6325f1daff6d79be380fcad6602944bdf3b8',
+  ionfall: 'Lunavael-Studios/IONFALL@4b7b7d477f238234714f66aee935cbda37651676',
   detention: 'brianzilla/orbit@5776d0fcffe89b38d93558bae630969bdf49e2fc',
   presort: 'snowmaker/recycling-sorter@69d4d2c64dc93c977b435c5912c9c06219dd7bc7',
   'cargo-crane': 'snowmaker/cargo-crane-operator@46200dbe5c43427e8b366e7fe9eacf3779ebcd76',
@@ -16,14 +17,32 @@ export const selections = Object.freeze({
 });
 
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-const editable = path => /\.(?:[cm]?[jt]sx?|html)$/i.test(path) || path === 'server/drizzle/0000_private_drive.sql';
+const ionScripts = new Set([
+  'project.godot', 'core/online.gd', 'core/updater.gd', 'net/server_session.gd', 'bots/bot_brain.gd',
+  'sim/sim_world.gd', 'core/boot.gd', 'net/protocol.gd',
+]);
+const ionReferences = new Set([
+  'sim/player_command.gd', 'sim/action_input.gd', 'server/server_main.gd', 'net/transport.gd',
+  'net/online/eos_runtime.gd', 'docs/toolchain.md', '.gitattributes', 'art/ASSETS.csv', 'audio/ASSETS.csv',
+]);
+const ionNotices = new Set([
+  'licenses/THIRD_PARTY.md', 'licenses/game-icons-net.txt', 'licenses/kenney-animated-characters-3.txt',
+  'licenses/quaternius-modular-scifi-megakit.txt', 'licenses/quaternius-scifi-essentials-kit.txt',
+  'licenses/quaternius-ultimate-space-kit.txt', 'licenses/quaternius-universal-animation-library.txt',
+  'licenses/quaternius-universal-base-characters.txt', 'addons/epic-online-services-godot/VENDORED.md',
+  'LICENSE', 'licenses/OFL-Exo2.txt', 'licenses/OFL-Rajdhani.txt',
+]);
+const editable = (port, path) => port === 'ionfall' ? ionScripts.has(path) :
+  /\.(?:[cm]?[jt]sx?|html)$/i.test(path) || path === 'server/drizzle/0000_private_drive.sql';
 const referenceOnly = new Set(['scripts/build.sh', 'tools/landscape/terrain.py']);
 const plain = path => typeof path === 'string' && !/[\\:\x00-\x1f]/.test(path) &&
   path.split('/').every(name => name && name !== '.' && name !== '..');
-const fileKind = (path, role) => {
+const fileKind = (port, path, role) => {
   if (!plain(path)) return false;
+  if (port === 'ionfall') return role === 'notice' ? ionNotices.has(path) :
+    role === 'source' && (ionScripts.has(path) || ionReferences.has(path));
   const name = basename(path);
-  if (role === 'source') return editable(path) || referenceOnly.has(path) || name === 'package.json';
+  if (role === 'source') return editable(port, path) || referenceOnly.has(path) || name === 'package.json';
   if (role === 'notice') return /(?:licen[cs]e|credits|authors|notices?|readme|attribution|copying|copyright|ofl|films)/i.test(name) &&
     /(?:\.md|\.txt|\.rst|\.html|^[^.]+)$/i.test(name);
   return role === 'lock' && /^(?:package(?:-lock)?\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lock|deno\.lock)$/i.test(name);
@@ -41,7 +60,7 @@ export function prepareOverlay(name, blobs) {
   const files = new Map();
   for (const { path, blob, role } of inputs) {
     const original = blobs.get(path);
-    requireInput(fileKind(path, role) && !files.has(path) && Buffer.isBuffer(original) && gitBlob(original) === blob,
+    requireInput(fileKind(name, path, role) && !files.has(path) && Buffer.isBuffer(original) && gitBlob(original) === blob,
       `Wrong, missing or disallowed pinned ${role}: ${path}`);
     decoder.decode(original);
     files.set(path, { role, original, parts: [], next: 0, last: -1 });
@@ -50,7 +69,7 @@ export function prepareOverlay(name, blobs) {
     'Require the precise source and notice inventory and at least one edit.');
   for (const { path, offset, remove, insert } of edits) {
     const entry = files.get(path);
-    requireInput(entry?.role === 'source' && editable(path) && Number.isSafeInteger(offset) && offset >= entry.next && offset > entry.last &&
+    requireInput(entry?.role === 'source' && editable(name, path) && Number.isSafeInteger(offset) && offset >= entry.next && offset > entry.last &&
       Number.isSafeInteger(remove) && remove >= 0 && offset + remove <= entry.original.length &&
       typeof insert === 'string' && insert.isWellFormed() && (remove || insert.length), `Invalid edit boundary: ${path}`);
     const chunk = entry.original.subarray(entry.next, offset);

@@ -101,7 +101,7 @@ platform/spending/preflight/README.md platform/tournament/README.md platform/tre
 platform/wallet/check-artifacts.test.mjs
 `.trim().split(/\s+/u));
 
-for (const port of ['kart-party', 'detention', 'presort', 'cargo-crane', 'under-street',
+for (const port of ['kart-party', 'ionfall', 'detention', 'presort', 'cargo-crane', 'under-street',
   'fluffdown', 'strada', 'road-zipper', 'grip-school', 'bay-pilot']) {
   for (const file of ['README.md', 'overlay.json', 'adapter.mjs', 'adapter.test.mjs']) {
     excluded.add(`platform/ports/${port}/${file}`);
