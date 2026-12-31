@@ -1,0 +1,30 @@
+{
+  "repository": "snowmaker/bay-pilot",
+  "revision": "a963fc57c41d5c1d07d0e5964e92f53553031fe1",
+  "inputs": [
+    {"path":"CREDITS.md","blob":"83a048f595d3bc27c84850716a84a6a680d10f8d","role":"notice"},
+    {"path":"LICENSE","blob":"d3c92700cc186b2cd6891e5e147fa8676d001956","role":"notice"},
+    {"path":"LICENSE-ASSETS.md","blob":"b40fdfeb8b61309c0c0f19e259fcc7cd3876060f","role":"notice"},
+    {"path":"build.mjs","blob":"76ea6e66285e7c0a6e44b0e0d09b040a8051b889","role":"source"},
+    {"path":"package-lock.json","blob":"896e12515cfc83e56906ff5783925ecd207d81e2","role":"lock"},
+    {"path":"package.json","blob":"d63bae4078524b868aecd6242c3784b562d6ebbe","role":"lock"},
+    {"path":"src/NOTICE.txt","blob":"b04017008e01aa37284c9fcec926b26fc23f024c","role":"notice"},
+    {"path":"src/crossings.js","blob":"1f767016c9c29e8875ca2f9d5997e37c7682bd56","role":"source"},
+    {"path":"src/hud.js","blob":"f58023d245fe209684d946034b0f059e8b1162e4","role":"source"},
+    {"path":"src/inputs.js","blob":"23b99db89a8a238558d14ef989fab2b2778eba2b","role":"source"},
+    {"path":"src/ledger.js","blob":"2ccea782745fd4501dc53fd0b7a02e11096c1e00","role":"source"},
+    {"path":"src/main.js","blob":"88ffc7cf8af5596991947417b05b690bf8ac7043","role":"source"},
+    {"path":"src/navigation.js","blob":"04985803e631500f9438146ad8bb9cdc37faf29e","role":"source"},
+    {"path":"src/page.html","blob":"6904799e9ccf09facd9da526e0ff51c9a821f9a5","role":"source"},
+    {"path":"src/sim.js","blob":"b14ed4f2f4772ae0c1e2b99a21807c57ece41b6a","role":"source"},
+    {"path":"src/voyages.js","blob":"13fba3442dfd0e987e8ab01642270254ab817457","role":"source"}
+  ],
+  "edits": [
+    {"path":"src/main.js","offset":0,"remove":0,"insert":"import {createNavigationWatch} from '../bagle-adapter.mjs'\nimport {routes} from './navigation.js'\nimport {north} from './crossings.js'\nimport {DEG,deg360} from './sim.js'\n"},
+    {"path":"src/main.js","offset":1541,"remove":0,"insert":"let navigationWatch\nfunction setupNavigationWatch(){\n if(q.get('navigation-watch')!=='1')return\n const panel=$('navigationWatch'),label=$('navigationAdvice'),accept=$('acceptNavigationAdvice')\n const compass=Math.PI/2-north(1)\n let offered\n navigationWatch=createNavigationWatch({\n  clock:()=>Math.floor(performance.now()),\n  position:()=>{\n   const {s,mode,preset}=game\n   if(mode!=='playing'||manual||preset||document.hidden||s.level!==1||s.status!=='playing'||s.course.done)return\n   const leg=s.course.next,target=routes[1].points[leg]\n   return {run:s,leg,mark:target.name,heading:deg360(s.yaw+compass),planned:deg360(target.bearing*DEG+compass)}\n  },\n  show:advice=>{\n   offered=advice&&!advice.accepted?advice.observationId:undefined\n   panel.hidden=!advice\n   accept.hidden=offered===undefined\n   label.textContent=advice?(advice.accepted?'Watch reference: ':'Watch proposes: ')+String(advice.heading).padStart(3,'0')+'° for '+advice.mark+' · manual helm':''\n  },\n })\n accept.addEventListener('click',e=>{\n  if(!e.isTrusted)return\n  const id=offered\n  elapse(e.timeStamp)\n  navigationWatch.accept(id)\n })\n document.dispatchEvent(new CustomEvent('bagle:bay-pilot-ready',{detail:navigationWatch.host}))\n}\n"},
+    {"path":"src/main.js","offset":1563,"remove":0,"insert":" navigationWatch?.end()\n"},
+    {"path":"src/main.js","offset":6917,"remove":0,"insert":" navigationWatch?.step()\n"},
+    {"path":"src/main.js","offset":13829,"remove":0,"insert":" setupNavigationWatch()\n"},
+    {"path":"src/page.html","offset":6299,"remove":0,"insert":"<section id=\"navigationWatch\" aria-label=\"Navigation watch\" hidden><span id=\"navigationAdvice\" role=\"status\"></span> <button id=\"acceptNavigationAdvice\" type=\"button\" hidden><u>Accept advisory heading</u></button></section>"}
+  ]
+}
