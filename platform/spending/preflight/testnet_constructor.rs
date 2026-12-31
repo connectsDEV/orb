@@ -48,15 +48,20 @@ fn constructor_case(
     }
 }
 
+fn refuse_other_networks(register: &impl Fn(&Env, &Address, Policy), expected: &str, hybrid: bool) {
+    for other in [TESTNET, OFFLINE, MAINNET, WRONG_TESTNET] {
+        if other == expected { continue; }
+        constructor_case(register, other, other, hybrid, false);
+        constructor_case(register, other, expected, hybrid, false);
+        constructor_case(register, expected, other, hybrid, false);
+    }
+}
+
 fn testnet_matrix(register: impl Fn(&Env, &Address, Policy)) {
     constructor_case(&register, TESTNET, TESTNET, true, true);
     constructor_case(&register, TESTNET, TESTNET, false, false);
-    for other in [OFFLINE, MAINNET, WRONG_TESTNET] {
-        for hybrid in [true, false] {
-            constructor_case(&register, other, other, hybrid, false);
-            constructor_case(&register, other, TESTNET, hybrid, false);
-            constructor_case(&register, TESTNET, other, hybrid, false);
-        }
+    for hybrid in [true, false] {
+        refuse_other_networks(&register, TESTNET, hybrid);
     }
 }
 
@@ -80,9 +85,5 @@ fn offline_constructor_real_wasm_keeps_its_guard() {
         .expect("read CLI-built offline policy Wasm");
     let register = |env: &Env, account: &Address, policy| { env.register_at(account, wasm.as_slice(), (policy,)); };
     constructor_case(&register, OFFLINE, OFFLINE, true, true);
-    for other in [TESTNET, MAINNET, WRONG_TESTNET] {
-        constructor_case(&register, other, other, true, false);
-        constructor_case(&register, other, OFFLINE, true, false);
-        constructor_case(&register, OFFLINE, other, true, false);
-    }
+    refuse_other_networks(&register, OFFLINE, true);
 }

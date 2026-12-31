@@ -21,42 +21,55 @@ function replaceOnce(text, oldText, newText) {
   return text.slice(0, from) + newText + text.slice(from + oldText.length);
 }
 
-const [output, ...extra] = process.argv.slice(2);
-if (extra.length) throw new Error('Usage: node platform/spending/preflight/prepare-testnet.mjs [new-output-directory]');
-const files = new Map(Object.entries(inputs).map(([name, pin]) => {
-  const bytes = readFileSync(new URL(name, source));
-  if (sha256(bytes) !== pin) throw new Error(`Reviewed policy input differs: ${name}`);
-  return [name, bytes];
-}));
-
-// Keep the resolved dependencies, but never let Cargo or an operator select
-// the candidate by the offline package identity or artifact filename.
-for (const name of ['Cargo.toml', 'Cargo.lock']) {
-  files.set(name, replaceOnce(files.get(name).toString('utf8'),
-    'name = "bagle-spending-policy"', 'name = "bagle-spending-policy-testnet"'));
+export function readReviewedPolicy() {
+  return new Map(Object.entries(inputs).map(([name, pin]) => {
+    const bytes = readFileSync(new URL(name, source));
+    if (sha256(bytes) !== pin) throw new Error(`Reviewed policy input differs: ${name}`);
+    return [name, bytes];
+  }));
 }
-const contract = replaceOnce(files.get('src/lib.rs').toString('utf8'),
-  `        if policy.hybrid_key.is_some() && policy.network != hybrid::offline_network(&env) {
+
+export function testnetPolicySource(baseline) {
+  const files = new Map(baseline);
+  // Keep the resolved dependencies, but never let Cargo or an operator select
+  // the candidate by the offline package identity or artifact filename.
+  for (const name of ['Cargo.toml', 'Cargo.lock']) {
+    files.set(name, replaceOnce(files.get(name).toString('utf8'),
+      'name = "bagle-spending-policy"', 'name = "bagle-spending-policy-testnet"'));
+  }
+  const contract = replaceOnce(files.get('src/lib.rs').toString('utf8'),
+    `        if policy.hybrid_key.is_some() && policy.network != hybrid::offline_network(&env) {
             return Err(Denial::Scope);
         }`,
-  `        if policy.network != hybrid::testnet_network(&env) {
+    `        if policy.network != hybrid::testnet_network(&env) {
             return Err(Denial::Scope);
         }
         if policy.hybrid_key.is_none() {
             return Err(Denial::CoApproval);
         }`);
-files.set('src/lib.rs', replaceOnce(contract, '#[cfg(test)]\nmod test;', '#[cfg(test)]\nmod testnet_constructor;'));
-const hybrid = replaceOnce(files.get('src/hybrid.rs').toString('utf8'),
-  'fn offline_network(env: &Env)', 'fn testnet_network(env: &Env)');
-files.set('src/hybrid.rs', replaceOnce(hybrid,
-  'b"Bagle spending policy offline fixture v1"', 'b"Test SDF Network ; September 2015"'));
-files.set('src/testnet_constructor.rs', readFileSync(new URL('testnet_constructor.rs', import.meta.url)));
+  files.set('src/lib.rs', replaceOnce(contract, '#[cfg(test)]\nmod test;', '#[cfg(test)]\nmod testnet_constructor;'));
+  const hybrid = replaceOnce(files.get('src/hybrid.rs').toString('utf8'),
+    'fn offline_network(env: &Env)', 'fn testnet_network(env: &Env)');
+  files.set('src/hybrid.rs', replaceOnce(hybrid,
+    'b"Bagle spending policy offline fixture v1"', 'b"Test SDF Network ; September 2015"'));
+  files.set('src/testnet_constructor.rs', readFileSync(new URL('testnet_constructor.rs', import.meta.url)));
+  return files;
+}
 
-const target = fileURLToPath(new URL('target/', source));
-const destination = output === undefined ? join(target, 'testnet-candidate') : resolve(output);
-if (output === undefined) mkdirSync(target, { recursive: true });
-mkdirSync(destination); // Must be new; never replace an existing source or artifact.
-mkdirSync(join(destination, 'src'));
-for (const [name, bytes] of files) writeFileSync(join(destination, name), bytes, { flag: 'wx' });
-console.log(JSON.stringify({ directory: destination,
-  sourceSha256: Object.fromEntries([...files].map(([name, bytes]) => [name, sha256(bytes)])) }, null, 2));
+export function writePolicySource(destination, files) {
+  mkdirSync(destination); // Must be new; never replace an existing source or artifact.
+  mkdirSync(join(destination, 'src'));
+  for (const [name, bytes] of files) writeFileSync(join(destination, name), bytes, { flag: 'wx' });
+}
+
+if (import.meta.main) {
+  const [output, ...extra] = process.argv.slice(2);
+  if (extra.length) throw new Error('Usage: node platform/spending/preflight/prepare-testnet.mjs [new-output-directory]');
+  const files = testnetPolicySource(readReviewedPolicy());
+  const target = fileURLToPath(new URL('target/', source));
+  const destination = output === undefined ? join(target, 'testnet-candidate') : resolve(output);
+  if (output === undefined) mkdirSync(target, { recursive: true });
+  writePolicySource(destination, files);
+  console.log(JSON.stringify({ directory: destination,
+    sourceSha256: Object.fromEntries([...files].map(([name, bytes]) => [name, sha256(bytes)])) }, null, 2));
+}

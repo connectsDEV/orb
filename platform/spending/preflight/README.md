@@ -49,19 +49,12 @@ BAGLE_POLICY_TEST_WASM="$PWD/contracts/policy/target/wasm32v1-none/release/bagle
 
 The tests use the real #120 executable; a missing path fails rather than silently skipping the artifact. They read genuine unsigned fixture output through the existing operator and exercise local substitutions only.
 
-For a separate candidate from the repository root, use `node platform/spending/preflight/prepare-testnet.mjs "$candidate"` with `candidate` set to a **new** directory whose parent already exists; without an argument it creates `contracts/policy/target/testnet-candidate`. The preparation pins raw source to [private main `0059f20c`](https://github.com/brianzilla/orbit/commit/0059f20c593ba5e44053eebe34253a8f193e2093), then applies exact replacements for the constructor guard, Testnet passphrase, test module and distinct package identity. It preserves the original release inputs and dependency graph. The Testnet candidate has no non-hybrid or non-Testnet constructor path.
-
-Build each crate with installed Rust 1.97.1 (`wasm32v1-none`) and Stellar CLI 30.0.1, the existing lockfile and populated cache. Invoke `stellar contract build --locked --manifest-path Cargo.toml` from each crate's own directory, with `CARGO_NET_OFFLINE=true`. Use separate fresh `CARGO_TARGET_DIR` values for the offline and candidate builds; do not reuse a package output or use an inherited target directory. The default artifact is `bagle_spending_policy.wasm` and the candidate artifact is `bagle_spending_policy_testnet.wasm`. Set `BAGLE_POLICY_TEST_WASM` and `BAGLE_TESTNET_POLICY_WASM` to their absolute paths. Confirm that the former still hashes to `d1aac7abcde475b55335188ce22b593627bf70b5cf06d59d63fde1eac91ca1ac`. Run the constructor matrix against both real CLI outputs:
+To verify both artifacts, use the installed Windows x64 Stellar CLI 30.0.1 and Rust 1.97.1 MSVC toolchain with `wasm32v1-none`, a populated locked Cargo cache and the existing Node dependencies. Run from the checkout or staged private platform profile; the output directory must be **new** and its parent must exist.
 
 ```sh
-cargo +1.97.1 test --locked --offline --manifest-path "$candidate/Cargo.toml" --lib testnet_constructor_native
-cargo +1.97.1 test --locked --offline --manifest-path "$candidate/Cargo.toml" --lib constructor_real_wasm
+node platform/spending/preflight/check-local.mjs "$stellar" "$output"
 ```
 
-After independently reviewing the exact candidate executable and those results, set `BAGLE_REVIEWED_TESTNET_WASM_SHA256` from the review, then run:
+The driver checks the exact Stellar executable, uses the installed toolchain directly, verifies the reviewed source bytes and builds with frozen dependencies in two separate working directories and fresh targets. It verifies both Wasm digests against the [independent correction record](https://github.com/brianzilla/orbit/issues/141#issuecomment-8250783103) before running the native and real-Wasm constructor matrix and both public preflight suites. No tools or dependencies are installed. A mismatch stops the check before the artifacts are used. The driver does not create an operator review file or replace the requirement for the separately trusted digest in preflight.
 
-```sh
-node --test platform/spending/preflight/preflight.test.mjs platform/spending/preflight/testnet.test.mjs
-```
-
-These are local candidate checks, not a Testnet authorization or observation.
+For source inspection without building, `node platform/spending/preflight/prepare-testnet.mjs "$candidate"` materializes the isolated Testnet crate in a new directory; without an argument it uses `contracts/policy/target/testnet-candidate`. Preparation pins the inputs from [private main `0059f20c`](https://github.com/brianzilla/orbit/commit/0059f20c593ba5e44053eebe34253a8f193e2093), then applies exact replacements for the constructor guard, Testnet passphrase, test module and distinct package identity. It preserves the original release inputs and dependency graph. These are local candidate checks, not a Testnet authorization or observation.

@@ -19,7 +19,7 @@ platform/deploy/managed.mjs platform/deploy/managed.test.mjs
 platform/external-consent/README.md platform/fleet/README.md
 platform/routes/rpc-audit.mjs platform/routes/rpc-audit.test.mjs
 platform/fleet/audit/testnet.mjs platform/fleet/audit/testnet.test.mjs
-platform/spending/preflight/prepare-testnet.mjs platform/spending/preflight/testnet_constructor.rs
+platform/spending/preflight/prepare-testnet.mjs platform/spending/preflight/check-local.mjs platform/spending/preflight/testnet_constructor.rs
 platform/spending/preflight/testnet.mjs platform/spending/preflight/testnet.test.mjs
 platform/godot/README.md platform/godot/addons/bagle_room/room_client.gd platform/godot/addons/bagle_room/strict_json.gd
 platform/godot/authority.mjs platform/godot/authority.test.mjs platform/godot/beacon/authority.gd platform/godot/beacon/native.mjs platform/godot/beacon/native.test.mjs
