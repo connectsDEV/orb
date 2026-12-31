@@ -255,23 +255,24 @@ export function auditRouteRpcExport({ archive, review, reviewDigest, manifest, a
     return capture;
   });
   requireEvidence(usedLedgers.size === ledgers.size, 'unexpected ledger anchors outside the reviewed evidence');
-  let previous = 0, previousAnchor;
+  let previous = 0, previousAnchor, previousSequence = 0, earliest = 0n;
   for (const sequence of [...times.keys()].sort((a, b) => a - b)) {
     const seconds = times.get(sequence);
     requireEvidence(seconds >= previous, 'ledger close times move backwards in sequence order');
     previous = seconds;
     const anchor = ledgers.get(sequence);
-    if (!anchor) continue;
-    if (previousAnchor) {
-      const gap = sequence - previousAnchor.sequence;
-      // CAP-88 applies the upgrade ledger under the preceding protocol; the next slot changes format.
-      if (gap === 1) {
-        requireEvidence(anchor.inMilliseconds === (previousAnchor.protocol >= millisecondCloseTimeProtocol),
-          'SCP time format differs from the preceding protocol');
-      }
-      requireEvidence(anchor.effectiveTime - previousAnchor.effectiveTime >= BigInt(gap),
-        'effective ledger close times do not leave enough milliseconds for the ledger gap');
+    // A history boundary represents a whole second, a header an exact instant.
+    // Carry forward the earliest possible close, reserving 1 ms for every intervening slot.
+    const lower = anchor?.effectiveTime ?? BigInt(seconds) * 1000n;
+    const upper = anchor?.effectiveTime ?? lower + 999n;
+    const next = previousSequence ? earliest + BigInt(sequence - previousSequence) : lower;
+    earliest = lower > next ? lower : next;
+    requireEvidence(earliest <= upper, 'effective ledger close times do not leave enough milliseconds for the ledger gap');
+    if (anchor && previousAnchor && sequence === previousSequence + 1) {
+      requireEvidence(anchor.inMilliseconds === (previousAnchor.protocol >= millisecondCloseTimeProtocol),
+        'SCP time format differs from the preceding protocol');
     }
+    previousSequence = sequence;
     previousAnchor = anchor;
   }
   const report = auditSponsorRoutes({ manifest, approvedDigest: review.auditManifestDigest, opening, closing, captures, allocations });

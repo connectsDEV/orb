@@ -37,7 +37,8 @@ function ledgerAnchor(sequence, seconds = closeTime(sequence), fraction = sequen
 function fixture(t, { resetLedger, thirdLedger = 92, makeAnchor = ledgerAnchor } = {}) {
   const f = routeFixture();
   const startLedger = resetLedger ?? Number(f.pins.resetAnchor.ledger);
-  const anchors = new Map([startLedger, 90, thirdLedger, 95, 99, 100].map(ledger => [ledger, makeAnchor(ledger)]));
+  const sequences = [startLedger, 90, thirdLedger, 99, 100];
+  const anchors = new Map([...sequences, 95].map(ledger => [ledger, makeAnchor(ledger)]));
   const anchorSeconds = ledger => anchors.get(ledger).ledgerCloseTime;
   const resetAnchor = { ledger: String(startLedger), ledgerHash: anchors.get(startLedger).hash };
   const pins = { ...f.pins, resetAnchor };
@@ -114,7 +115,7 @@ function fixture(t, { resetLedger, thirdLedger = 92, makeAnchor = ledgerAnchor }
   transfers[0].events.result.events = sameLedger;
   transfers[1].events.result.events = structuredClone(sameLedger);
   const archive = { source: 'local-fixture', network: wire({ passphrase: opening.chain.networkPassphrase }),
-    ledgers: [startLedger, 90, thirdLedger, 99, 100].map(sequence => wire({ ...window, cursor: String(sequence),
+    ledgers: sequences.map(sequence => wire({ ...window, cursor: String(sequence),
       ledgers: [anchors.get(sequence)] })), opening: state(opening), closing: state(closing), transfers };
   const review = { version: ROUTE_RPC_AUDIT_VERSION, source: archive.source, candidateRevision: '0059f20c593ba5e44053eebe34253a8f193e2093',
     captureRef: 'unsigned route serialization fixture', archiveDigest: routeDigest(archive), auditManifestDigest: routeDigest(manifest),
@@ -225,6 +226,14 @@ test('Protocol 30 permits the same RPC second only when anchored effective close
     /effective ledger close times/i);
   assert.throws(replace(a => { a.ledgers.at(-1).result.ledgers[0] = ledgerAnchor(100, closeTime(100), 1000); }),
     /millisecond ledger close time/i);
+});
+
+test('second-only history boundaries must leave one millisecond per intervening ledger', t => {
+  const { replace } = fixture(t);
+  const latest = sequence => replace(a => { a.transfers[0].transaction.result.latestLedger = sequence; });
+  // Sequence 100 is anchored at 200 ms. Only 799 further slots fit this second.
+  assert.equal(latest(899)().matches, true);
+  assert.throws(latest(900), /effective ledger close times.*ledger gap/i);
 });
 
 test('the reset and upgrade ledger use the preceding protocol for consecutive SCP values', t => {
