@@ -27,14 +27,16 @@ async function channel(t, respond) {
       calls.push(line.op);
       assert.equal(line.seq, calls.length);
       const boot = line.op === 'setup' || line.op === 'start' || (line.op === 'advance' && line.args[0] === 0);
-      const answer = boot ? { seq: line.seq, result: true } : await respond(line, signal);
+      const answer = boot ? { seq: line.seq, result: true } : await respond(JSON.parse(JSON.stringify(line)), signal);
       return JSON.parse(JSON.stringify(answer));
     },
   };
   const broker = openAuthorityBroker({ filename: ':memory:', scope, profile });
   t.after(() => broker.close());
   const assignment = broker.issueGrant();
-  const options = { scope, profile, epoch: assignment.epoch, seed: 77, pipe, signal: lifetime.signal, broker };
+  const lookups = [];
+  const options = { scope, profile, epoch: assignment.epoch, seed: 77, pipe, signal: lifetime.signal, broker,
+    reconcile: (target, id) => lookups.push({ target, id }) };
   const race = await openKartEngine(options);
   const remote = connectSidecar({ url: 'wss://authority.invalid/game', assignment,
     WebSocket: memoryWebSocket(broker.accept), engine: race.engine });
@@ -43,7 +45,7 @@ async function channel(t, respond) {
   await broker.exchange(message('advance', { tick: 0, serverTimeMs: Date.now(), frames: [] }, 'initial'));
   const { result } = await broker.exchange(message('checkpoint', { tick: 0 }, 'live-cut'));
   broker.confirmCheckpoint(result);
-  return { race, options, calls, lifetime, loss, closed: () => closed };
+  return { race, options, calls, lifetime, loss, lookups, closed: () => closed };
 }
 
 function message(op, data, messageId) {
@@ -55,7 +57,7 @@ test('authority accepts one start, reports native age ranks and never forwards a
   const ch = await channel(t, ({ op, seq }) => ({ seq, result: op === 'metrics' ? counts : true }));
   const { race } = ch;
   await race.start();
-  assert.throws(() => race.start(), unavailable);
+  await assert.rejects(race.start(), unavailable);
   assert.equal((await race.metrics()).p95Ms, null);
   counts[0] = 10;
   counts[57] = 9;
@@ -73,7 +75,7 @@ test('a copied assignment cannot enroll another engine or call it before authent
   const ch = await channel(t);
   const standby = await openKartEngine({ ...ch.options, pipe: { ...ch.options.pipe,
     async request(line) { return { seq: line.seq, result: true }; }, close() {} } });
-  assert.throws(() => standby.start(), unavailable);
+  await assert.rejects(standby.start(), unavailable);
   assert.throws(() => standby.engine.attached('wrong-session', null), { code: 'forbidden' });
   await assert.rejects(standby.engine.request(message('checkpoint', { tick: 0 }, 'forged'), ch.options.signal), unavailable);
   standby.engine.close();
@@ -94,10 +96,17 @@ test('enrollment drops early throttle and refuses an oversized seat without losi
     authority: { seatId, generation: 1 } }, seatId);
   assert.deepEqual((await claim('x'.repeat(513))).result, { accepted: false });
   assert.deepEqual((await claim('host')).result, { accepted: true });
-  await send('advance', { tick: 1, serverTimeMs: Date.now(), frames: [{ seatId: 'host', generation: 1,
-    epoch: 1, frame: 1, sampleTick: 1, expiresAtMs: Date.now() + 100, value: { throttle: 1 } }] }, 'early');
-  assert.deepEqual(observed, [{}]);
+  const early = { seatId: 'host', generation: 1, epoch: 1, frame: 1, sampleTick: 1,
+    expiresAtMs: Date.now() + 100, value: { throttle: 1 } };
+  const advance = (tick, sample) => send('advance',
+    { tick, serverTimeMs: sample.expiresAtMs - 100, frames: [sample] }, `cut-${tick}`);
+  await advance(1, early);
   await ch.race.start();
+  await advance(2, early);
+  const fresh = { ...early, frame: 2, sampleTick: 3, expiresAtMs: Date.now() + 101 };
+  await advance(3, fresh);
+  assert.deepEqual(observed, [{}, {}, { host: { generation: 1, epoch: 1,
+    issuedAtMs: fresh.expiresAtMs - 100, expiresAtMs: fresh.expiresAtMs, value: fresh.value } }]);
   assert(ch.options.broker.ready);
 });
 
@@ -109,6 +118,25 @@ test('a crossed native response interrupts the race rather than retiring the wro
   assert(ch.closed());
   await assert.rejects(race.engine.request(advance, ch.options.signal), unavailable);
   assert.deepEqual(ch.calls, ['setup', 'advance', 'advance']);
+});
+
+test('a proposed item is reconciled once after physics, not on enqueue or at every tick', async t => {
+  const ch = await channel(t, ({ seq, op }) => ({ seq, result: op === 'read' ?
+    { tactical: false, phase: 'racing', standings: [], decisionId: 'pickup', chargeId: 'pickup', deadlineMs: null } : true }));
+  const { engine } = ch.race;
+  await ch.race.start();
+  const send = (op, data, id = op) => engine.request(message(op, data, id), ch.options.signal);
+  const authority = { seatId: 'host', generation: 1 };
+  const memberId = 'driver';
+  await send('membership', { change: 'claim', memberId, authority });
+  await send('project', { memberId, authority, tick: 0, serverTimeMs: Date.now() });
+  await send('submit', { ...authority, memberId, submissionId: 'item', revision: 1,
+    decisionId: 'pickup', deadlineMs: null, choice: { useItem: 'pickup' } });
+  assert.deepEqual(ch.lookups, []);
+  for (const tick of [1, 2]) {
+    await send('advance', { tick, serverTimeMs: Date.now(), frames: [] }, `race-${tick}`);
+    assert.deepEqual(ch.lookups, [{ target: scope, id: 'item' }]);
+  }
 });
 
 test('a pending native enqueue cannot be overtaken by lookup or replayed after authority loss', async t => {

@@ -207,12 +207,8 @@ func _dispatch(op: String, args: Array) -> Variant:
 		"enqueue":
 			if not _started or args.size() != 1 or not _normalize_order(args[0]):
 				return null
-			var submission_id: String = args[0]["submissionId"]
 			_port.enqueue_item(args[0])
-			if _port.lookup(submission_id) == "proposed":
-				await physics_frame
-			# A success here retires the pipe command. Only lookup reports the outcome.
-			return true if _port.lookup(submission_id) in ["applied", "rejected"] else null
+			return true # Admission only. Commit occurs during native physics.
 		"lookup":
 			if args.size() != 1 or not _text(args[0]):
 				return null

@@ -7,11 +7,13 @@ function requireReady(condition) {
 
 // Private game-side composition: the trusted supervisor supplies one approved
 // startEngine pipe. No room field can select a process, script, or method.
-export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal, broker }) {
+export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal, broker, reconcile }) {
   const lifetime = new AbortController();
   let sequence = 0;
   let tail = Promise.resolve();
   let startedAt;
+  let firstInputMs;
+  const awaitingCut = new Set();
   let lease;
   const assignment = { scope: { ...scope }, profile: { ...profile }, epoch };
   let requestBytes = 0;
@@ -62,10 +64,28 @@ export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal
       return active;
     },
     read: seat => command('read', seat),
-    advance(tick, frames) {
-      return accepted('advance', tick, startedAt === undefined ? {} : frames);
+    async advance(tick, frames) {
+      // Room repeats live samples across ticks. The server-issued timestamp,
+      // not the first tick that happened to expose a sample, decides admission.
+      for (const seat in frames) {
+        if (firstInputMs === undefined || frames[seat].issuedAtMs < firstInputMs) delete frames[seat];
+      }
+      await accepted('advance', tick, frames);
+      // A completed step lets the host look up native outcomes in Room order.
+      // Never wait for a callback from the same Room turn or retransmit an item.
+      for (const id of awaitingCut) {
+        void Promise.resolve().then(() => {
+          checkLive();
+          return reconcile(assignment.scope, id);
+        }).catch(() => {}); // The original durable reservation remains unresolved.
+      }
+      awaitingCut.clear();
+      return true;
     },
-    enqueueItem: order => accepted('enqueue', order),
+    enqueueItem(order) {
+      awaitingCut.add(order.submissionId);
+      return accepted('enqueue', order);
+    },
     lookup: submission => command('lookup', submission),
   };
   try {
@@ -76,7 +96,7 @@ export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal
     const { projectId, buildId, roomId } = scope;
     const game = bindKartRoom({ projectId, buildId, openRace: () => race });
     requireReady(Number.isSafeInteger(epoch) && epoch > 0 && pipe.exited instanceof Promise &&
-      typeof broker?.sealLiveProcess === 'function' &&
+      typeof broker?.sealLiveProcess === 'function' && typeof reconcile === 'function' &&
       [projectId, buildId, roomId].every(id => typeof id === 'string' && id.length > 0) &&
       profile.gameId === game.gameId && profile.definitionVersion === game.definitionVersion &&
       Number.isInteger(seed) && seed > 0 && seed <= 0x7fffffff);
@@ -104,11 +124,13 @@ export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal
     } });
     return Object.freeze({
       engine,
-      start() {
+      async start() {
         checkLive();
         requireReady(lease && broker.ready && startedAt === undefined);
         startedAt = performance.now();
-        return accepted('start');
+        await accepted('start');
+        firstInputMs = Date.now() + 1;
+        return true;
       },
       async metrics() {
         checkLive();
