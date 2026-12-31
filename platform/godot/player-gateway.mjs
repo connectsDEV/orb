@@ -5,7 +5,7 @@ const headers = credential => ({ Authorization: `Bearer ${credential}`, 'Content
 
 /** Mount on a WebSocket server with enforced WSS, origin policy and connection limits. Only the
  * configured local public Room SDK carrier is used; never use a URL supplied by a peer. */
-export function createPlayerGateway({ url, scope, authorize, beginJoin, available = () => true, timeoutMs = 2000 }) {
+export function createPlayerGateway({ url, scope, authorize, beginJoin, capture, available = () => true, timeoutMs = 2000 }) {
   const local = new URL(url);
   requireThat(local.origin === url && local.protocol === 'http:' && local.hostname === '127.0.0.1' &&
     !!local.port && scopeValid(scope) && typeof authorize === 'function' && typeof available === 'function' &&
@@ -74,6 +74,17 @@ export function createPlayerGateway({ url, scope, authorize, beginJoin, availabl
           if (commitJoin && response.ok) {
             const memberId = messages.at(-1)?.result?.memberId;
             if (id(memberId)) commitJoin(memberId);
+          }
+          if (capture && !closed) {
+            // A received reply is not proof the participant rendered it.
+            // Never hand authentication or admission material to the observer.
+            let request = poll ? null : message.request;
+            if (request?.op === 'join') {
+              const { version, op, scope, data } = request;
+              request = { version, op, scope, data: { gameId: data?.gameId, definitionVersion: data?.definitionVersion } };
+            }
+            const observation = structuredClone({ request, messages });
+            capture(abort.signal, observation.request, observation.messages);
           }
           send({ id: message.id, messages });
         } catch (error) {

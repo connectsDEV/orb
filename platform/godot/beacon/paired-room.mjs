@@ -2,7 +2,12 @@ import { readFile } from 'node:fs/promises';
 import { BROWSER_PLAYER_PATH } from '../browser-player.mjs';
 import { fields, ROOM_VERSION, requireThat } from '../wire.mjs';
 import { beacon } from '../../room/beacon/definition.mjs';
+import { verifiedBeaconAssets } from './export-assets.mjs';
 import { openSidecarBeacon } from './replay-sidecar.mjs';
+
+const names = ['Ada', 'Bo', 'Cy', 'Dee'];
+const startMs = 1_700_000_000_000;
+const durationMs = 45_000;
 
 async function peerAssets() {
   const sources = {
@@ -57,29 +62,55 @@ export function pairedAdmissions(admit) {
   };
 }
 
-/** Trusted harness only. No participant route advances the clock or offers authority. */
-export async function openPairedRoom({ directory, transport, gameFactory, desktop = false, webAssets = {} }) {
-  const invitations = new Map();
-  const assets = await peerAssets();
-  for (const [path, asset] of Object.entries(webAssets)) {
-    requireThat(/^\/index\.(?:html|js|wasm|pck|audio\.worklet\.js|audio\.position\.worklet\.js|icon\.png|png)$/.test(path));
-    assets[path] = asset;
+/** Trusted harness only; no participant route has these controls. The automatic profile is
+ * the browser rehearsal; the controlled profile withholds outcomes for the pinned trace.
+ * authorizeOperation is an independent operator check, not a grant issued by this module. */
+export async function openPairedRoom({
+  directory, transport, gameFactory, desktop = false, webDirectory, profile = 'automatic', authorizeOperation, capture,
+}) {
+  const controlled = profile === 'controlled';
+  requireThat(controlled || profile === 'automatic');
+  requireThat(capture === undefined || typeof capture === 'function');
+  requireThat(transport || (!desktop && webDirectory === undefined && !capture));
+  if (gameFactory || desktop || webDirectory !== undefined || (controlled && transport)) {
+    requireThat(typeof authorizeOperation === 'function' && await authorizeOperation() === true, 'forbidden');
   }
-  const startMs = 1_700_000_000_000;
   let elapsed = 0;
   const clock = () => startMs + elapsed;
   let scope;
-  const participants = pairedAdmissions(name => local.admit(scope, name, startMs + 45_000));
-  const local = await openSidecarBeacon({ directory, startMs, clock, idleMs: 51_000 }, gameFactory, {
-    ...transport,
-    pairedPlayer: { assets, desktop, beginJoin: participants.beginJoin },
-  });
+  const participants = pairedAdmissions(name => local.admit(scope, name, startMs + durationMs));
+  let pairedPlayer;
+  if (transport) {
+    const assets = await peerAssets();
+    const webAssets = webDirectory === undefined ? undefined : (await verifiedBeaconAssets(webDirectory)).assets;
+    pairedPlayer = {
+      assets, webAssets, desktop, beginJoin: participants.beginJoin,
+      ...(capture && { capture: (name, request, messages) => capture({ at: elapsed, name, request, messages }) }),
+    };
+  }
+  const local = await openSidecarBeacon({
+    directory, startMs, clock, idleMs: 51_000, withholdOutcomeResponses: controlled,
+  }, gameFactory, transport && { ...transport, pairedPlayer });
+  const invitations = new Map();
+  const releaseInvitations = () => {
+    for (const release of invitations.values()) release();
+    invitations.clear();
+  };
+  const setTime = at => {
+    requireThat(Number.isSafeInteger(at) && at >= elapsed && at <= durationMs);
+    elapsed = at;
+  };
   try {
-    scope = (await local.create()).scope;
+    scope = Object.freeze((await local.create()).scope);
+    const operator = (op, data) => local.operator.request(op, data, scope);
     return Object.freeze({
+      profile, scope, startMs,
       async invite(name, target = 'browser') {
-        requireThat(['Ada', 'Bo', 'Cy', 'Dee'].includes(name) && elapsed < 45_000);
+        requireThat(names.includes(name) && elapsed < durationMs &&
+          (target === 'reference' || (transport && (target === 'browser' ||
+            (target === 'desktop' && desktop) || (target === 'web' && webDirectory !== undefined)))));
         const access = participants.invitation(name);
+        if (target === 'reference') return { scope, ...access };
         invitations.get(name)?.();
         const { handle, release, origin, socketUrl } = local.pair(name, target);
         invitations.set(name, release);
@@ -88,22 +119,52 @@ export async function openPairedRoom({ directory, transport, gameFactory, deskto
           return { page: `${origin}/browser`, invitation: JSON.stringify({ handle, scope, ...access }) };
         }
         // Transfer only to the authorized UI controller over a private channel.
-        return { endpoint: socketUrl, handle, scope, admission: access.admission };
+        return { endpoint: socketUrl, handle, scope, ...access };
       },
-      async offer(name, seatId) {
+      // Trusted reference participants still use the real public Room SDK.
+      connectReference(name, onEvent) {
+        requireThat(names.includes(name));
+        const client = local.connect(name, onEvent);
+        return Object.freeze({
+          get cursor() { return client.cursor; },
+          poll: () => client.poll(),
+          disconnect: () => client.disconnect(),
+          async request(op, data) {
+            const register = op === 'join' && participants.beginJoin(name, { version: ROOM_VERSION, op, scope, data },
+              memberId => local.label(memberId, name));
+            const reply = await client.request(op, data, scope);
+            if (register) register(reply.result.memberId);
+            return reply;
+          },
+        });
+      },
+      offer(name, seatId) {
         const memberId = participants.member(name);
         requireThat(memberId && ['L', 'R'].includes(seatId));
-        await local.operator.request('offer', { memberId, seatId, expiresAtMs: clock() + 2500 }, scope);
+        return operator('offer', { memberId, seatId, expiresAtMs: clock() + 2500 });
       },
       async advanceTo(at) {
-        requireThat(Number.isSafeInteger(at) && at >= elapsed && at <= 45_000);
-        elapsed = at;
+        setTime(at);
         await local.advance(scope);
       },
       async committedCount() { return (await local.effects(scope)).length; },
+      ...(controlled && {
+        revoke: authority => operator('revoke', authority),
+        async commit(submissionId, { checkpoint = false } = {}) {
+          if (checkpoint) await local.checkpoint(scope);
+          return local.commit(scope, submissionId);
+        },
+        // The authority reports the durable outcome before Room acknowledges it.
+        acknowledge: submissionId => local.acknowledge(scope, submissionId),
+        async restart(at) {
+          setTime(at);
+          releaseInvitations();
+          await local.restart(scope);
+        },
+        effects: () => local.effects(scope),
+      }),
       async stop() {
-        for (const release of invitations.values()) release();
-        invitations.clear();
+        releaseInvitations();
         participants.clear();
         await local.stop();
       },

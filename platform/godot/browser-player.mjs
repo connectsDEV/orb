@@ -1,3 +1,5 @@
+import { beaconInlineCsp } from './beacon/export-assets.mjs';
+
 export const BROWSER_PLAYER_PATH = '/browser/room';
 export const DESKTOP_PLAYER_PATH = '/desktop/room';
 
@@ -68,13 +70,19 @@ export function pairedUpgrade(request, host, { desktop }) {
 /** Snapshot only the caller-reviewed bytes. There is no path resolution, filesystem or fallback asset. */
 export function pairedPlayerAssets(assets) {
   if (assets === null || typeof assets !== 'object' || Array.isArray(assets)) throw new TypeError('Invalid paired player assets');
+  const inline = beaconInlineCsp(assets);
   const snapshot = new Map();
   for (const [path, asset] of Object.entries(assets)) {
+    const contentType = asset?.contentType;
     if (path.length > 128 || !ASSET_PATH.test(path) ||
-      ['/game', '/room', BROWSER_PLAYER_PATH, DESKTOP_PLAYER_PATH].includes(path) || !asset || !assetTypes.has(asset.contentType) ||
-      !(typeof asset.body === 'string' || Buffer.isBuffer(asset.body))) throw new TypeError('Invalid paired player asset');
-    const body = typeof asset.body === 'string' ? asset.body : Buffer.from(asset.body);
-    snapshot.set(path, { contentType: asset.contentType, body, length: Buffer.byteLength(body) });
+      ['/game', '/room', BROWSER_PLAYER_PATH, DESKTOP_PLAYER_PATH].includes(path) || !assetTypes.has(contentType)) {
+      throw new TypeError('Invalid paired player asset');
+    }
+    const bytes = asset.body;
+    if (!(typeof bytes === 'string' || Buffer.isBuffer(bytes))) throw new TypeError('Invalid paired player asset');
+    // Verified assets already return a fresh copy on access; generic Buffer inputs do not.
+    const body = inline || typeof bytes === 'string' ? bytes : Buffer.from(bytes);
+    snapshot.set(path, { contentType, body, length: Buffer.byteLength(body) });
   }
   return (request, response, host) => {
     if (request.method !== 'GET' || request.httpVersion !== '1.1' || !loopbackHost(host)) return false;
@@ -82,12 +90,15 @@ export function pairedPlayerAssets(assets) {
     if (!asset) return false;
     const headers = readHeaders(request, name => !blockedAssetHeaders.has(name) && !name.startsWith('sec-websocket-'));
     if (!headers || headers.get('host') !== host || (headers.has('origin') && headers.get('origin') !== `https://${host}`)) return false;
+    const allowInline = request.url === '/index.html' && inline;
+    const scripts = allowInline ? ` ${inline.script}` : '';
+    const styles = allowInline ? ` ${inline.style}` : '';
     response.writeHead(200, {
       Connection: 'close',
       'Content-Type': asset.contentType,
       'Content-Length': asset.length,
       'Cache-Control': 'no-store',
-      'Content-Security-Policy': `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; worker-src 'self'; connect-src https://${host} wss://${host}${BROWSER_PLAYER_PATH}; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`,
+      'Content-Security-Policy': `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'${scripts}; style-src 'self'${styles}; img-src 'self'; worker-src 'self'; connect-src https://${host} wss://${host}${BROWSER_PLAYER_PATH}; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`,
       'Cross-Origin-Resource-Policy': 'same-origin',
       'Referrer-Policy': 'no-referrer',
       'X-Content-Type-Options': 'nosniff',

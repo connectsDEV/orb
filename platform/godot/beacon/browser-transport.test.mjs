@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { copyFile, mkdir, mkdtemp, realpath, rm, truncate, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { pairedPlayerAssets } from '../browser-player.mjs';
 import { beaconUpgradeTarget } from '../loopback-wss.mjs';
-
+import { verifiedBeaconAssets } from './export-assets.mjs';
 import { admissionRequest, seatControls } from './participant.mjs';
 
 test('a join lost after registration resumes with no cursor and cannot switch members', () => {
@@ -112,6 +116,24 @@ test('browser parsing rejects non-handshakes and bounds request metadata', () =>
   assert.equal(browserTarget([...huge, ['Accept', 'x'.repeat(1024)]]), undefined, 'aggregate header byte limit');
 });
 
+function servedAsset(serve, path, pairs = [['Host', host]]) {
+  let delivered;
+  const response = { writeHead(status, headers) {
+    return { end(body) { delivered = { status, headers, body }; } };
+  } };
+  assert.equal(serve(request(path, pairs), response, host), true);
+  return delivered;
+}
+
+const genericCsp = `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; worker-src 'self'; connect-src ${origin} wss://${host}/browser/room; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`;
+const sha256 = (bytes, encoding = 'hex') => createHash('sha256').update(bytes).digest(encoding);
+
+async function tempBuild(t) {
+  const directory = await mkdtemp(join(await realpath(tmpdir()), 'beacon-web-assets-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  return directory;
+}
+
 test('HTTPS assets serve only the snapshotted reviewed bytes on exact paths', () => {
   const body = Buffer.from('export const player = 1;');
   const assets = { '/browser': { contentType: 'text/html; charset=utf-8', body: '<title>Beacon</title>' },
@@ -120,18 +142,12 @@ test('HTTPS assets serve only the snapshotted reviewed bytes on exact paths', ()
   body.fill(0);
   assets['/browser.mjs'].contentType = 'text/html; charset=utf-8';
   assets['/added'] = assets['/browser'];
-  let delivered;
-  const response = { writeHead(status, headers) {
-    return { end(bytes) { delivered = { status, headers, text: bytes.toString() }; } };
-  } };
   const hostHeader = [['Host', host]];
-  assert.equal(serve(request('/browser.mjs', hostHeader), response, host), true);
+  const delivered = servedAsset(serve, '/browser.mjs', hostHeader);
   assert.equal(delivered.status, 200);
-  assert.equal(delivered.text, 'export const player = 1;');
+  assert.equal(delivered.body.toString(), 'export const player = 1;');
   assert.equal(delivered.headers['Content-Type'], 'text/javascript; charset=utf-8');
-  const csp = delivered.headers['Content-Security-Policy'];
-  assert.ok(csp.includes(`connect-src ${origin} wss://${host}/browser/room;`));
-  assert.ok(!csp.includes("'unsafe-inline'"));
+  assert.equal(delivered.headers['Content-Security-Policy'], genericCsp);
 
   for (const url of ['/added', '/browser?', '/browser%2emjs', '/a/../browser', '/game', '/room', '/browser/room', '/desktop/room']) {
     assert.equal(serve(request(url, hostHeader), undefined, host), false, url);
@@ -143,4 +159,79 @@ test('HTTPS assets serve only the snapshotted reviewed bytes on exact paths', ()
   for (const url of ['/game', '/room', '/browser/room', '/desktop/room', '/a/../browser', '/browser?x=1']) {
     assert.throws(() => pairedPlayerAssets({ [url]: assets['/browser'] }), TypeError);
   }
+});
+
+test('caller-supplied index HTML and hash fields cannot grant inline permission', () => {
+  const script = 'test()', style = 'body {color:red}';
+  const serve = pairedPlayerAssets({ '/index.html': {
+    contentType: 'text/html; charset=utf-8', body: `<style>${style}</style><script>${script}</script>`,
+    script: `'sha256-${sha256(script, 'base64')}'`, style: `'sha256-${sha256(style, 'base64')}'`, csp: "'unsafe-inline' 'unsafe-eval'",
+  } });
+  assert.equal(servedAsset(serve, '/index.html').headers['Content-Security-Policy'], genericCsp);
+});
+
+test('Web artifact opt-in rejects nonlocal paths and an unreviewed same-size manifest without exposing local paths', async t => {
+  const directory = await tempBuild(t);
+  await assert.rejects(verifiedBeaconAssets('//beacon-invalid/share'), /trusted local path/);
+  await assert.rejects(verifiedBeaconAssets(`${directory}/..`), /trusted local path/);
+  await assert.rejects(verifiedBeaconAssets(directory), { message: 'Cannot read the local Beacon build.' });
+  await writeFile(join(directory, 'manifest.json'), Buffer.alloc(11994, 0x20));
+  await assert.rejects(verifiedBeaconAssets(directory), { message: 'Unreviewed Beacon build manifest.' });
+});
+
+const buildDirectory = process.env.BAGLE_BEACON_BUILD_DIRECTORY;
+test('exact local Web export serves the reviewed bytes and hashes only on its document', { skip: !buildDirectory }, async t => {
+  const { assets, files, totalBytes } = await verifiedBeaconAssets(buildDirectory);
+  const expected = {
+    'index.apple-touch-icon.png': 'image/png',
+    'index.audio.position.worklet.js': 'text/javascript; charset=utf-8',
+    'index.audio.worklet.js': 'text/javascript; charset=utf-8',
+    'index.html': 'text/html; charset=utf-8',
+    'index.icon.png': 'image/png',
+    'index.js': 'text/javascript; charset=utf-8',
+    'index.pck': 'application/octet-stream',
+    'index.png': 'image/png',
+    'index.wasm': 'application/wasm',
+  };
+  assert.deepEqual(Object.keys(assets).sort(), Object.keys(expected).map(file => `/${file}`).sort());
+  assets['/index.html'].body.fill(0);
+  assets['/index.js'].body.fill(0);
+
+  const serve = pairedPlayerAssets(assets);
+  const html = servedAsset(serve, '/index.html').body.toString().replace(/\r\n?/g, '\n');
+  const scriptHash = sha256(/<script>([\s\S]*?)<\/script>/.exec(html)[1], 'base64');
+  const styleHash = sha256(/<style>([\s\S]*?)<\/style>/.exec(html)[1], 'base64');
+  const documentCsp = genericCsp.replace("'wasm-unsafe-eval';", `'wasm-unsafe-eval' 'sha256-${scriptHash}';`)
+    .replace("style-src 'self';", `style-src 'self' 'sha256-${styleHash}';`);
+  let servedBytes = 0;
+  for (const [file, mime] of Object.entries(expected)) {
+    const response = servedAsset(serve, `/${file}`, [['Host', host], ['Origin', origin]]);
+    assert.equal(response.headers['Content-Type'], mime, file);
+    assert.equal(response.headers['Content-Security-Policy'], file === 'index.html' ? documentCsp : genericCsp, file);
+    assert.equal(response.headers['Content-Length'], response.body.length, file);
+    assert.equal(sha256(response.body), files[file].sha256, file);
+    servedBytes += response.body.length;
+  }
+  assert.equal(servedBytes, totalBytes);
+
+  // Even byte-for-byte identical generic assets do not inherit a verified map's CSP.
+  const copy = pairedPlayerAssets({ '/index.html': assets['/index.html'] });
+  assert.equal(servedAsset(copy, '/index.html').headers['Content-Security-Policy'], genericCsp);
+  for (const path of ['/', '/index.html?', '/web/index.html', '/manifest.json', '/Beacon.exe']) {
+    assert.equal(serve(request(path, [['Host', host]]), undefined, host), false, path);
+  }
+
+  const directory = await tempBuild(t);
+  const web = join(directory, 'web');
+  await copyFile(join(buildDirectory, 'manifest.json'), join(directory, 'manifest.json'));
+  await mkdir(web);
+  for (const file of Object.keys(files)) await writeFile(join(web, file), '');
+  await writeFile(join(web, 'extra.js'), '');
+  await assert.rejects(verifiedBeaconAssets(directory), /unexpected Beacon Web export inventory/i);
+  await rm(join(web, 'extra.js'));
+  await assert.rejects(verifiedBeaconAssets(directory), /Beacon Web asset size mismatch/);
+  // Keep only the expected lengths. No export is evaluated and no genuine bytes
+  // are needed beyond the pinned manifest to exercise content rejection.
+  for (const [file, { bytes }] of Object.entries(files)) await truncate(join(web, file), bytes);
+  await assert.rejects(verifiedBeaconAssets(directory), /Beacon Web asset digest mismatch/);
 });

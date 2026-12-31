@@ -32,6 +32,7 @@ export async function listenBeaconWss({ key, cert, WebSocketServer, acceptGame, 
   const paired = pairedPlayer === undefined ? undefined : {
     desktop: pairedPlayer.desktop === true,
     serve: pairedPlayerAssets(pairedPlayer.assets),
+    serveWeb: pairedPlayer.webAssets && pairedPlayerAssets(pairedPlayer.webAssets),
   };
   const server = createServer({ key, cert, handshakeTimeout: HANDSHAKE_MS });
   const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: MAX_BYTES });
@@ -65,7 +66,10 @@ export async function listenBeaconWss({ key, cert, WebSocketServer, acceptGame, 
   }
   function httpRequest(request, response) {
     const connection = sockets.get(endpoint(request.socket));
-    if (!closing && connection?.secure === request.socket && paired.serve(request, response, host)) return;
+    if (!closing && connection?.secure === request.socket) {
+      const serve = paired.serveWeb && request.url.startsWith('/index.') ? paired.serveWeb : paired.serve;
+      if (serve(request, response, host)) return;
+    }
     refuse(request, response);
   }
   const requestHandler = paired ? httpRequest : refuse;

@@ -269,6 +269,26 @@ test('the player gateway resumes the same seated member without a delivery curso
   assert.deepEqual((await replacement.request('snapshot', {})).result.authority, previous.result.authority);
 });
 
+test('paired observations omit admission material and cannot rewrite the peer reply', { timeout: 5000 }, async t => {
+  const { room, scope, startMs } = await createdRoom(t);
+  const seen = [];
+  const gateway = room.connect('Ada', undefined, ({ url, token }) => createPlayerGateway({
+    url, scope, authorize: () => token,
+    capture(_lifetime, request, messages) {
+      seen.push({ request, messages });
+      messages.length = 0;
+    },
+  }));
+  const player = await authenticatedPlayer(t, gateway);
+  const admission = room.admit(scope, 'Ada', startMs + 1000);
+  const joined = once(player, 'message');
+  player.send(JSON.stringify({ id: 'admit', request: {
+    op: 'join', version: ROOM_VERSION, scope, data: { ...beacon, admission },
+  } }));
+  const reply = JSON.parse((await joined)[0].data);
+  assert.ok(id(reply.messages[0].result.memberId));
+  assert.deepEqual(seen, [{ request: { version: ROOM_VERSION, op: 'join', scope, data: beacon }, messages: [] }]);
+});
 test('gateway interruption closes an authenticated player socket with code 4000', { timeout: 5000 }, async t => {
   const { room, scope } = await createdRoom(t);
   const gateway = room.connect('Dee', undefined, ({ url, token }) => createPlayerGateway({

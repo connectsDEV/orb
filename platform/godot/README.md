@@ -36,9 +36,26 @@ Use `openPairedRoom` in `beacon/paired-room.mjs` from the trusted local controll
 
 - `invite('Ada', 'browser')` returns a page URL and a separate one-use invitation valid for up to 60 seconds. Open the page and enter the invitation in the private field. Transfer invitations over a private channel only. Do not log or put them in a URL. Use a separate tab per participant. A disconnect or loss of focus clears the view. Return to the same tab with a fresh invitation for the same name to resume.
 - After the participant connects, call `offer('Ada', 'L')`. The participant chooses **Refresh**, then **Claim offered seat**. Repeat with Bo on R. Pick Push or Hold once per turn. Use `advanceTo(3000)` for the first cutoff and refresh both views to inspect the result. `committedCount()` counts game effects, not requests. Always `await stop()` in a `finally` block.
-- The same-origin browser route is `/browser/room`. The opt-in `desktop: true` route `/desktop/room` accepts the native header shape separately. For future approved controller use, `invite(name, 'desktop')` and `invite(name, 'web')` give endpoint, one-use handle, room scope and admission fields for the sample UI. Neither option starts a player. The stock Web export needs a separately reviewed shell compatible with the restrictive script policy. No engine trial or live authorization follows from a browser-only run.
+- The same-origin browser route is `/browser/room`. The opt-in `desktop: true` route `/desktop/room` accepts the native header shape separately. For future approved controller use, `invite(name, 'desktop')` and `invite(name, 'web')` give endpoint, one-use handle, room scope and admission fields for the sample UI. Neither option starts a player. Only the pinned Web build gets allowances for its exact inline script and style. No engine trial or live authorization follows from a browser-only run.
 
-Offline only:
+### Stage a controlled paired check
+
+The default browser rehearsal commits automatically. For the [main trace](../../docs/beacon-v2.json), use `profile: 'controlled'` and `runPairedBeacon` from `beacon/paired-controller.mjs`. A controlled room delays each effect until the operator commits and acknowledges it. This is what distinguishes a pending revoked push from a push that already counted before withdrawal. Pass one named participant port per person; `exchange` must use that participant’s public client and return the actual reply. Keep Node-only stale, conflicting and repeated submissions separate from UI actions; do not rewrite player messages to fit the trace.
+
+`authorizeOperation` must check independent authority before attaching external inputs. It does not itself grant permission or replace ongoing scope, expiry and stop checks. Keep recipient observations in memory and private. A gateway capture is a protocol observation, not a rendered frame. Use a separate, time-matched observation of board and seat. Authority loss requires interruption and fresh attachments; never turn an uncertain delivery into an automatic retry.
+
+- **Web:** pass the trusted immutable build root as `webDirectory`. The operator checks the pinned manifest and all nine Web files before serving `/index.html`. The generic browser peer gets no inline permission. Do not infer WebGL, keyboard or lifecycle compatibility from file verification.
+- **Windows:** `dotnet build platform/godot/beacon/windows/BeaconPanel.csproj -c Release` builds a controller library, not a launcher. On a separately approved run, keep the entire launch directory immutable and verify the executable and PCK before starting. Enable the player’s accessibility interface with `--accessibility always`. Pass only the newly launched process and its verified directory to `BeaconPanel`, from a separate controller thread. It addresses the six named fields, buttons and visible labels in that process alone. Never use the global clipboard or send desktop-wide input. Stop if the interface is absent, ambiguous or times out. Treat a returned invocation as a request, not a receipt. Use temporary application-scoped CA trust only, never disable TLS validation.
+
+Godot 4.8 has no `--certs` argument. For a separately authorized Desktop trial, stage the two verified files in a fresh private directory, not the retained build. If the template supports project overrides, set only `network/tls/certificate_bundle_override` in the adjacent `override.cfg` to the absolute path of the operator’s temporary **public** CA bundle. The server certificate needs an IP SAN for `127.0.0.1`. This replaces the game process’s default trust list. Keep private keys outside the player directory and remove the trial copy and CA afterward. Check that untrusted and wrong-host certificates fail. If the override or accessibility interface is unavailable, stop; never relax TLS or send keystrokes to another window. Neither capability is confirmed by an offline build.
+
+Offline protocol and byte checks (no exported UI):
+
+```sh
+node --test platform/godot/beacon/browser-transport.test.mjs platform/godot/beacon/paired-controller.test.mjs
+```
+
+Set `BAGLE_BEACON_BUILD_DIRECTORY` to the retained reviewed build root for the opt-in Web inventory and tampering checks. To run the other offline checks:
 
 ```sh
 node --test platform/godot/authority.test.mjs platform/godot/beacon/native.test.mjs platform/godot/beacon/replay-sidecar.test.mjs
