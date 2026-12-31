@@ -9,9 +9,9 @@ const actionFields = ['seatId', 'generation', 'revision', 'choice'];
 const isEvent = kind => kind === 'projection' || kind === 'offer' || directedEvent(kind);
 export const projectionOf = ({ kind, envelope }) => {
   if (envelope.error) return;
-  if (kind === 'projection') return envelope.result.value;
-  if (kind === 'join' || kind === 'resume') return envelope.result.projection;
-  if (kind === 'snapshot' || kind === 'observe') return envelope.result;
+  if (kind === 'projection') return envelope.result.value ?? null;
+  if (kind === 'join' || kind === 'resume') return envelope.result.projection ?? null;
+  if (kind === 'snapshot' || kind === 'observe') return envelope.result ?? null;
 };
 
 const { schemas } = beaconDefinition();
@@ -40,14 +40,17 @@ function checkPayload(frame) {
       Array.isArray(value.offers) && value.offers.every(offerValid), 'invalid membership response');
   } else if (kind === 'action') assert(outcome(value, statusValid), 'invalid captured action');
   else if (kind === 'claim') assert(authorityValid(value), 'invalid captured claim');
-  if (['projection', 'observe', 'snapshot', 'join', 'resume'].includes(kind)) {
-    const view = projectionOf(frame);
+  const view = projectionOf(frame);
+  if (view !== undefined) {
     assert(fields(view, ['public', 'private', 'choices', 'revision', 'deadlineMs', 'authority']) &&
       publicBoard(view.public) && privateBoard(view.private) && Array.isArray(view.choices) &&
       view.choices.every(choice) && int(view.revision) && (view.deadlineMs === null || int(view.deadlineMs)) &&
-      (view.authority === null ? view.private === null && !view.choices.length : authorityValid(view.authority)),
-    'invalid participant projection');
+      (view.authority === null
+        ? view.private === null && !view.choices.length && view.revision === 0 && view.deadlineMs === null
+        : authorityValid(view.authority) && view.private !== null),
+      'invalid participant projection');
   }
+  return view;
 }
 
 async function operator(work) {
@@ -127,7 +130,7 @@ export async function runPairedBeacon(pin, room, ports, { signal } = {}) {
     assert(!messageIds.has(envelope.messageId), 'reused participant envelope');
     messageIds.add(envelope.messageId);
     const frame = { at: time, kind, source: sources[name], envelope };
-    checkPayload(frame);
+    const projection = checkPayload(frame);
     if (isEvent(kind)) {
       if (kind === 'offer') peer.offers.set(envelope.result.value.offerId, envelope.result.value);
       else if (directedEvent(kind)) {
@@ -139,7 +142,7 @@ export async function runPairedBeacon(pin, room, ports, { signal } = {}) {
       if (!envelope.error && kind === 'observe') peer.observing = true;
       if (primary && (kind === 'join' || kind === 'resume')) clients[name].push(frame);
     }
-    if (!envelope.error && projectionOf(frame) !== undefined) peer.projection = frame;
+    if (projection !== undefined) peer.projection = frame;
     peer.last = { at: time, epoch, sequence: envelope.sequence };
     wire[name].push(frame);
     return frame;

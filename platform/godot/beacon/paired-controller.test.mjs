@@ -172,6 +172,25 @@ for (const [label, change, expected] of [
   });
 }
 
+for (const leaked of [{ revision: 1 }, { deadlineMs: 1_700_000_003_000 }]) {
+  test(`spectator wire rejects a seat-only ${Object.keys(leaked)[0]}`, { timeout: 5000 }, async t => {
+    const room = await openPairedRoom({ directory: await journal(t), profile: 'controlled' });
+    try {
+      const ports = Object.fromEntries(names.map(name => [name, referencePort(room, name)]));
+      const { exchange } = ports.Dee;
+      ports.Dee.exchange = async step => {
+        const capture = await exchange(step);
+        if (step.op === 'join') {
+          const join = capture.frames.find(frame => frame.kind === 'join');
+          Object.assign(join.envelope.result.projection, leaked);
+        }
+        return capture;
+      };
+      await assert.rejects(runPairedBeacon(await readPin(), room, ports), /invalid participant projection/);
+    } finally { await room.stop(); }
+  });
+}
+
 test('the default profile commits without operator acknowledgement', { timeout: 5000 }, async t => {
   const room = await openPairedRoom({ directory: await journal(t) });
   try {
