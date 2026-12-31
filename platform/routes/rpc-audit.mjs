@@ -9,6 +9,7 @@ const { hash, xdr } = createRequire(new URL('../../tools/stellar/package.json', 
 export const ROUTE_RPC_AUDIT_VERSION = 'bagle/sponsor-routes/rpc-audit/v1';
 const eventId = /^(\d{19})-(\d{10})$/;
 const finalTransactionGroup = 0xfffff;
+const millisecondCloseTimeProtocol = 30;
 const revision = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const isLedger = n => Number.isInteger(n) && n > 0 && n <= 0x7fff_ffff;
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -75,11 +76,12 @@ function readLedgers(replies, times) {
     const { ext } = header.scpValue;
     const inMilliseconds = ext.type === 'stellarValueSignedMs' || ext.type === 'stellarValueEmptyTxSetMs';
     const effectiveTime = inMilliseconds ? ext.value.closeTimeMs : BigInt(closeTime) * 1000n;
-    requireEvidence(!inMilliseconds || (header.ledgerVersion >= 30 && effectiveTime / 1000n === BigInt(closeTime)),
+    const protocol = header.ledgerVersion;
+    requireEvidence(!inMilliseconds || (protocol >= millisecondCloseTimeProtocol && effectiveTime / 1000n === BigInt(closeTime)),
       'invalid millisecond ledger close time in the SCP value');
     noteTime(times, row.sequence, closeTime, 'ledger header close time');
     checkHistory(page, row.sequence, 'getLedgers', times);
-    ledgers.set(row.sequence, { hash: row.hash, closeTime, effectiveTime });
+    ledgers.set(row.sequence, { hash: row.hash, sequence: row.sequence, protocol, inMilliseconds, closeTime, effectiveTime });
   }
   return ledgers;
 }
@@ -253,16 +255,24 @@ export function auditRouteRpcExport({ archive, review, reviewDigest, manifest, a
     return capture;
   });
   requireEvidence(usedLedgers.size === ledgers.size, 'unexpected ledger anchors outside the reviewed evidence');
-  let previous = 0, previousEffective = 0n;
+  let previous = 0, previousAnchor;
   for (const sequence of [...times.keys()].sort((a, b) => a - b)) {
     const seconds = times.get(sequence);
     requireEvidence(seconds >= previous, 'ledger close times move backwards in sequence order');
     previous = seconds;
     const anchor = ledgers.get(sequence);
-    if (anchor) {
-      requireEvidence(anchor.effectiveTime > previousEffective, 'effective ledger close times must strictly increase across anchors');
-      previousEffective = anchor.effectiveTime;
+    if (!anchor) continue;
+    if (previousAnchor) {
+      const gap = sequence - previousAnchor.sequence;
+      // CAP-88 applies the upgrade ledger under the preceding protocol; the next slot changes format.
+      if (gap === 1) {
+        requireEvidence(anchor.inMilliseconds === (previousAnchor.protocol >= millisecondCloseTimeProtocol),
+          'SCP time format differs from the preceding protocol');
+      }
+      requireEvidence(anchor.effectiveTime - previousAnchor.effectiveTime >= BigInt(gap),
+        'effective ledger close times do not leave enough milliseconds for the ledger gap');
     }
+    previousAnchor = anchor;
   }
   const report = auditSponsorRoutes({ manifest, approvedDigest: review.auditManifestDigest, opening, closing, captures, allocations });
   return { ...report, evidence: report.evidence.map(row => ({ ...row, ...observed.get(row.transactionHash) })),

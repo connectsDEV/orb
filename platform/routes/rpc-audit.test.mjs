@@ -12,18 +12,19 @@ import { auditRouteRpcExport, ROUTE_RPC_AUDIT_VERSION } from './rpc-audit.mjs';
 const { Address, hash, nativeToScVal, xdr } = createRequire(new URL('../../tools/stellar/package.json', import.meta.url))('@stellar/stellar-sdk');
 const time = 1798329600;
 const closeTime = ledger => time + Math.min(ledger, 99);
-const closedAt = ledger => new Date(closeTime(ledger) * 1000).toISOString().replace('.000Z', 'Z');
+const closedAt = seconds => new Date(Number(seconds) * 1000).toISOString().replace('.000Z', 'Z');
 const zeroHash = Buffer.alloc(32);
 
-function ledgerAnchor(sequence, seconds = closeTime(sequence), fraction = sequence === 100 ? 200 : 100) {
-  // The unsigned fixture makes no consensus claim; it carries the Protocol 30 value layout.
+function ledgerAnchor(sequence, seconds = closeTime(sequence), fraction = sequence === 100 ? 200 : 100, protocol = 30) {
+  // The fixture supplies only the XDR shape, not consensus signatures. A null fraction selects the legacy arm.
   const lcValueSignature = new xdr.LedgerCloseValueSignature({
     nodeId: xdr.PublicKey.publicKeyTypeEd25519(zeroHash), signature: Buffer.alloc(0),
   });
-  const ext = xdr.StellarValueExt.stellarValueSignedMs(new xdr.StellarValueSignedMsValue({
-    closeTimeMs: BigInt(seconds) * 1000n + BigInt(fraction), lcValueSignature,
-  }));
-  const header = new xdr.LedgerHeader({ ledgerVersion: 30, ledgerSeq: sequence, previousLedgerHash: zeroHash,
+  const ext = fraction === null ? xdr.StellarValueExt.stellarValueSigned(lcValueSignature) :
+    xdr.StellarValueExt.stellarValueSignedMs(new xdr.StellarValueSignedMsValue({
+      closeTimeMs: BigInt(seconds) * 1000n + BigInt(fraction), lcValueSignature,
+    }));
+  const header = new xdr.LedgerHeader({ ledgerVersion: protocol, ledgerSeq: sequence, previousLedgerHash: zeroHash,
     txSetResultHash: zeroHash, bucketListHash: zeroHash,
     scpValue: new xdr.StellarValue({ txSetHash: zeroHash, closeTime: BigInt(seconds), upgrades: [], ext }),
     totalCoins: 0n, feePool: 0n, inflationSeq: 0, idPool: 0n, baseFee: 100, baseReserve: 5000000, maxTxSetSize: 1000,
@@ -33,10 +34,11 @@ function ledgerAnchor(sequence, seconds = closeTime(sequence), fraction = sequen
   return { sequence, hash: digest.toString('hex'), ledgerCloseTime: String(seconds), headerXdr: history.toXDR('base64') };
 }
 
-function fixture(t) {
+function fixture(t, { resetLedger, thirdLedger = 92, makeAnchor = ledgerAnchor } = {}) {
   const f = routeFixture();
-  const startLedger = Number(f.pins.resetAnchor.ledger);
-  const anchors = new Map([startLedger, 90, 92, 95, 99, 100].map(ledger => [ledger, ledgerAnchor(ledger)]));
+  const startLedger = resetLedger ?? Number(f.pins.resetAnchor.ledger);
+  const anchors = new Map([startLedger, 90, thirdLedger, 95, 99, 100].map(ledger => [ledger, makeAnchor(ledger)]));
+  const anchorSeconds = ledger => anchors.get(ledger).ledgerCloseTime;
   const resetAnchor = { ledger: String(startLedger), ledgerHash: anchors.get(startLedger).hash };
   const pins = { ...f.pins, resetAnchor };
   function bound(capture) {
@@ -47,7 +49,7 @@ function fixture(t) {
   const receiverEntries = release.entries.slice(0, 2);
   const sources = [f.sourceA, f.sourceB, f.sourceA];
   const deposits = [f.deposit(90, sources[0], f.w('0'), 1000), f.deposit(90, sources[1], f.w('1'), 1000, { position: 2n }),
-    f.deposit(92, sources[2], f.w('2'), 250)].map(capture => bound({ ...capture, entries: receiverEntries }));
+    f.deposit(thirdLedger, sources[2], f.w('2'), 250)].map(capture => bound({ ...capture, entries: receiverEntries }));
   const routes = sources.map((source, i) => ({ routeId: String(i), sponsorId: i === 1 ? 'B' : 'A',
     gameId: 'game', campaignId: i === 2 ? 'second' : 'first', roomId: ['north', 'south', 'west'][i], source,
     treasury: i === 2 ? f.otherTreasury : f.treasury, treasuryRouteId: i === 2 ? f.otherTreasuryRouteId : f.treasuryRouteId,
@@ -85,7 +87,8 @@ function fixture(t) {
   const allocations = book.auditCut(operator);
 
   const wire = result => ({ jsonrpc: '2.0', id: 1, result });
-  const window = { oldestLedger: startLedger, latestLedger: 100, oldestLedgerCloseTime: closeTime(startLedger), latestLedgerCloseTime: closeTime(100) };
+  const window = { oldestLedger: startLedger, latestLedger: 100,
+    oldestLedgerCloseTime: Number(anchorSeconds(startLedger)), latestLedgerCloseTime: Number(anchorSeconds(100)) };
   const stringWindow = { ...window, oldestLedgerCloseTime: String(window.oldestLedgerCloseTime),
     latestLedgerCloseTime: String(window.latestLedgerCloseTime) };
   function state({ chain, entries }) {
@@ -98,10 +101,10 @@ function fixture(t) {
     const meta = xdr.TransactionMeta.fromXDR(tx.metaXdr, 'base64').value;
     const transferEvent = meta.operations[0].events[coordinates[0].eventIndex].body.v0;
     return { transaction: wire({ ...stringWindow, status: 'SUCCESS', feeBump: false, txHash: tx.hash, ledger, applicationOrder,
-      createdAt: String(closeTime(ledger)), envelopeXdr: tx.envelopeXdr, resultXdr: tx.resultXdr, resultMetaXdr: tx.metaXdr }),
+      createdAt: anchorSeconds(ledger), envelopeXdr: tx.envelopeXdr, resultXdr: tx.resultXdr, resultMetaXdr: tx.metaXdr }),
     events: wire({ ...stringWindow, cursor: `${String((BigInt(ledger + 1) << 32n) - 1n).padStart(19, '0')}-4294967295`,
       events: [{ id: coordinates[0].eventId, type: 'contract', contractId: chain.xlmSac, txHash: tx.hash, ledger,
-        transactionIndex: applicationOrder, operationIndex: 0, ledgerClosedAt: closedAt(ledger),
+        transactionIndex: applicationOrder, operationIndex: 0, ledgerClosedAt: closedAt(anchorSeconds(ledger)),
         inSuccessfulContractCall: true, topic: transferEvent.topics.map(topic => topic.toXDR('base64')),
         value: transferEvent.data.toXDR('base64') }] }), entries: state(capture) };
   }
@@ -111,7 +114,7 @@ function fixture(t) {
   transfers[0].events.result.events = sameLedger;
   transfers[1].events.result.events = structuredClone(sameLedger);
   const archive = { source: 'local-fixture', network: wire({ passphrase: opening.chain.networkPassphrase }),
-    ledgers: [startLedger, 90, 92, 99, 100].map(sequence => wire({ ...window, cursor: String(sequence),
+    ledgers: [startLedger, 90, thirdLedger, 99, 100].map(sequence => wire({ ...window, cursor: String(sequence),
       ledgers: [anchors.get(sequence)] })), opening: state(opening), closing: state(closing), transfers };
   const review = { version: ROUTE_RPC_AUDIT_VERSION, source: archive.source, candidateRevision: '0059f20c593ba5e44053eebe34253a8f193e2093',
     captureRef: 'unsigned route serialization fixture', archiveDigest: routeDigest(archive), auditManifestDigest: routeDigest(manifest),
@@ -154,7 +157,7 @@ test('equal-amount replacement, false transaction position and replay do not sat
   assert.throws(replace(data => { data.transfers[3] = exported(f.release(99, { id: 'ab'.repeat(16) })); }), /reviewed transaction/i);
   assert.throws(replace(data => { data.transfers[0].transaction.result.applicationOrder = 2; }), /event/i);
   assert.throws(replace(data => { data.transfers[0].events.result.events[0].transactionIndex = 2; }), /event/i);
-  assert.throws(replace(data => { data.transfers[0].events.result.events[0].ledgerClosedAt = closedAt(90).replace('Z', '.001Z'); }), /event/i);
+  assert.throws(replace(data => { data.transfers[0].events.result.events[0].ledgerClosedAt = closedAt(closeTime(90)).replace('Z', '.001Z'); }), /event/i);
   assert.throws(replace(data => { data.transfers[0].events.result.events[0].ledgerClosedAt = '2026-12-27'; }), /event/i);
   assert.throws(replace(data => { data.transfers[0].events.result.events[0].value = data.transfers[2].events.result.events[0].value; }), /event/i);
 });
@@ -222,6 +225,29 @@ test('Protocol 30 permits the same RPC second only when anchored effective close
     /effective ledger close times/i);
   assert.throws(replace(a => { a.ledgers.at(-1).result.ledgers[0] = ledgerAnchor(100, closeTime(100), 1000); }),
     /millisecond ledger close time/i);
+});
+
+test('the reset and upgrade ledger use the preceding protocol for consecutive SCP values', t => {
+  function upgrade({ early = false, late = false } = {}) {
+    return fixture(t, { resetLedger: 89, thirdLedger: 91, makeAnchor: sequence => {
+      if (sequence === 89) return ledgerAnchor(sequence, closeTime(sequence), null, 29);
+      if (sequence === 90 && !early) return ledgerAnchor(sequence, closeTime(sequence), null);
+      if (sequence === 91 && late) return ledgerAnchor(sequence, closeTime(sequence), null);
+      return ledgerAnchor(sequence);
+    } }).audit();
+  }
+  assert.equal(upgrade().matches, true);
+  assert.throws(() => upgrade({ early: true }), /SCP time format.*preceding protocol/i);
+  assert.throws(() => upgrade({ late: true }), /SCP time format.*preceding protocol/i);
+});
+
+test('a two-ledger gap needs at least two effective milliseconds', t => {
+  function gap(fraction) {
+    return fixture(t, { makeAnchor: sequence => sequence === 92
+      ? ledgerAnchor(sequence, closeTime(90), fraction) : ledgerAnchor(sequence) }).audit();
+  }
+  assert.equal(gap(102).matches, true);
+  assert.throws(() => gap(101), /effective ledger close times.*ledger gap/i);
 });
 
 test('shared fee debit and refund cursors preserve both transactions and never replace their allocation events', t => {
