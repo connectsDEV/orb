@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { replayBeacon } from '../../room/beacon/replay.mjs';
 import { openSidecarBeacon } from './replay-sidecar.mjs';
+import { directedEvent } from './paired-evidence.mjs';
 
 /** Run the original Node game and replay, recording only public main-transcript evidence. */
 export async function replayOfflineBeaconEvidence(pin) {
@@ -40,7 +41,7 @@ export async function replayOfflineBeaconEvidence(pin) {
           const at = () => options.clock() - options.startMs;
           const peer = local.connect(name, envelope => {
             const kind = envelope.result.name;
-            if (kind === 'outcome' || kind === 'intentRecorded') frames.push({ at: at(), kind, source, envelope });
+            if (directedEvent(kind)) frames.push({ at: at(), kind, source, envelope });
             onEvent(envelope);
           }, factory);
           return Object.create(peer, {

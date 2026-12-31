@@ -67,6 +67,22 @@ test('offline Beacon replay feeds real public replies and effects into the paire
     ['missing own intent after resume', copy => {
       projectionAt(copy, 'Cy', 'resume', 6300).private.intent = null;
     }, /reconnect private intent/],
+    ['reconnect offers a second move after commitment', copy => {
+      projectionAt(copy, 'Cy', 'resume', 6300).choices = ['push', 'hold'];
+    }, /reconnect choices/],
+    ['inspection suppresses an available move', copy => {
+      projectionAt(copy, 'Bo', 'snapshot', 120).choices = [];
+    }, /inspection choices/],
+    ['reconnect restores an old decision', copy => {
+      projectionAt(copy, 'Cy', 'resume', 6300).revision = 1;
+    }, /reconnect revision/],
+    ['inspection extends a decision deadline', copy => {
+      projectionAt(copy, 'Bo', 'snapshot', 120).deadlineMs++;
+    }, /inspection deadline/],
+    ['capture and report both omit the same applied delivery', copy => {
+      copy.clients.Ada = copy.clients.Ada.filter(frame => frame.kind !== 'intentRecorded');
+      copy.report.deliveries.main.Ada.rpc = 0;
+    }, /directed delivery evidence/],
     ['missing delivery report', copy => { delete copy.report.deliveries; }, /delivery evidence/],
     ['spectator directed delivery', copy => { copy.report.deliveries.main.Dee.rpc = 1; }, /delivery evidence/],
     ['contradictory receipt count', copy => { copy.report.deliveries.main.Ada.outcomes = 0; }, /delivery evidence/],

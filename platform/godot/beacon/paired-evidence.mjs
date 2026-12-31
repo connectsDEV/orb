@@ -4,6 +4,7 @@ import { authorityValid, fields, id, int, replyValid, scopeValid } from '../../r
 import { compareBeacon } from '../../room/beacon/compare.mjs';
 import { beacon, beaconBuild } from '../../room/beacon/definition.mjs';
 
+export const directedEvent = kind => kind === 'outcome' || kind === 'intentRecorded';
 const principalOf = holder => holder.split(':')[0];
 const sha256 = value => typeof value === 'string' && /^[a-f\d]{64}$/.test(value);
 const same = (actual, expected, label) => assert(isDeepStrictEqual(actual, expected), label);
@@ -80,7 +81,7 @@ export function checkBeaconPair(pin, expected, evidence) {
           members.add(member = result.memberId);
         } else assert(member && result.memberId === member, 'Beacon reconnect changed member');
       } else assert(member, 'Beacon observation before join');
-      const directed = kind === 'outcome' || kind === 'intentRecorded';
+      const directed = directedEvent(kind);
       assert(int(envelope.epoch, 1) && int(envelope.sequence, 1), 'invalid Beacon cursor');
       // The public SDK delivers catch-up events before it returns the resume reply.
       if (catchup) {
@@ -114,9 +115,7 @@ export function checkBeaconPair(pin, expected, evidence) {
   }
 
   function projection(view) {
-    assert(fields(view, snapshotFields) && Array.isArray(view.choices) && int(view.revision) &&
-      view.choices.every(choice => choice === 'push' || choice === 'hold') && new Set(view.choices).size === view.choices.length &&
-      (view.deadlineMs === null || int(view.deadlineMs)), 'invalid Beacon projection');
+    assert(fields(view, snapshotFields), 'invalid Beacon projection');
     if (view.authority === null) same([view.private, view.choices, view.revision, view.deadlineMs], [null, [], 0, null], 'spectator received seat data');
     else assert(authorityValid(view.authority) && fields(view.private, ['distanceToHome', 'intent']), 'invalid Beacon seat projection');
     return view;
@@ -138,6 +137,10 @@ export function checkBeaconPair(pin, expected, evidence) {
     if (seat) {
       same(view.private.distanceToHome, Math.abs(board.position - pin.endpoints[seat.seatId]), `Beacon ${label} distance differs`);
       same(view.private.intent, intent, `Beacon ${label} private intent differs`);
+      const playing = board.winner === null;
+      same(view.choices, playing && !intent ? ['push', 'hold'] : [], `Beacon ${label} choices differ`);
+      same(view.revision, playing ? board.turn : 0, `Beacon ${label} revision differs`);
+      same(view.deadlineMs, playing ? startMs + board.turn * pin.turnMs : null, `Beacon ${label} deadline differs`);
     } else assert(intent === null, `Beacon ${label} spectator has an expected intent`);
   }
 
@@ -232,6 +235,7 @@ export function checkBeaconPair(pin, expected, evidence) {
     }
   }
   assert(received.size === applied.size, 'missing Beacon applied receipts');
+  assert(directed.size === applied.size, 'missing Beacon directed delivery evidence');
   const reverse = counts();
   for (const [, holder] of pin.variants.find(variant => variant.case === 'reverse-first-turn').effects) {
     const recipient = reverse[principalOf(holder)];
