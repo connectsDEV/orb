@@ -357,6 +357,26 @@ async function conditionalRoomAction(connection, authority) {
 if (process.argv[2] === '--recover-bellwake') {
   await recover(JSON.parse(process.argv[3]));
 } else {
+  test('a delayed acquisition does not spend the live predecessor’s resume grace', optIn, async t => {
+    const local = await conditionalRooms(t);
+    const first = await local.open();
+    await first.create(selection);
+    const { memberId, lease } = await seatParticipant(first, 'Amber', 'amber');
+    const gate = pauseWrite('before');
+    gate.arm();
+    const acquiring = local.open(gate.onWrite);
+    try {
+      await gate.entered;
+      local.advance(16_000);
+      await first.pulse();
+    } finally { gate.release(); }
+    const successor = await acquiring;
+    assert.equal(await successor.nextWake(), startMs + 31_000);
+    const { reply } = await resumeParticipant(successor, 'Amber', memberId, lease);
+    assert.deepEqual(reply.result.projection.authority, lease.result);
+    await assert.rejects(first.pulse(), { code: 'unavailable' });
+  });
+
   test('conditional room gives a still-live seat grace after a clock-only takeover', optIn, async t => {
     const local = await conditionalRooms(t);
     const first = await local.open();

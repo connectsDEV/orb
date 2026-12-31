@@ -539,7 +539,7 @@ export async function openConditionalRoom({ definition, scope, stamp, storage, c
   await guarded(async () => {
     workspace = roomWorkspace(db, cut, fail, change);
     carrier = new DurableRoom({ scope, storage: workspace.storage, openJournal: workspace.openJournal, sockets, wallClock: now,
-      recoverWithoutCarriers: true,
+      conditionalRoom: true,
       graceMs: 15_000, idleMs: 60_000, exchangeTimeoutMs: 1000, maxQueue: 32, onStorageFailure: fail,
       openGame: () => ({
         definition: { ...definition, exchange: () => dispatch },
@@ -558,10 +558,17 @@ export async function openConditionalRoom({ definition, scope, stamp, storage, c
         },
       }),
     });
-    await carrier.start();
-    if (cut.room !== null) await carrier.existing();
+    // Claim the original cut first. Until this CAS succeeds, the prior
+    // carrier can still be live; time waiting for storage is not grace.
     check(int(++cut.owner, 1), 'unavailable');
     await commit();
+    if (cut.room !== null) {
+      await carrier.start();
+      await carrier.existing();
+      // Publish any restoration effects and the original disconnect bounds
+      // before handing a usable carrier to the caller.
+      await commit();
+    }
   });
 
   function run(work) {

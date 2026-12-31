@@ -25,6 +25,10 @@ export function carrier(saved, scope, now = Date.now()) {
     ...(expired && { disconnectedAt: saved.grant.expiresAtMs }) };
 }
 
+function graceStart(room, member, at, expiresAtMs) {
+  return Math.min(at, member.lastSeen + room.idleMs, expiresAtMs);
+}
+
 export class DurableRoom {
   #tail = Promise.resolve();
   #queued = 0;
@@ -33,9 +37,9 @@ export class DurableRoom {
   #poisoned = false;
 
   constructor({ scope, storage, openGame, sockets, graceMs, idleMs, exchangeTimeoutMs, maxQueue, onStorageFailure,
-    wallClock = Date.now, openJournal = openDurableJournal, recoverWithoutCarriers = false }) {
+    wallClock = Date.now, openJournal = openDurableJournal, conditionalRoom = false }) {
     Object.assign(this, { scope, storage, openGame, sockets, graceMs, idleMs, exchangeTimeoutMs, maxQueue, onStorageFailure,
-      wallClock, openJournal, recoverWithoutCarriers });
+      wallClock, openJournal, conditionalRoom });
   }
 
   order(work, limited = true) {
@@ -72,13 +76,13 @@ export class DurableRoom {
     if (!snapshot) return null;
     check(snapshot.state.definitionStamp === definition.stamp, 'unsupported_game');
     const room = new Room(snapshot, definition, this.#prepared);
-    if (this.recoverWithoutCarriers) {
+    if (this.conditionalRoom) {
       const takeover = room.nextTime();
       for (const member of room.state.members.values()) if (member.disconnectedAt === null) {
         check(int(member.grantExpiresAtMs), 'unavailable');
         // This owner cannot recover the old carrier. Do not start the grace
         // period before takeover unless the old carrier had already expired.
-        member.disconnectedAt = Math.min(takeover, member.lastSeen + room.idleMs, member.grantExpiresAtMs);
+        member.disconnectedAt = graceStart(room, member, takeover, member.grantExpiresAtMs);
       }
     }
     const links = snapshot.state.draining ? [] : recovered;
@@ -133,9 +137,9 @@ export class DurableRoom {
     if (room.state.draining) check(['acknowledge', 'revoke', 'close'].includes(request.op), 'unavailable');
     if (request.op === 'join') check(room.state.members.size < 256, 'unavailable');
     try {
-      if (this.recoverWithoutCarriers) this.#expireSockets(room, now);
+      if (this.conditionalRoom) this.#expireSockets(room, now);
       const replies = await room.command(link, request);
-      if (this.recoverWithoutCarriers && (request.op === 'join' || request.op === 'resume') && !replies.at(-1).error) {
+      if (this.conditionalRoom && (request.op === 'join' || request.op === 'resume') && !replies.at(-1).error) {
         room.state.members.get(link.memberId).grantExpiresAtMs = link.context.expiresAtMs;
         room.save();
       }
@@ -148,7 +152,7 @@ export class DurableRoom {
     const now = this.wallClock();
     check(link.context.expiresAtMs > now, 'forbidden');
     try {
-      if (this.recoverWithoutCarriers) this.#expireSockets(room, now);
+      if (this.conditionalRoom) this.#expireSockets(room, now);
       return await room.poll(link);
     } finally { await this.schedule(); }
   }
@@ -164,7 +168,7 @@ export class DurableRoom {
   detach(room, link, expiresAtMs = Infinity) {
     if (!link || room?.members.get(link.memberId)?.connection !== link) return;
     const member = room.state.members.get(link.memberId);
-    room.detach(link.memberId, Math.min(room.nextTime(), expiresAtMs, member.lastSeen + room.idleMs));
+    room.detach(link.memberId, graceStart(room, member, room.nextTime(), expiresAtMs));
   }
 
   async disconnect(link, expiresAtMs) {
@@ -240,7 +244,7 @@ export class DurableRoom {
     const alarm = await this.storage.getAlarm();
     // The conditional object owns the wake until its alarm operation runs.
     // Do not keep moving an already-due wake past commands or takeover.
-    if (this.recoverWithoutCarriers && !processedAlarm && alarm !== null && alarm <= now) return;
+    if (this.conditionalRoom && !processedAlarm && alarm !== null && alarm <= now) return;
     const at = deadline === Infinity ? null : Math.max(now + 1, deadline);
     const { store } = this.#prepared;
     if (store.syncAlarm) {

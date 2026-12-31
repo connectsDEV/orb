@@ -94,8 +94,13 @@ room v2 commands and can `poll` or `disconnect`. On takeover the participant
 must connect again and send `resume` with its member ID and last delivered
 cursor. If the old connection was still active, resume grace starts at
 takeover; it starts earlier if the old grant or idle window expired earlier.
-A second takeover does not reset grace. Socket identities and history do not
-migrate. `dispose` releases only the local adapter.
+Acquiring an existing room takes two conditional writes. The first fences
+the old owner; only then does recovery start the grace clock. The second
+publishes the restored state before serving participants. A later takeover
+preserves recorded disconnect times. If acquisition stops between writes,
+only the previous room state is recoverable, still bounded by the original
+idle and grant expiry. Socket identities and history do not migrate.
+`dispose` releases only the local adapter.
 
 One operation commits the game log, room state, receipts, undelivered events
 and next wake together. The trusted host reads `nextWake()` on acquisition
