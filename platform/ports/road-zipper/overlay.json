@@ -1,0 +1,43 @@
+{
+  "repository": "snowmaker/road-zipper",
+  "revision": "939afb99ad40b621e6339bdba4e8a67ffbaa0ea0",
+  "inputs": [
+    {"path":"CREDITS.md","blob":"c23b66e1ec09a277049d162fc48c65f66d6eae29","role":"notice"},
+    {"path":"LICENSE","blob":"d3c92700cc186b2cd6891e5e147fa8676d001956","role":"notice"},
+    {"path":"LICENSE-ASSETS.md","blob":"f4e71e043011940b66b160b869b23367c8b88e2b","role":"notice"},
+    {"path":"package.json","blob":"532ea7ab55fac49c57f1549f274d5c845019e5d7","role":"lock"},
+    {"path":"scripts/build.ts","blob":"1841db5a19b98e3837d661d3d7c8c7c6c5079a09","role":"source"},
+    {"path":"tools/landscape/terrain.py","blob":"85e75d3aa1955dabf98b98cc364c8b5e3dbf0471","role":"source"},
+    {"path":"web/assets/fonts/OFL-Barlow.txt","blob":"d2f2fc55612e4559208ad05e8c6ec617e79ba333","role":"notice"},
+    {"path":"web/assets/fonts/OFL-Outfit.txt","blob":"c8d1ebad200111d1bcccc39703ea0c9fd8c7d5f5","role":"notice"},
+    {"path":"web/index.html","blob":"b52ada0545621e95ec148ae731a0d5cceeee9271","role":"source"},
+    {"path":"web/js/boot.js","blob":"061637fde69c1ba61f279d9e88f4759c1bcbd635","role":"source"},
+    {"path":"web/js/controller.js","blob":"eede19376202bb9a6ae495723bc06ffd89a4862b","role":"source"},
+    {"path":"web/js/controls.js","blob":"8d78972720bd29fbe3210e761850bec7d5d583a2","role":"source"},
+    {"path":"web/js/director.js","blob":"e3a79d5ab9eca1513a29f6a84a7f03ae0bde8b31","role":"source"},
+    {"path":"web/js/drive.js","blob":"50b6fd413a289a8d957146276e5805f8aea64485","role":"source"},
+    {"path":"web/js/main.js","blob":"bc6d332b770bda0e9a1410ed096a7a41fd974d3d","role":"source"},
+    {"path":"web/js/route.js","blob":"3423bb62b8c9f3b76210882f44c65178ce0785f3","role":"source"},
+    {"path":"web/js/traffic.js","blob":"298401f3a92aa3bcfdb052c7845064638f9bbaea","role":"source"},
+    {"path":"web/vendor/THREE-LICENSE.txt","blob":"cf781430404b0ae0ba7d8dea3457a3515dd7c9b9","role":"notice"}
+  ],
+  "edits": [
+    {"path":"web/js/main.js","offset":0,"remove":0,"insert":"import {createZipperControl} from '../../bagle-adapter.mjs';\n"},
+    {"path":"web/js/main.js","offset":4304,"remove":0,"insert":"const zipperControl=createZipperControl({\n  clock:()=>Math.floor(performance.now()),\n  currentRun:()=>q,\n  canDrive:()=>!opening&&!phone&&!contextLost&&!document.hidden,\n  resetLocal:input.reset\n});\nexport const bagleZipperSeat=zipperControl.host;\n"},
+    {"path":"web/js/main.js","offset":4599,"remove":0,"insert":"    zipperControl.handBack();\n"},
+    {"path":"web/js/main.js","offset":5180,"remove":0,"insert":"  zipperControl.handBack();\n"},
+    {"path":"web/js/main.js","offset":5637,"remove":0,"insert":"  if(open)zipperControl.handBack();\n"},
+    {"path":"web/js/main.js","offset":6043,"remove":0,"insert":"  zipperControl.handBack();\n"},
+    {"path":"web/js/main.js","offset":7772,"remove":0,"insert":"  zipperControl.handBack();\n"},
+    {"path":"web/js/main.js","offset":9128,"remove":0,"insert":"  zipperControl.handBack();\n"},
+    {"path":"web/js/main.js","offset":10551,"remove":0,"insert":"  if(Number.isFinite(s))zipperControl.handBack();\n"},
+    {"path":"web/js/main.js","offset":11789,"remove":0,"insert":"    zipperControl.handBack();\n"},
+    {"path":"web/js/main.js","offset":12062,"remove":0,"insert":"if(!zipperControl.handBack()) "},
+    {"path":"web/js/main.js","offset":16137,"remove":0,"insert":"  zipperControl.handBack();\n"},
+    {"path":"web/js/main.js","offset":20936,"remove":0,"insert":"  if(document.hidden)zipperControl.handBack();\n"},
+    {"path":"web/js/main.js","offset":21914,"remove":0,"insert":"  zipperControl.handBack();\n"},
+    {"path":"web/js/main.js","offset":22502,"remove":0,"insert":"  zipperControl.refresh();\n"},
+    {"path":"web/js/main.js","offset":23650,"remove":0,"insert":"zipperControl.sample("},
+    {"path":"web/js/main.js","offset":23673,"remove":0,"insert":")"}
+  ]
+}
