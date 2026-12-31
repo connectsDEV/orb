@@ -34,6 +34,24 @@ Open the printed loopback URL. Keep the host terminal private. Type `quit` there
 
 This replays the **gameplay**, not a paid transaction. The recorded testnet run below used separate Chromium agents, a local prover, isolated testnet signers and the Kit checkout API, not the manual wallet UI. No keys are shipped. Two earlier seal orders expired without executing. Never resubmit an uncertain order.
 
+### Install a two-player game outside the workspace
+
+To try multiplayer without the ballot rules, start in the exported root with the same Node and npm versions. Choose a **new** directory next to the export. This path packs Room and Lobby locally and installs only those two packages, offline. It needs neither the five dependency installs above nor a running workspace.
+
+```powershell
+node platform/install-web.mjs ../last-light
+cd ../last-light
+npm start
+```
+
+Open the printed loopback address in two tabs. Give each player a name. Choose **Create room** in the first tab, then **Invite player**. Enter the one-time code in the second tab and choose **Join with code**. Keep the invitation private.
+
+1. Choose **Mark ready** in both tabs. Wait until the host sees both players ready, then choose **Start match**.
+2. As Sun, take two lights. As Moon, take one. Both tabs should show **4 lights left**.
+3. Disconnect Moon, then choose **Resume seat or view** before the displayed deadline. The board should still have four lights and Sun should still be next. Take two lights each, Sun first. Both tabs should show **Moon wins!**
+
+Stop the host with Ctrl+C. The [game rules](platform/web/game.mjs) decide which moves count. The [host](platform/web/host.mjs) connects them to the room and the [client](platform/web/play.mjs) renders each player's view. This sample has no Stellar payment or certificate.
+
 ### Integrate and operate
 
 - **Start a game:** From a second terminal run `node kit/cli.mjs init sample`, then `node kit/cli.mjs check sample`. Try `node kit/cli.mjs demo sample` and compare guest and policy ballots. The standalone package covers scoped seven-seat decisions, not arbitrary engine networking. [Kit manual](kit/README.md) · [Coding skill](kit/skills/bagle-game-kit/SKILL.md) · [Game integration](examples/detention/school/guest.js).
