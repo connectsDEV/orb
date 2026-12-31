@@ -60,11 +60,11 @@ export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal
     requireReady(result === true);
     return result;
   }
-  function settleItems() {
-    if (!awaitingCut) return;
+  function settleItems(final = false) {
+    if (!awaitingCut && !final) return;
     awaitingCut = false;
     for (const [id, pending] of unsettled) {
-      if (pending) continue;
+      if (pending && !final) continue;
       const lookup = Promise.resolve().then(() => {
         checkLive();
         return reconcile(assignment.scope, id);
@@ -167,10 +167,16 @@ export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal
           checkLive();
           // No later Room tick is guaranteed. Halt rejects anything not already
           // consumed. Finish original-ID lookups outside the Room order.
-          settleItems();
           await Promise.all(unsettled.values());
           checkLive();
-          requireReady(unsettled.size === 0);
+          // A previous lookup may have missed the final cut. Refresh only
+          // unresolved IDs once; a confirmed receipt was already removed.
+          if (unsettled.size) {
+            settleItems(true);
+            await Promise.all(unsettled.values());
+            checkLive();
+            requireReady(unsettled.size === 0);
+          }
           const reply = await creator.request('close', {});
           checkLive();
           return reply;

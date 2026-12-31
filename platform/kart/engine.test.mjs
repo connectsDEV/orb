@@ -204,10 +204,10 @@ test('a read straddling halt keeps the decision and receipt, but cannot offer a 
   await closed;
 });
 
-test('an unresolved final receipt prevents orderly close without replaying the item', async t => {
+async function pendingItem(t, reconcile) {
   const ch = await channel(t, ({ seq, op }) => ({ seq, result: op === 'read'
     ? { tactical: false, phase: 'racing', standings: [], decisionId: 'item', chargeId: 'item', deadlineMs: null }
-    : true }), (_, submissionId) => ({ submissionId, status: 'proposed' }));
+    : true }), reconcile);
   await ch.race.start();
   const authority = { seatId: 'host', generation: 1 };
   const send = (op, data) => ch.race.engine.request(message(op, data, op), ch.options.signal);
@@ -215,6 +215,32 @@ test('an unresolved final receipt prevents orderly close without replaying the i
   await send('project', { memberId: 'driver', authority, tick: 0, serverTimeMs: Date.now() });
   await send('submit', { ...authority, memberId: 'driver', submissionId: 'missing', revision: 1,
     decisionId: 'item', deadlineMs: null, choice: { useItem: 'item' } });
+  return { ch, send };
+}
+
+test('creator close joins an earlier missing receipt and refreshes its original ID, never the action', async t => {
+  const outstanding = Promise.withResolvers();
+  let probes = 0;
+  const { ch, send } = await pendingItem(t, (_, submissionId) => {
+    assert.equal(submissionId, 'missing');
+    if (++probes === 1) return outstanding.promise;
+    return { submissionId, status: 'applied' };
+  });
+  await send('advance', { tick: 1, serverTimeMs: Date.now(), frames: [] });
+  assert.equal(probes, 1);
+  const close = ch.race.closeRoom({ scope, memberId: null, async request(op) {
+    assert.equal(op, 'close');
+    assert.equal(probes, 2);
+    return { result: {} };
+  } });
+  outstanding.resolve({ submissionId: 'missing', status: 'proposed' });
+  await close;
+  assert.deepEqual(ch.lookups, Array(2).fill({ target: scope, id: 'missing' }));
+  assert.equal(ch.calls.filter(op => op === 'enqueue').length, 1);
+});
+
+test('an unresolved final receipt prevents orderly close without replaying the item', async t => {
+  const { ch } = await pendingItem(t, (_, submissionId) => ({ submissionId, status: 'proposed' }));
   await assert.rejects(ch.race.closeRoom({ scope, memberId: null, request: assert.fail }), unavailable);
   assert.deepEqual(ch.lookups, [{ target: scope, id: 'missing' }]);
   assert.equal(ch.calls.filter(op => op === 'enqueue').length, 1);
