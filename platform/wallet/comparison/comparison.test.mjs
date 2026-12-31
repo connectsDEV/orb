@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { CIRCUIT_DIGESTS, requirePinnedSdk, SDK_COMMIT } from '../policy.mjs';
 import { compareManifestTexts, loadManifestTexts } from './index.mjs';
 
 const reviewed = loadManifestTexts();
@@ -20,6 +21,31 @@ test('reports shared circuit text, different Stellar JS declarations and a stati
   }
   assert.equal(Object.keys(upstreamArtifactSha256).length, 12);
   assert.equal(Object.keys(offChainDisclosure.sha256).length, 4);
+});
+
+test('wallet admission rejects individual mismatches against the reviewed SDK matrix', () => {
+  const { gitSdk, circuitDeclarations } = compareManifestTexts(reviewed);
+  const { source, toolchain, upstreamArtifactSha256 } = circuitDeclarations;
+  assert.equal(SDK_COMMIT, gitSdk.commit);
+  assert.deepEqual(CIRCUIT_DIGESTS, upstreamArtifactSha256);
+
+  // Only the on-chain entries from the pinned SDK's src/version.ts are used by inspection.
+  const versions = {
+    sdk: gitSdk.version,
+    protocol: { version: source.tag.slice(1), commit: source.commit },
+    toolchain: { ...toolchain, bbJs: toolchain.bb, noirJs: toolchain.nargo, onChainVerifier: 'ultrahonk_soroban_verifier 0.1.0' },
+    domainSeparators: 'sequential',
+    verificationKeys: Object.fromEntries(Object.entries(upstreamArtifactSha256).filter(([name]) => name.startsWith('vks/'))),
+  };
+  requirePinnedSdk({ VERSIONS: versions });
+  const reject = changed => assert.throws(() => requirePinnedSdk({ VERSIONS: changed }), /exact reviewed Git SDK/);
+  reject({ ...versions, sdk: '0.4.0' });
+  reject({ ...versions, domainSeparators: 'hashed' });
+  for (const group of ['protocol', 'toolchain', 'verificationKeys']) {
+    for (const key of Object.keys(versions[group])) {
+      reject({ ...versions, [group]: { ...versions[group], [key]: 'substituted' } });
+    }
+  }
 });
 
 test('rejects package pin substitution even using another authentic reviewed package', () => {
