@@ -76,7 +76,7 @@ Ordinary focused checks: `node --test platform/deploy/deploy.test.mjs`. The cont
 
 ## Two reviewed projects on local workerd
 
-With a separate local grant, the same TLS prerequisites and the [pinned standalone executable](../releases/README.md), run from Orbit:
+With a separate local grant, the same TLS prerequisites and the [pinned standalone executable](../releases/beacon-binding.mjs) (`@cloudflare/workerd-windows-64` 1.20261223.1), run from Orbit:
 
 ```sh
 BAGLE_DEPLOY_TLS_TEST=1 BAGLE_BEACON_WORKERD="$WORKERD_EXE" node platform/deploy/managed.mjs

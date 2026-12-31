@@ -7,13 +7,23 @@ test('managed Beacon keeps Beta live through Alpha rollback, authority loss and 
   skip: !executable || process.env.BAGLE_DEPLOY_TLS_TEST !== '1', timeout: 60000,
 }, async t => {
   const views = [];
-  const result = await rehearseManaged({ executable, onView: view => views.push(view) });
+  const recipients = [];
+  const result = await rehearseManaged({ executable, onView: view => views.push(view),
+    async onPreview({ tenantId, artifact, url }) {
+      const response = await fetch(url);
+      assert.equal(response.status, 200);
+      assert.match(await response.text(), /Beacon · private release preview/);
+      recipients.push([tenantId, artifact]);
+    },
+  });
   t.diagnostic(JSON.stringify(result));
   const { alpha, beta, rollback } = result;
   assert.notEqual(alpha.artifact, beta.artifact);
   assert.equal(rollback.draining, alpha.artifact);
   assert.notEqual(rollback.draining, rollback.restored);
   assert.equal(rollback.newAdmission, rollback.restored);
+  assert.deepEqual(recipients, [ ['alpha', rollback.restored], ['beta', beta.artifact], ['alpha', alpha.artifact] ]
+    .flatMap(entry => [entry, entry]));
   assert.equal(alpha.foreignGrant, 'forbidden');
   for (const project of [alpha, beta]) {
     assert.deepEqual(project.epochs, [1, 2, 3, 4]);
