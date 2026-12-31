@@ -68,6 +68,7 @@ export function connectSidecar({ url, assignment, engine, WebSocket: Socket = gl
             same(message.profile, profile) && (message.cut === null || cutValid(message.cut)));
           session = message.session;
           cut = message.cut;
+          engine.attached?.(session, cut);
           clearTimeout(handshake);
           resolveReady(Object.freeze({ scope: Object.freeze(scope), epoch }));
           return;
@@ -100,7 +101,7 @@ export function startEngine({ executable, args, cwd, env, timeoutMs }) {
   const exited = new Promise(resolve => child.once('exit', resolve));
   child.once('error', pipe.close).once('exit', pipe.close);
   return Object.freeze({
-    request: pipe.request, exited,
+    request: pipe.request, exited, lost: pipe.lost,
     close() { pipe.close(); child.kill(); },
   });
 }

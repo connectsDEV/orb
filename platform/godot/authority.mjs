@@ -49,7 +49,7 @@ export function openAuthorityBroker({ filename, scope, profile, clock = Date.now
     WHERE epoch = ? AND phase IN ('ready', 'await_restore', 'recovering') AND cut IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM live_process)`);
   const abortUnrestorable = db.prepare(`UPDATE authority SET grant = NULL, expires = NULL, session = NULL, phase = 'interrupted'
-    WHERE epoch = ? AND phase = 'ready' AND cut IS NULL`);
+    WHERE epoch = ? AND phase = 'ready' AND cut IS NULL AND NOT EXISTS (SELECT 1 FROM live_process)`);
   const claim = db.prepare(`UPDATE authority SET session = ?, phase = ?, grant = NULL, expires = NULL
     WHERE epoch = ? AND phase = 'offered' AND grant = ? AND expires > ?`);
   const freezeEpoch = db.prepare(`UPDATE authority SET phase = ?, session = NULL, grant = NULL, expires = NULL
@@ -257,9 +257,9 @@ export function openAuthorityBroker({ filename, scope, profile, clock = Date.now
     // A memory-only simulation cannot restore a checkpoint in a second process.
     // Seal before starting physics. The seal survives broker crashes and is never
     // recycled, even if the child exits cleanly. A new race needs a new room.
-    sealLiveProcess(assignment, exited) {
+    sealLiveProcess(assignment, session, exited) {
       requireThat(matches(assignment?.scope, scopeValid, scope) && matches(assignment?.profile, profileValid, profile) &&
-        assignment.epoch === ownedEpoch && exited instanceof Promise, 'forbidden');
+        assignment.epoch === ownedEpoch && id(session) && session === active?.session && exited instanceof Promise, 'forbidden');
       return withAuthority((signal, lease) => {
         const connection = active;
         lease.persist(() => {
@@ -275,7 +275,7 @@ export function openAuthorityBroker({ filename, scope, profile, clock = Date.now
           if (finish.run(connection.epoch).changes) onInterruption('interrupted');
         }, () => { if (!closed) fence(connection); });
         return Object.freeze({ signal, assertCurrent: lease.assertCurrent });
-      }, true);
+      }, false);
     },
     withSession(work) { return withAuthority(work, false); },
     withReady(work) { return withAuthority(work, true); },

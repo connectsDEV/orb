@@ -78,18 +78,22 @@ test('a live-only process fences takeover until exit and never reopens a memory-
   const broker = open();
   const contender = open();
   const grant = broker.issueGrant();
-  const remote = attach(broker, grant, req => reply(req, cut));
+  let session;
+  const remote = connectSidecar({ url: 'wss://sidecar.invalid/game', assignment: grant,
+    WebSocket: memoryWebSocket(broker.accept), engine: { attached(id) { session = id; },
+      request: req => reply(req, cut), close() {} } });
   await remote.ready;
   const exit = Promise.withResolvers();
-  assert.throws(() => broker.sealLiveProcess(grant, exit.promise), code('unavailable'));
+  assert.throws(() => broker.sealLiveProcess(grant, grant.grant, exit.promise), code('forbidden'));
+  const lease = broker.sealLiveProcess(grant, session, exit.promise);
+  assert.throws(() => contender.recoverOwner(grant.epoch), code('conflict'));
   await broker.exchange(command('checkpoint', { tick: 4 }));
   broker.confirmCheckpoint(cut);
   for (const wrong of [{ epoch: grant.epoch + 1 }, { scope: { ...scope, roomId: 'another' } },
     { profile: { ...profile, gameId: 'another' } }]) {
-    assert.throws(() => broker.sealLiveProcess({ ...grant, ...wrong }, exit.promise), code('forbidden'));
+    assert.throws(() => broker.sealLiveProcess({ ...grant, ...wrong }, session, exit.promise), code('forbidden'));
   }
-  const lease = broker.sealLiveProcess(grant, exit.promise);
-  assert.throws(() => broker.sealLiveProcess(grant, exit.promise), code('conflict'));
+  assert.throws(() => broker.sealLiveProcess(grant, session, exit.promise), code('conflict'));
   assert.throws(() => contender.recoverOwner(grant.epoch), code('conflict'));
   assert(broker.ready);
   broker.freeze();

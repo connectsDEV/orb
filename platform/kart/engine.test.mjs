@@ -17,7 +17,9 @@ async function channel(t, respond) {
   const calls = [];
   let closed = false;
   const exit = Promise.withResolvers();
+  const loss = new AbortController();
   const pipe = {
+    lost: loss.signal,
     exited: exit.promise,
     close() { closed = true; exit.resolve(); },
     async request(line, signal) {
@@ -41,7 +43,7 @@ async function channel(t, respond) {
   await broker.exchange(message('advance', { tick: 0, serverTimeMs: Date.now(), frames: [] }, 'initial'));
   const { result } = await broker.exchange(message('checkpoint', { tick: 0 }, 'live-cut'));
   broker.confirmCheckpoint(result);
-  return { race, options, calls, lifetime, closed: () => closed };
+  return { race, options, calls, lifetime, loss, closed: () => closed };
 }
 
 function message(op, data, messageId) {
@@ -65,6 +67,38 @@ test('authority accepts one start, reports native age ranks and never forwards a
     { code: 'forbidden' });
   assert.deepEqual(ch.calls, ['setup', 'advance', 'start', 'metrics', 'metrics']);
   assert(ch.closed());
+});
+
+test('a copied assignment cannot enroll another engine or call it before authentication', async t => {
+  const ch = await channel(t);
+  const standby = await openKartEngine({ ...ch.options, pipe: { ...ch.options.pipe,
+    async request(line) { return { seq: line.seq, result: true }; }, close() {} } });
+  assert.throws(() => standby.start(), unavailable);
+  assert.throws(() => standby.engine.attached('wrong-session', null), { code: 'forbidden' });
+  await assert.rejects(standby.engine.request(message('checkpoint', { tick: 0 }, 'forged'), ch.options.signal), unavailable);
+  standby.engine.close();
+  await ch.race.start();
+  ch.loss.abort();
+  assert(ch.closed());
+  assert.equal(ch.options.broker.ready, false);
+});
+
+test('enrollment drops early throttle and refuses an oversized seat without losing the race', async t => {
+  const observed = [];
+  const ch = await channel(t, ({ seq, op, args }) => {
+    if (op === 'advance') observed.push(args[1]);
+    return { seq, result: op === 'read' ? { tactical: false } : true };
+  });
+  const send = (op, data, id) => ch.race.engine.request(message(op, data, id), ch.options.signal);
+  const claim = seatId => send('membership', { change: 'claim', memberId: 'driver',
+    authority: { seatId, generation: 1 } }, seatId);
+  assert.deepEqual((await claim('x'.repeat(513))).result, { accepted: false });
+  assert.deepEqual((await claim('host')).result, { accepted: true });
+  await send('advance', { tick: 1, serverTimeMs: Date.now(), frames: [{ seatId: 'host', generation: 1,
+    epoch: 1, frame: 1, sampleTick: 1, expiresAtMs: Date.now() + 100, value: { throttle: 1 } }] }, 'early');
+  assert.deepEqual(observed, [{}]);
+  await ch.race.start();
+  assert(ch.options.broker.ready);
 });
 
 test('a crossed native response interrupts the race rather than retiring the wrong input batch', async t => {

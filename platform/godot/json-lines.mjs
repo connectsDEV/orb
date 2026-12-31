@@ -6,9 +6,11 @@ export function openJsonLines({ input, output, timeoutMs = 500 }) {
   const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   let pending, closed = false, length = 0;
   const chunks = [];
+  const loss = new AbortController();
   function close() {
     if (closed) return;
     closed = true;
+    loss.abort();
     pending?.finish(pending.reject, new RoomError('unavailable'));
     input.off('data', onData);
     input.destroy();
@@ -49,6 +51,6 @@ export function openJsonLines({ input, output, timeoutMs = 500 }) {
         try { output.write(line, error => { if (error) close(); }); } catch { close(); }
       });
     },
-    close,
+    close, lost: loss.signal,
   });
 }

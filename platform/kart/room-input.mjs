@@ -74,7 +74,7 @@ export function bindKartRoom({ projectId, buildId, openRace }) {
             if (change === 'claim' || change === 'revoke') {
               const { seatId, generation } = authority;
               if (change === 'claim') {
-                if (leases.has(seatId)) return { accepted: false };
+                if (leases.has(seatId) || seatId.length > 512 || memberId.length > 512) return { accepted: false };
                 const { tactical } = await nativeReply(race.read(seatId), signal);
                 if (typeof tactical !== 'boolean') throw new RoomError('unavailable');
                 const accepted = await nativeReply(race.binding(memberId, seatId, generation, true), signal);

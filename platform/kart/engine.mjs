@@ -13,12 +13,14 @@ export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal
   let tail = Promise.resolve();
   let startedAt;
   let lease;
+  const assignment = { scope: { ...scope }, profile: { ...profile }, epoch };
   let requestBytes = 0;
   let responseBytes = 0;
   function close() {
     if (lifetime.signal.aborted) return;
     lifetime.abort();
     signal.removeEventListener('abort', close);
+    pipe.lost.removeEventListener('abort', close);
     pipe.close();
     if (lease && !lease.signal.aborted) broker.interrupt();
   }
@@ -61,14 +63,15 @@ export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal
     },
     read: seat => command('read', seat),
     advance(tick, frames) {
-      requireReady(lease || !Object.keys(frames).length);
-      return accepted('advance', tick, frames);
+      return accepted('advance', tick, startedAt === undefined ? {} : frames);
     },
     enqueueItem: order => accepted('enqueue', order),
     lookup: submission => command('lookup', submission),
   };
   try {
     signal.addEventListener('abort', close, { once: true });
+    pipe.lost.addEventListener('abort', close, { once: true });
+    requireReady(!pipe.lost.aborted);
     checkLive();
     const { projectId, buildId, roomId } = scope;
     const game = bindKartRoom({ projectId, buildId, openRace: () => race });
@@ -80,11 +83,17 @@ export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal
     await accepted('setup', seed, game.maxInputAgeMs);
     const exchange = await game.exchange({ scope: { projectId, buildId, roomId }, clock: Date.now, signal: lifetime.signal });
     checkLive();
-    const engine = Object.freeze({ close, async request(message, cancellation) {
+    const engine = Object.freeze({ close, attached(session, cut) {
       checkLive();
+      requireReady(!lease && cut === null);
+      lease = broker.sealLiveProcess(assignment, session, pipe.exited);
+      lease.signal.addEventListener('abort', close, { once: true });
+    }, async request(message, cancellation) {
+      checkLive();
+      requireReady(lease);
       cancellation.addEventListener('abort', close, { once: true });
       try {
-        requireReady(!cancellation.aborted && (lease || message.op !== 'submit'));
+        requireReady(!cancellation.aborted && (startedAt !== undefined || message.op !== 'submit'));
         const reply = await exchange(message, lifetime.signal);
         checkLive();
         return reply;
@@ -97,11 +106,7 @@ export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal
       engine,
       start() {
         checkLive();
-        requireReady(startedAt === undefined);
-        lease = broker.sealLiveProcess({ scope: { projectId, buildId, roomId }, profile: {
-          gameId: game.gameId, definitionVersion: game.definitionVersion,
-        }, epoch }, pipe.exited);
-        lease.signal.addEventListener('abort', close, { once: true });
+        requireReady(lease && broker.ready && startedAt === undefined);
         startedAt = performance.now();
         return accepted('start');
       },
