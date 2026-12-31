@@ -111,7 +111,7 @@ func _render(view: Dictionary) -> void:
 	var public_board: Dictionary = view.public
 	var lane := PackedStringArray()
 	for cell in range(9):
-		lane.append("[●]" if cell == int(public_board.position) else "[·]")
+		lane.append("[*]" if cell == int(public_board.position) else "[·]")
 	board.text = "%s   cell %d / turn %d\nL: %s    R: %s    Winner: %s" % [" ".join(lane), int(public_board.position),
 		int(public_board.turn), public_board.L, public_board.R, "—" if public_board.winner == null else str(public_board.winner)]
 	own.text = "Spectating" if view.authority == null else "Your seat: %s #%d" % [view.authority.seatId, int(view.authority.generation)]
