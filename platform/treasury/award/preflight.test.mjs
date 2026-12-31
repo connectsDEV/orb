@@ -63,6 +63,24 @@ function approve(f, planId, id, expiresAt = END) {
   for (const role of consentRoles) award.consent(p[role], id, planId);
 }
 
+function reserveAward(f, grantId) {
+  const { award, principals: p } = f;
+  award.publishResult(p.observer, f.report);
+  f.now = CLOSE;
+  const { planId, operation } = prepare(f);
+  approve(f, planId, grantId);
+  award.reserve(p.operator, planId, grantId);
+  return { planId, operation };
+}
+
+function cancelUnspentReservation(f, operation, { stopped = false } = {}) {
+  const { principals: p } = f;
+  const reopened = f.restart();
+  assert.deepEqual(reopened.status(p.auditor, operation), { stopped, legs: [{ leg: 'forward', status: 'reserved' }] });
+  reopened.cancel(p.operator, operation, 'forward');
+  assert.deepEqual(f.restart().status(p.auditor, operation), { stopped, legs: [{ leg: 'forward', status: 'cancelled' }] });
+}
+
 // Independent fixture snapshots: fixed account balances and metered synthetic fees.
 // The envelope supplies expected receipt coordinates, not the fixture's measured effects.
 function receipts(envelope, observedAt, delivered) {
@@ -143,6 +161,7 @@ test('only the exact predeclared eligible first place can produce one reserved a
   f.now = END + 1;
   const reopened = f.restart();
   assert.deepEqual(reopened.status(p.auditor, operation).legs, [{ leg: 'forward', status: 'unknown' }]);
+  assert.throws(() => reopened.cancel(p.operator, operation, 'forward'), /never-dispatched reservation/);
   const pending = reopened.recordSettlement(p.observer, operation, 'forward', receipts(envelope, f.now, false));
   assert.equal(reopened.reconcile(p.operator, operation, 'forward', pending).status, 'held');
   f.now++;
@@ -202,4 +221,50 @@ test('dispatch rechecks payee, fee evidence, exact expiry, and live tournament a
   assert.throws(() => award.dispatch(p.operator, planId, 'exact'), /Not eligible/);
   treasury.cancel(p.operator, operation, 'forward');
   assert.deepEqual(treasury.status(p.auditor, operation).legs, [{ leg: 'forward', status: 'cancelled' }]);
+});
+
+test('an upheld challenge is final and fresh evidence cannot unblock the reserved award', async t => {
+  const f = await fixture(t);
+  const { award, principals: p } = f;
+  const grantId = 'upheld-award';
+  const { planId, operation } = reserveAward(f, grantId);
+  award.openChallenge(p.observer, 'finding');
+  award.resolveChallenge(p.observer, 'finding', 'upheld');
+  assert.throws(() => award.openChallenge(p.observer, 'finding'), /New award challenge identity/);
+  assert.throws(() => award.resolveChallenge(p.observer, 'finding', 'cleared'), /open challenge and a final disposition/);
+  award.openChallenge(p.observer, 'separate-finding');
+  award.resolveChallenge(p.observer, 'separate-finding', 'cleared');
+
+  assert.throws(() => award.dispatch(p.operator, planId, grantId), /unresolved or upheld/);
+  f.now++;
+  assert.throws(() => award.observe(p.observer, snapshot(f)), /unresolved or upheld/);
+  assert.throws(() => award.propose(p.proposer), /unresolved or upheld/);
+  assert.throws(() => award.dispatch(p.operator, planId, grantId), /unresolved or upheld/);
+  cancelUnspentReservation(f, operation);
+});
+
+test('recipient withdrawal during a challenge still blocks the reserved award after clearance', async t => {
+  const f = await fixture(t);
+  const { award, principals: p } = f;
+  const grantId = 'withdrawn-award';
+  const { planId, operation } = reserveAward(f, grantId);
+  award.openChallenge(p.observer, 'finding');
+  assert.throws(() => award.dispatch(p.operator, planId, grantId), /unresolved or upheld/);
+  award.withdraw(p['its:recipient'], grantId, planId);
+  award.resolveChallenge(p.observer, 'finding', 'cleared');
+
+  f.now++;
+  award.observe(p.observer, snapshot(f));
+  assert.throws(() => award.dispatch(p.operator, planId, grantId), /must consent/);
+  cancelUnspentReservation(f, operation);
+});
+
+test('owner Stop blocks an already reserved award and survives reopening', async t => {
+  const f = await fixture(t);
+  const { award, treasury, principals: p } = f;
+  const grantId = 'stopped-award';
+  const { planId, operation } = reserveAward(f, grantId);
+  treasury.stop(p.owner);
+  assert.throws(() => award.dispatch(p.operator, planId, grantId), /Treasury is stopped/);
+  cancelUnspentReservation(f, operation, { stopped: true });
 });
