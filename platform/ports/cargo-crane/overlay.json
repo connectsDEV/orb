@@ -1,0 +1,272 @@
+{
+  "repository": "snowmaker/cargo-crane-operator",
+  "revision": "46200dbe5c43427e8b366e7fe9eacf3779ebcd76",
+  "inputs": [
+    {
+      "path": "CREDITS.md",
+      "blob": "a249fa42da65bce39902a114dd38312f610f8187",
+      "role": "notice"
+    },
+    {
+      "path": "LICENSE",
+      "blob": "8f6358bfb9b6d4a1c06db7da5f997a35565a1d3e",
+      "role": "notice"
+    },
+    {
+      "path": "LICENSE-ASSETS.md",
+      "blob": "e3cc5b6803c758cd50f020b6ae73699a97cd6431",
+      "role": "notice"
+    },
+    {
+      "path": "package.json",
+      "blob": "0b39feebb02a2cb28d699fa707e4db251bbace44",
+      "role": "lock"
+    },
+    {
+      "path": "src/audio.js",
+      "blob": "be93f8ab56efde71e82ea78d8895159a5a710ef4",
+      "role": "source"
+    },
+    {
+      "path": "src/input.js",
+      "blob": "85ef34ee156b1527c46d8707d9a02546df3732f6",
+      "role": "source"
+    },
+    {
+      "path": "src/main.js",
+      "blob": "870c0654494467d620c38c18eb77f1e559b94c70",
+      "role": "source"
+    },
+    {
+      "path": "src/resources.js",
+      "blob": "ebd7dfdfc13b55dd6e521bb598df9810c23a9ee9",
+      "role": "source"
+    },
+    {
+      "path": "src/simulation.js",
+      "blob": "eb3f7e0a481afe653887c5a3ac73d9fed6ec762b",
+      "role": "source"
+    },
+    {
+      "path": "src/vendor/LATO-LICENSE.txt",
+      "blob": "85847f22b4dcc6874ff172e02cdfc79e2773b061",
+      "role": "notice"
+    },
+    {
+      "path": "src/vendor/THREE-LICENSE.txt",
+      "blob": "8ada2a5f982916b0ba4b7a0aa7de347587e745d7",
+      "role": "notice"
+    },
+    {
+      "path": "tools/bundle.mjs",
+      "blob": "c59e08451eaaa69ef4d908195014afb9cc92ef00",
+      "role": "source"
+    }
+  ],
+  "edits": [
+    {
+      "path": "src/audio.js",
+      "offset": 119,
+      "remove": 530,
+      "insert": "import captionsByCue from './radio-lines.json' with { type: 'json' };\n\n"
+    },
+    {
+      "path": "src/audio.js",
+      "offset": 833,
+      "remove": 22,
+      "insert": "  const set=captionsByCue[id];"
+    },
+    {
+      "path": "src/audio.js",
+      "offset": 1267,
+      "remove": 53,
+      "insert": "Object.entries(captionsByCue).map(([id,set])=>[id,set[0]])"
+    },
+    {
+      "path": "src/audio.js",
+      "offset": 1454,
+      "remove": 49,
+      "insert": "const counts=Object.create(null);"
+    },
+    {
+      "path": "src/audio.js",
+      "offset": 1506,
+      "remove": 67,
+      "insert": "let active=null,intro=false,nextWind=0,nextBank=28;"
+    },
+    {
+      "path": "src/audio.js",
+      "offset": 1644,
+      "remove": 49,
+      "insert": "let expiry=-1,lastStop=-100,failed=false;"
+    },
+    {
+      "path": "src/audio.js",
+      "offset": 2202,
+      "remove": 42,
+      "insert": "mixer=soundstage(ctx);"
+    },
+    {
+      "path": "src/audio.js",
+      "offset": 3397,
+      "remove": 53,
+      "insert": ""
+    },
+    {
+      "path": "src/audio.js",
+      "offset": 3543,
+      "remove": 47,
+      "insert": "    const set=captionsByCue[id];"
+    },
+    {
+      "path": "src/audio.js",
+      "offset": 3642,
+      "remove": 145,
+      "insert": "    const i=takeIndex(id,r,count), text=set[i];\n    silence();\n"
+    },
+    {
+      "path": "src/audio.js",
+      "offset": 4077,
+      "remove": 393,
+      "insert": ""
+    },
+    {
+      "path": "src/audio.js",
+      "offset": 7105,
+      "remove": 827,
+      "insert": "    get context(){return ctx}\n"
+    },
+    {
+      "path": "src/input.js",
+      "offset": 141,
+      "remove": 0,
+      "insert": "    sim.stopCraneLock();\n"
+    },
+    {
+      "path": "src/main.js",
+      "offset": 681,
+      "remove": 0,
+      "insert": "let attachLock;\nexport function attachCraneLock(options) {\n  if (!attachLock) throw new Error(\"Crane lock handoff requires the desktop game.\");\n  return attachLock(options);\n}\n\n"
+    },
+    {
+      "path": "src/main.js",
+      "offset": 2149,
+      "remove": 0,
+      "insert": "attachLock = ({ clock, onApplied }) => sim.attachCraneLock({\n  clock, onApplied, isActive: () => !retired && !manual && screen === \"game\" && !paused(),\n});\n"
+    },
+    {
+      "path": "src/main.js",
+      "offset": 10237,
+      "remove": 0,
+      "insert": "sim.stopCraneLock();"
+    },
+    {
+      "path": "src/main.js",
+      "offset": 10917,
+      "remove": 0,
+      "insert": "attachLock=undefined;"
+    },
+    {
+      "path": "src/resources.js",
+      "offset": 391,
+      "remove": 39,
+      "insert": ""
+    },
+    {
+      "path": "src/resources.js",
+      "offset": 490,
+      "remove": 34,
+      "insert": "{sky,yard,shade,atlas,bakes}"
+    },
+    {
+      "path": "src/simulation.js",
+      "offset": 0,
+      "remove": 0,
+      "insert": "import { createCraneLock } from '../bagle-adapter.mjs';\n"
+    },
+    {
+      "path": "src/simulation.js",
+      "offset": 847,
+      "remove": 0,
+      "insert": "  let lock, lockPhase = 0, onLockApplied;\n  function attachCraneLock({ clock, isActive, onApplied = () => {} }) {\n    if (lock) throw new Error(\"Crane lock handoff already attached.\");\n    onLockApplied = onApplied;\n    lock = createCraneLock({ clock, space, read() {\n      if (!isActive() || R.done) return null;\n      return { phase: lockPhase, action: R.carry ? \"unlock\" : \"lock\", ready: telemetry().ready };\n    } });\n    return lock.host;\n  }\n"
+    },
+    {
+      "path": "src/simulation.js",
+      "offset": 1665,
+      "remove": 0,
+      "insert": "    lock?.interrupt();lockPhase++;\n"
+    },
+    {
+      "path": "src/simulation.js",
+      "offset": 2529,
+      "remove": 0,
+      "insert": "lock?.interrupt();lockPhase++;"
+    },
+    {
+      "path": "src/simulation.js",
+      "offset": 7983,
+      "remove": 0,
+      "insert": "      lockPhase++;\n"
+    },
+    {
+      "path": "src/simulation.js",
+      "offset": 8005,
+      "remove": 0,
+      "insert": "      return \"lock\";\n"
+    },
+    {
+      "path": "src/simulation.js",
+      "offset": 8504,
+      "remove": 0,
+      "insert": "      lockPhase++;\n"
+    },
+    {
+      "path": "src/simulation.js",
+      "offset": 9524,
+      "remove": 0,
+      "insert": "      return \"unlock\";\n"
+    },
+    {
+      "path": "src/simulation.js",
+      "offset": 14974,
+      "remove": 0,
+      "insert": "    const effect = lock?.step();\n    if (effect) onLockApplied(effect);\n"
+    },
+    {
+      "path": "src/simulation.js",
+      "offset": 15224,
+      "remove": 0,
+      "insert": "  function requestSpace(){return lock ? lock.localSpace() : space()}\n"
+    },
+    {
+      "path": "src/simulation.js",
+      "offset": 15417,
+      "remove": 21,
+      "insert": "    if(press)requestSpace();"
+    },
+    {
+      "path": "src/simulation.js",
+      "offset": 15816,
+      "remove": 36,
+      "insert": "step,tick,setKeys,space:requestSpace,park,restart"
+    },
+    {
+      "path": "src/simulation.js",
+      "offset": 15907,
+      "remove": 0,
+      "insert": "    attachCraneLock,stopCraneLock(){lock?.interrupt()},\n"
+    },
+    {
+      "path": "tools/bundle.mjs",
+      "offset": 1632,
+      "remove": 307,
+      "insert": "const {bakes,...desktop}=resources;\nconst near={};desktop.bakes={};\n"
+    },
+    {
+      "path": "tools/bundle.mjs",
+      "offset": 2346,
+      "remove": 494,
+      "insert": "const table=script('window.__berthAssets={bakes:'+JSON.stringify(near)+'};'+progress(.57));\nconst last=script('if(!document.documentElement.classList.contains(\"touch\")){'+\n  'const {bakes,...maps}='+JSON.stringify(desktop)+';Object.assign(window.__berthAssets.bakes,bakes);'+\n  'Object.assign(window.__berthAssets,maps)}delete window.__berthAssets;');\n"
+    }
+  ]
+}
