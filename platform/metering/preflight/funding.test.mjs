@@ -7,6 +7,8 @@ import { isMainThread, parentPort, Worker, workerData } from 'node:worker_thread
 import { routeFixture } from '../../../tools/stellar/routes-v2-fixture.mjs';
 import { openSponsorRoutes, routeDigest, ROUTE_VERSION } from '../../routes/index.mjs';
 import { exercise, first } from '../../service-evidence/exercise.mjs';
+import { openServiceRegistry } from '../../service-evidence/index.mjs';
+import { meteringApprovalDigest } from '../index.mjs';
 import { fundReleasedAllocation } from './funding.mjs';
 
 function journal(t) {
@@ -45,13 +47,41 @@ function releaseFixture(path, f, { epochByte, phase = 'released' } = {}) {
 
 const funded = f => f.service.read(f.roles.operator).charges.fundedStroops;
 
+// Replace only the default meter with a separately approved one for the same
+// joined participant. A competing release must fail independently of collisions
+// on either of the terse default IDs used by the standalone service exercise.
+async function competingAllocation(t, name) {
+  const fixture = await exercise(t, undefined, { fund: false });
+  const { roles, room } = fixture;
+  const { observations: { terms } } = fixture.service.exportEvidence(roles.operator);
+  const approval = { ...terms, allocationId: `allocation-${name}`, fundingId: `funding-${name}`,
+    playerId: room.client.memberId, sponsorId: 'sponsor', recipientId: 'recipient', returnRecipientId: 'funder' };
+  const directory = mkdtempSync(join(tmpdir(), 'bagle-meter-'));
+  const path = join(directory, 'meter.sqlite');
+  const allocation = { roles, restart };
+  let registry;
+  function restart() {
+    registry?.close();
+    registry = openServiceRegistry(path);
+    const approvedDigest = meteringApprovalDigest(registry.id, approval);
+    allocation.service = registry.openService({ approval, approvedDigest }, roles, () => 10_000,
+      { client: room.client, connect(meter) { allocation.meter = meter; } });
+  }
+  t.after(() => {
+    registry?.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  restart();
+  return allocation;
+}
+
 async function competeForRelease({ path, epochByte, gate }) {
   const cleanup = [];
   let result;
   try {
-    const f = await exercise({ after: fn => cleanup.push(fn) }, undefined, { fund: false });
+    const f = await competingAllocation({ after: fn => cleanup.push(fn) }, epochByte);
     const release = releaseFixture(path, f, { epochByte });
-    const { roomId, approvalDigest } = f.service.read(f.roles.operator);
+    const { roomId, approvalDigest, allocationId, fundingId } = f.service.read(f.roles.operator);
     // Neither worker starts the handoff until both independent meters and
     // approved epochs are ready in the shared route journal.
     parentPort.postMessage('ready');
@@ -72,7 +102,7 @@ async function competeForRelease({ path, epochByte, gate }) {
     } else {
       assert.throws(() => fundReleasedAllocation(release, f), /already bound/);
     }
-    result = { roomId, approvalDigest, releaseId: release.releaseId, amount: funded(f) };
+    result = { roomId, approvalDigest, allocationId, fundingId, releaseId: release.releaseId, amount: funded(f) };
   } finally {
     for (const close of cleanup.reverse()) await close();
   }
@@ -125,6 +155,8 @@ function registerTests() {
     const [a, b] = await raceFundingClaims(journal(t));
     assert.notEqual(a.roomId, b.roomId);
     assert.notEqual(a.approvalDigest, b.approvalDigest);
+    assert.notEqual(a.allocationId, b.allocationId);
+    assert.notEqual(a.fundingId, b.fundingId);
     assert.equal(a.releaseId, b.releaseId);
     assert.deepEqual([a.amount, b.amount].sort(), ['0', '100']);
   });
@@ -141,7 +173,10 @@ function registerTests() {
       } } };
       assert.throws(() => fundReleasedAllocation(release, interrupted), error => error === interruption);
       assert.equal(funded(f), afterMeter ? '100' : '0');
-      const other = await exercise(t, undefined, { fund: false });
+      const other = await competingAllocation(t, 'intervening');
+      const view = other.service.read(other.roles.operator);
+      assert.notEqual(view.allocationId, allocationId);
+      assert.notEqual(view.fundingId, fundingId);
       const competing = releaseFixture(release.book.path, other, { epochByte: 'a9' });
       assert.equal(competing.releaseId, release.releaseId);
       assert.throws(() => fundReleasedAllocation(competing, other), /already bound/);
