@@ -1,4 +1,5 @@
 import { sdkSocketPeer } from './peer.mjs';
+import { admissionRequest, seatControls } from './participant.mjs';
 
 const id = name => document.getElementById(name);
 const game = { gameId: 'beacon', definitionVersion: '2.1' };
@@ -14,7 +15,9 @@ const focused = () => !document.hidden && document.hasFocus();
 function suspend(reason) {
   const old = session;
   session = undefined;
-  if (old?.client.memberId) membership = { memberId: old.client.memberId, after: old.client.cursor };
+  if (old?.client.memberId) {
+    membership = { memberId: old.client.memberId, after: old.client.cursor, authority: old.view?.authority };
+  }
   old?.socket?.close();
   id('invite').value = '';
   id('session').hidden = true;
@@ -31,11 +34,12 @@ window.addEventListener('blur', () => suspend('Suspended. Use a fresh invitation
 document.addEventListener('visibilitychange', checkFocus);
 window.addEventListener('pagehide', () => suspend('Disconnected.'));
 
-function render(peer, view) {
-  const { authority, public: board, choices } = view;
-  if (authority?.seatId !== peer.view?.authority?.seatId || authority?.generation !== peer.view?.authority?.generation) {
-    id('receipt').textContent = '';
-  }
+function render(peer, snapshot) {
+  const view = snapshot.result;
+  const { authority, public: board } = view;
+  const previous = peer.view ? peer.view.authority : membership?.authority;
+  const controls = seatControls(snapshot, peer.offer, previous);
+  if (!controls.keepReceipt) id('receipt').textContent = '';
   peer.view = view;
   id('entry').hidden = true;
   id('session').hidden = false;
@@ -48,10 +52,11 @@ function render(peer, view) {
   id('position').textContent = `Cell ${board.position}${board.winner ? ` · Winner: ${board.winner}` : ''}`;
   const intent = view.private?.intent;
   id('intent').textContent = intent ? `Your intent: ${intent.choice} (${intent.status})` : '';
-  id('claim').hidden = !peer.offer || !!authority;
-  id('push').disabled = !choices.includes('push');
-  id('hold').disabled = !choices.includes('hold');
-  id('revoke').disabled = !authority;
+  if (!controls.claim) peer.offer = undefined;
+  id('claim').hidden = !controls.claim;
+  id('push').disabled = !controls.push;
+  id('hold').disabled = !controls.hold;
+  id('revoke').disabled = !controls.revoke;
   id('status').textContent = 'Connected';
 }
 
@@ -65,7 +70,7 @@ async function perform(peer, work) {
     await peer.client.poll();
     if (session !== peer) return;
     const view = await peer.client.request('snapshot', {});
-    if (session === peer && focused()) render(peer, view.result);
+    if (session === peer && focused()) render(peer, view);
   } catch {
     if (session === peer) suspend('Connection or request refused. Check the room before reconnecting. No choice will be resent.');
   } finally {
@@ -80,7 +85,8 @@ id('connect').onclick = () => {
   try { invite = JSON.parse(id('invite').value); }
   catch { suspend('Check the operator invitation.'); return; }
   id('invite').value = '';
-  if (!invite?.handle || !invite.scope || (!membership && !invite.admission)) {
+  const request = admissionRequest(invite, membership);
+  if (!request) {
     suspend('An invitation for this membership is required.');
     return;
   }
@@ -106,9 +112,7 @@ id('connect').onclick = () => {
     release() { invite = null; },
   }));
   void perform(peer, async () => {
-    const reply = membership
-      ? await peer.client.request('resume', { ...game, ...membership }, invite.scope)
-      : await peer.client.request('join', { ...game, admission: invite.admission }, invite.scope);
+    const reply = await peer.client.request(request.op, { ...game, ...request.data }, invite.scope);
     if (session !== peer) return;
     peer.offer = reply.result.offers.at(-1);
     await peer.client.request('observe', {});

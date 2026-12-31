@@ -8,6 +8,7 @@ async function peerAssets() {
     '/browser': ['browser.html', 'text/html'],
     '/peer.css': ['peer.css', 'text/css'],
     '/browser.mjs': ['browser.mjs', 'text/javascript'],
+    '/participant.mjs': ['participant.mjs', 'text/javascript'],
     '/peer.mjs': ['peer.mjs', 'text/javascript'],
     '/room/client.mjs': ['../../room/client.mjs', 'text/javascript'],
     '/room/protocol.mjs': ['../../room/protocol.mjs', 'text/javascript'],
@@ -46,7 +47,7 @@ export async function openPairedRoom({ directory, transport, gameFactory, deskto
         const admission = members.has(name) ? null : await local.admit(scope, name, startMs + 45_000);
         if (target === 'browser') {
           requireThat(new URL(socketUrl).pathname === BROWSER_PLAYER_PATH);
-          return { page: `${origin}/browser`, invitation: JSON.stringify({ handle, scope, admission }) };
+          return { page: `${origin}/browser`, invitation: JSON.stringify({ handle, scope, admission, memberId: members.get(name) }) };
         }
         // Transfer only to the authorized UI controller over a private channel.
         return { endpoint: socketUrl, handle, scope, admission };

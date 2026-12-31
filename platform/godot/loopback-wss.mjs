@@ -1,10 +1,9 @@
 import { createServer } from 'node:https';
 import { MAX_BYTES, RoomError } from './wire.mjs';
-import { BROWSER_PLAYER_PATH, DESKTOP_PLAYER_PATH, pairedPlayerAssets, pairedUpgrade } from './browser-player.mjs';
+import { BROWSER_PLAYER_PATH, DESKTOP_PLAYER_PATH, isUpgradeHeader, pairedPlayerAssets, pairedUpgrade } from './browser-player.mjs';
 
 const SOCKET_LIMIT = 16;
 const HANDSHAKE_MS = 2000;
-const upgradeHeaders = new Set(['host', 'connection', 'upgrade', 'sec-websocket-key', 'sec-websocket-version']);
 
 function allowedNodeUpgrade(request, host) {
   if (request.method !== 'GET' || request.headers.host !== host ||
@@ -13,7 +12,7 @@ function allowedNodeUpgrade(request, host) {
   const seen = new Set();
   for (let i = 0; i < request.rawHeaders.length; i += 2) {
     const name = request.rawHeaders[i].toLowerCase();
-    if (!upgradeHeaders.has(name) || seen.has(name)) return false;
+    if (!isUpgradeHeader(name) || seen.has(name)) return false;
     seen.add(name);
   }
   return true;

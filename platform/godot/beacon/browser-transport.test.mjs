@@ -3,6 +3,31 @@ import { test } from 'node:test';
 import { pairedPlayerAssets } from '../browser-player.mjs';
 import { beaconUpgradeTarget } from '../loopback-wss.mjs';
 
+import { admissionRequest, seatControls } from './participant.mjs';
+
+test('a join lost after registration resumes with no cursor and cannot switch members', () => {
+  const ticket = { scope: { roomId: 'beacon' }, handle: 'one-use', memberId: 'existing' };
+  assert.deepEqual(admissionRequest(ticket), { op: 'resume', data: { memberId: 'existing', after: null } });
+  assert.equal(admissionRequest(ticket, { memberId: 'another' }), null);
+});
+
+test('a reconnect preserves an outstanding receipt only on its original generation; a finish locks every control', () => {
+  const seat = { seatId: 'L', generation: 3 };
+  const snapshot = { result: { authority: seat, public: { winner: null }, choices: ['push', 'hold'] }, serverTimeMs: 2500 };
+  assert.equal(seatControls(snapshot, null, seat).keepReceipt, true);
+  assert.equal(seatControls(snapshot, null, { ...seat, generation: 2 }).keepReceipt, false);
+  snapshot.result.public.winner = 'L';
+  assert.deepEqual(seatControls(snapshot, null, seat), {
+    claim: false, revoke: false, push: false, hold: false, keepReceipt: true,
+  });
+  snapshot.result.authority = null;
+  const offer = { expiresAtMs: 3000 };
+  assert.equal(seatControls(snapshot, offer).claim, false);
+  snapshot.result.public.winner = null;
+  assert.equal(seatControls(snapshot, offer).claim, true);
+  snapshot.serverTimeMs = 3000;
+  assert.equal(seatControls(snapshot, offer).claim, false);
+});
 const host = '127.0.0.1:51428';
 const origin = `https://${host}`;
 const paired = { desktop: true };

@@ -22,6 +22,7 @@ platform/godot/authority.mjs platform/godot/authority.test.mjs platform/godot/be
 platform/godot/beacon/paired-evidence.mjs platform/godot/beacon/replay-evidence.mjs
 platform/godot/browser-player.mjs platform/godot/beacon/browser-transport.test.mjs platform/godot/beacon/paired-room.mjs
 platform/godot/beacon/browser.html platform/godot/beacon/browser.mjs platform/godot/beacon/peer.css platform/godot/beacon/peer.mjs
+platform/godot/beacon/participant.mjs
 platform/godot/beacon/player.gd platform/godot/beacon/player.tscn platform/godot/beacon/replay-sidecar.mjs platform/godot/beacon/replay-sidecar.test.mjs
 platform/godot/beacon/strict_json_test.gd platform/godot/beacon/wss.test.mjs platform/godot/export_presets.cfg platform/godot/json-lines.mjs platform/godot/loopback-wss.mjs
 platform/godot/package.json platform/godot/player-gateway.mjs platform/godot/project.godot platform/godot/sidecar.mjs platform/godot/test-carriers.mjs platform/godot/wire.mjs

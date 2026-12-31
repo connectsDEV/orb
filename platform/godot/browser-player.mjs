@@ -2,6 +2,7 @@ export const BROWSER_PLAYER_PATH = '/browser/room';
 export const DESKTOP_PLAYER_PATH = '/desktop/room';
 
 const upgradeHeaders = new Set(['host', 'connection', 'upgrade', 'sec-websocket-key', 'sec-websocket-version']);
+export const isUpgradeHeader = name => upgradeHeaders.has(name);
 const browserHeaders = new Set([...upgradeHeaders, 'origin', 'pragma', 'cache-control', 'user-agent',
   'accept', 'accept-encoding', 'accept-language', 'sec-websocket-extensions',
   'sec-fetch-site', 'sec-fetch-mode', 'sec-fetch-dest', 'sec-ch-ua', 'sec-ch-ua-mobile', 'sec-ch-ua-platform']);
