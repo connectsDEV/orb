@@ -139,7 +139,6 @@ namespace Bagle.Room
             else if (operation == RoomOperation.Input) frame++;
             else if (operation == RoomOperation.Revoke || operation == RoomOperation.Leave || operation == RoomOperation.Disconnect)
             {
-                if (operation == RoomOperation.Revoke) Fence(lastAuthority);
                 ClearView();
                 receipt = null;
             }
@@ -291,6 +290,9 @@ namespace Bagle.Room
                     };
                     Require(valid);
                     if (operation == RoomOperation.Claim) SetAuthority((JObject)result, fresh: true);
+                    // Sending withdraw invalidates the UI ticket, not the lease. Only the
+                    // host can confirm that this generation can never resume.
+                    if (operation == RoomOperation.Revoke) Fence(lastAuthority);
                     Consume(reply);
                     if (operation == RoomOperation.Action) receipt = (JObject)result;
                     else if (operation == RoomOperation.Claim || operation == RoomOperation.Revoke) RequireSnapshot();

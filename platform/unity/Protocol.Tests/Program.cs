@@ -24,7 +24,8 @@ static class Program
         RenderedDecisionDoesNotRetarget();
         UntimedDecisionAcceptsAbsentPrivateObservation();
         StaleEventsDoNotReopenRevokedGenerations();
-        Console.WriteLine("9 offline Room v2 participant scenarios passed.");
+        LostWithdrawalCanRecoverTheLiveSeat();
+        Console.WriteLine("10 offline Room v2 participant scenarios passed.");
     }
 
     static void JoinAndClaim()
@@ -224,6 +225,23 @@ static class Program
             Require(!other.Accept(200, "application/x-ndjson", Encode(Envelope(6, Event("projection", projection))), 0) &&
                 other.View == null && other.Decision == null, "malformed private data must not refresh the board or controls");
         }
+    }
+
+    static void LostWithdrawalCanRecoverTheLiveSeat()
+    {
+        var room = Seated();
+        var oldTicket = room.Decision;
+        Require(room.BeginRevoke(oldTicket, 0) != null && room.Decision == null, "withdraw must immediately clear the rendered ticket");
+        room.LoseConnection();
+        Require(room.LastUncertainOperation == RoomOperation.Revoke, "lost withdrawal is not confirmation");
+        Send(room, RoomOperation.Resume);
+        Reply(room, Envelope(6, Member(Holder()), epoch: 2));
+        Require(room.BeginRevoke(oldTicket, 0) == null && room.BeginRevoke(room.Decision, 0) != null,
+            "a still-live lease may be withdrawn explicitly, only from the fresh view");
+        Reply(room, Envelope(7, new JObject { ["status"] = "vacant" }, epoch: 2));
+        Send(room, RoomOperation.Snapshot);
+        Require(!room.Accept(200, "application/x-ndjson", Encode(Envelope(8, Holder(), epoch: 2)), 0) && room.Decision == null,
+            "a confirmed withdrawal must permanently fence this generation");
     }
 
     static void StaleEventsDoNotReopenRevokedGenerations()
