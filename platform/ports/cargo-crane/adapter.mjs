@@ -1,15 +1,18 @@
 import { controlPort } from '../lease.mjs';
 
 export function createCraneLock({ clock, read, space }) {
+  function isReady(phase, action) {
+    const live = read();
+    return live?.ready && live.phase === phase && live.action === action;
+  }
+
   let grant = null;
   const port = controlPort({
     seatId: 'crane-twistlocks',
     clock,
     neutral() { grant = null; },
     apply({ phase, action }) {
-      const live = read();
-      if (!live?.ready || live.phase !== phase || live.action !== action) return;
-      if (interrupt() && space() === action) return { phase, action };
+      if (isReady(phase, action) && interrupt() && space() === action) return { phase, action };
     },
   });
 
@@ -34,9 +37,7 @@ export function createCraneLock({ clock, read, space }) {
       const { phase, action } = payload;
       if (!grant || phase !== grant.phase || action !== grant.action) return false;
       if (Object.keys(payload).length !== 2 || !Object.hasOwn(payload, 'phase') || !Object.hasOwn(payload, 'action')) return false;
-      const live = read();
-      if (!live?.ready || live.phase !== phase || live.action !== action) return false;
-      return port.submit(ticket, { phase, action });
+      return isReady(phase, action) ? port.submit(ticket, { phase, action }) : false;
     },
   });
 

@@ -122,7 +122,7 @@
       "path": "src/audio.js",
       "offset": 3642,
       "remove": 145,
-      "insert": "    const i=takeIndex(id,r,count), text=set[i];\n    silence();\n"
+      "insert": "    const i=takeIndex(id,r,count), text=set[i];\n    counts[id]=count+1;\n    silence();\n"
     },
     {
       "path": "src/audio.js",
