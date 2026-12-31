@@ -17,6 +17,9 @@ platform/deploy/README.md platform/deploy/authority.test.mjs platform/deploy/bun
 platform/deploy/catalog.mjs platform/deploy/catalog.test.mjs
 platform/deploy/managed.mjs platform/deploy/managed.test.mjs
 platform/external-consent/README.md platform/fleet/README.md
+platform/external-consent/evm/index.mjs platform/external-consent/evm/consent.test.mjs
+platform/external-consent/evm/contract/Cargo.lock platform/external-consent/evm/contract/Cargo.toml
+platform/external-consent/evm/contract/rust-toolchain.toml platform/external-consent/evm/contract/src/lib.rs platform/external-consent/evm/contract/src/test.rs
 platform/routes/rpc-audit.mjs platform/routes/rpc-audit.test.mjs
 platform/fleet/audit/testnet.mjs platform/fleet/audit/testnet.test.mjs
 platform/spending/preflight/prepare-testnet.mjs platform/spending/preflight/check-local.mjs platform/spending/preflight/testnet_constructor.rs

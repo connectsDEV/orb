@@ -13,4 +13,27 @@ The host opens `registry.openPolicy({ policy, approvedDigest }, principals, cloc
 
 This text is a **local synthetic protocol**, not the OpenZeppelin smart-account signing payload. OpenZeppelin Stellar Contracts v0.8.0 does not bundle a compatible EVM verifier for this flow. Its account-bound authorization payload is not the plain text above. Real EVM-wallet and Stellar testnet compatibility, separate testnet fee payment, and independently corroborated on-chain evidence remain unverified and need separately reviewed scope and authorization.
 
-Local public-interface checks: `node --test platform/external-consent/external-consent.test.mjs`. The checked-in tests generate disposable synthetic keys inside the Node test process; they never export or persist private keys and use no wallet, real asset or network.
+Local public-interface checks: `node --test platform/external-consent/external-consent.test.mjs`. Those tests generate disposable synthetic keys inside the Node test process; they never export or persist private keys and use no wallet, real asset or network.
+
+## Private offline EIP-712 check
+
+This checkout-only exercise does not change the public API, the plain-text signing protocol or the reviewed submission. It is not an alternative way to link or consent: the host must first record the exact untyped `link` or `consent` in the original authoritative registry. The private operator opens that same registry with `openEvmConsentCheck(path, { policy, approvedDigest }, clock)` from `platform/external-consent/evm/index.mjs`. Supply the separately reviewed host policy and the same trusted clock, not values from the typed proof. The typed signer address is derived from the policy's pinned synthetic public key; callers cannot supply their own expected address.
+
+Call `await checker.check('SessionLink', challenge, typedSignature)` and then `await checker.check('ScopedAction', intent, separateTypedSignature)` using the actual canonical host requests. The two EIP-712 primary types each contain exactly one string, `display`: the complete, unchanged result of `externalLinkText(challenge)` or `externalActionText(intent)`, including its purpose warning. The fixed domain is `Bagle Local Consent`, version `1`, synthetic chain ID `31337`, with `salt` equal to the 32-byte SHA-256 of the UTF-8 `OFFLINE_NETWORK_ID` (the original network label is longer than 32 bytes). The signature is lowercase `0x`-prefixed 65-byte `r || s || v` hex, with `v` `1b` or `1c`.
+
+A check requires both the original recorded approval and the typed signature for that exact request; neither replaces the other. An action also requires its own exact session link to have passed the typed check and still be live. Expiry is exclusive, Stop denies checks, and successful checks cannot be consumed again after reopening. The private operator records only check markers and its clock checkpoint alongside the original rows. Call `checker.close()` when done. Results always report `authorization: 'held'`; they do not grant a fee approval, reservation, dispatch or any real authorization. No wallet, provider, signing request, ledger, fee or network is involved.
+
+Run the private tests with Node 26.13.1+ and the already installed, locked `viem` 2.58.15 under `kit/node_modules`. Do not install or fetch anything:
+
+```powershell
+node --test platform/external-consent/evm/consent.test.mjs
+```
+
+To hand ephemeral interoperability vectors to the independent local verifier, set a new path outside the checkout. The test refuses to overwrite an existing file. Use and remove the file locally; do not publish or commit it.
+
+```powershell
+$env:BAGLE_EXTERNAL_CONSENT_VECTORS = Join-Path ([IO.Path]::GetTempPath()) ("bagle-consent-" + [guid]::NewGuid() + ".json")
+node --test --test-name-pattern 'typed session and distinct scoped action' platform/external-consent/evm/consent.test.mjs
+```
+
+The test writes one JSON array with the `SessionLink` and `ScopedAction` vectors (`kind`, `display`, `address`, `digest`, `signature`). Both use one disposable test-only identity; no private key is written or printed. After the independent offline comparison, run `Remove-Item -LiteralPath $env:BAGLE_EXTERNAL_CONSENT_VECTORS` and `Remove-Item Env:BAGLE_EXTERNAL_CONSENT_VECTORS`.
