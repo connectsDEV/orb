@@ -19,8 +19,8 @@ import { captureBundle, openDeployment, readBundle } from './platform/deploy/ind
 const run = promisify(execFile);
 const targets = ['self', 'cloudflare'];
 const previewMs = 120_000;
-const page = 'index.html', style = 'harbor.css', server = 'harbor.mjs';
-const scope = { tenantId: 'clean-release', gameId: 'tideglass-harbor' };
+const page = 'index.html', style = 'council.css', server = 'game.mjs';
+const scope = { tenantId: 'clean-release', gameId: 'council' };
 const descriptor = JSON.stringify({ protocol: 'bagle/room/v2', scope, base: null, entry: server, preview: page,
   files: [{ path: page, visibility: 'public' }, { path: style, visibility: 'public' }, { path: server, visibility: 'server' }] });
 const css = `:root { color-scheme: dark; font: 18px/1.5 system-ui, sans-serif; background: #0c2030; color: #eef6fa; }
@@ -34,23 +34,23 @@ dd { margin: 0; font-weight: 650; }
 footer { margin-top: 1rem; }
 `;
 
-function harbor(number, watch, berth, depth) {
+function bulletin(number, session, room, seats) {
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Tideglass Harbor — ${watch}</title>
-<link rel="stylesheet" href="harbor.css">
+<title>Council — ${session}</title>
+<link rel="stylesheet" href="council.css">
 </head>
 <body>
 <main>
-<header>HARBOR OFFICE / WATCH BULLETIN</header>
-<h1>Tideglass Harbor</h1>
+<header>COUNCIL / MEETING BULLETIN</header>
+<h1>Choose a delegate</h1>
 <article>
-<h2>${watch}</h2>
-<dl><dt>Assigned berth</dt><dd>${berth}</dd><dt>Channel depth</dt><dd>${depth} m</dd></dl>
-<p>Keep the marked fairway clear for the harbor patrol.</p>
+<h2>${session}</h2>
+<dl><dt>Room</dt><dd>${room}</dd><dt>Seats</dt><dd>${seats}</dd></dl>
+<p>Vote for another seat or skip. A tie leaves the seat vacant.</p>
 </article>
 <footer>Build ${number} · Static release preview</footer>
 </main>
@@ -59,14 +59,15 @@ function harbor(number, watch, berth, depth) {
 `;
 }
 
-const builds = [harbor('01', 'Morning watch', 'East Pier', '4.1'), harbor('02', 'Evening watch', 'North Pier', '5.3')];
-const privateManifest = 'export const channel = Object.freeze({ name: "Tideglass", minimumDepthMeters: 3 });\n';
+const builds = [bulletin('01', 'Morning session', 'East Hall', 7), bulletin('02', 'Evening session', 'North Hall', 7)];
+// Copy the verified first-party game harness as server-only bytes. Never import it.
+const gameSource = await readFile(new URL('./kit/examples/council/game.mjs', import.meta.url));
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
 async function writeBuild(scratch, name, html) {
   const directory = join(scratch, name);
   await mkdir(directory);
-  for (const [file, text] of [['bagle.json', descriptor], [page, html], [style, css], [server, privateManifest]]) {
+  for (const [file, text] of [['bagle.json', descriptor], [page, html], [style, css], [server, gameSource]]) {
     await writeFile(join(directory, file), text, { flag: 'wx' });
   }
   return directory;
@@ -144,8 +145,8 @@ async function packTarget(cli, { target, baseline, candidate }, first, next, cha
   assert.throws(() => readBundle(text, candidate.digest), { code: 'base_changed' });
   const tampered = JSON.parse(text);
   const bytes = Buffer.from(tampered.payload.public[page], 'base64');
-  const offset = bytes.indexOf('Evening watch');
-  assert(offset >= 0, 'Candidate package must contain the evening watch bulletin');
+  const offset = bytes.indexOf('Evening session');
+  assert(offset >= 0, 'Candidate package must contain the evening session bulletin');
   bytes[offset] = 0x65; // Change only the first byte of the bulletin's watch label.
   tampered.payload.public[page] = bytes.toString('base64');
   assert.throws(() => readBundle(JSON.stringify(tampered), candidate.digest, old), { code: 'input_changed' });
@@ -253,7 +254,7 @@ async function main() {
       return;
     }
     assert.deepEqual(review, approved.review, 'Recreated plans or rollback reviews differ from the external review');
-    const changed = await writeBuild(scratch, 'changed-candidate', builds[1].replace('Evening watch', 'evening watch'));
+    const changed = await writeBuild(scratch, 'changed-candidate', builds[1].replace('Evening session', 'evening session'));
     const packages = [];
     for (const item of approved.review.releases) packages.push(await packTarget(cli, item, first, next, changed));
     // Exercise the detached packages, not files from the source directories.

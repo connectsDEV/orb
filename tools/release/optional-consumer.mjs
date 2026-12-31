@@ -169,6 +169,27 @@ const [practicePolicy, rivalPolicy, tournament] = await Promise.all([
 const projection = (seatId, position, turn, choices = ['push', 'hold']) => ({
   authority: seatId === null ? null : { seatId, generation: 1 }, choices, public: { position, turn },
 });
+await check('Treasury: proposer cannot stop the project and owner Stop survives reopening', async () => {
+  const { openTreasury, treasuryRoles } = await installed('@bagle/treasury');
+  const principals = Object.fromEntries(treasuryRoles.map(role => [role, Object.freeze({})]));
+  const root = mkdtempSync(join(consumer, 'operator-'));
+  const open = () => openTreasury({ path: join(root, 'review.sqlite'), principals, clock: Date.now });
+  const request = { obligation: 'local-inventory', lane: 'cctp', direction: 'forward' };
+  let treasury;
+  try {
+    treasury = open();
+    assert.throws(() => treasury.stop(principals.proposer), /Treasury role required/);
+    assert.equal(treasury.status(principals.auditor, request.obligation).stopped, false);
+    treasury.stop(principals.owner);
+    treasury.close();
+    treasury = open();
+    assert.deepEqual(treasury.propose(principals.proposer, request), { status: 'abstain', reason: 'stopped' });
+  } finally {
+    treasury?.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 await check('Practice policy and rival: distinct legal moves, fallback, and absent authority', () => {
   const lead = projection('L', 2, 2);
   assert.equal(practicePolicy.choose(lead), 'push');
