@@ -176,6 +176,18 @@ test('an interruption after proposal cannot commit the explicitly withheld inten
   assert.deepEqual(await room.effects(scope), []);
 });
 
+async function authenticatedPlayer(t, gateway) {
+  const Socket = memoryWebSocket(gateway.accept);
+  const player = new Socket('wss://player.invalid/room');
+  t.after(() => player.close());
+  await once(player, 'open');
+  const authentication = once(player, 'message');
+  player.send(JSON.stringify({ op: 'authenticate', token: 'fixture-player' }));
+  const [authenticated] = await authentication;
+  assert.deepEqual(JSON.parse(authenticated.data), { op: 'authenticated' });
+  return player;
+}
+
 test('the paired gateway keeps a single admission through refused and interrupted joins', { timeout: 5000 }, async t => {
   const entered = Promise.withResolvers();
   const release = Promise.withResolvers();
@@ -189,28 +201,34 @@ test('the paired gateway keeps a single admission through refused and interrupte
   });
   const participants = pairedAdmissions(name => room.admit(scope, name, startMs + 1000));
   const { admission } = participants.invitation('Dee');
-  async function join(data) {
+  async function join(data, version = ROOM_VERSION) {
     const gateway = room.connect('Dee', undefined, ({ url, token }) => createPlayerGateway({
       url, scope, authorize: () => token,
       beginJoin(_connection, request) {
         const commit = participants.beginJoin('Dee', request);
+        if (!commit) return;
         return memberId => { commit(memberId); registered.resolve(memberId); };
       },
     }));
-    const Socket = memoryWebSocket(gateway.accept);
-    const player = new Socket('wss://player.invalid/room');
-    t.after(() => player.close());
-    await once(player, 'open');
-    const authenticated = once(player, 'message');
-    player.send(JSON.stringify({ op: 'authenticate', token: 'fixture-player' }));
-    await authenticated;
+    const player = await authenticatedPlayer(t, gateway);
     const closed = once(player, 'close');
-    player.send(JSON.stringify({ id: 'join', request: { version: ROOM_VERSION, scope, op: 'join', data } }));
-    return { player, closed };
+    const reply = once(player, 'message');
+    player.send(JSON.stringify({ id: 'join', request: { version, scope, op: 'join', data } }));
+    return { player, closed, reply };
   }
   try {
-    for (const data of [{ ...beacon, admission: 'wrong' }, { ...beacon, admission, extra: true },
-      { ...beacon, admission, definitionVersion: 'wrong' }]) {
+    for (const [version, definitionVersion, code] of [
+      ['bagle/room/v1', beacon.definitionVersion, 'unsupported_version'],
+      [ROOM_VERSION, 'wrong', 'unsupported_game'],
+    ]) {
+      const rejected = await join({ ...beacon, admission, definitionVersion }, version);
+      const [event] = await rejected.reply;
+      assert.equal(JSON.parse(event.data).messages[0].error, code);
+      rejected.player.close();
+      await rejected.closed;
+      assert.equal(participants.invitation('Dee').admission, admission);
+    }
+    for (const data of [{ ...beacon, admission: 'wrong' }, { ...beacon, admission, extra: true }]) {
       await (await join(data)).closed;
       assert.equal(participants.invitation('Dee').admission, admission);
     }
@@ -250,15 +268,7 @@ test('gateway interruption closes an authenticated player socket with code 4000'
   const gateway = room.connect('Dee', undefined, ({ url, token }) => createPlayerGateway({
     url, scope, authorize: handle => handle === 'fixture-player' ? token : null,
   }));
-  const Socket = memoryWebSocket(gateway.accept);
-  const player = new Socket('wss://player.invalid/room');
-  t.after(() => player.close());
-  await once(player, 'open');
-  const authentication = once(player, 'message');
-  player.send(JSON.stringify({ op: 'authenticate', token: 'fixture-player' }));
-  const [authenticated] = await authentication;
-  assert.deepEqual(JSON.parse(authenticated.data), { op: 'authenticated' });
-
+  const player = await authenticatedPlayer(t, gateway);
   const closed = once(player, 'close');
   gateway.interrupt();
   const [close] = await closed;

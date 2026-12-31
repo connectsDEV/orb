@@ -37,10 +37,13 @@ export function pairedAdmissions(admit) {
       return { admission: admissions.get(name) };
     },
     beginJoin(name, request) {
-      requireThat(fields(request, 'version', 'op', 'scope', 'data') && request.version === ROOM_VERSION &&
-        request.op === 'join' && fields(request.data, 'gameId', 'definitionVersion', 'admission'));
-      const { gameId, definitionVersion, admission } = request.data;
-      requireThat(gameId === beacon.gameId && definitionVersion === beacon.definitionVersion, 'unsupported_game');
+      // Let Room emit its version/selection refusal *before* reserving an
+      // admission. The public protocol rejects these without consuming it.
+      if (request.version !== ROOM_VERSION || request.data?.gameId !== beacon.gameId ||
+          request.data.definitionVersion !== beacon.definitionVersion) return;
+      requireThat(fields(request, 'version', 'op', 'scope', 'data') && request.op === 'join' &&
+        fields(request.data, 'gameId', 'definitionVersion', 'admission'));
+      const { admission } = request.data;
       requireThat(admissions.has(name) && admissions.get(name) === admission, 'forbidden');
       admissions.delete(name);
       members.set(name, null);
