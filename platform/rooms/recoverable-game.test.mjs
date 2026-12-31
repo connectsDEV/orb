@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gameDefinition } from '../room/definition.mjs';
 import { ROOM_VERSION } from '../room/protocol.mjs';
 import { carrier, DurableRoom } from './durable-room.mjs';
-import { openConditionalGame, openRecoverableGame } from './recoverable-game.mjs';
+import { openConditionalGame, openConditionalRoom, openRecoverableGame } from './recoverable-game.mjs';
 
 // Raw git show bytes at a14caed0036ccab4b1c30dba3a113e847153fd9d:.agents/context/bellwake/build-b/.
 const hashes = {
@@ -251,9 +251,253 @@ async function conditionalMove(game) {
     revision: 1, decisionId, deadlineMs: null, choice: choices[0] });
 }
 
+async function conditionalRooms(t) {
+  const definition = await archivedDefinition();
+  const directory = mkdtempSync(join(tmpdir(), 'orbit-conditional-room-'));
+  const path = join(directory, 'object.sqlite');
+  const databases = [];
+  t.after(() => {
+    for (const db of databases) db.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const database = () => {
+    const db = new DatabaseSync(path);
+    databases.push(db);
+    return db;
+  };
+  const observer = database();
+  observer.exec('CREATE TABLE object (id INTEGER PRIMARY KEY, version INTEGER NOT NULL, value TEXT NOT NULL) STRICT');
+  let time = startMs;
+  return {
+    advance(ms) { time += ms; },
+    writes: () => observer.prepare('SELECT version FROM object').get()?.version ?? 0,
+    async open(fault = () => {}) {
+      const db = database();
+      const room = await openConditionalRoom({ definition, scope, stamp: artifactStamp(definition), clock: () => time,
+        storage: {
+          async read() {
+            await fault('read');
+            const row = db.prepare('SELECT version, value FROM object WHERE id = 1').get();
+            return row ? { ...row, version: String(row.version) } : null;
+          },
+          async readVersion() {
+            await fault('read');
+            const row = db.prepare('SELECT version FROM object WHERE id = 1').get();
+            return row ? String(row.version) : null;
+          },
+          async compareAndSwap(expected, value) {
+            await fault('before');
+            const row = expected === null
+              ? db.prepare('INSERT INTO object VALUES (1, 1, ?) ON CONFLICT DO NOTHING RETURNING version').get(value)
+              : db.prepare('UPDATE object SET version = version + 1, value = ? WHERE id = 1 AND version = ? RETURNING version')
+                .get(value, Number(expected));
+            if (!row) return null;
+            await fault('after');
+            return String(row.version);
+          },
+        },
+      });
+      t.after(() => room.dispose());
+      return room;
+    },
+  };
+}
+
+const roomRequest = (op, data = {}) => ({ version: ROOM_VERSION, ...wire(op, data) });
+
+async function offerSeat(room, principal, seatId) {
+  const connection = await room.connect(grant(principal));
+  const admission = await room.admit({ principal, expiresAtMs: startMs + 2500 });
+  const joined = await participantCommand(connection, 'join', { ...selection, admission });
+  const { result: { memberId } } = joined;
+  const [offer] = await room.hostCommand(host.context, roomRequest('offer', { memberId, seatId, expiresAtMs: startMs + 2500 }));
+  assert.ifError(offer.error);
+  return { connection, memberId, offerId: offer.result.offerId, joined };
+}
+
+async function seatParticipant(room, principal, seatId) {
+  const seat = await offerSeat(room, principal, seatId);
+  const lease = await participantCommand(seat.connection, 'claim', { offerId: seat.offerId });
+  return { ...seat, lease };
+}
+
+async function participantCommand(connection, op, data) {
+  const response = (await connection.command(roomRequest(op, data))).at(-1);
+  assert.ifError(response.error);
+  return response;
+}
+
+const cursorOf = ({ epoch, sequence }) => ({ epoch, sequence });
+
+async function resumeParticipant(room, principal, memberId, prior) {
+  const connection = await room.connect(grant(principal));
+  const messages = await connection.command(roomRequest('resume', { ...selection, memberId, after: cursorOf(prior) }));
+  const reply = messages.at(-1);
+  assert.ifError(reply.error);
+  assert.ok(reply.epoch > prior.epoch);
+  assert.ok(reply.sequence > prior.sequence);
+  return { connection, reply, deliveries: messages.slice(0, -1).map(({ result }) => result) };
+}
+
+async function conditionalRoomAction(connection, authority) {
+  const { result } = await participantCommand(connection, 'observe');
+  assert.equal(result.choices[0].kind, 'sail');
+  return { ...authority, revision: result.revision, key: 'first-move', choice: result.choices[0] };
+}
+
 if (process.argv[2] === '--recover-bellwake') {
   await recover(JSON.parse(process.argv[3]));
 } else {
+  test('conditional room takeover resumes the public seat and settles one durable move and wake', optIn, async t => {
+    const local = await conditionalRooms(t);
+    const first = await local.open();
+    const initial = local.writes();
+    const created = await first.create(selection);
+    assert.equal(local.writes(), initial + 1);
+    const { connection, memberId, lease, offerId } = await seatParticipant(first, 'Amber', 'amber');
+    const action = await conditionalRoomAction(connection, lease.result);
+    const beforeAction = local.writes();
+    const proposed = await participantCommand(connection, 'action', action);
+    assert.equal(proposed.result.status, 'proposed');
+    assert.equal(local.writes(), beforeAction + 1, 'room reservation, game move and wake use one commit');
+    assert.equal(await first.nextWake(), startMs + 1);
+    const successor = await local.open();
+    const afterTakeover = local.writes();
+    await assert.rejects(first.alarm(), { code: 'unavailable' });
+    await assert.rejects(first.hostCommand(host.context, roomRequest('close')), { code: 'unavailable' });
+    await assert.rejects(connection.command(roomRequest('action', action)), { code: 'unavailable' });
+    assert.equal(local.writes(), afterTakeover);
+    assert.equal(await successor.nextWake(), startMs + 1);
+    local.advance(1);
+    await successor.pulse();
+    assert.equal(await successor.nextWake(), startMs + 1, 'physics cannot postpone a due reconciliation');
+    const beforeAlarm = local.writes();
+    await successor.alarm();
+    assert.equal(local.writes(), beforeAlarm + 1, 'terminal receipt, queued delivery and alarm share the cut');
+    assert.ok(await successor.nextWake() > startMs + 1, 'terminal wake is gone; member cleanup is still scheduled');
+    const wrong = await successor.connect(grant('Other'));
+    assert.equal((await wrong.command(roomRequest('resume', { ...selection, memberId, after: cursorOf(proposed) }))).at(-1).error,
+      'forbidden');
+    const { connection: resumed, reply, deliveries } = await resumeParticipant(successor, 'Amber', memberId, proposed);
+    const outcome = { submissionId: proposed.result.submissionId, status: 'applied' };
+    assert.deepEqual(reply.result.projection.authority, lease.result);
+    assert.deepEqual(deliveries, [{ name: 'outcome', value: outcome }]);
+    assert.equal(reply.result.projection.public.turns, created.result.public.turns + 1);
+    assert.equal(reply.result.projection.public.ships[0], action.choice.destination);
+    assert.deepEqual((await participantCommand(resumed, 'action', action)).result, outcome);
+    assert.equal((await resumed.command(roomRequest('claim', { offerId }))).at(-1).error, 'unavailable');
+    assert.deepEqual((await participantCommand(resumed, 'snapshot')).result.authority, lease.result);
+    assert.ok((await resumed.poll()).every(({ result }) => result.name !== 'outcome'));
+    const prior = await participantCommand(resumed, 'snapshot');
+    const beforeIdle = local.writes();
+    for (let tick = 0; tick < 5; tick++) {
+      local.advance(1);
+      await successor.pulse();
+    }
+    assert.equal(local.writes(), beforeIdle, 'physics advances do not write the conditional object');
+    assert.equal((await participantCommand(resumed, 'snapshot')).tick, prior.tick + 5);
+  });
+
+  for (const point of ['before', 'after']) {
+    test(`conditional room move failure ${point} commit resumes coherently`, optIn, async t => {
+      const local = await conditionalRooms(t);
+      let fail = false;
+      const first = await local.open(phase => { if (fail && phase === point) throw new Error('lost object write'); });
+      const created = await first.create(selection);
+      const { connection, memberId, lease } = await seatParticipant(first, 'Amber', 'amber');
+      const action = await conditionalRoomAction(connection, lease.result);
+      const before = local.writes();
+      fail = true;
+      await assert.rejects(connection.command(roomRequest('action', action)), { code: 'unavailable' });
+      assert.equal(local.writes(), before + Number(point === 'after'));
+      fail = false;
+      await assert.rejects(first.nextWake(), { code: 'unavailable' });
+      const successor = await local.open();
+      const { connection: resumed, reply, deliveries } = await resumeParticipant(successor, 'Amber', memberId, lease);
+      assert.deepEqual(reply.result.projection.authority, lease.result);
+      assert.equal(reply.result.projection.public.turns, created.result.public.turns + Number(point === 'after'));
+      if (point === 'before') {
+        assert.deepEqual(deliveries, []);
+        const proposed = await participantCommand(resumed, 'action', action);
+        assert.equal(proposed.result.status, 'proposed');
+        local.advance(1);
+        await successor.alarm();
+      } else {
+        assert.equal(deliveries.length, 1);
+        assert.deepEqual((await participantCommand(resumed, 'action', action)).result, deliveries[0].value);
+      }
+      assert.equal((await participantCommand(resumed, 'snapshot')).result.public.turns, created.result.public.turns + 1);
+      assert.equal((await participantCommand(resumed, 'action', action)).result.status, 'applied');
+    });
+
+    test(`conditional room alarm failure ${point} commit preserves the wake and receipt cut`, optIn, async t => {
+      const local = await conditionalRooms(t);
+      let fail = false;
+      const first = await local.open(phase => { if (fail && phase === point) throw new Error('lost alarm write'); });
+      await first.create(selection);
+      const { connection, memberId, lease } = await seatParticipant(first, 'Amber', 'amber');
+      const action = await conditionalRoomAction(connection, lease.result);
+      const proposed = await participantCommand(connection, 'action', action);
+      const before = local.writes();
+      local.advance(1);
+      fail = true;
+      await assert.rejects(first.alarm(), { code: 'unavailable' });
+      assert.equal(local.writes(), before + Number(point === 'after'));
+      fail = false;
+      await assert.rejects(first.alarm(), { code: 'unavailable' });
+      const successor = await local.open();
+      const wake = await successor.nextWake();
+      if (point === 'before') {
+        assert.equal(wake, startMs + 1);
+        await successor.alarm();
+      } else assert.ok(wake > startMs + 1);
+      const { connection: resumed, deliveries } = await resumeParticipant(successor, 'Amber', memberId, proposed);
+      const outcome = { submissionId: proposed.result.submissionId, status: 'applied' };
+      assert.deepEqual(deliveries, [{ name: 'outcome', value: outcome }]);
+      assert.deepEqual((await participantCommand(resumed, 'action', action)).result, outcome);
+    });
+  }
+
+  for (const point of ['before', 'after']) {
+    test(`conditional room refuses the losing claim carrier during takeover ${point} commit`, optIn, async t => {
+      const local = await conditionalRooms(t);
+      const gate = pauseWrite(point);
+      const first = await local.open(gate.onWrite);
+      await first.create(selection);
+      const { connection, memberId, offerId, joined } = await offerSeat(first, 'Amber', 'amber');
+      gate.arm();
+      const refused = assert.rejects(connection.command(roomRequest('claim', { offerId })), { code: 'unavailable' });
+      const reached = await Promise.race([gate.entered.then(() => true), refused.then(() => false)]);
+      assert.equal(reached, true);
+      let successor;
+      try { successor = await local.open(); }
+      finally { gate.release(); }
+      await refused;
+      const { connection: resumed, reply } = await resumeParticipant(successor, 'Amber', memberId, joined);
+      if (point === 'before') {
+        assert.equal(reply.result.projection.authority, null);
+        assert.deepEqual((await participantCommand(resumed, 'claim', { offerId })).result, { seatId: 'amber', generation: 1 });
+      } else {
+        assert.deepEqual(reply.result.projection.authority, { seatId: 'amber', generation: 1 });
+        assert.equal((await resumed.command(roomRequest('claim', { offerId }))).at(-1).error, 'unavailable');
+      }
+    });
+  }
+
+  test('conditional room restores a committed claim when its object acknowledgment is lost', optIn, async t => {
+    const local = await conditionalRooms(t);
+    let fail = false;
+    const first = await local.open(phase => { if (fail && phase === 'after') throw new Error('lost claim acknowledgment'); });
+    await first.create(selection);
+    const { connection, memberId, offerId, joined } = await offerSeat(first, 'Amber', 'amber');
+    fail = true;
+    await assert.rejects(connection.command(roomRequest('claim', { offerId })), { code: 'unavailable' });
+    const successor = await local.open();
+    const { connection: resumed, reply } = await resumeParticipant(successor, 'Amber', memberId, joined);
+    assert.deepEqual(reply.result.projection.authority, { seatId: 'amber', generation: 1 });
+    assert.equal((await resumed.command(roomRequest('claim', { offerId }))).at(-1).error, 'unavailable');
+  });
+
   test('conditional takeover restores one game sequence without adding tick writes or replaying a move', optIn, async () => {
     const { object, open } = conditionalGames(await archivedDefinition());
     const firstCalls = [];

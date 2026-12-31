@@ -32,8 +32,10 @@ export class DurableRoom {
   #room;
   #poisoned = false;
 
-  constructor({ scope, storage, openGame, sockets, graceMs, idleMs, exchangeTimeoutMs, maxQueue, onStorageFailure }) {
-    Object.assign(this, { scope, storage, openGame, sockets, graceMs, idleMs, exchangeTimeoutMs, maxQueue, onStorageFailure });
+  constructor({ scope, storage, openGame, sockets, graceMs, idleMs, exchangeTimeoutMs, maxQueue, onStorageFailure,
+    wallClock = Date.now, openJournal = openDurableJournal }) {
+    Object.assign(this, { scope, storage, openGame, sockets, graceMs, idleMs, exchangeTimeoutMs, maxQueue, onStorageFailure,
+      wallClock, openJournal });
   }
 
   order(work, limited = true) {
@@ -56,7 +58,7 @@ export class DurableRoom {
       check(typeof nextWake === 'function' && typeof clock === 'function', 'unavailable');
       const definition = gameDefinition(game);
       check(definition.public.projectId === this.scope.projectId && definition.public.buildId === this.scope.buildId, 'unsupported_game');
-      const store = openDurableJournal(this.storage, () => {
+      const store = this.openJournal(this.storage, () => {
         this.#poisoned = true;
         this.onStorageFailure?.();
       }, assertCurrent);
@@ -115,7 +117,7 @@ export class DurableRoom {
   }
 
   async command(link, request) {
-    check(link.context.expiresAtMs > Date.now() && scopeEqual(request.scope, this.scope), 'forbidden');
+    check(link.context.expiresAtMs > this.wallClock() && scopeEqual(request.scope, this.scope), 'forbidden');
     const room = await this.existing();
     check(!link.fenced || room.state.closed, 'forbidden');
     if (room.state.draining) check(['acknowledge', 'revoke', 'close'].includes(request.op), 'unavailable');
@@ -126,7 +128,7 @@ export class DurableRoom {
 
   async poll(link) {
     const room = await this.existing();
-    check(link.context.expiresAtMs > Date.now(), 'forbidden');
+    check(link.context.expiresAtMs > this.wallClock(), 'forbidden');
     try { return await room.poll(link); }
     finally { await this.schedule(); }
   }
@@ -146,7 +148,7 @@ export class DurableRoom {
   }
 
   async disconnect(link, expiresAtMs) {
-    this.detach(await this.open(), link, expiresAtMs <= Date.now() ? expiresAtMs : Infinity);
+    this.detach(await this.open(), link, expiresAtMs <= this.wallClock() ? expiresAtMs : Infinity);
     await this.schedule();
   }
 
@@ -181,7 +183,7 @@ export class DurableRoom {
   async alarm() {
     const room = await this.open();
     if (!room) return;
-    const now = Date.now();
+    const now = this.wallClock();
     for (const [id, socket] of this.sockets) if (socket.expiresAtMs <= now) {
       this.detach(room, socket.link, socket.expiresAtMs);
       this.sockets.delete(id);
@@ -196,14 +198,14 @@ export class DurableRoom {
     check(!this.#poisoned, 'unavailable');
     const room = this.#room;
     if (!room) return;
-    const now = Date.now();
+    const now = this.wallClock();
     let deadline = Infinity;
     for (const socket of this.sockets.values()) deadline = Math.min(deadline, socket.expiresAtMs);
     if (room.needsCleanup()) deadline = Math.min(deadline, now + 1000);
     // Closed rooms may still owe a terminal lookup, but never a simulation tick.
     if (this.#prepared.needsReconciliation?.()) deadline = Math.min(deadline, now + 1);
     if (!room.state.closed) {
-      if (this.#prepared.clock === Date.now) {
+      if (this.#prepared.clock === this.wallClock) {
         for (const member of room.state.members.values()) {
           deadline = Math.min(deadline, member.disconnectedAt === null ? member.lastSeen + room.idleMs : member.disconnectedAt + room.graceMs);
         }

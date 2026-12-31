@@ -81,6 +81,46 @@ runs local asynchronous object conformance. That store is in-process only.
 It does not demonstrate a bucket, remote failover, encrypted links, measured
 outage, write latency or cost.
 
+### Rehearse the room and game together
+
+`openConditionalRoom` in `recoverable-game.mjs` uses the same trusted
+conditional storage interface, with a **fresh object per room**. Pass the
+unchanged Bellwake B definition, exact room scope and reviewed artifact stamp.
+Do not point it at a game-only object or a SQLite room from another host.
+Use a consistent wall clock across acquiring hosts. The caller authenticates
+grants before passing them to `connect` or `hostCommand`; `create` and `admit`
+are trusted host calls. The returned participant connection accepts public
+room v2 commands and can `poll` or `disconnect`. On takeover the participant
+must connect again and send `resume` with its member ID and last delivered
+cursor. Socket identities and history do not migrate. `dispose` releases
+only the local adapter.
+
+One operation commits the game log, room state, receipts, undelivered events
+and next wake together. The trusted host reads `nextWake()` on acquisition
+and after its operations, then calls `alarm()` when that deadline is due.
+There is no separate scheduler acknowledgment. A version conflict, storage
+error or lost acknowledgment leaves the owner unusable. Acquire a successor
+explicitly; do not automatically resend uncertain work. Resume from the
+current projection and reconcile an uncertain move using the original action
+key and payload. Receiving an event exactly once is not guaranteed; the
+adapter does not recover an initial join reply if the participant has no
+member ID.
+
+The adapter is limited to a short, deterministic Bellwake B match with at
+most 32 local participant connections and a 2 MiB committed object. There is
+no log compaction or migration. Clock-only `pulse()` calls produce no object
+write; the volatile tick is not a durable delivery cursor. Continuous input,
+external game acknowledgments, hibernation, drain/activate, timed leases,
+payments and provider calls are not supported. The object contains trusted
+room data and must not be public.
+
+With the same verified archive directory, run
+`node --test --test-name-pattern='conditional room' recoverable-game.test.mjs`
+from `platform/rooms`. These cases use separate local SQLite connections to
+a real conditional object with faults before and after commit. They exercise
+public participant resume and terminal reconciliation, not a physical
+WebSocket host, remote storage, network failover, outage, write p95 or cost.
+
 ## Reproducible local comparison
 
 This exercise requires a supported, isolated host with permission to install and run the toolchains. Do not run a migration or start Cloudflare services from the evidence checkout. Use Node 26.13.1, npm 12.2.3 and separate locked dependencies in this directory and `../cf`. The control lock keeps its historical metadata name; this directory contains the maintained transport, not the archived prototype. `cf` 1.4.0 is primary. Its local delegate needs a declared Wrangler installation. The staging command links the reviewed installations into a fresh local project, without changing either lock. Do not copy that project as a release. Wrangler 4.177.0 and its `wrangler.jsonc` remain an independent control. The two use different configuration formats. Never apply either fixture configuration to a managed account.

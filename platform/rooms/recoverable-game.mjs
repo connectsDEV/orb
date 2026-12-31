@@ -1,6 +1,11 @@
+import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import {
-  ROOM_VERSION, RoomError, authorityValid, canonical, check, decode, fields, id, int, schemaCheck, scopeEqual, scopeValid,
+  MAX_MESSAGE_BYTES, ROOM_VERSION, RoomError, authorityValid, canonical, check, decode, fields, id, int, requestValid,
+  schemaCheck, scopeEqual, scopeValid,
 } from '../room/protocol.mjs';
+import { DurableRoom, validGrant } from './durable-room.mjs';
+import { openDurableJournal } from './sqlite.mjs';
 
 const schema = `
   CREATE TABLE IF NOT EXISTS recoverable_game_head (
@@ -226,6 +231,52 @@ export function openRecoverableGame({ definition, scope, stamp, storage }) {
   };
 }
 
+function restoreBellwakeLog(definition, scope, { entries, acknowledged }) {
+  check(Array.isArray(entries) && Array.isArray(acknowledged), 'unavailable');
+  const exchange = bellwakeExchange(definition, scope);
+  const { validate, invoke, submission, remember, receipts, submissions } = exchange;
+  for (const text of entries) {
+    const request = decode(text);
+    validate(request, 'unavailable');
+    check(mutation.has(request.op) && !receipts.has(request.messageId) && canonical(request) === text, 'unavailable');
+    remember(request, text, invoke(request, submission(request, 'unavailable')));
+  }
+  const pending = new Set(submissions.keys());
+  for (const submissionId of acknowledged) check(pending.delete(submissionId), 'unavailable');
+
+  function terminal(submissionId) {
+    const { result: { status } } = decode(invoke({ version: ROOM_VERSION, scope, messageId: `wake:${submissionId}`,
+      op: 'lookup', data: { submissionId } }));
+    check(status === 'applied' || status === 'rejected', 'unavailable');
+    return { submissionId, status };
+  }
+
+  return { ...exchange, pending, terminal };
+}
+
+async function readConditionalObject(storage) {
+  const saved = await storageCall(() => storage.read());
+  check(saved === null || (fields(saved, ['version', 'value']) && id(saved.version) && typeof saved.value === 'string'),
+    'unavailable');
+  return saved;
+}
+
+function conditionalVersion(storage, version) {
+  async function current() {
+    check(await storage.readVersion() === version, 'unavailable');
+  }
+
+  return {
+    current,
+    async commit(value) {
+      const next = await storage.compareAndSwap(version, value);
+      check(id(next) && next !== version, 'unavailable');
+      version = next;
+      await current();
+    },
+  };
+}
+
 // One object per room. Both reads are linearizable: read() returns null or
 // { version, value }; readVersion() returns only that version (or null).
 // compareAndSwap(expected, value) creates on null, otherwise replaces only that
@@ -234,12 +285,10 @@ export function openRecoverableGame({ definition, scope, stamp, storage }) {
 export async function openConditionalGame({ definition, scope, stamp, storage }) {
   const binding = gameBinding(definition, scope, stamp);
   scope = Object.freeze({ ...scope });
-  const saved = await storageCall(() => storage.read());
-  let version = null;
+  const saved = await readConditionalObject(storage);
+  const fence = conditionalVersion(storage, saved?.version ?? null);
   let journal = { format: 1, binding, owner: 0, sequence: 0, entries: [], acknowledged: [] };
   if (saved !== null) {
-    check(fields(saved, ['version', 'value']) && id(saved.version) && typeof saved.value === 'string', 'unavailable');
-    version = saved.version;
     journal = await storageCall(() => JSON.parse(saved.value));
     check(fields(journal, ['format', 'binding', 'owner', 'sequence', 'entries', 'acknowledged']) &&
       journal.format === 1 && id(journal.binding) && int(journal.owner, 1) && int(journal.sequence) &&
@@ -248,17 +297,8 @@ export async function openConditionalGame({ definition, scope, stamp, storage })
     check(journal.binding === binding, 'unsupported_game');
   }
 
-  const { validate, invoke, submission, remember, receipts, submissions } = await storageCall(() => bellwakeExchange(definition, scope));
-  await storageCall(() => {
-    for (const text of journal.entries) {
-      const request = decode(text);
-      validate(request, 'unavailable');
-      check(mutation.has(request.op) && !receipts.has(request.messageId) && canonical(request) === text, 'unavailable');
-      remember(request, text, invoke(request, submission(request, 'unavailable')));
-    }
-  });
-  const pending = new Set(submissions.keys());
-  for (const submissionId of journal.acknowledged) check(pending.delete(submissionId), 'unavailable');
+  const { validate, invoke, submission, remember, receipts, submissions, pending, terminal } =
+    await storageCall(() => restoreBellwakeLog(definition, scope, journal));
 
   let poisoned = false;
   let tail = Promise.resolve();
@@ -276,23 +316,14 @@ export async function openConditionalGame({ definition, scope, stamp, storage })
     catch { poisoned = true; throw new RoomError('unavailable'); }
   }
 
-  async function current() {
-    check(await storage.readVersion() === version, 'unavailable');
-  }
-
   function fencedRead(read) {
     return order(() => guarded(async () => {
-      await current();
+      await fence.current();
       return read();
     }));
   }
 
-  async function commit() {
-    const next = await storage.compareAndSwap(version, JSON.stringify(journal));
-    check(id(next) && next !== version, 'unavailable');
-    version = next;
-    await current();
-  }
+  const commit = () => fence.commit(JSON.stringify(journal));
 
   // A trusted host explicitly takes ownership; acquisition neither renews a
   // timed lease nor retries on conflict. The old owner cannot commit at any cut.
@@ -307,7 +338,7 @@ export async function openConditionalGame({ definition, scope, stamp, storage })
       const text = canonical(request);
       // Capture an immutable wire input before awaiting storage.
       request = decode(text);
-      await guarded(current);
+      await guarded(fence.current);
       const prior = receipts.get(request.messageId);
       if (prior) {
         check(prior.text === text, 'conflict');
@@ -332,13 +363,6 @@ export async function openConditionalGame({ definition, scope, stamp, storage })
     });
   }
 
-  function terminal(submissionId) {
-    const { result: { status } } = decode(invoke({ version: ROOM_VERSION, scope, messageId: `wake:${submissionId}`,
-      op: 'lookup', data: { submissionId } }));
-    check(status === 'applied' || status === 'rejected', 'unavailable');
-    return { submissionId, status };
-  }
-
   return {
     definition: { ...definition, exchange(context) {
       check(scopeValid(context?.scope) && scopeEqual(scope, context.scope), 'forbidden');
@@ -350,7 +374,7 @@ export async function openConditionalGame({ definition, scope, stamp, storage })
     nextWake: () => fencedRead(() => pending.size ? 0 : null),
     alarm: () => fencedRead(() => Array.from(pending, terminal)),
     acknowledgeAlarm: submissionId => order(async () => {
-      await guarded(current);
+      await guarded(fence.current);
       check(submissions.has(submissionId), 'forbidden');
       if (!pending.has(submissionId)) return;
       await guarded(async () => {
@@ -360,6 +384,299 @@ export async function openConditionalGame({ definition, scope, stamp, storage })
         pending.delete(submissionId);
       });
     }),
+  };
+}
+
+// Only these room-journal tables are part of the object format. SQLite is a
+// private, disposable workspace for the existing journal, never a second store.
+const roomTables = {
+  rooms: ['room_id', 'state', 'tick', 'time'],
+  submissions: ['submission_id', 'room_id', 'member_id', 'seat_id', 'generation', 'revision', 'decision_id',
+    'action_key', 'fingerprint', 'status'],
+  room_fingerprint: ['id', 'key'],
+  room_delivery_key: ['id', 'key'],
+  room_delivery_outbox: ['ordinal', 'member_id', 'offer', 'payload'],
+};
+
+function roomWorkspace(db, cut, fail, assertHealthy, change, hasTerminalWake) {
+  let tick, time;
+  function transactionSync(work) {
+    db.exec('BEGIN');
+    try {
+      const result = work();
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      fail();
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  const storage = {
+    sql: { exec(statement, ...parameters) {
+      try {
+        if (statement.trimStart().startsWith('CREATE TABLE')) return db.exec(statement);
+        const query = db.prepare(statement);
+        if (!query.columns().length) {
+          const result = query.run(...parameters);
+          if (result.changes) change();
+          return result;
+        }
+        const rows = query.iterate(...parameters);
+        rows.toArray = () => [...rows];
+        return rows;
+      } catch (error) { fail(); throw error; }
+    } },
+    transactionSync,
+    getAlarm: () => cut.wake,
+    writeAlarmSync(deadline) {
+      // A command or pulse must not push a pending receipt's already-due
+      // wake forward while the host is trying to dispatch that wake.
+      if (hasTerminalWake() && cut.wake !== null && deadline !== null) deadline = Math.min(deadline, cut.wake);
+      if (cut.wake !== deadline) {
+        cut.wake = deadline;
+        change();
+      }
+    },
+  };
+
+  if (cut.room !== null) {
+    check(fields(cut.room, Object.keys(roomTables)) && cut.room.rooms?.length === 1 &&
+      cut.room.room_fingerprint?.length === 1 && cut.room.room_delivery_key?.length === 1, 'unavailable');
+    openDurableJournal(storage, fail, assertHealthy);
+    transactionSync(() => {
+      for (const [table, columns] of Object.entries(roomTables)) {
+        const rows = cut.room[table];
+        check(Array.isArray(rows), 'unavailable');
+        db.exec(`DELETE FROM ${table}`);
+        const insert = db.prepare(`INSERT INTO ${table} (${columns.join(',')}) VALUES (${columns.map(() => '?').join(',')})`);
+        for (const row of rows) {
+          check(fields(row, columns), 'unavailable');
+          insert.run(...columns.map(column => row[column]));
+        }
+      }
+    });
+  }
+
+  return {
+    storage,
+    openJournal(...args) {
+      const journal = openDurableJournal(...args);
+      // Bellwake advance has no effect. Carry the clock in memory until
+      // another durable change (or the next takeover) needs the room image.
+      return { ...journal, step(room) { ({ tick, time } = room); } };
+    },
+    snapshot() {
+      if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'rooms'").get() ||
+        !db.prepare('SELECT 1 FROM rooms').get()) return null;
+      const room = {};
+      for (const [table, columns] of Object.entries(roomTables)) {
+        room[table] = db.prepare(`SELECT ${columns.join(',')} FROM ${table} ORDER BY rowid`).all();
+      }
+      if (tick !== undefined) Object.assign(room.rooms[0], { tick, time });
+      return room;
+    },
+  };
+}
+
+const maxRoomCutBytes = 2 * 1024 * 1024;
+const hostOperations = new Set(['offer', 'revoke', 'close']);
+const participantOperations = new Set(['join', 'resume', 'claim', 'observe', 'snapshot', 'action', 'revoke', 'leave']);
+
+function roomRequest(value, scope, operations) {
+  const text = canonical(value);
+  check(Buffer.byteLength(text) <= MAX_MESSAGE_BYTES);
+  const request = requestValid(decode(text));
+  check(scopeEqual(request.scope, scope) && operations.has(request.op), 'forbidden');
+  return request;
+}
+
+// A trusted Node host acquires a bounded Bellwake B room explicitly. All
+// mutations stage privately; each durable cut uses a single CAS before
+// any result is returned. This is not a lease, socket or payment API.
+export async function openConditionalRoom({ definition, scope, stamp, storage, clock = Date.now }) {
+  const binding = gameBinding(definition, scope, stamp);
+  scope = Object.freeze({ ...scope });
+  check(typeof clock === 'function');
+  const now = () => {
+    const value = clock();
+    check(int(value), 'unavailable');
+    return value;
+  };
+  const saved = await readConditionalObject(storage);
+  const fence = conditionalVersion(storage, saved?.version ?? null);
+  let cut = { format: 1, binding, owner: 0, entries: [], acknowledged: [], room: null, wake: null };
+  if (saved) {
+    check(Buffer.byteLength(saved.value) <= maxRoomCutBytes, 'unavailable');
+    cut = await storageCall(() => JSON.parse(saved.value));
+    check(fields(cut, ['format', 'binding', 'owner', 'entries', 'acknowledged', 'room', 'wake']) && cut.format === 1 &&
+      int(cut.owner, 1) && (cut.wake === null || int(cut.wake)), 'unavailable');
+    check(cut.binding === binding, 'unsupported_game');
+    check(cut.room !== null || (cut.wake === null && cut.entries?.length === 0 && cut.acknowledged?.length === 0),
+      'unavailable');
+  }
+  const log = await storageCall(() => restoreBellwakeLog(definition, scope, cut));
+  const db = new DatabaseSync(':memory:');
+  const sockets = new Map();
+  let dirty = false, broken = false, disposed = false;
+  const fail = () => { broken = true; };
+  const change = () => { dirty = true; };
+  const assertHealthy = () => check(!broken && !disposed, 'unavailable');
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    sockets.clear();
+    db.close();
+  }
+
+  function dispatch(request) {
+    assertHealthy();
+    try {
+      log.validate(request, 'unavailable');
+      const text = canonical(request);
+      const prior = log.receipts.get(request.messageId);
+      if (prior) {
+        check(prior.text === text, 'unavailable');
+        return decode(prior.reply);
+      }
+      if (!mutation.has(request.op)) return decode(log.invoke(request));
+      request = decode(text);
+      const previous = log.submission(request, 'unavailable');
+      const reply = log.invoke(request, previous);
+      log.remember(request, text, reply);
+      cut.entries.push(text);
+      if (request.op === 'submit' && !previous) log.pending.add(request.data.submissionId);
+      change();
+      return decode(reply);
+    } catch (error) { fail(); throw error; }
+  }
+
+  async function guarded(work) {
+    try { return await work(); }
+    catch { dispose(); throw new RoomError('unavailable'); }
+  }
+
+  let workspace, carrier;
+  async function commit() {
+    assertHealthy();
+    cut.room = workspace.snapshot();
+    const value = JSON.stringify(cut);
+    check(Buffer.byteLength(value) <= maxRoomCutBytes, 'unavailable');
+    await fence.commit(value);
+    dirty = false;
+  }
+
+  await guarded(async () => {
+    workspace = roomWorkspace(db, cut, fail, assertHealthy, change, () => log.pending.size > 0);
+    carrier = new DurableRoom({ scope, storage: workspace.storage, openJournal: workspace.openJournal, sockets, wallClock: now,
+      graceMs: 15_000, idleMs: 60_000, exchangeTimeoutMs: 1000, maxQueue: 32, onStorageFailure: fail,
+      openGame: () => ({
+        definition: { ...definition, exchange: () => dispatch },
+        assertCurrent: assertHealthy,
+        clock: now,
+        nextWake: () => null,
+        needsReconciliation: () => log.pending.size > 0,
+        async onAlarm(_, room) {
+          for (const submissionId of log.pending) {
+            const { status } = log.terminal(submissionId);
+            await room.acknowledge(submissionId, status);
+            cut.acknowledged.push(submissionId);
+            log.pending.delete(submissionId);
+            change();
+          }
+        },
+      }),
+    });
+    await carrier.start();
+    if (cut.room !== null) await carrier.existing();
+    check(int(++cut.owner, 1), 'unavailable');
+    await commit();
+  });
+
+  function run(work) {
+    return carrier.order(async () => {
+      let refusal;
+      const result = await guarded(async () => {
+        assertHealthy();
+        await fence.current();
+        let output;
+        try { output = structuredClone(await work()); }
+        catch (error) {
+          // Protocol refusals can still expire or detach a member. A staging
+          // failure (including one caught inside Room) must never publish a cut.
+          if (!(error instanceof RoomError) || error.code === 'unavailable') throw error;
+          refusal = error;
+        }
+        assertHealthy();
+        if (dirty) await commit();
+        else await fence.current();
+        return output;
+      });
+      if (refusal) throw refusal;
+      return result;
+    });
+  }
+
+  function authorization(grant, role) {
+    const value = structuredClone(grant);
+    check(validGrant(value, now()) && value.role === role, 'forbidden');
+    return value;
+  }
+
+  return {
+    create(data) {
+      const { data: selection } = requestValid({ version: ROOM_VERSION, op: 'create', data: structuredClone(data) });
+      check(selection.gameId === definition.gameId && selection.definitionVersion === definition.definitionVersion, 'unsupported_game');
+      return run(() => carrier.create(selection));
+    },
+    admit(data) {
+      data = structuredClone(data);
+      check(fields(data, ['principal', 'expiresAtMs']) &&
+        validGrant({ ...data, role: 'participant' }, now()), 'forbidden');
+      return run(() => carrier.admit(data));
+    },
+    hostCommand(grant, request) {
+      const context = authorization(grant, 'host');
+      request = roomRequest(request, scope, hostOperations);
+      return run(() => carrier.command({ context, scope }, request));
+    },
+    async connect(grant) {
+      const context = authorization(grant, 'participant');
+      const key = randomUUID();
+      const link = { context, scope: null, memberId: null, fenced: false };
+      await run(async () => {
+        const room = await carrier.existing();
+        check(!room.state.closed, 'closed');
+        check(sockets.size < 32 && context.expiresAtMs > now(), 'forbidden');
+        sockets.set(key, { link, expiresAtMs: context.expiresAtMs, close() { link.fenced = true; } });
+        await carrier.schedule();
+      });
+      const connected = () => check(sockets.has(key), 'forbidden');
+      return {
+        command(request) {
+          request = roomRequest(request, scope, participantOperations);
+          return run(() => { connected(); return carrier.command(link, request); });
+        },
+        poll: () => run(() => { connected(); return carrier.poll(link); }),
+        disconnect: () => run(async () => {
+          if (sockets.delete(key)) {
+            await carrier.disconnect(link, context.expiresAtMs);
+            link.fenced = true;
+          }
+        }),
+      };
+    },
+    nextWake: () => run(() => cut.wake),
+    alarm: () => run(() => cut.wake !== null && cut.wake <= now() ? carrier.alarm() : undefined),
+    pulse: () => run(async () => {
+      const room = await carrier.existing();
+      await room.settleClock();
+      await carrier.schedule();
+    }),
+    // Releases only the local workspace. It neither deletes the object nor
+    // transfers ownership. A new host explicitly acquires the next version.
+    dispose: () => disposed ? Promise.resolve() : carrier.order(dispose, false),
   };
 }
 
