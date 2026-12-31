@@ -30,15 +30,16 @@ export async function pinnedWebSocket() {
 }
 
 const object = properties => ({ type: 'object', properties, required: Object.keys(properties), additionalProperties: false });
+const lights = [1, 2];
 export const definition = {
   projectId: scope.projectId, buildId: scope.buildId, gameId: 'signal-stack', definitionVersion: '1', maxInputAgeMs: 100,
   schemas: {
     public: object({ lamps: { type: 'integer', minimum: 0, maximum: 6 } }), private: { type: 'null' },
-    choice: object({ light: { enum: [1, 2] } }), input: { type: 'null' }, events: {},
+    choice: object({ light: { enum: lights } }), input: { type: 'null' }, events: {},
   },
   exchange() {
     let lamps = 0, keeper, checkpoint;
-    const legal = light => (light === 1 || light === 2) && lamps + light <= 6;
+    const legal = light => lights.includes(light) && lamps + light <= 6;
     const outcomes = new Map();
     const decision = () => `signal:${lamps}`;
     const controls = (memberId, authority) => keeper?.memberId === memberId && authority?.seatId === 'signal' &&
@@ -53,7 +54,7 @@ export const definition = {
         return { accepted: true };
       },
       project({ memberId, authority }) {
-        const choices = controls(memberId, authority) ? [1, 2].filter(legal).map(light => ({ light })) : [];
+        const choices = controls(memberId, authority) ? lights.filter(legal).map(light => ({ light })) : [];
         return { public: { lamps }, private: null, choices, deadlineMs: null, decisionId: choices.length ? decision() : null };
       },
       submit(data) {

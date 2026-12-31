@@ -7,6 +7,9 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { ROOM_VERSION } from '../room/protocol.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { openLocalConditionalStorage } from './sqlite.mjs';
+import { openConditionalRoom } from './recoverable-game.mjs';
 import { cutKey, cutOptIn, definition, pinnedWebSocket, processCutEntry, scope, startMs } from './conditional-process-fixture.mjs';
 
 const selection = { gameId: definition.gameId, definitionVersion: definition.definitionVersion };
@@ -113,6 +116,48 @@ test('replayed signal checkpoint identifies the cut without erasing later commit
   assert.deepEqual(call('restore', cut), { restored: true });
   assert.deepEqual(call('project', keeper).public, { lamps: 1 });
   assert.deepEqual(call('lookup', { submissionId: 'lamp' }), { status: 'applied' });
+});
+
+test('a fresh Signal Stack room restores a leased seat, its pending wake and exact outcome', async t => {
+  const db = new DatabaseSync(':memory:');
+  const rooms = [];
+  t.after(async () => {
+    for (const room of rooms) await room.dispose();
+    db.close();
+  });
+  const storage = openLocalConditionalStorage(db);
+  let now = startMs;
+  const acquire = async () => {
+    const room = await openConditionalRoom({ definition, scope, storage,
+      stamp: 'a'.repeat(64), clock: () => now, replayProfile: 'deterministic-no-ticks-v1' });
+    rooms.push(room);
+    return room;
+  };
+  const owner = await acquire();
+  await owner.create(selection);
+  const expiresAtMs = now + 600_000;
+  const grant = { role: 'participant', principal: 'keeper', expiresAtMs };
+  const admission = await owner.admit({ principal: grant.principal, expiresAtMs });
+  const peer = await owner.connect(grant);
+  const { memberId } = successful(await peer.command(request('join', { ...selection, admission }))).result;
+  const host = { role: 'host', principal: 'fixture-host', expiresAtMs };
+  const { offerId } = successful(await owner.hostCommand(host,
+    request('offer', { memberId, seatId: 'signal', expiresAtMs }))).result;
+  const lease = successful(await peer.command(request('claim', { offerId })));
+  const observed = successful(await peer.command(request('observe')));
+  const action = { ...lease.result, revision: observed.result.revision, key: cutKey, choice: { light: 1 } };
+  const proposal = successful(await peer.command(request('action', action))).result;
+  assert.equal(proposal.status, 'proposed');
+  const recovered = await acquire();
+  assert.equal(await recovered.nextWake(), now + 1);
+  now++;
+  await recovered.alarm();
+  const replacement = await recovered.connect(grant);
+  const resumed = successful(await replacement.command(request('resume', { ...selection, memberId, after: cursor(observed) })));
+  assert.deepEqual(resumed.result.projection.authority, lease.result);
+  assert.deepEqual(resumed.result.projection.public, { lamps: 1 });
+  assert.deepEqual(successful(await replacement.command(request('action', action))).result,
+    { submissionId: proposal.submissionId, status: 'applied' });
 });
 
 test('conditional room owned process cut after action commit', {
