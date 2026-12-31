@@ -146,6 +146,55 @@ test('orderly creator close stops autonomous physics before closing admission an
   assert(!ch.closed());
 });
 
+test('a read straddling halt keeps the decision and receipt, but cannot offer a new action', async t => {
+  const reading = Promise.withResolvers();
+  const releaseRead = Promise.withResolvers();
+  const closing = Promise.withResolvers();
+  const releaseClose = Promise.withResolvers();
+  const deadlineMs = Date.now() + 30_000;
+  let paused = false;
+  const ch = await channel(t, async ({ seq, op }) => {
+    if (op === 'read') {
+      if (paused) {
+        reading.resolve();
+        await releaseRead.promise;
+      }
+      return { seq, result: { phase: 'racing', standings: [], tactical: true, decisionId: 'pickup',
+        chargeId: 'single', deadlineMs } };
+    }
+    return { seq, result: op === 'lookup' ? 'applied' : true };
+  });
+  const { race, options } = ch;
+  await race.start();
+  const send = (op, data, id) => race.engine.request(message(op, data, id), options.signal);
+  const authority = { seatId: 'tactics', generation: 1 };
+  const memberId = 'agent';
+  const project = id => send('project', { memberId, authority, tick: 0, serverTimeMs: Date.now() }, id);
+  await send('membership', { change: 'claim', memberId, authority }, 'claim');
+  const before = (await project('before')).result;
+  assert.deepEqual(before.choices, [{ useItem: 'single' }, { holdItem: 'single' }]);
+  const action = { memberId, ...authority, revision: 1, decisionId: 'pickup', deadlineMs,
+    submissionId: 'original', choice: before.choices[1] };
+  assert.equal((await send('submit', action, 'accepted')).result.status, 'proposed');
+  paused = true;
+  const pendingRead = project('overlap');
+  await reading.promise;
+  const closed = race.closeRoom({ scope, memberId: null, request() {
+    closing.resolve();
+    return releaseClose.promise;
+  } });
+  releaseRead.resolve();
+  const held = { ...before, choices: [] };
+  assert.deepEqual((await pendingRead).result, held);
+  await closing.promise;
+  assert.deepEqual((await project('halted')).result, held);
+  assert.equal((await send('submit', { ...action, submissionId: 'late' }, 'late')).result.status, 'rejected');
+  assert.equal((await send('lookup', { submissionId: 'original' }, 'receipt')).result.status, 'applied');
+  assert.equal(ch.calls.filter(op => op === 'enqueue').length, 1);
+  releaseClose.resolve({ result: {} });
+  await closed;
+});
+
 test('a late creator close reply cannot confirm a race interrupted during the final fence', async t => {
   const ch = await channel(t, ({ seq, op }) => {
     assert.equal(op, 'halt');

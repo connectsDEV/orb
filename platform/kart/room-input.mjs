@@ -103,7 +103,7 @@ export function bindKartRoom({ projectId, buildId, openRace }) {
             const tactical = lease?.tactical === true;
             // An inactive charge can retain its native decision and immutable cutoff for receipt replay.
             const cutoff = tactical ? deadlineMs : null;
-            const available = lease && chargeId !== null && (!tactical || cutoff !== null);
+            const available = lease && !race.halted && chargeId !== null && (!tactical || cutoff !== null);
             if (lease) {
               lease.chargeId = available ? chargeId : null;
               lease.decisionId = decisionId;
