@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict';
-import { authorityValid, fields, id, replyValid, scopeEqual } from '../../room/protocol.mjs';
+import { authorityValid, authorityEqual, fields, id, int, replyValid, requestValid, scopeEqual } from '../../room/protocol.mjs';
 import { beacon } from '../../room/beacon/definition.mjs';
 import { directedEvent } from './paired-evidence.mjs';
 
 const principal = holder => holder.split(':')[0];
 const result = reply => reply.error ?? reply.result;
+const actionFields = ['seatId', 'generation', 'revision', 'choice'];
+const isEvent = kind => kind === 'projection' || kind === 'offer' || directedEvent(kind);
+const projectionOf = ({ kind, envelope }) => {
+  if (kind === 'projection') return envelope.result.value;
+  if (kind === 'join' || kind === 'resume') return envelope.result.projection;
+  if (kind === 'snapshot' || kind === 'observe') return envelope.result;
+};
 async function operator(work) {
   try { return result(await work()); }
   catch (error) { if (error.reply) return result(error.reply); throw error; }
@@ -12,15 +19,17 @@ async function operator(work) {
 
 /** Run only the pinned main trace in a room already opened in the controlled profile.
  * Each participant port has a trusted { target, source, exchange } handshake. exchange
- * receives { name, op, at, scope, data?, access?, fixtureKey?, replay?, sampleSurface? }. It delivers
- * the operation on the assigned public client and returns { envelope?, events?,
- * request?, surface? }. For action, request is the actual public action envelope;
- * its first key can be opaque, but repeats must reuse it unchanged. For join/resume,
- * access is private and must not be retained in evidence. Poll drains public events
- * (including offer delivery); 'interrupt' waits for loss of the old attachment.
- * Surface is optional, independently sampled, and used only on board snapshots.
- * A reference port cannot stand in for an observed UI. This module starts no clients
- * or processes and neither asserts operation authority nor returns a paired verdict. */
+ * receives { name, op, at, scope, data?, access?, fixtureKey?, replay?, sampleSurface? }.
+ * Return newly received public `frames: [{kind, envelope}]` in delivery order, with
+ * `replyId` identifying the command's actual reply and `request` its public action
+ * request when applicable. Join/resume access is private and not evidence.
+ * `poll` drains frames; `interrupt` waits for attachment loss. For `sample` a UI
+ * adapter waits for any client-managed projection deliveries, then reads only the
+ * actual foreground UI. It returns `surface: {messageId, visibility, board, authority}`,
+ * tied to the last public projection it rendered, including when that view is static.
+ * No snapshot request is staged for a UI sample. Reference ports have no surface.
+ * Return original wire records separately from fixture-time observations.
+ * This module starts no clients/processes and returns no paired verdict. */
 export async function runPairedBeacon(pin, room, ports, { signal } = {}) {
   assert.equal(room.profile, 'controlled');
   const { scope, startMs } = room;
@@ -31,12 +40,15 @@ export async function runPairedBeacon(pin, room, ports, { signal } = {}) {
   for (const port of portsByName.values()) {
     assert(['reference', 'browser', 'desktop', 'web'].includes(port.target) && typeof port.exchange === 'function', 'invalid participant port');
   }
-  const clients = Object.fromEntries(names.map(name => [name, []]));
-  const peers = new Map(names.map(name => [name, { offers: new Map(), member: null, attached: false }]));
+  const streams = () => Object.fromEntries(names.map(name => [name, []]));
+  const clients = streams();
+  const wire = streams();
+  const observations = streams();
+  const peers = new Map(names.map(name => [name, { offers: new Map(), keys: new Map(), member: null, attached: false }]));
   const bindings = new Map();
   const revisions = new Map();
   const attempts = new Map();
-  const keys = new Set();
+  const messageIds = new Set();
   const bySubmission = new Map();
   const deliveries = Object.fromEntries(names.map(name => [name, { rpc: 0, outcomes: 0 }]));
   const delivered = new Map();
@@ -49,73 +61,102 @@ export async function runPairedBeacon(pin, room, ports, { signal } = {}) {
     return value;
   }
 
-  function verify(envelope) {
+  function directed(name, kind, value) {
+    const attempt = bySubmission.get(value.submissionId);
+    assert(attempt?.name === name, 'misdirected Beacon event');
+    assert.equal(attempt.applied, true, 'event before an applied outcome');
+    const events = delivered.get(value.submissionId) ?? new Set();
+    assert(!events.has(kind), 'duplicate directed event');
+    events.add(kind);
+    delivered.set(value.submissionId, events);
+    if (kind === 'outcome') {
+      assert.equal(value.status, 'applied');
+      deliveries[name].outcomes++;
+    } else {
+      assert.deepEqual([value.seatId, value.turn], [attempt.seatId, attempt.turn]);
+      deliveries[name].rpc++;
+    }
+  }
+
+  function record(name, { kind, envelope }, epoch, primary) {
+    const peer = peers.get(name);
     replyValid(envelope);
     assert(scopeEqual(envelope.scope, scope), 'participant returned a different room');
-    assert.equal(envelope.serverTimeMs, startMs + at, 'participant returned a different clock sample');
+    assert(int(epoch, 1) && envelope.epoch === epoch && (peer.last?.epoch !== epoch ||
+      envelope.sequence > peer.last.sequence), 'stale participant cursor');
+    const time = envelope.serverTimeMs - startMs;
+    assert(int(time) && time <= at && time >= (peer.last?.at ?? 0), 'invalid participant clock sample');
+    assert(!messageIds.has(envelope.messageId), 'reused participant envelope');
+    messageIds.add(envelope.messageId);
+    const frame = { at: time, kind, source: sources[name], envelope };
+    if (isEvent(kind)) {
+      assert(envelope.result?.name === kind, 'invalid captured event kind');
+      if (kind === 'offer') peer.offers.set(envelope.result.value.offerId, envelope.result.value);
+      else if (directedEvent(kind)) {
+        directed(name, kind, envelope.result.value);
+        clients[name].push(frame);
+      }
+    } else {
+      assert(primary || kind === 'snapshot' || kind === 'observe', 'unexpected participant command reply');
+      if (!envelope.error && kind === 'observe') peer.observing = true;
+      if (primary && (kind === 'join' || kind === 'resume')) clients[name].push(frame);
+    }
+    if (!envelope.error && projectionOf(frame) !== undefined) peer.projection = frame;
+    peer.last = { at: time, epoch, sequence: envelope.sequence };
+    wire[name].push(frame);
+    return frame;
   }
 
-  function frame(name, kind, envelope, extra) {
-    clients[name].push({ at, kind, source: sources[name], envelope, ...extra });
-  }
-
-  async function exchange(name, op, options, recordSnapshot = false, recordSurface = false) {
+  async function exchange(name, op, options) {
     const peer = peers.get(name);
     const port = portsByName.get(name);
-    const { envelope, events, request, surface } = await checked(() => port.exchange({
-      name, op, at, scope, ...options, ...(recordSurface && port.target !== 'reference' && { sampleSurface: true }),
-    }));
-    for (const event of events ?? []) {
-      verify(event);
-      const { name: kind, value } = event.result;
-      if (kind === 'offer') peer.offers.set(value.offerId, value);
-      else if (directedEvent(kind)) {
-        const attempt = bySubmission.get(value.submissionId);
-        assert(attempt?.name === name, 'misdirected Beacon event');
-        assert.equal(attempt.applied, true, 'event before an applied outcome');
-        const events = delivered.get(value.submissionId) ?? new Set();
-        assert(!events.has(kind), 'duplicate directed event');
-        events.add(kind);
-        delivered.set(value.submissionId, events);
-        if (kind === 'outcome') {
-          assert.equal(value.status, 'applied');
-          deliveries[name].outcomes++;
-        } else {
-          assert.deepEqual([value.seatId, value.turn], [attempt.seatId, attempt.turn]);
-          deliveries[name].rpc++;
-        }
-        frame(name, kind, event);
-      }
+    const { frames = [], replyId, request, surface } = await checked(() => port.exchange({ name, op, at, scope, ...options }));
+    const attaching = op === 'join' || op === 'resume';
+    const command = !['poll', 'sample', 'disconnect', 'interrupt'].includes(op);
+    const envelope = command && frames.find(frame => frame.envelope.messageId === replyId && frame.kind === op)?.envelope;
+    const epoch = attaching ? envelope?.epoch : peer.epoch;
+    if (command) assert(envelope?.serverTimeMs === startMs + at, 'missing current command reply');
+    else assert(replyId === undefined, 'unexpected command reply ID');
+    if (attaching) {
+      assert(int(epoch, 1) && epoch > (peer.epoch ?? 0), 'stale attachment epoch');
+      peer.projection = undefined;
+      peer.observing = false;
     }
-    if (['poll', 'disconnect', 'interrupt'].includes(op)) return;
-    verify(envelope);
+    let primary;
+    for (const item of frames) {
+      const frame = record(name, item, epoch, item.envelope === envelope);
+      if (item.envelope === envelope) primary = frame;
+    }
+    if (op === 'sample') return surface;
+    if (!command) return;
     if (op === 'action') {
       const { data, fixtureKey, replay } = options;
-      const actionFields = ['seatId', 'generation', 'revision', 'choice'];
-      assert(request?.op === 'action' && scopeEqual(request.scope, scope) &&
-        fields(request.data, ['key', ...actionFields]) && id(request.data.key), 'missing public action request');
+      requestValid(request);
+      assert(request.op === 'action' && scopeEqual(request.scope, scope), 'wrong public action request');
       const actual = request.data;
       const { key } = actual;
       assert(actionFields.every(field => actual[field] === data[field]), 'public action input differs from staged input');
       if (replay) assert(key === data.key, 'action replay changed key');
       else {
-        assert(!keys.has(key), 'unrelated actions reused a key');
-        keys.add(key);
+        const binding = `${actual.seatId}:${actual.generation}`;
+        const used = peer.keys.get(binding) ?? new Set();
+        assert(!used.has(key), 'unrelated actions reused a binding key');
+        used.add(key);
+        peer.keys.set(binding, used);
       }
-      frame(name, op, envelope, { action: { key: fixtureKey, choice: actual.choice, seatId: actual.seatId, generation: actual.generation } });
+      primary.action = { key: fixtureKey, choice: actual.choice, seatId: actual.seatId, generation: actual.generation };
+      clients[name].push(primary);
       return { value: result(envelope), wireKey: key };
     }
     assert(!envelope.error, `${op} refused`);
-    if (op === 'join' || op === 'resume' || recordSnapshot) {
-      frame(name, op, envelope, recordSurface && port.target !== 'reference' && surface ? { surface } : undefined);
-    }
-    return envelope.result;
+    if (attaching) peer.epoch = epoch;
+    return primary;
   }
 
   async function attach(name, op) {
     const peer = peers.get(name);
     const access = await checked(() => room.invite(name, portsByName.get(name).target));
-    const reply = await exchange(name, op, { access });
+    const { envelope: { result: reply } } = await exchange(name, op, { access });
     assert(id(reply.memberId) && reply.gameId === beacon.gameId && reply.definitionVersion === beacon.definitionVersion);
     if (op === 'join') {
       assert(![...peers.values()].some(candidate => candidate.member === reply.memberId), 'reused membership');
@@ -126,6 +167,15 @@ export async function runPairedBeacon(pin, room, ports, { signal } = {}) {
     return reply.projection;
   }
 
+  async function detach(name, op) {
+    await exchange(name, op);
+    const peer = peers.get(name);
+    peer.attached = false;
+    peer.projection = undefined;
+    peer.offers.clear();
+    peer.offer = undefined;
+  }
+
   async function poll() {
     for (const [name, peer] of peers) if (peer.attached) await exchange(name, 'poll');
   }
@@ -134,6 +184,7 @@ export async function runPairedBeacon(pin, room, ports, { signal } = {}) {
     const value = await checked(() => operator(() => room.offer(name, seatId)));
     if (typeof value === 'string') return value;
     assert.equal(value.seatId, seatId);
+    assert.equal(value.expiresAtMs, startMs + (Math.floor(at / pin.turnMs) + 1) * pin.turnMs, 'offer did not expire at the turn boundary');
     await exchange(name, 'poll');
     const peer = peers.get(name);
     assert.deepEqual(peer.offers.get(value.offerId), value, 'offer did not reach the intended participant');
@@ -149,31 +200,67 @@ export async function runPairedBeacon(pin, room, ports, { signal } = {}) {
   async function claim(name, seatId) {
     const peer = peers.get(name);
     const { offerId } = peer.offer;
-    const authority = await exchange(name, 'claim', { data: { offerId } });
+    const { envelope: { result: authority } } = await exchange(name, 'claim', { data: { offerId } });
     peer.offers.delete(offerId);
     peer.offer = undefined;
     assert.equal(authority.seatId, seatId);
     const binding = holder(name, authority);
     bindings.set(binding, authority);
-    const view = await exchange(name, 'snapshot', { data: {} });
-    assert.deepEqual(view.authority, authority, 'claimed authority missing from participant view');
+    const view = await projectionSample(name);
+    assert(authorityEqual(view.authority, authority), 'claimed authority missing from participant view');
     revisions.set(binding, view.revision);
     return binding;
   }
 
-  async function snapshot(name, observeSurface = false) {
-    return exchange(name, 'snapshot', { data: {} }, true, observeSurface);
+  async function projectionSample(name, kind) {
+    const peer = peers.get(name);
+    assert(peer.attached, 'detached participant cannot be observed');
+    const reference = portsByName.get(name).target === 'reference';
+    let surface, frame;
+    if (reference) {
+      frame = await exchange(name, 'snapshot', { data: {} });
+      if (kind) clients[name].push(frame);
+    } else {
+      const visible = await exchange(name, 'sample', { sampleSurface: true });
+      frame = peer.projection;
+      assert(frame && frame.envelope.epoch === peer.epoch, 'no projection for the active attachment');
+      assert(fields(visible, ['messageId', 'visibility', 'board', 'authority']) && visible.visibility === 'foreground',
+        'missing foreground participant surface');
+      assert(visible.messageId === frame.envelope.messageId, 'stale or superseded participant surface');
+      const { messageId, ...sample } = visible;
+      surface = sample;
+    }
+    const view = projectionOf(frame);
+    assert(fields(view, ['public', 'private', 'choices', 'revision', 'deadlineMs', 'authority']) &&
+      (view.authority === null || authorityValid(view.authority)), 'invalid participant projection');
+    if (surface) {
+      const { resolvedTurn, ...board } = view.public;
+      assert.deepEqual(surface.board, board, 'visible board differs from public projection');
+      assert(surface.authority === null || authorityValid(surface.authority), 'invalid visible authority');
+      assert(authorityEqual(surface.authority, view.authority), 'visible authority differs from public projection');
+    }
+    if (kind) observations[name].push({
+      at, kind, source: sources[name], messageId: frame.envelope.messageId, ...(surface && { surface }),
+    });
+    return view;
+  }
+
+  function checkAuthority(name, view, current) {
+    const seat = ['L', 'R'].find(side => principal(current[side]) === name);
+    const binding = seat && current[seat];
+    const expected = binding ? bindings.get(binding) : null;
+    assert(expected !== undefined && authorityEqual(view.authority, expected), 'participant board authority differs');
+    if (binding) revisions.set(binding, view.revision);
+    else assert(view.private === null && view.choices.length === 0, 'spectator received private seat data');
   }
 
   async function boardSnapshots() {
     let current;
     for (const name of names) {
-      const view = await snapshot(name, true);
+      const view = await projectionSample(name, 'board');
       if (current) assert.deepEqual(view.public, current, 'participant boards disagree');
       else current = view.public;
-      const expected = ['L', 'R'].find(seat => principal(current[seat]) === name);
-      assert.deepEqual(view.authority, expected ? bindings.get(current[expected]) : null, 'participant board authority differs');
-      if (expected) revisions.set(current[expected], view.revision);
+      checkAuthority(name, view, current);
     }
     return current;
   }
@@ -207,7 +294,7 @@ export async function runPairedBeacon(pin, room, ports, { signal } = {}) {
 
   for (const name of names) {
     await attach(name, 'join');
-    await exchange(name, 'observe', { data: {} });
+    if (!peers.get(name).observing) await exchange(name, 'observe', { data: {} });
   }
   for (const seat of ['L', 'R']) {
     const name = principal(pin.initial[seat]);
@@ -234,12 +321,20 @@ export async function runPairedBeacon(pin, room, ports, { signal } = {}) {
         assert.equal(receipt.submissionId, attempt.id);
         assert.equal(receipt.status, committed);
         attempt.applied = receipt.status === 'applied';
+        if (receipt.status === 'rejected' && board[attempt.seatId] === 'draining') {
+          board = { ...board, [attempt.seatId]: 'vacant' };
+        }
         observed = [a, receipt.status];
         break;
       }
       case 'inspect': {
-        const intent = (await snapshot(a)).private?.intent;
-        const key = intent ? bySubmission.get(intent.submissionId)?.key : null;
+        const view = await projectionSample(a, 'inspect');
+        assert.deepEqual(view.public, board, 'inspection is not of the current board');
+        checkAuthority(a, view, board);
+        const intent = view.private?.intent;
+        const attempt = intent && bySubmission.get(intent.submissionId);
+        if (intent) assert(attempt?.name === a && attempt.applied, 'inspection showed another participant or unacknowledged intent');
+        const key = attempt?.key ?? null;
         observed = [a, key, intent?.choice ?? null, intent?.status ?? null];
         break;
       }
@@ -248,26 +343,31 @@ export async function runPairedBeacon(pin, room, ports, { signal } = {}) {
         observed = [board.resolvedTurn, board.position, board.L, board.R, board.winner];
         break;
       }
-      case 'revoke': observed = [a, (await checked(() => room.revoke(bindings.get(a)))).result.status]; break;
+      case 'revoke': {
+        const binding = bindings.get(a);
+        const { result: { status } } = await checked(() => room.revoke(binding));
+        board = { ...board, [binding.seatId]: status };
+        observed = [a, status];
+        break;
+      }
       case 'offer': observed = [a, b, await offer(a, b)]; break;
-      case 'claim': observed = [a, b, await claim(a, b)]; break;
+      case 'claim': {
+        const binding = await claim(a, b);
+        board = { ...board, [b]: binding };
+        observed = [a, b, binding];
+        break;
+      }
       case 'commit':
         assert.equal(await commit(attempts.get(a), true), 'applied');
         observed = [a];
         break;
       case 'restart':
         await checked(() => room.restart(at));
-        for (const [name, peer] of peers) {
-          await exchange(name, 'interrupt');
-          peer.attached = false;
-          peer.offers.clear();
-          peer.offer = undefined;
-        }
+        for (const name of names) await detach(name, 'interrupt');
         observed = [];
         break;
       case 'disconnect':
-        await exchange(a, 'disconnect');
-        peers.get(a).attached = false;
+        await detach(a, 'disconnect');
         observed = [a];
         break;
       case 'resume': observed = [a, holder(a, (await attach(a, 'resume')).authority)]; break;
@@ -288,5 +388,5 @@ export async function runPairedBeacon(pin, room, ports, { signal } = {}) {
   });
   assert.deepEqual(effects, pin.effects, 'Beacon main effects differ');
   const targets = Object.fromEntries(names.map(name => [name, portsByName.get(name).target]));
-  return { fixture: pin.fixture, scope, startMs, sources, targets, clients, steps, committed, effects, deliveries };
+  return { fixture: pin.fixture, scope, startMs, sources, targets, clients, wire, observations, steps, committed, effects, deliveries };
 }

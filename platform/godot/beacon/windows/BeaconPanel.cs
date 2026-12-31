@@ -102,6 +102,15 @@ public sealed class BeaconPanel
     public string[] VisibleLabels() => Elements(ControlType.Text).Cast<AutomationElement>()
         .Select(item => item.Current.Name)
         .Where(label => label.StartsWith("Room: ", StringComparison.Ordinal) ||
+            label.StartsWith("Suspended: ", StringComparison.Ordinal) ||
+            label.StartsWith("Authority interrupted. ", StringComparison.Ordinal) ||
+            label.StartsWith("Connect refused: ", StringComparison.Ordinal) ||
+            label.StartsWith("Admission is required ", StringComparison.Ordinal) ||
+            label.Contains(" not sent. ", StringComparison.Ordinal) ||
+            label.StartsWith("Choice delivery may be unknown.", StringComparison.Ordinal) ||
+            label.StartsWith("join: ", StringComparison.Ordinal) || label.StartsWith("resume: ", StringComparison.Ordinal) ||
+            label.StartsWith("action: ", StringComparison.Ordinal) || label.StartsWith("claim: ", StringComparison.Ordinal) ||
+            label.StartsWith("revoke: ", StringComparison.Ordinal) ||
             label.Contains(" / turn ", StringComparison.Ordinal) || label == "Board unavailable" ||
             label.StartsWith("Your seat: ", StringComparison.Ordinal) || label == "Spectating" ||
             label.StartsWith("Your action: ", StringComparison.Ordinal))

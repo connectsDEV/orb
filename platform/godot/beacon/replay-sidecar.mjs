@@ -48,22 +48,39 @@ function originalGame(options) {
 export async function openSidecarBeacon(options, gameFactory = originalGame, transport) {
   if (transport !== undefined) requireThat(transport?.key && transport.cert &&
     typeof transport.WebSocketServer === 'function' && typeof transport.WebSocket === 'function', 'unavailable');
-  let active;
+  let active, listener, retiring, closing;
+  function closeListener() {
+    if (listener) {
+      closing = listener.close();
+      listener = undefined;
+    }
+    return closing;
+  }
+  function acceptGame(socket) {
+    if (active && active !== retiring) active.authority.accept(socket);
+    else socket.close(1008, 'unavailable');
+  }
+  function acceptPlayer(socket) {
+    if (active && active !== retiring) active.acceptPlayer(socket);
+    else socket.close(1008, 'unavailable');
+  }
   const local = await openLocalBeacon({ ...options, async gameFactory(context) {
     const scope = context.scope;
     const gateways = new Set();
     const handles = new Map();
-    let game, remote, engine, listener, gateway;
+    let game, remote, engine, gateway;
     function interruptRoutes() {
       handles.clear();
       gateway?.interrupt();
       for (const peer of gateways) peer.interrupt();
-      return listener?.close();
+      // Preserve the page origin only during an intentional paired restart.
+      // The old gateway and all its invitations still expire immediately.
+      if (active === session && retiring !== session) return closeListener();
     }
     const authority = openAuthorityBroker({ filename: join(context.directory, 'authority.sqlite'), scope,
       profile: beacon, clock: context.clock, onInterruption: interruptRoutes,
       reconcile: options.withholdOutcomeResponses ? undefined : (scope, submissionId) => local.acknowledge(scope, submissionId) });
-    const available = () => active === session && authority.ready;
+    const available = () => active === session && retiring !== session && authority.ready;
     const invitations = new WeakMap();
     function issue(args, socketUrl, principal) {
       requireThat(available() && socketUrl, 'unavailable');
@@ -91,6 +108,10 @@ export async function openSidecarBeacon(options, gameFactory = originalGame, tra
     }
     const session = {
       authority,
+      acceptPlayer(socket) {
+        if (gateway && available()) gateway.accept(socket);
+        else socket.close(1008, 'unavailable');
+      },
       paired(args, target, principal) {
         const endpoint = target === 'desktop' ? listener.desktopPlayerUrl : listener.browserPlayerUrl;
         return { ...issue(args, endpoint, principal), origin: listener.origin, scope };
@@ -128,12 +149,9 @@ export async function openSidecarBeacon(options, gameFactory = originalGame, tra
         reportedOnly: options.withholdOutcomeResponses, signal: AbortSignal.any([signal, engineLifetime.signal]), authority: lease,
       })));
       engine = { request: pipe.request, close() { engineLifetime.abort(); pipe.close(); } };
-      if (transport) listener = await listenBeaconWss({ key: transport.key, cert: transport.cert, WebSocketServer: transport.WebSocketServer,
-        acceptGame: authority.accept, pairedPlayer: transport.pairedPlayer,
-        acceptPlayer(socket) {
-          if (!gateway) { socket.close(1008, 'unavailable'); return; }
-          gateway.accept(socket);
-        },
+      if (transport && !listener) listener = await listenBeaconWss({
+        key: transport.key, cert: transport.cert, WebSocketServer: transport.WebSocketServer,
+        acceptGame, acceptPlayer, pairedPlayer: transport.pairedPlayer,
       });
       remote = connectSidecar({ url: transport ? listener.gameUrl : 'wss://authority.invalid/game', assignment, engine,
         WebSocket: transport ? transport.WebSocket : memoryWebSocket(authority.accept) });
@@ -188,14 +206,17 @@ export async function openSidecarBeacon(options, gameFactory = originalGame, tra
       return local.connect(principal, undefined, args => active.paired(args, target, principal));
     },
     async restart(scope) {
+      requireThat(!retiring, 'unavailable');
+      if (transport?.pairedPlayer) retiring = active;
       try {
         await local.restart(scope);
         // RoomHost.restore has restored the game cut, reconciled durable outcomes and discarded old deliveries.
         active.authority.confirmRecovery();
       } catch (error) {
-        await local.stop();
+        try { await local.stop(); }
+        finally { await closeListener(); }
         throw error;
-      }
+      } finally { retiring = undefined; }
     },
     interruptAuthority() { active.authority.interrupt(); },
   });

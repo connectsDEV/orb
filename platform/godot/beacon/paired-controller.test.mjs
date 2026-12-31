@@ -14,9 +14,21 @@ async function journal(t) {
   return directory;
 }
 
-function referencePort(room, name, sample) {
-  let client, after;
-  const events = [];
+const transcript = new URL('../../../docs/beacon-v2.json', import.meta.url);
+const names = ['Ada', 'Bo', 'Cy', 'Dee'];
+const readPin = async () => JSON.parse(await readFile(transcript, 'utf8'));
+
+function referencePort(room, name, sample, surfaceSample) {
+  let client, after, joined, projection;
+  const frames = [];
+  const capture = (kind, envelope) => {
+    frames.push({ kind, envelope });
+    if (kind === 'join') joined = envelope.messageId;
+    if (kind === 'projection' || kind === 'observe' || kind === 'join' || kind === 'resume' || kind === 'snapshot') {
+      projection = { messageId: envelope.messageId, view: kind === 'projection' ? envelope.result.value :
+        (kind === 'join' || kind === 'resume' ? envelope.result.projection : envelope.result) };
+    }
+  };
   return {
     target: 'reference', source: `node-${name}`,
     async exchange(step) {
@@ -30,30 +42,34 @@ function referencePort(room, name, sample) {
         return {};
       }
       if (op === 'join' || op === 'resume') {
-        client = room.connectReference(name, event => events.push(event));
+        client = room.connectReference(name, event => capture(event.result.name, event));
         data = { ...beacon, ...(op === 'join' ? { admission: access.admission } : { memberId: access.memberId, after }) };
       }
-      if (op === 'poll') {
+      if (op === 'poll' || op === 'sample') {
         await client.poll();
-        return { events: events.splice(0) };
+        if (op === 'poll') return { frames: frames.splice(0) };
+        const { resolvedTurn, ...board } = projection.view.public;
+        const surface = { messageId: projection.messageId, visibility: 'foreground', board, authority: projection.view.authority };
+        surfaceSample?.(surface, step, joined);
+        return { frames: frames.splice(0), surface };
       }
-      // Exercise opaque wire keys distinct from the fixture aliases.
-      if (op === 'action' && !replay) data = { ...data, key: `public-${name}-${data.key}` };
+      // The two members' first actions may legally use the same opaque key.
+      if (op === 'action' && !replay) data = { ...data, key: ['l1', 'r1'].includes(data.key) ? 'common-key' : `public-${data.key}` };
       const request = op === 'action' ? { version: ROOM_VERSION, op, scope, data } : undefined;
       let envelope;
       try { envelope = await client.request(op, data); }
       catch (error) { if (!error.reply) throw error; envelope = error.reply; }
-      return { request, envelope, events: events.splice(0) };
+      capture(op, envelope);
+      return { request, replyId: envelope.messageId, frames: frames.splice(0) };
     },
   };
 }
 
 test('controlled public members reproduce pending rejection, fencing, recovery and the pinned finish', { timeout: 8000 }, async t => {
-  const pin = JSON.parse(await readFile(new URL('../../../docs/beacon-v2.json', import.meta.url), 'utf8'));
+  const pin = await readPin();
   const room = await openPairedRoom({ directory: await journal(t), profile: 'controlled' });
   try {
     const checkpoints = [];
-    const names = ['Ada', 'Bo', 'Cy', 'Dee'];
     const ports = Object.fromEntries(names.map(name => [name, referencePort(room, name, async ({ at, op }) => {
       if ((name === 'Bo' && at === 3140 && op === 'action') || (name === 'Cy' && at === 3250 && op === 'action')) {
         checkpoints.push([at, await room.committedCount()]);
@@ -80,6 +96,61 @@ test('controlled public members reproduce pending rejection, fencing, recovery a
     assert.equal(at('Ada', 3280, 'snapshot').envelope.result.private.intent, null);
     assert.equal(at('Dee', 15000, 'snapshot').envelope.result.public.winner, 'R');
     assert.deepEqual(Object.values(observed.targets), names.map(() => 'reference'));
+    assert.deepEqual(observed.wire.Cy.filter(({ kind }) => kind === 'offer').map(({ envelope }) =>
+      envelope.result.value.expiresAtMs - room.startMs), [6000]);
+    assert.deepEqual(observed.wire.Ada.filter(({ kind }) => kind === 'offer').map(({ envelope }) =>
+      envelope.result.value.expiresAtMs - room.startMs), [3000]);
+  } finally { await room.stop(); }
+});
+
+test('streamed observation handshake retains the original projection and refuses hidden or superseded samples', { timeout: 10000 }, async t => {
+  const pin = await readPin();
+  for (const [label, corrupt, refusal] of [
+    ['static foreground', undefined, undefined],
+    ['hidden', surface => { surface.visibility = 'hidden'; }, /missing foreground/],
+    ['superseded', (surface, joined) => { surface.messageId = joined; }, /stale or superseded/],
+  ]) {
+    await t.test(label, async sub => {
+      const room = await openPairedRoom({ directory: await journal(sub), profile: 'controlled' });
+      try {
+        // Real Room transport and projection events. This tests the adapter contract,
+        // not rendering: only the UI sample itself is represented by the test adapter.
+        const routed = { ...room, invite: name => room.invite(name, 'reference') };
+        const ports = Object.fromEntries(names.map(name => [name, referencePort(room, name, undefined, (surface, { at }, joined) => {
+          if (at === 120) corrupt?.(surface, joined);
+        })]));
+        ports.Dee.target = 'web';
+        if (refusal) {
+          await assert.rejects(runPairedBeacon(pin, routed, ports), refusal);
+          return;
+        }
+        const observed = await runPairedBeacon(pin, routed, ports);
+        const sample = observed.observations.Dee.find(({ at, kind }) => at === 120 && kind === 'inspect');
+        const frame = observed.wire.Dee.find(({ envelope }) => envelope.messageId === sample.messageId);
+        assert.equal(frame.kind, 'projection');
+        assert.equal(frame.source, sample.source);
+        assert(frame.at < sample.at);
+        assert.equal(frame.envelope.serverTimeMs, room.startMs + frame.at);
+        assert.equal(sample.surface.visibility, 'foreground');
+        assert(!observed.clients.Dee.some(({ kind }) => kind === 'snapshot'), 'no snapshot was requested for the streamed view');
+        assert(!observed.wire.Dee.some(({ kind }) => kind === 'snapshot'), 'no snapshot reply was synthesized for the streamed view');
+      } finally { await room.stop(); }
+    });
+  }
+});
+
+test('a malformed public action capture cannot become trace evidence', { timeout: 5000 }, async t => {
+  const pin = await readPin();
+  const room = await openPairedRoom({ directory: await journal(t), profile: 'controlled' });
+  try {
+    const ports = Object.fromEntries(names.map(name => [name, referencePort(room, name)]));
+    const { exchange } = ports.Ada;
+    ports.Ada.exchange = async step => {
+      const captured = await exchange(step);
+      return step.op === 'action' ? { ...captured, request: { ...captured.request, version: 'bagle/room/v1' } } : captured;
+    };
+    await assert.rejects(runPairedBeacon(pin, room, ports), { code: 'unsupported_version' });
+    assert.equal(await room.committedCount(), 0);
   } finally { await room.stop(); }
 });
 

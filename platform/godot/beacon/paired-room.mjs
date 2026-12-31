@@ -8,6 +8,7 @@ import { openSidecarBeacon } from './replay-sidecar.mjs';
 const names = ['Ada', 'Bo', 'Cy', 'Dee'];
 const startMs = 1_700_000_000_000;
 const durationMs = 45_000;
+const turnMs = 3_000;
 
 async function peerAssets() {
   const sources = {
@@ -141,7 +142,8 @@ export async function openPairedRoom({
       offer(name, seatId) {
         const memberId = participants.member(name);
         requireThat(memberId && ['L', 'R'].includes(seatId));
-        return operator('offer', { memberId, seatId, expiresAtMs: clock() + 2500 });
+        const expiresAtMs = controlled ? startMs + (Math.floor(elapsed / turnMs) + 1) * turnMs : clock() + 2500;
+        return operator('offer', { memberId, seatId, expiresAtMs });
       },
       async advanceTo(at) {
         setTime(at);
