@@ -141,6 +141,11 @@ function registerTests() {
       } } };
       assert.throws(() => fundReleasedAllocation(release, interrupted), error => error === interruption);
       assert.equal(funded(f), afterMeter ? '100' : '0');
+      const other = await exercise(t, undefined, { fund: false });
+      const competing = releaseFixture(release.book.path, other, { epochByte: 'a9' });
+      assert.equal(competing.releaseId, release.releaseId);
+      assert.throws(() => fundReleasedAllocation(competing, other), /already bound/);
+      assert.equal(funded(other), '0');
       await f.restart();
       const expected = { projectId, buildId, roomId, routeId: release.routeId, releaseId: release.releaseId,
         releaseEvidenceSha256: release.releaseEvidenceSha256, fixtureTreasury: release.book.approval.routes[0].treasury,
