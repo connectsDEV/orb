@@ -5,7 +5,7 @@ import {
   schemaCheck, scopeEqual, scopeValid,
 } from '../room/protocol.mjs';
 import { DurableRoom, validGrant } from './durable-room.mjs';
-import { openDurableJournal } from './sqlite.mjs';
+import { openDurableJournal, restoreDurableJournal, snapshotDurableJournal } from './sqlite.mjs';
 
 const schema = `
   CREATE TABLE IF NOT EXISTS recoverable_game_head (
@@ -244,6 +244,20 @@ function restoreBellwakeLog(definition, scope, { entries, acknowledged }) {
   const pending = new Set(submissions.keys());
   for (const submissionId of acknowledged) check(pending.delete(submissionId), 'unavailable');
 
+  function priorReply(request, text, code) {
+    const prior = receipts.get(request.messageId);
+    if (!prior) return undefined;
+    check(prior.text === text, code);
+    return decode(prior.reply);
+  }
+
+  function applyMutation(request, text, previous) {
+    const reply = invoke(request, previous);
+    remember(request, text, reply);
+    if (request.op === 'submit' && !previous) pending.add(request.data.submissionId);
+    return decode(reply);
+  }
+
   function terminal(submissionId) {
     const { result: { status } } = decode(invoke({ version: ROOM_VERSION, scope, messageId: `wake:${submissionId}`,
       op: 'lookup', data: { submissionId } }));
@@ -251,7 +265,7 @@ function restoreBellwakeLog(definition, scope, { entries, acknowledged }) {
     return { submissionId, status };
   }
 
-  return { ...exchange, pending, terminal };
+  return { validate, invoke, submission, submissions, priorReply, applyMutation, pending, terminal };
 }
 
 async function readConditionalObject(storage) {
@@ -297,7 +311,7 @@ export async function openConditionalGame({ definition, scope, stamp, storage })
     check(journal.binding === binding, 'unsupported_game');
   }
 
-  const { validate, invoke, submission, remember, receipts, submissions, pending, terminal } =
+  const { validate, invoke, submission, submissions, priorReply, applyMutation, pending, terminal } =
     await storageCall(() => restoreBellwakeLog(definition, scope, journal));
 
   let poisoned = false;
@@ -339,11 +353,8 @@ export async function openConditionalGame({ definition, scope, stamp, storage })
       // Capture an immutable wire input before awaiting storage.
       request = decode(text);
       await guarded(fence.current);
-      const prior = receipts.get(request.messageId);
-      if (prior) {
-        check(prior.text === text, 'conflict');
-        return decode(prior.reply);
-      }
+      const prior = priorReply(request, text, 'conflict');
+      if (prior) return prior;
       // These are live reads, including advance and projection on each tick.
       // Only mutations reserve an ID in the durable journal.
       if (!mutation.has(request.op)) return guarded(() => decode(invoke(request)));
@@ -355,10 +366,7 @@ export async function openConditionalGame({ definition, scope, stamp, storage })
         await commit();
         // An unacknowledged append is never executed on this handle. A successor
         // may reconstruct the same deterministic reply from the committed input.
-        const reply = invoke(request, previous);
-        remember(request, text, reply);
-        if (request.op === 'submit' && !previous) pending.add(request.data.submissionId);
-        return decode(reply);
+        return applyMutation(request, text, previous);
       });
     });
   }
@@ -387,18 +395,8 @@ export async function openConditionalGame({ definition, scope, stamp, storage })
   };
 }
 
-// Only these room-journal tables are part of the object format. SQLite is a
-// private, disposable workspace for the existing journal, never a second store.
-const roomTables = {
-  rooms: ['room_id', 'state', 'tick', 'time'],
-  submissions: ['submission_id', 'room_id', 'member_id', 'seat_id', 'generation', 'revision', 'decision_id',
-    'action_key', 'fingerprint', 'status'],
-  room_fingerprint: ['id', 'key'],
-  room_delivery_key: ['id', 'key'],
-  room_delivery_outbox: ['ordinal', 'member_id', 'offer', 'payload'],
-};
-
-function roomWorkspace(db, cut, fail, assertHealthy, change, hasTerminalWake) {
+// SQLite is a private, disposable workspace, never a second authoritative store.
+function roomWorkspace(db, cut, fail, change) {
   let tick, time;
   function transactionSync(work) {
     db.exec('BEGIN');
@@ -431,9 +429,6 @@ function roomWorkspace(db, cut, fail, assertHealthy, change, hasTerminalWake) {
     transactionSync,
     getAlarm: () => cut.wake,
     writeAlarmSync(deadline) {
-      // A command or pulse must not push a pending receipt's already-due
-      // wake forward while the host is trying to dispatch that wake.
-      if (hasTerminalWake() && cut.wake !== null && deadline !== null) deadline = Math.min(deadline, cut.wake);
       if (cut.wake !== deadline) {
         cut.wake = deadline;
         change();
@@ -441,23 +436,7 @@ function roomWorkspace(db, cut, fail, assertHealthy, change, hasTerminalWake) {
     },
   };
 
-  if (cut.room !== null) {
-    check(fields(cut.room, Object.keys(roomTables)) && cut.room.rooms?.length === 1 &&
-      cut.room.room_fingerprint?.length === 1 && cut.room.room_delivery_key?.length === 1, 'unavailable');
-    openDurableJournal(storage, fail, assertHealthy);
-    transactionSync(() => {
-      for (const [table, columns] of Object.entries(roomTables)) {
-        const rows = cut.room[table];
-        check(Array.isArray(rows), 'unavailable');
-        db.exec(`DELETE FROM ${table}`);
-        const insert = db.prepare(`INSERT INTO ${table} (${columns.join(',')}) VALUES (${columns.map(() => '?').join(',')})`);
-        for (const row of rows) {
-          check(fields(row, columns), 'unavailable');
-          insert.run(...columns.map(column => row[column]));
-        }
-      }
-    });
-  }
+  if (cut.room !== null) restoreDurableJournal(db, transactionSync, cut.room);
 
   return {
     storage,
@@ -468,18 +447,14 @@ function roomWorkspace(db, cut, fail, assertHealthy, change, hasTerminalWake) {
       return { ...journal, step(room) { ({ tick, time } = room); } };
     },
     snapshot() {
-      if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'rooms'").get() ||
-        !db.prepare('SELECT 1 FROM rooms').get()) return null;
-      const room = {};
-      for (const [table, columns] of Object.entries(roomTables)) {
-        room[table] = db.prepare(`SELECT ${columns.join(',')} FROM ${table} ORDER BY rowid`).all();
-      }
-      if (tick !== undefined) Object.assign(room.rooms[0], { tick, time });
+      const room = snapshotDurableJournal(db);
+      if (room && tick !== undefined) Object.assign(room.rooms[0], { tick, time });
       return room;
     },
   };
 }
 
+const roomCutFormat = 2;
 const maxRoomCutBytes = 2 * 1024 * 1024;
 const hostOperations = new Set(['offer', 'revoke', 'close']);
 const participantOperations = new Set(['join', 'resume', 'claim', 'observe', 'snapshot', 'action', 'revoke', 'leave']);
@@ -506,11 +481,11 @@ export async function openConditionalRoom({ definition, scope, stamp, storage, c
   };
   const saved = await readConditionalObject(storage);
   const fence = conditionalVersion(storage, saved?.version ?? null);
-  let cut = { format: 1, binding, owner: 0, entries: [], acknowledged: [], room: null, wake: null };
+  let cut = { format: roomCutFormat, binding, owner: 0, entries: [], acknowledged: [], room: null, wake: null };
   if (saved) {
     check(Buffer.byteLength(saved.value) <= maxRoomCutBytes, 'unavailable');
     cut = await storageCall(() => JSON.parse(saved.value));
-    check(fields(cut, ['format', 'binding', 'owner', 'entries', 'acknowledged', 'room', 'wake']) && cut.format === 1 &&
+    check(fields(cut, ['format', 'binding', 'owner', 'entries', 'acknowledged', 'room', 'wake']) && cut.format === roomCutFormat &&
       int(cut.owner, 1) && (cut.wake === null || int(cut.wake)), 'unavailable');
     check(cut.binding === binding, 'unsupported_game');
     check(cut.room !== null || (cut.wake === null && cut.entries?.length === 0 && cut.acknowledged?.length === 0),
@@ -535,20 +510,14 @@ export async function openConditionalRoom({ definition, scope, stamp, storage, c
     try {
       log.validate(request, 'unavailable');
       const text = canonical(request);
-      const prior = log.receipts.get(request.messageId);
-      if (prior) {
-        check(prior.text === text, 'unavailable');
-        return decode(prior.reply);
-      }
+      const prior = log.priorReply(request, text, 'unavailable');
+      if (prior) return prior;
       if (!mutation.has(request.op)) return decode(log.invoke(request));
       request = decode(text);
-      const previous = log.submission(request, 'unavailable');
-      const reply = log.invoke(request, previous);
-      log.remember(request, text, reply);
+      const reply = log.applyMutation(request, text, log.submission(request, 'unavailable'));
       cut.entries.push(text);
-      if (request.op === 'submit' && !previous) log.pending.add(request.data.submissionId);
       change();
-      return decode(reply);
+      return reply;
     } catch (error) { fail(); throw error; }
   }
 
@@ -568,8 +537,9 @@ export async function openConditionalRoom({ definition, scope, stamp, storage, c
   }
 
   await guarded(async () => {
-    workspace = roomWorkspace(db, cut, fail, assertHealthy, change, () => log.pending.size > 0);
+    workspace = roomWorkspace(db, cut, fail, change);
     carrier = new DurableRoom({ scope, storage: workspace.storage, openJournal: workspace.openJournal, sockets, wallClock: now,
+      recoverWithoutCarriers: true,
       graceMs: 15_000, idleMs: 60_000, exchangeTimeoutMs: 1000, maxQueue: 32, onStorageFailure: fail,
       openGame: () => ({
         definition: { ...definition, exchange: () => dispatch },
@@ -670,6 +640,9 @@ export async function openConditionalRoom({ definition, scope, stamp, storage, c
     nextWake: () => run(() => cut.wake),
     alarm: () => run(() => cut.wake !== null && cut.wake <= now() ? carrier.alarm() : undefined),
     pulse: () => run(async () => {
+      // Dispatch the due alarm first so authorization expiry detaches the
+      // carrier at its original deadline, not at a later idle timeout.
+      if (cut.wake !== null && cut.wake <= now()) return;
       const room = await carrier.existing();
       await room.settleClock();
       await carrier.schedule();

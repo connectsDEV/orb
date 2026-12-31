@@ -239,6 +239,15 @@ function pauseWrite(phase) {
   };
 }
 
+function failWrite(phase) {
+  let armed = false;
+  return {
+    arm() { armed = true; },
+    clear() { armed = false; },
+    onWrite(point) { if (armed && point === phase) throw new Error(`storage failure ${phase} commit`); },
+  };
+}
+
 async function conditionalMove(game) {
   const dispatch = game.definition.exchange({ scope });
   assert.deepEqual((await dispatch(request('membership', 'join', { memberId: amberMember, change: 'join', authority: null }))).result,
@@ -305,8 +314,8 @@ async function conditionalRooms(t) {
 
 const roomRequest = (op, data = {}) => ({ version: ROOM_VERSION, ...wire(op, data) });
 
-async function offerSeat(room, principal, seatId) {
-  const connection = await room.connect(grant(principal));
+async function offerSeat(room, principal, seatId, expiresAtMs = Number.MAX_SAFE_INTEGER) {
+  const connection = await room.connect({ ...grant(principal), expiresAtMs });
   const admission = await room.admit({ principal, expiresAtMs: startMs + 2500 });
   const joined = await participantCommand(connection, 'join', { ...selection, admission });
   const { result: { memberId } } = joined;
@@ -315,8 +324,8 @@ async function offerSeat(room, principal, seatId) {
   return { connection, memberId, offerId: offer.result.offerId, joined };
 }
 
-async function seatParticipant(room, principal, seatId) {
-  const seat = await offerSeat(room, principal, seatId);
+async function seatParticipant(room, principal, seatId, expiresAtMs) {
+  const seat = await offerSeat(room, principal, seatId, expiresAtMs);
   const lease = await participantCommand(seat.connection, 'claim', { offerId: seat.offerId });
   return { ...seat, lease };
 }
@@ -348,6 +357,74 @@ async function conditionalRoomAction(connection, authority) {
 if (process.argv[2] === '--recover-bellwake') {
   await recover(JSON.parse(process.argv[3]));
 } else {
+  test('conditional room gives a still-live seat grace after a clock-only takeover', optIn, async t => {
+    const local = await conditionalRooms(t);
+    const first = await local.open();
+    await first.create(selection);
+    const { memberId, lease } = await seatParticipant(first, 'Amber', 'amber', startMs + 18_000);
+    const before = local.writes();
+    local.advance(16_000);
+    await first.pulse();
+    assert.equal(local.writes(), before);
+    const successor = await local.open();
+    assert.equal(await successor.nextWake(), startMs + 31_000);
+    const { reply } = await resumeParticipant(successor, 'Amber', memberId, lease);
+    assert.deepEqual(reply.result.projection.authority, lease.result);
+    // The successful resume has a new grant; its later recovery must not use
+    // the first grant's expiry or the first takeover's disconnect timestamp.
+    local.advance(17_000);
+    const replacement = await local.open();
+    const resumed = await resumeParticipant(replacement, 'Amber', memberId, reply);
+    assert.deepEqual(resumed.reply.result.projection.authority, lease.result);
+  });
+
+  for (const [reason, deadline] of [['idle', 60_000], ['original grant', 2_000], ['disconnect', 1_000]]) {
+    test(`conditional room preserves the ${reason} grace deadline through repeated takeover`, optIn, async t => {
+      const local = await conditionalRooms(t);
+      const first = await local.open();
+      await first.create(selection);
+      const expiresAtMs = reason === 'original grant' ? startMs + deadline : undefined;
+      const { connection, memberId, lease } = await seatParticipant(first, 'Amber', 'amber', expiresAtMs);
+      if (reason === 'disconnect') {
+        local.advance(deadline);
+        await connection.disconnect();
+      }
+      const end = deadline + 15_000;
+      local.advance(end - 1 - (reason === 'disconnect' ? deadline : 0));
+      const successor = await local.open();
+      await successor.alarm();
+      assert.equal(await successor.nextWake(), startMs + end);
+      local.advance(1);
+      const replacement = await local.open();
+      const resumed = await replacement.connect(grant('Amber'));
+      const reply = (await resumed.command(roomRequest('resume', { ...selection, memberId, after: cursorOf(lease) }))).at(-1);
+      assert.equal(reply.error, 'forbidden');
+    });
+  }
+
+  test('conditional room pulses neither postpone expired grant cleanup nor consume writes', optIn, async t => {
+    const local = await conditionalRooms(t);
+    const room = await local.open();
+    await room.create(selection);
+    const expiresAtMs = startMs + 10;
+    const { connection, memberId, lease } = await seatParticipant(room, 'Amber', 'amber', expiresAtMs);
+    for (let i = 0; i < 31; i++) await room.connect({ ...grant(`Guest${i}`), expiresAtMs });
+    assert.equal(await room.nextWake(), expiresAtMs);
+    const before = local.writes();
+    for (let i = 0; i < 5; i++) {
+      local.advance(10);
+      await room.pulse();
+      assert.equal(await room.nextWake(), expiresAtMs);
+    }
+    assert.equal(local.writes(), before);
+    await assert.rejects(room.connect(grant('Unexpired')), { code: 'forbidden' });
+    await room.alarm();
+    await assert.rejects(connection.poll(), { code: 'forbidden' });
+    assert.equal(await room.nextWake(), expiresAtMs + 15_000);
+    const { reply } = await resumeParticipant(room, 'Amber', memberId, lease);
+    assert.deepEqual(reply.result.projection.authority, lease.result);
+  });
+
   test('conditional room takeover resumes the public seat and settles one durable move and wake', optIn, async t => {
     const local = await conditionalRooms(t);
     const first = await local.open();
@@ -370,12 +447,12 @@ if (process.argv[2] === '--recover-bellwake') {
     assert.equal(await successor.nextWake(), startMs + 1);
     local.advance(1);
     await successor.pulse();
-    assert.equal(await successor.nextWake(), startMs + 1, 'physics cannot postpone a due reconciliation');
+    const wrong = await successor.connect(grant('Other'));
+    assert.equal(await successor.nextWake(), startMs + 1, 'physics and carrier setup cannot postpone a due reconciliation');
     const beforeAlarm = local.writes();
     await successor.alarm();
     assert.equal(local.writes(), beforeAlarm + 1, 'terminal receipt, queued delivery and alarm share the cut');
     assert.ok(await successor.nextWake() > startMs + 1, 'terminal wake is gone; member cleanup is still scheduled');
-    const wrong = await successor.connect(grant('Other'));
     assert.equal((await wrong.command(roomRequest('resume', { ...selection, memberId, after: cursorOf(proposed) }))).at(-1).error,
       'forbidden');
     const { connection: resumed, reply, deliveries } = await resumeParticipant(successor, 'Amber', memberId, proposed);
@@ -401,16 +478,16 @@ if (process.argv[2] === '--recover-bellwake') {
   for (const point of ['before', 'after']) {
     test(`conditional room move failure ${point} commit resumes coherently`, optIn, async t => {
       const local = await conditionalRooms(t);
-      let fail = false;
-      const first = await local.open(phase => { if (fail && phase === point) throw new Error('lost object write'); });
+      const fault = failWrite(point);
+      const first = await local.open(fault.onWrite);
       const created = await first.create(selection);
       const { connection, memberId, lease } = await seatParticipant(first, 'Amber', 'amber');
       const action = await conditionalRoomAction(connection, lease.result);
       const before = local.writes();
-      fail = true;
+      fault.arm();
       await assert.rejects(connection.command(roomRequest('action', action)), { code: 'unavailable' });
       assert.equal(local.writes(), before + Number(point === 'after'));
-      fail = false;
+      fault.clear();
       await assert.rejects(first.nextWake(), { code: 'unavailable' });
       const successor = await local.open();
       const { connection: resumed, reply, deliveries } = await resumeParticipant(successor, 'Amber', memberId, lease);
@@ -432,18 +509,18 @@ if (process.argv[2] === '--recover-bellwake') {
 
     test(`conditional room alarm failure ${point} commit preserves the wake and receipt cut`, optIn, async t => {
       const local = await conditionalRooms(t);
-      let fail = false;
-      const first = await local.open(phase => { if (fail && phase === point) throw new Error('lost alarm write'); });
+      const fault = failWrite(point);
+      const first = await local.open(fault.onWrite);
       await first.create(selection);
       const { connection, memberId, lease } = await seatParticipant(first, 'Amber', 'amber');
       const action = await conditionalRoomAction(connection, lease.result);
       const proposed = await participantCommand(connection, 'action', action);
       const before = local.writes();
       local.advance(1);
-      fail = true;
+      fault.arm();
       await assert.rejects(first.alarm(), { code: 'unavailable' });
       assert.equal(local.writes(), before + Number(point === 'after'));
-      fail = false;
+      fault.clear();
       await assert.rejects(first.alarm(), { code: 'unavailable' });
       const successor = await local.open();
       const wake = await successor.nextWake();
@@ -486,11 +563,11 @@ if (process.argv[2] === '--recover-bellwake') {
 
   test('conditional room restores a committed claim when its object acknowledgment is lost', optIn, async t => {
     const local = await conditionalRooms(t);
-    let fail = false;
-    const first = await local.open(phase => { if (fail && phase === 'after') throw new Error('lost claim acknowledgment'); });
+    const fault = failWrite('after');
+    const first = await local.open(fault.onWrite);
     await first.create(selection);
     const { connection, memberId, offerId, joined } = await offerSeat(first, 'Amber', 'amber');
-    fail = true;
+    fault.arm();
     await assert.rejects(connection.command(roomRequest('claim', { offerId })), { code: 'unavailable' });
     const successor = await local.open();
     const { connection: resumed, reply } = await resumeParticipant(successor, 'Amber', memberId, joined);

@@ -92,12 +92,15 @@ grants before passing them to `connect` or `hostCommand`; `create` and `admit`
 are trusted host calls. The returned participant connection accepts public
 room v2 commands and can `poll` or `disconnect`. On takeover the participant
 must connect again and send `resume` with its member ID and last delivered
-cursor. Socket identities and history do not migrate. `dispose` releases
-only the local adapter.
+cursor. If the old connection was still active, resume grace starts at
+takeover; it starts earlier if the old grant or idle window expired earlier.
+A second takeover does not reset grace. Socket identities and history do not
+migrate. `dispose` releases only the local adapter.
 
 One operation commits the game log, room state, receipts, undelivered events
 and next wake together. The trusted host reads `nextWake()` on acquisition
 and after its operations, then calls `alarm()` when that deadline is due.
+`pulse()` leaves a due wake for `alarm()` rather than advancing past it.
 There is no separate scheduler acknowledgment. A version conflict, storage
 error or lost acknowledgment leaves the owner unusable. Acquire a successor
 explicitly; do not automatically resend uncertain work. Resume from the
@@ -107,9 +110,10 @@ adapter does not recover an initial join reply if the participant has no
 member ID.
 
 The adapter is limited to a short, deterministic Bellwake B match with at
-most 32 local participant connections and a 2 MiB committed object. There is
-no log compaction or migration. Clock-only `pulse()` calls produce no object
-write; the volatile tick is not a durable delivery cursor. Continuous input,
+most 32 local participant connections and a 2 MiB committed object. Use a
+fresh object for this format; there is no log compaction or migration.
+Clock-only `pulse()` calls produce no object write; the volatile tick is not
+a durable delivery cursor. Continuous input,
 external game acknowledgments, hibernation, drain/activate, timed leases,
 payments and provider calls are not supported. The object contains trusted
 room data and must not be public.

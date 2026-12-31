@@ -33,9 +33,9 @@ export class DurableRoom {
   #poisoned = false;
 
   constructor({ scope, storage, openGame, sockets, graceMs, idleMs, exchangeTimeoutMs, maxQueue, onStorageFailure,
-    wallClock = Date.now, openJournal = openDurableJournal }) {
+    wallClock = Date.now, openJournal = openDurableJournal, recoverWithoutCarriers = false }) {
     Object.assign(this, { scope, storage, openGame, sockets, graceMs, idleMs, exchangeTimeoutMs, maxQueue, onStorageFailure,
-      wallClock, openJournal });
+      wallClock, openJournal, recoverWithoutCarriers });
   }
 
   order(work, limited = true) {
@@ -72,6 +72,15 @@ export class DurableRoom {
     if (!snapshot) return null;
     check(snapshot.state.definitionStamp === definition.stamp, 'unsupported_game');
     const room = new Room(snapshot, definition, this.#prepared);
+    if (this.recoverWithoutCarriers) {
+      const takeover = room.nextTime();
+      for (const member of room.state.members.values()) if (member.disconnectedAt === null) {
+        check(int(member.grantExpiresAtMs), 'unavailable');
+        // This owner cannot recover the old carrier. Do not start the grace
+        // period before takeover unless the old carrier had already expired.
+        member.disconnectedAt = Math.min(takeover, member.lastSeen + room.idleMs, member.grantExpiresAtMs);
+      }
+    }
     const links = snapshot.state.draining ? [] : recovered;
     if (!snapshot.state.draining) for (const { link } of this.sockets.values()) if (link?.memberId) links.push(link);
     await room.restore(links);
@@ -117,20 +126,31 @@ export class DurableRoom {
   }
 
   async command(link, request) {
-    check(link.context.expiresAtMs > this.wallClock() && scopeEqual(request.scope, this.scope), 'forbidden');
+    const now = this.wallClock();
+    check(link.context.expiresAtMs > now && scopeEqual(request.scope, this.scope), 'forbidden');
     const room = await this.existing();
     check(!link.fenced || room.state.closed, 'forbidden');
     if (room.state.draining) check(['acknowledge', 'revoke', 'close'].includes(request.op), 'unavailable');
     if (request.op === 'join') check(room.state.members.size < 256, 'unavailable');
-    try { return await room.command(link, request); }
-    finally { await this.schedule(); }
+    try {
+      if (this.recoverWithoutCarriers) this.#expireSockets(room, now);
+      const replies = await room.command(link, request);
+      if (this.recoverWithoutCarriers && (request.op === 'join' || request.op === 'resume') && !replies.at(-1).error) {
+        room.state.members.get(link.memberId).grantExpiresAtMs = link.context.expiresAtMs;
+        room.save();
+      }
+      return replies;
+    } finally { await this.schedule(); }
   }
 
   async poll(link) {
     const room = await this.existing();
-    check(link.context.expiresAtMs > this.wallClock(), 'forbidden');
-    try { return await room.poll(link); }
-    finally { await this.schedule(); }
+    const now = this.wallClock();
+    check(link.context.expiresAtMs > now, 'forbidden');
+    try {
+      if (this.recoverWithoutCarriers) this.#expireSockets(room, now);
+      return await room.poll(link);
+    } finally { await this.schedule(); }
   }
 
   attachment(link) {
@@ -180,21 +200,24 @@ export class DurableRoom {
     return this.#prepared.control(data, room);
   }
 
-  async alarm() {
-    const room = await this.open();
-    if (!room) return;
-    const now = this.wallClock();
+  #expireSockets(room, now) {
     for (const [id, socket] of this.sockets) if (socket.expiresAtMs <= now) {
       this.detach(room, socket.link, socket.expiresAtMs);
       this.sockets.delete(id);
       socket.close(1008, 'Authorization expired');
     }
-    await room.settleClock(true);
-    await this.#prepared.onAlarm?.({ tick: room.tick, serverTimeMs: room.time }, room);
-    await this.schedule();
   }
 
-  async schedule() {
+  async alarm() {
+    const room = await this.open();
+    if (!room) return;
+    this.#expireSockets(room, this.wallClock());
+    await room.settleClock(true);
+    await this.#prepared.onAlarm?.({ tick: room.tick, serverTimeMs: room.time }, room);
+    await this.schedule(true);
+  }
+
+  async schedule(processedAlarm = false) {
     check(!this.#poisoned, 'unavailable');
     const room = this.#room;
     if (!room) return;
@@ -215,6 +238,9 @@ export class DurableRoom {
       if (wake !== null) deadline = Math.min(deadline, wake);
     }
     const alarm = await this.storage.getAlarm();
+    // The conditional object owns the wake until its alarm operation runs.
+    // Do not keep moving an already-due wake past commands or takeover.
+    if (this.recoverWithoutCarriers && !processedAlarm && alarm !== null && alarm <= now) return;
     const at = deadline === Infinity ? null : Math.max(now + 1, deadline);
     const { store } = this.#prepared;
     if (store.syncAlarm) {

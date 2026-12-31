@@ -1,6 +1,55 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { roomJournal, roomSchema } from '../room/journal.mjs';
-import { RoomError } from '../room/protocol.mjs';
+import { RoomError, check, fields } from '../room/protocol.mjs';
+
+function ensureSchema(sql) {
+  sql.exec(roomSchema);
+  sql.exec(`CREATE TABLE IF NOT EXISTS room_fingerprint (id INTEGER PRIMARY KEY CHECK (id = 1), key TEXT NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS room_delivery_key (id INTEGER PRIMARY KEY CHECK (id = 1), key TEXT NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS room_delivery_outbox (
+      ordinal INTEGER PRIMARY KEY, member_id TEXT NOT NULL, offer INTEGER NOT NULL, payload TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS room_delivery_recipient ON room_delivery_outbox(member_id, ordinal);`);
+}
+
+// The complete single-room image used by the conditional workspace. Preserve
+// submission row order and outbox ordinals when moving it to a fresh private DB.
+const imageTables = Object.entries({
+  rooms: ['room_id', 'state', 'tick', 'time'],
+  submissions: ['submission_id', 'room_id', 'member_id', 'seat_id', 'generation', 'revision', 'decision_id',
+    'action_key', 'fingerprint', 'status'],
+  room_fingerprint: ['id', 'key'],
+  room_delivery_key: ['id', 'key'],
+  room_delivery_outbox: ['ordinal', 'member_id', 'offer', 'payload'],
+});
+const imageNames = imageTables.map(([table]) => table);
+
+export function restoreDurableJournal(db, transactionSync, image) {
+  check(fields(image, imageNames) && image.rooms?.length === 1 &&
+    image.room_fingerprint?.length === 1 && image.room_delivery_key?.length === 1, 'unavailable');
+  transactionSync(() => {
+    ensureSchema(db);
+    for (const [table, columns] of imageTables) {
+      const rows = image[table];
+      check(Array.isArray(rows), 'unavailable');
+      const insert = db.prepare(`INSERT INTO ${table} (${columns.join(',')}) VALUES (${columns.map(() => '?').join(',')})`);
+      for (const row of rows) {
+        check(fields(row, columns), 'unavailable');
+        insert.run(...columns.map(column => row[column]));
+      }
+    }
+  });
+}
+
+export function snapshotDurableJournal(db) {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'rooms'").get() ||
+    !db.prepare('SELECT 1 FROM rooms').get()) return null;
+  const image = {};
+  for (const [table, columns] of imageTables) {
+    image[table] = db.prepare(`SELECT ${columns.join(',')} FROM ${table} ORDER BY rowid`).all();
+  }
+  return image;
+}
 
 export function sqliteStatements(sql) {
   return { prepare: statement => ({
@@ -14,13 +63,7 @@ export function openDurableJournal(storage, storageFailed, assertCurrent) {
   const { sql } = storage;
   const db = sqliteStatements(sql);
   const [fingerprint, delivery] = storage.transactionSync(() => {
-    sql.exec(roomSchema);
-    sql.exec(`CREATE TABLE IF NOT EXISTS room_fingerprint (id INTEGER PRIMARY KEY CHECK (id = 1), key TEXT NOT NULL) STRICT;
-      CREATE TABLE IF NOT EXISTS room_delivery_key (id INTEGER PRIMARY KEY CHECK (id = 1), key TEXT NOT NULL) STRICT;
-      CREATE TABLE IF NOT EXISTS room_delivery_outbox (
-        ordinal INTEGER PRIMARY KEY, member_id TEXT NOT NULL, offer INTEGER NOT NULL, payload TEXT NOT NULL
-      ) STRICT;
-      CREATE INDEX IF NOT EXISTS room_delivery_recipient ON room_delivery_outbox(member_id, ordinal);`);
+    ensureSchema(sql);
     const keys = [];
     for (const table of ['room_fingerprint', 'room_delivery_key']) {
       const saved = db.prepare(`SELECT key FROM ${table} WHERE id = 1`).get();
