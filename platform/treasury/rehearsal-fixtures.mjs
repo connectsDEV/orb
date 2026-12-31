@@ -44,7 +44,24 @@ export function consentRoles({ lane, source, target }) {
     `${source.network}:fee-signer`, `${target.network}:fee-signer`];
 }
 
-export function cctpBurn() {
+export function cctpObservations(snapshot) {
+  const { target, forward } = routes.cctp;
+  const balance = snapshot.targetAvailable.padStart(8, '0');
+  return {
+    snapshot, burn: cctpBurn(),
+    quote: { at: snapshot.at, sourceDomain: forward.sourceDomain, destinationDomain: forward.targetDomain,
+      rows: [{ finalityThreshold: 1000, minimumFee: 1 }, { finalityThreshold: 2000, minimumFee: 0 }] },
+    destination: { epoch: target.epoch, at: snapshot.at, account: {
+      id: target.account, account_id: target.account, balances: [{
+        asset_code: 'USDC', asset_issuer: target.asset, asset_type: 'credit_alphanum4', is_authorized: true,
+        balance: `${balance.slice(0, -7)}.${balance.slice(-7)}`, limit: '2.0000000',
+        buying_liabilities: '0.0000000', selling_liabilities: '0.0000000',
+      }],
+    } },
+  };
+}
+
+function cctpBurn() {
   const { forward, sharedUnit } = routes.cctp;
   return { method: 'depositForBurnWithHook', destinationDomain: forward.targetDomain,
     burnToken: `0x${forward.burnToken.slice(24)}`, mintRecipient: `0x${forward.mintRecipient}`,

@@ -51,8 +51,21 @@ function snapshot(f, changes = {}) {
     feeBalances: { 'fixture-cctp-stellar-fee-purse': '1000000' }, ...changes };
 }
 
-function review(f, current = snapshot(f), burn = BURN, standardFee = '0') {
-  return observeCctpReserve(f.host, f.principals.observer, { snapshot: current, burn, standardFee });
+function readings(current) {
+  const { at } = current;
+  return { snapshot: current, burn: BURN,
+    quote: { at, sourceDomain: 26, destinationDomain: 27,
+      rows: [{ finalityThreshold: 2000, minimumFee: 0 }, { finalityThreshold: 1000, minimumFee: 1 }] },
+    destination: { at, epoch: 'fixture-stellar-1', account: { id: BENEFICIARY, account_id: BENEFICIARY,
+      balances: [{ asset_type: 'credit_alphanum4', asset_code: 'USDC', asset_issuer: 'fixture-stellar-native-usdc',
+        balance: current.targetAvailable === '20000000' ? '2.5000000' : '1.5000000', is_authorized: true,
+        limit: '2.7500000', selling_liabilities: '0.5000000', buying_liabilities: '0.2500000' }] } } };
+}
+
+function review(f, current = snapshot(f), burn = BURN, standardFee = 0) {
+  const evidence = readings(current);
+  evidence.quote.rows[0].minimumFee = standardFee;
+  return observeCctpReserve(f.host, f.principals.observer, { ...evidence, burn });
 }
 
 function grant(f, plan, id) {
@@ -122,7 +135,7 @@ test('CCTP preflight refuses incorrect burn intent before a treasury proposal ex
     [{ burnToken: `0x${'b2'.repeat(20)}` }, /burn token/],
     [{ amount: '999999' }, /burn amount/],
   ]) assert.throws(() => review(f, snapshot(f), { ...BURN, ...change }), refusal);
-  assert.throws(() => review(f, snapshot(f), BURN, '1'), /protocol fee/);
+  assert.throws(() => review(f, snapshot(f), BURN, 0.01), /protocol fee/);
   assert.throws(() => review(f, snapshot(f, { targetAvailable: '9999999' })), /not representable/);
   const overCap = snapshot(f);
   overCap.fees['arc-execution'] = '10000000000000001';
@@ -134,9 +147,41 @@ test('CCTP preflight refuses incorrect burn intent before a treasury proposal ex
   assert.deepEqual(f.host.propose(f.principals.proposer, REQUEST), { status: 'abstain', reason: 'reserve-covered' });
 });
 
+test('CCTP requires matching fee and recipient evidence at the reserve cut', t => {
+  const f = fixture(t);
+  const line = e => e.destination.account.balances[0];
+  for (const [alter, refusal] of [
+    [e => e.quote.at--, /fee observation/],
+    [e => e.quote.sourceDomain++, /fee observation/],
+    [e => e.quote.rows.shift(), /Standard protocol fee missing/],
+    [e => e.quote.rows.push(e.quote.rows[0]), /unambiguous/],
+    [e => { e.quote.rows[0].forwardFee = { low: 1 }; }, /unambiguous/],
+    [e => e.destination.at--, /account observation/],
+    [e => { e.destination.epoch = 'other'; }, /account observation/],
+    [e => { e.destination.account.account_id = 'other'; }, /account observation/],
+    [e => e.destination.account.balances.push(line(e)), /one authorized/],
+    [e => { line(e).asset_issuer = 'other'; }, /one authorized/],
+    [e => { line(e).is_authorized = false; }, /one authorized/],
+    [e => { line(e).balance = '1.50000000'; }, /seven-decimal/],
+    [e => { line(e).limit = '922337203685.4775808'; }, /Stellar range/],
+    [e => { line(e).selling_liabilities = '0.4999999'; }, /spendable reserve/],
+    [e => { line(e).buying_liabilities = '0.2500001'; }, /trustline capacity/],
+  ]) {
+    const evidence = readings(snapshot(f));
+    alter(evidence);
+    assert.throws(() => observeCctpReserve(f.host, f.principals.observer, evidence), refusal);
+  }
+  assert.throws(() => f.host.propose(f.principals.proposer, REQUEST), /No independent evidence/);
+});
+
 test('CCTP refusal fences an earlier reservation across restart', async t => {
   for (const [name, refuse, reason] of [
-    ['protocol fee', (f, current) => review(f, current, BURN, '1'), /protocol fee/],
+    ['protocol fee', (f, current) => review(f, current, BURN, 1), /protocol fee/],
+    ['trustline capacity', (f, current) => {
+      const evidence = readings(current);
+      evidence.destination.account.balances[0].limit = '2.7499999';
+      observeCctpReserve(f.host, f.principals.observer, evidence);
+    }, /trustline capacity/],
     ['forwarding hook', (f, current) => review(f, current, { ...BURN, hookData: `${HOOK}00` }), /recipient hook/],
     ['decimal remainder', (f, current) => review(f, { ...current, targetAvailable: '9999999' }), /not representable/],
     ['native fee', (f, current) => review(f, { ...current, fees: { ...current.fees,

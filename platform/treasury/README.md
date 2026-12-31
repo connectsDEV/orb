@@ -4,6 +4,8 @@
 
 For a controlled burn or OFT quote, publish through `observeCctpReserve` from `@bagle/treasury/cctp` or `observeOftPreflight` from `@bagle/treasury/oft`. A published refusal fences reservations for that lane until a strictly newer valid observation. A delayed, older review cannot supersede newer evidence. An OFT call rejected for an unrecognized lane or direction publishes nothing. Deployment identities, channel settings and delivery still require independent verification.
 
+For CCTP pass `{ snapshot, burn, quote, destination }`. The observer supplies a single cut: `quote.at` and `destination.at` equal `snapshot.at`. Bind `quote.sourceDomain` and `quote.destinationDomain` to Arc → Stellar and supply the [Circle fee rows](https://developers.circle.com/api-reference/cctp/all/get-burn-usdc-fees) as `quote.rows`, without optional forwarding estimates. Standard (2000) must have zero protocol fee; Fast is not a substitute. `destination.epoch` pins the target reset and `destination.account` uses the [Horizon account shape](https://developers.stellar.org/docs/data/apis/horizon/api-reference/resources/accounts/object) with the **fixture** account and asset identity as issuer. Spendable balance excludes selling liabilities. Outstanding buys consume trustline capacity before incoming credit. This checks decoded observations, not their origin, live deployment or delivery.
+
 ## Set up a controlled run
 
 Use one protected SQLite file for the project and all of its lanes, including across restarts and operator processes. The journal and role mapping belong to a trusted offline host, not the agent. Use Node 26.13.1 or newer.

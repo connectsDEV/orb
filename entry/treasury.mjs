@@ -17,7 +17,7 @@ import { ARTIFACT, EXERCISE, PROJECT, routes } from '../platform/treasury/index.
 import { openSkillAwardPreflight } from '../platform/treasury/award/preflight.mjs';
 import { observeCctpReserve } from '../platform/treasury/cctp/preflight.mjs';
 import { controlledOftPair, observeOftPreflight } from '../platform/treasury/oft/preflight.mjs';
-import { cctpBurn, consentRoles, journalFixture, oftQuote, receipts, snapshot } from '../platform/treasury/rehearsal-fixtures.mjs';
+import { cctpObservations, consentRoles, journalFixture, oftQuote, receipts, snapshot } from '../platform/treasury/rehearsal-fixtures.mjs';
 
 const CLI = fileURLToPath(new URL('../platform/treasury/reconcile.mjs', import.meta.url));
 const DAY = 86_400_000;
@@ -25,7 +25,7 @@ const ZERO = 'No external transaction, asset, fee or USD spend.';
 
 function review(f, reading) {
   const { host, roles: { observer } } = f;
-  if (reading.lane === 'cctp') return observeCctpReserve(host, observer, { snapshot: reading, burn: cctpBurn(), standardFee: '0' });
+  if (reading.lane === 'cctp') return observeCctpReserve(host, observer, cctpObservations(reading));
   if (reading.lane === 'oft') return observeOftPreflight(host, observer, reading, oftQuote(reading, controlledOftPair));
   return host.observe(observer, reading);
 }
@@ -92,17 +92,19 @@ function settle(f, plan, evidence, status) {
 function checkRailRefusals(f, reading) {
   const { host, roles: { observer } } = f;
   if (reading.lane === 'cctp') {
+    const evidence = cctpObservations(reading);
     for (const [changes, reason] of [[{ destinationDomain: 999 }, /destination domain/],
       [{ mintRecipient: `0x${'33'.repeat(32)}` }, /mintRecipient/],
       [{ destinationCaller: `0x${'33'.repeat(32)}` }, /destinationCaller/],
       [{ hookData: '0x00' }, /recipient hook/], [{ maxFee: '1' }, /protocol fee/]]) {
-      assert.throws(() => observeCctpReserve(host, observer, { snapshot: reading,
-        burn: { ...cctpBurn(), ...changes }, standardFee: '0' }), reason);
+      assert.throws(() => observeCctpReserve(host, observer, { ...evidence,
+        burn: { ...evidence.burn, ...changes } }), reason);
     }
-    assert.throws(() => observeCctpReserve(host, observer, { snapshot: { ...reading, targetAvailable: '10000001' },
-      burn: cctpBurn(), standardFee: '0' }), /not representable/);
+    assert.throws(() => review(f, { ...reading, targetAvailable: '10000001' }), /not representable/);
+    evidence.destination.account.balances[0].buying_liabilities = '0.0000001';
+    assert.throws(() => observeCctpReserve(host, observer, evidence), /trustline capacity/);
     abstains(f, reading, 'failed-preflight');
-    return 'Wrong domain, either forwarder binding, altered hook, protocol fee and nonrepresentable remainder rejected.';
+    return 'Wrong domain, either forwarder binding, altered hook, protocol fee, insufficient trustline capacity and nonrepresentable remainder rejected.';
   }
   if (reading.lane === 'oft') {
     const wrongPeer = structuredClone(controlledOftPair);
