@@ -81,7 +81,12 @@ test('a live-only process fences takeover until exit and never reopens a memory-
   let session;
   const remote = connectSidecar({ url, assignment: grant,
     WebSocket: memoryWebSocket(broker.accept), engine: { attached(id) { session = id; },
-      request: req => reply(req, cut), close() {} } });
+      request(req) {
+        if (req.op === 'checkpoint') return reply(req, cut);
+        if (req.op === 'advance') return reply(req, { events: [] });
+        return reply(req, { status: req.data.submissionId === 'original' ? 'applied' : 'rejected' });
+      },
+      close() {} } });
   await remote.ready;
   const exit = Promise.withResolvers();
   assert.throws(() => broker.sealLiveProcess(grant, grant.grant, exit.promise), code('forbidden'));
@@ -94,10 +99,12 @@ test('a live-only process fences takeover until exit and never reopens a memory-
     assert.throws(() => broker.sealLiveProcess({ ...grant, ...wrong }, session, exit.promise), code('forbidden'));
   }
   assert.throws(() => broker.sealLiveProcess(grant, session, exit.promise), code('conflict'));
-  const requests = [command('lookup', { submissionId: 'original' }), command('lookup', { submissionId: 'guest' }),
+  const requests = [command('lookup', { submissionId: 'original' }, 'first-receipt'),
+    command('lookup', { submissionId: 'guest' }, 'second-receipt'),
     command('advance', { tick: 5, serverTimeMs: 500, frames: [] })];
   const replies = await Promise.all(requests.map(request => broker.exchange(request)));
-  assert.deepEqual(replies.map(r => r.messageId), requests.map(r => r.messageId));
+  assert.deepEqual(replies, [reply(requests[0], { status: 'applied' }),
+    reply(requests[1], { status: 'rejected' }), reply(requests[2], { events: [] })]);
   assert.throws(() => contender.recoverOwner(grant.epoch), code('conflict'));
   assert(broker.ready);
   broker.freeze();

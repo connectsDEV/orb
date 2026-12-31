@@ -14,7 +14,8 @@ export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal
   let startedAt;
   let firstInputMs;
   let halting = false;
-  const awaitingCut = new Set();
+  const unsettled = new Map();
+  let awaitingCut = false;
   let lease;
   const assignment = { scope: { ...scope }, profile: { ...profile }, epoch };
   let requestBytes = 0;
@@ -59,6 +60,21 @@ export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal
     requireReady(result === true);
     return result;
   }
+  function settleItems() {
+    if (!awaitingCut) return;
+    awaitingCut = false;
+    for (const [id, pending] of unsettled) {
+      if (pending) continue;
+      const lookup = Promise.resolve().then(() => {
+        checkLive();
+        return reconcile(assignment.scope, id);
+      }).then(result => {
+        if (result?.submissionId === id && ['applied', 'rejected'].includes(result.status)) unsettled.delete(id);
+      }, () => {}); // Keep the unresolved ID fenced. Never redispatch.
+      unsettled.set(id, lookup);
+    }
+  }
+
   const race = {
     get halted() { return halting; },
     async binding(...args) {
@@ -75,7 +91,7 @@ export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal
       }
       // Native physics is autonomous after start. Keep the initial handshake,
       // every repeated sample, and the cut that settles a queued item.
-      if (firstInputMs !== undefined && awaitingCut.size === 0 && Object.keys(frames).length === 0) {
+      if (firstInputMs !== undefined && !awaitingCut && Object.keys(frames).length === 0) {
         checkLive();
         skippedEmpty++;
         return true;
@@ -83,17 +99,12 @@ export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal
       await accepted('advance', tick, frames);
       // A completed step lets the host look up native outcomes in Room order.
       // Never wait for a callback from the same Room turn or retransmit an item.
-      for (const id of awaitingCut) {
-        void Promise.resolve().then(() => {
-          checkLive();
-          return reconcile(assignment.scope, id);
-        }).catch(() => {}); // The original durable reservation remains unresolved.
-      }
-      awaitingCut.clear();
+      settleItems();
       return true;
     },
     enqueueItem(order) {
-      awaitingCut.add(order.submissionId);
+      unsettled.set(order.submissionId, null);
+      awaitingCut = true;
       return accepted('enqueue', order);
     },
     lookup: submission => command('lookup', submission),
@@ -154,6 +165,12 @@ export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal
           // and lookup of any action the native step already decided.
           await accepted('halt');
           checkLive();
+          // No later Room tick is guaranteed. Halt rejects anything not already
+          // consumed. Finish original-ID lookups outside the Room order.
+          settleItems();
+          await Promise.all(unsettled.values());
+          checkLive();
+          requireReady(unsettled.size === 0);
           const reply = await creator.request('close', {});
           checkLive();
           return reply;

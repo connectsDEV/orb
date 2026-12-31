@@ -11,7 +11,7 @@ const profile = { gameId: 'turbo-tots-kart', definitionVersion: 'kart-input/2' }
 const unavailable = { code: 'unavailable' };
 
 // Test endpoint at the private pipe boundary, not an engine or a simulation.
-async function channel(t, respond) {
+async function channel(t, respond, reconcile) {
   const lifetime = new AbortController();
   t.after(() => lifetime.abort());
   const calls = [];
@@ -36,7 +36,10 @@ async function channel(t, respond) {
   const assignment = broker.issueGrant();
   const lookups = [];
   const options = { scope, profile, epoch: assignment.epoch, seed: 77, pipe, signal: lifetime.signal, broker,
-    reconcile: (target, id) => lookups.push({ target, id }) };
+    reconcile(target, id) {
+      lookups.push({ target, id });
+      return reconcile ? reconcile(target, id) : { submissionId: id, status: 'applied' };
+    } };
   const race = await openKartEngine(options);
   const remote = connectSidecar({ url: 'wss://authority.invalid/game', assignment,
     WebSocket: memoryWebSocket(broker.accept), engine: race.engine });
@@ -108,7 +111,7 @@ test('enrollment drops early throttle and refuses an oversized seat without losi
   assert.deepEqual((await claim('x'.repeat(513))).result, { accepted: false });
   assert.deepEqual((await claim('host')).result, { accepted: true });
   const early = { seatId: 'host', generation: 1, epoch: 1, frame: 1, sampleTick: 1,
-    expiresAtMs: Date.now() + 100, value: { throttle: 1 } };
+    expiresAtMs: Date.now() + 100, value: { steer: 0, throttle: 1, brake: 0, drift: false } };
   const advance = (tick, sample) => send('advance',
     { tick, serverTimeMs: sample.expiresAtMs - 100, frames: [sample] }, `cut-${tick}`);
   await advance(1, early);
@@ -163,6 +166,11 @@ test('a read straddling halt keeps the decision and receipt, but cannot offer a 
         chargeId: 'single', deadlineMs } };
     }
     return { seq, result: op === 'lookup' ? 'applied' : true };
+  }, async (target, submissionId) => {
+    assert.deepEqual(target, scope);
+    assert.equal(ch.calls.at(-1), 'halt');
+    const { result } = await send('lookup', { submissionId }, 'terminal');
+    return { submissionId, status: result.status };
   });
   const { race, options } = ch;
   await race.start();
@@ -187,12 +195,30 @@ test('a read straddling halt keeps the decision and receipt, but cannot offer a 
   const held = { ...before, choices: [] };
   assert.deepEqual((await pendingRead).result, held);
   await closing.promise;
+  assert.deepEqual(ch.lookups, [{ target: scope, id: 'original' }]);
   assert.deepEqual((await project('halted')).result, held);
   assert.equal((await send('submit', { ...action, submissionId: 'late' }, 'late')).result.status, 'rejected');
   assert.equal((await send('lookup', { submissionId: 'original' }, 'receipt')).result.status, 'applied');
   assert.equal(ch.calls.filter(op => op === 'enqueue').length, 1);
   releaseClose.resolve({ result: {} });
   await closed;
+});
+
+test('an unresolved final receipt prevents orderly close without replaying the item', async t => {
+  const ch = await channel(t, ({ seq, op }) => ({ seq, result: op === 'read'
+    ? { tactical: false, phase: 'racing', standings: [], decisionId: 'item', chargeId: 'item', deadlineMs: null }
+    : true }), (_, submissionId) => ({ submissionId, status: 'proposed' }));
+  await ch.race.start();
+  const authority = { seatId: 'host', generation: 1 };
+  const send = (op, data) => ch.race.engine.request(message(op, data, op), ch.options.signal);
+  await send('membership', { change: 'claim', memberId: 'driver', authority });
+  await send('project', { memberId: 'driver', authority, tick: 0, serverTimeMs: Date.now() });
+  await send('submit', { ...authority, memberId: 'driver', submissionId: 'missing', revision: 1,
+    decisionId: 'item', deadlineMs: null, choice: { useItem: 'item' } });
+  await assert.rejects(ch.race.closeRoom({ scope, memberId: null, request: assert.fail }), unavailable);
+  assert.deepEqual(ch.lookups, [{ target: scope, id: 'missing' }]);
+  assert.equal(ch.calls.filter(op => op === 'enqueue').length, 1);
+  assert(ch.closed());
 });
 
 test('a late creator close reply cannot confirm a race interrupted during the final fence', async t => {
@@ -272,7 +298,8 @@ test('an autonomous empty tick needs no round trip, but fresh repeated motion st
   const authority = { seatId: 'host', generation: 1 };
   await send('membership', { change: 'claim', memberId: 'driver', authority }, 'claim');
   const issued = Date.now() + 1;
-  const motion = { ...authority, epoch: 1, frame: 0, sampleTick: 1, expiresAtMs: issued + 100, value: { steer: -0.5 } };
+  const motion = { ...authority, epoch: 1, frame: 0, sampleTick: 1, expiresAtMs: issued + 100,
+    value: { steer: -0.5, throttle: 1, brake: 0, drift: false } };
   for (const tick of [1, 2, 3, 4]) {
     await send('advance', { tick, serverTimeMs: issued + tick, frames: tick === 2 || tick === 3 ? [motion] : [] }, `race-${tick}`);
   }
