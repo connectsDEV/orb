@@ -105,13 +105,13 @@ test('two kart seats share one Room through an item commit, takeover and handbac
     assert.deepEqual(batch, [{ name: 'offer', value: offer }]);
     return (await client.request('claim', { offerId: offer.offerId })).result;
   }
-  const first = await claim(original, 'rival');
-  const other = await claim(wing, 'wing');
+  const originalLease = await claim(original, 'rival');
+  const wingLease = await claim(wing, 'wing');
   await original.request('observe', {});
   const { result: { revision, choices } } = await snapshot(original);
   assert.deepEqual(choices, [{ useItem: 'rival-pickup' }]);
   const { result: { revision: wingRevision } } = await snapshot(wing);
-  const wingView = projection(other, wingRevision, [{ useItem: 'wing-pickup' }]);
+  const wingView = projection(wingLease, wingRevision, [{ useItem: 'wing-pickup' }]);
   const unrelated = new Map([[wing, wingView], [spectator, projection(null)], [next, projection(null)]]);
   for (const [client, expected] of unrelated) {
     assert.deepEqual((await client.request('observe', {})).result, expected);
@@ -135,17 +135,17 @@ test('two kart seats share one Room through an item commit, takeover and handbac
     await unrelatedViews();
   }
 
-  const firstFrame = await sendFrame(original, first, 0, left);
-  const wingFrame = await sendFrame(wing, other, 0, right);
-  const press = { ...first, revision, key: 'one-press', choice: choices[0] };
-  await revoked(spectator.request('input', firstFrame));
-  await revoked(spectator.request('action', press));
-  await revoked(wing.request('input', firstFrame));
-  await revoked(wing.request('action', press));
+  const firstFrame = await sendFrame(original, originalLease, 0, left);
+  const wingFrame = await sendFrame(wing, wingLease, 0, right);
+  const press = { ...originalLease, revision, key: 'one-press', choice: choices[0] };
+  for (const client of [spectator, wing, next]) {
+    await revoked(client.request('input', firstFrame));
+    await revoked(client.request('action', press));
+  }
   await advance(1, [firstFrame, wingFrame], { rival: -1, wing: 1 });
 
-  const secondFrame = await sendFrame(original, first, 1, trimRight);
-  const wingSecond = await sendFrame(wing, other, 1, trimLeft);
+  const secondFrame = await sendFrame(original, originalLease, 1, trimRight);
+  const wingSecond = await sendFrame(wing, wingLease, 1, trimLeft);
   await assert.rejects(original.request('input', firstFrame), { code: 'stale' });
   const { result: proposed } = await original.request('action', press);
   assert.equal(proposed.status, 'proposed');
@@ -163,15 +163,20 @@ test('two kart seats share one Room through an item commit, takeover and handbac
   }
   await pollOriginal();
   assert.deepEqual(received, [receipt]);
-  assert.deepEqual((await snapshot(original)).result, projection(first, revision));
+  assert.deepEqual((await snapshot(original)).result, projection(originalLease, revision));
   await unrelatedViews();
 
-  const queued = await sendFrame(original, first, 2, left);
-  assert.deepEqual((await creator.request('revoke', first)).result, { status: 'vacant' });
-  assert.deepEqual((await snapshot(original)).result, projection(null));
+  async function expectProjection(client, view) {
+    assert.deepEqual((await client.poll()).map(event => event.result), [{ name: 'projection', value: view }]);
+    assert.deepEqual((await snapshot(client)).result, view);
+  }
+  const queued = await sendFrame(original, originalLease, 2, left);
+  assert.deepEqual((await creator.request('revoke', originalLease)).result, { status: 'vacant' });
+  await expectProjection(original, projection(null));
+  unrelated.set(original, projection(null));
   await revoked(original.request('input', { ...queued, frame: 3 }));
   await revoked(original.request('action', press));
-  await advance(3, [await sendFrame(wing, other, 2, right)], { rival: -0.5, wing: 1.5 });
+  await advance(3, [await sendFrame(wing, wingLease, 2, right)], { rival: -0.5, wing: 1.5 });
 
   async function checkTransfer(client, lease) {
     await revoked(client.request('input', queued));
@@ -180,31 +185,31 @@ test('two kart seats share one Room through an item commit, takeover and handbac
   }
   unrelated.delete(next);
   const takeover = await claim(next, 'rival');
-  assert(takeover.generation > first.generation);
-  assert.deepEqual((await snapshot(next)).result, projection(takeover, revision));
+  assert(takeover.generation > originalLease.generation);
+  await expectProjection(next, projection(takeover, revision));
   await checkTransfer(next, takeover);
   const takeoverFrame = await sendFrame(next, takeover, 0, right);
-  await advance(4, [takeoverFrame, await sendFrame(wing, other, 3, trimLeft)], { rival: 0.5, wing: 1 });
+  await advance(4, [takeoverFrame, await sendFrame(wing, wingLease, 3, trimLeft)], { rival: 0.5, wing: 1 });
   assert.deepEqual(await next.poll(), [], 'the replacement cannot receive the original holder’s receipt');
 
   assert.deepEqual((await creator.request('revoke', takeover)).result, { status: 'vacant' });
-  await advance(5, [await sendFrame(wing, other, 4, right)], { rival: 0.5, wing: 2 });
-  // Drain and check the former holder's revocation before requesting a fresh offer.
-  for (const { result } of await original.poll()) {
-    assert.deepEqual(result, { name: 'projection', value: projection(null) });
-  }
+  await expectProjection(next, projection(null));
+  unrelated.set(next, projection(null));
+  await advance(5, [await sendFrame(wing, wingLease, 4, right)], { rival: 0.5, wing: 2 });
+  unrelated.delete(original);
   const handback = await claim(original, 'rival');
   assert(handback.generation > takeover.generation);
+  await expectProjection(original, projection(handback, revision));
   await checkTransfer(original, handback);
   await revoked(next.request('input', { ...takeoverFrame, frame: 1 }));
   assert.deepEqual((await snapshot(next)).result, projection(null));
-  await advance(6, [await sendFrame(original, handback, 0, trimLeft), await sendFrame(wing, other, 5, trimLeft)],
+  await advance(6, [await sendFrame(original, handback, 0, trimLeft), await sendFrame(wing, wingLease, 5, trimLeft)],
     { rival: 0, wing: 1.5 });
   const final = await snapshot(original);
   assert.deepEqual(final.scope, scope);
   assert.equal(final.tick, startTick + 6);
   assert.deepEqual(final.result, projection(handback, revision));
-  const order = { ...first, memberId: original.memberId, chargeId: 'rival-pickup', submissionId: receipt.submissionId };
+  const order = { ...originalLease, memberId: original.memberId, chargeId: 'rival-pickup', submissionId: receipt.submissionId };
   assert.deepEqual(fixture.orders, [order]);
   assert.deepEqual(fixture.effects, [{ tick: startTick + 2, ...order }]);
   await pollOriginal();
