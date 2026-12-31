@@ -74,6 +74,16 @@ After one committed push and a confirmed cut the exercise kills the sidecar, att
 
 Ordinary focused checks: `node --test platform/deploy/deploy.test.mjs`. The controlled fixture does not count as the required developer-supplied non-showcase project, two-build review and rollback rehearsal.
 
+## Private discovery and remix
+
+`node --test platform/deploy/catalog.test.mjs` exercises two creators and a reader against real local release controllers. Use `openCatalog()` from `./catalog.mjs` in a trusted host only. It holds one in-memory private group; keep the catalog and deployments local, and give each authenticated participant only their own `enroll(alias)` result. A profile is a public alias inside this group, never a player identity.
+
+Register a reviewed active release with `catalog.register(member, { deployment, bundle, digest }, { title })`. Verify the owner, public content, attribution and licenses independently before registration. Registration is private until `member.share(id)`; `withdraw(id)` hides it again. `discover()` exposes only listing metadata and credit. `join(id)` admits the exact active build and provides public reads only; always call `end()`.
+
+Omitting `license` means play only. Set `license: 'CC-BY-4.0'` only with a verified grant covering **every** public file. `member.remix(id)` returns editable public bytes and source credit. Preserve the license, original credit, changes and attribution in the new work. Review and build the changed project separately, then register it with `from` set to the original draft. The host must check actual provenance; the catalog cannot detect unreported copying. It retains lineage, not server files, private room state or membership credentials.
+
+`block(alias)` separates members in both directions. `report(id)` queues a private report for `catalog.reports()`; host `takedown(id)` or owner `remove(id)` removes the listing and descendants. Catalog reads recheck access, including through forks. Removal cannot recall downloaded copies, delete the underlying deployment or revoke rights already granted. No public registry, persistent moderation or remote hosting.
+
 ## Two reviewed projects on local workerd
 
 With a separate local grant, the same TLS prerequisites and the [pinned standalone executable](../releases/beacon-binding.mjs) (`@cloudflare/workerd-windows-64` 1.20261223.1), run from Orbit:

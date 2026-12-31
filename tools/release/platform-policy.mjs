@@ -18,6 +18,7 @@ platform/bindings/three/demo.mjs platform/bindings/three/index.mjs platform/bind
 platform/cf/cloudflare.config.ts platform/cf/package-lock.json platform/cf/package.json platform/cf/project.mjs platform/cf/wrangler.config.ts
 platform/console/README.md
 platform/deploy/README.md platform/deploy/authority.test.mjs platform/deploy/bundle.mjs platform/deploy/cli.mjs platform/deploy/deploy.test.mjs platform/deploy/index.mjs platform/deploy/participant.mjs platform/deploy/peer.mjs platform/deploy/rehearse.mjs platform/deploy/simulation.mjs platform/deploy/tls.mjs
+platform/deploy/catalog.mjs platform/deploy/catalog.test.mjs
 platform/deploy/managed.mjs platform/deploy/managed.test.mjs
 platform/external-consent/README.md platform/fleet/README.md
 platform/godot/README.md platform/godot/addons/bagle_room/room_client.gd platform/godot/addons/bagle_room/strict_json.gd
