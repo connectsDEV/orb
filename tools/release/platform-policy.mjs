@@ -45,6 +45,26 @@ platform/sponsor/README.md
 platform/tenants/README.md platform/tenants/index.mjs platform/tenants/tenants.test.mjs
 platform/treasury/award/preflight.test.mjs platform/treasury/cctp/preflight.test.mjs platform/treasury/its/its.test.mjs platform/treasury/oft/preflight.test.mjs
 platform/wallet/browser.mjs platform/wallet/capture.mjs platform/wallet/check-artifacts.mjs platform/wallet/client.mjs platform/wallet/index.html platform/wallet/snapshot-events.mjs platform/wallet/wallet.test.mjs
+platform/unity/Protocol.Tests/Program.cs platform/unity/Protocol.Tests/Protocol.Tests.csproj
+platform/unity/com.bagle.room/README.md platform/unity/com.bagle.room/README.md.meta platform/unity/com.bagle.room/package.json platform/unity/com.bagle.room/package.json.meta
+platform/unity/com.bagle.room/Runtime.meta platform/unity/com.bagle.room/Runtime/Bagle.Room.asmdef platform/unity/com.bagle.room/Runtime/Bagle.Room.asmdef.meta
+platform/unity/com.bagle.room/Runtime/HttpsRoomCarrier.cs platform/unity/com.bagle.room/Runtime/HttpsRoomCarrier.cs.meta
+platform/unity/com.bagle.room/Runtime/RoomParticipant.cs platform/unity/com.bagle.room/Runtime/RoomParticipant.cs.meta
+platform/unity/com.bagle.room/Runtime/Protocol.meta platform/unity/com.bagle.room/Runtime/Protocol/RoomBinding.cs platform/unity/com.bagle.room/Runtime/Protocol/RoomBinding.cs.meta
+platform/unity/com.bagle.room/Runtime/Protocol/RoomSession.cs platform/unity/com.bagle.room/Runtime/Protocol/RoomSession.cs.meta
+platform/unity/com.bagle.room/Runtime/Protocol/RoomWire.cs platform/unity/com.bagle.room/Runtime/Protocol/RoomWire.cs.meta
+platform/unity/com.bagle.room/Samples~/Beacon/Beacon.unity platform/unity/com.bagle.room/Samples~/Beacon/Beacon.unity.meta
+platform/unity/com.bagle.room/Samples~/Beacon/BeaconPayload.cs platform/unity/com.bagle.room/Samples~/Beacon/BeaconPayload.cs.meta
+platform/unity/com.bagle.room/Samples~/Beacon/BeaconPlayer.cs platform/unity/com.bagle.room/Samples~/Beacon/BeaconPlayer.cs.meta
+platform/unreal/README.md platform/unreal/tests/RoomGateTest.cpp platform/unreal/BagleRoom/BagleRoom.uplugin
+platform/unreal/BagleRoom/Source/BagleRoom/BagleRoom.Build.cs platform/unreal/BagleRoom/Source/BagleRoom/Public/BagleRoomClient.h
+platform/unreal/BagleRoom/Source/BagleRoom/Private/BagleRoomClient.cpp platform/unreal/BagleRoom/Source/BagleRoom/Private/BagleRoomModule.cpp
+platform/unreal/BagleRoom/Source/BagleRoom/Private/RoomGate.h platform/unreal/BagleRoom/Source/BagleRoom/Private/RoomJson.h
+platform/unreal/BagleRoom/Source/BagleRoom/Private/RoomSocket.cpp platform/unreal/BagleRoom/Source/BagleRoom/Private/RoomSocket.h
+platform/unreal/BeaconSample/BeaconSample.uproject platform/unreal/BeaconSample/Config/DefaultEngine.ini
+platform/unreal/BeaconSample/Source/BeaconSample.Target.cs platform/unreal/BeaconSample/Source/BeaconSampleEditor.Target.cs
+platform/unreal/BeaconSample/Source/BeaconSample/BeaconSample.Build.cs platform/unreal/BeaconSample/Source/BeaconSample/BeaconSampleGameMode.cpp
+platform/unreal/BeaconSample/Source/BeaconSample/BeaconSampleGameMode.h platform/unreal/BeaconSample/Source/BeaconSample/BeaconSampleHUD.cpp platform/unreal/BeaconSample/Source/BeaconSample/BeaconSampleHUD.h
 platform/web.test.mjs
 `.trim().split(/\s+/u);
 

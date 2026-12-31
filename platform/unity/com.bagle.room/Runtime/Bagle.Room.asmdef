@@ -1,0 +1,6 @@
+{
+  "name": "Bagle.Room",
+  "rootNamespace": "Bagle.Room",
+  "overrideReferences": true,
+  "precompiledReferences": ["Newtonsoft.Json.dll"]
+}

@@ -10,3 +10,4 @@
 .env.*
 *.user
 *.local.json
+!/platform/unity/com.bagle.room/Samples~/

@@ -27,7 +27,9 @@ export async function workspace(t, paths) {
   await Promise.all([...paths].map(async path => put(path, await original(path))));
   return {
     root, cwd, put, original,
-    commit: () => (git('add', '--all'), git('commit', '-qm', 'local fixture'), git('rev-parse', 'HEAD')),
+    // The fixture owns this entire temporary tree. Global ignores such as *~
+    // must not remove explicitly selected package inputs like Unity's Samples~.
+    commit: () => (git('add', '--force', '--all'), git('commit', '-qm', 'local fixture'), git('rev-parse', 'HEAD')),
     run: (...args) => spawnSync(process.execPath, ['tools/release/source.mjs', ...args], {
       cwd, encoding: 'utf8', windowsHide: true,
     }),
