@@ -280,6 +280,13 @@ export async function openConditionalGame({ definition, scope, stamp, storage })
     check(await storage.readVersion() === version, 'unavailable');
   }
 
+  function fencedRead(read) {
+    return order(() => guarded(async () => {
+      await current();
+      return read();
+    }));
+  }
+
   async function commit() {
     const next = await storage.compareAndSwap(version, JSON.stringify(journal));
     check(id(next) && next !== version, 'unavailable');
@@ -337,20 +344,11 @@ export async function openConditionalGame({ definition, scope, stamp, storage })
       check(scopeValid(context?.scope) && scopeEqual(scope, context.scope), 'forbidden');
       return dispatch;
     } },
-    head: () => order(() => guarded(async () => {
-      await current();
-      return { owner: journal.owner, sequence: journal.sequence };
-    })),
+    head: () => fencedRead(() => ({ owner: journal.owner, sequence: journal.sequence })),
     // Wake debt is derived from the committed submissions and cleared only by
     // the same CAS path, not by an independent scheduler acknowledgment.
-    nextWake: () => order(() => guarded(async () => {
-      await current();
-      return pending.size ? 0 : null;
-    })),
-    alarm: () => order(() => guarded(async () => {
-      await current();
-      return Array.from(pending, terminal);
-    })),
+    nextWake: () => fencedRead(() => pending.size ? 0 : null),
+    alarm: () => fencedRead(() => Array.from(pending, terminal)),
     acknowledgeAlarm: submissionId => order(async () => {
       await guarded(current);
       check(submissions.has(submissionId), 'forbidden');

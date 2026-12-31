@@ -222,7 +222,24 @@ const amberMember = 'amber-member';
 const projection = request('project', 'projection', { memberId: amberMember, authority: amber, tick: 0, serverTimeMs: startMs });
 const statusOf = submissionId => request('lookup', 'lookup', { submissionId });
 
-async function conditionalMove(game, submissionId = 'first-sail') {
+function pauseWrite(phase) {
+  const entered = Promise.withResolvers();
+  const blocked = Promise.withResolvers();
+  let armed = false;
+  return {
+    arm() { armed = true; },
+    entered: entered.promise,
+    release: blocked.resolve,
+    async onWrite(point) {
+      if (armed && point === phase) {
+        entered.resolve();
+        await blocked.promise;
+      }
+    },
+  };
+}
+
+async function conditionalMove(game) {
   const dispatch = game.definition.exchange({ scope });
   assert.deepEqual((await dispatch(request('membership', 'join', { memberId: amberMember, change: 'join', authority: null }))).result,
     { accepted: true });
@@ -230,7 +247,7 @@ async function conditionalMove(game, submissionId = 'first-sail') {
     { accepted: true });
   const { result: { choices, decisionId } } = await dispatch(projection);
   assert.equal(choices[0].kind, 'sail');
-  return request('submit', 'submit', { ...amber, memberId: amberMember, submissionId,
+  return request('submit', 'submit', { ...amber, memberId: amberMember, submissionId: 'first-sail',
     revision: 1, decisionId, deadlineMs: null, choice: choices[0] });
 }
 
@@ -345,25 +362,20 @@ if (process.argv[2] === '--recover-bellwake') {
 
   test('a stale conditional alarm cannot clear the successor wake, and concurrent acquisition has one winner', optIn, async () => {
     const { open } = conditionalGames(await archivedDefinition());
-    let armed = false;
-    let entered, release;
-    const inWrite = new Promise(resolve => { entered = resolve; });
-    const blocked = new Promise(resolve => { release = resolve; });
-    const prior = await open(async point => {
-      if (armed && point === 'before') { entered(); await blocked; }
-    });
+    const barrier = pauseWrite('before');
+    const prior = await open(barrier.onWrite);
     const dispatch = prior.definition.exchange({ scope });
     await dispatch(await conditionalMove(prior));
-    armed = true;
+    barrier.arm();
     const stale = prior.acknowledgeAlarm('first-sail');
     const refused = assert.rejects(stale, { code: 'unavailable' });
-    await inWrite;
+    await barrier.entered;
     let winner;
     try {
       const results = await Promise.allSettled([open(), open()]);
       assert.deepEqual(results.filter(result => result.status === 'rejected').map(result => result.reason.code), ['unavailable']);
       winner = results.find(result => result.status === 'fulfilled').value;
-    } finally { release(); }
+    } finally { barrier.release(); }
     await refused;
     assert.deepEqual(await winner.alarm(), [{ submissionId: 'first-sail', status: 'applied' }]);
     await assert.rejects(dispatch(projection), { code: 'unavailable' });
@@ -371,26 +383,21 @@ if (process.argv[2] === '--recover-bellwake') {
 
   test('takeover while an append acknowledgment is in flight reconstructs the move only on the successor', optIn, async () => {
     const { open } = conditionalGames(await archivedDefinition());
-    let armed = false;
-    let entered, release;
-    const acknowledged = new Promise(resolve => { entered = resolve; });
-    const blocked = new Promise(resolve => { release = resolve; });
+    const barrier = pauseWrite('after');
     const calls = [];
-    const first = await open(async point => {
-      if (armed && point === 'after') { entered(); await blocked; }
-    }, calls);
+    const first = await open(barrier.onWrite, calls);
     const dispatch = first.definition.exchange({ scope });
     const move = await conditionalMove(first);
-    armed = true;
+    barrier.arm();
     const refused = assert.rejects(dispatch(move), { code: 'unavailable' });
-    await acknowledged;
+    await barrier.entered;
     try {
       const recovered = await open();
       const replay = recovered.definition.exchange({ scope });
       assert.equal((await recovered.head()).sequence, 3);
       assert.equal((await replay(projection)).result.public.turns, 1);
       assert.deepEqual((await replay(move)).result, { status: 'proposed' });
-    } finally { release(); }
+    } finally { barrier.release(); }
     await refused;
     assert.deepEqual(submits(calls), []);
   });
