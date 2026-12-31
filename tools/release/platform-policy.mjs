@@ -65,6 +65,7 @@ platform/treasury/award/preflight.test.mjs platform/treasury/cctp/preflight.test
 platform/treasury/its/preflight.mjs platform/treasury/its/preflight.test.mjs
 platform/treasury/oft/evidence.mjs platform/treasury/oft/evidence.test.mjs
 platform/wallet/browser.mjs platform/wallet/capture.mjs platform/wallet/check-artifacts.mjs platform/wallet/client.mjs platform/wallet/index.html platform/wallet/snapshot-events.mjs platform/wallet/wallet.test.mjs
+platform/wallet/operator.mjs platform/wallet/operator.test.mjs
 platform/unity/Protocol.Tests/Program.cs platform/unity/Protocol.Tests/Protocol.Tests.csproj
 platform/unity/com.bagle.room/README.md platform/unity/com.bagle.room/README.md.meta platform/unity/com.bagle.room/package.json platform/unity/com.bagle.room/package.json.meta
 platform/unity/com.bagle.room/Runtime.meta platform/unity/com.bagle.room/Runtime/Bagle.Room.asmdef platform/unity/com.bagle.room/Runtime/Bagle.Room.asmdef.meta

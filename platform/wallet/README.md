@@ -9,7 +9,7 @@ Identities, transaction metadata and public deposit and withdrawal amounts remai
 ## What runs without provisioning
 
 ```sh
-node --test platform/wallet/wallet.test.mjs platform/wallet/check-artifacts.test.mjs
+node --test platform/wallet/wallet.test.mjs platform/wallet/check-artifacts.test.mjs platform/wallet/operator.test.mjs
 node platform/wallet/check-artifacts.mjs <trusted-local-circuits-directory>
 ```
 
@@ -36,6 +36,15 @@ Both inputs use the exact compact UTF-8 bytes of `JSON.stringify(document)`, wit
 - **`bagle-wallet-capture/1`**: `format`, `fixture`, `token`, `registry`, `auditorId`, `auditorPublicKey`, `fromLedger`, `throughLedger`, and exactly two terminal `accounts` (`address`, `auditorId`, `spendingKey`, `viewingPublicKey`, `spendableBalance`, `receivingBalance`). `events` contains the original successful token contract records in canonical ledger/transaction/operation/event order: `type: "contract"`, `contractId`, numeric `ledger`, original decimal `id` (`TOID-eventIndex`), `txHash`, `topic` (base64 ScVal strings), and `value` (base64 ScVal). No private inputs. This bounded seam admits up to 100 events and 2 MiB, register/deposit/merge/transfer/withdraw only, a transfer only between the two holders, and deposit/withdrawal only with that holder on both public/confidential sides. Choose a dedicated fixture whose entire history fits; do not trim unrelated or unsupported rows to make a capture pass.
 
 Holder recovery uses the pinned SDK’s `deriveKeys`, `fetchEvents` and `StateEngine.sync` against the captured balances. The local event source returns one complete page with a scan cursor at the terminal ledger even when the last captured event is earlier; it never follows an external page. The holder’s result contains only its receiving and spendable amounts and the ledger checked. The auditor path checks the independent key against the reviewed registry binding before using the SDK’s `auditTransfer`/`auditWithdraw`, replaying just this exercise’s supported operations, and reconciling both terminal commitments using SDK points. Its result contains the scoped activity amounts, identities/metadata and balances without blindings. This is not the SDK’s unsupported general stateful auditor: delegations, clawback, unrelated activity, selective disclosure and arbitrary per-transaction grants are not accepted. The owner must still verify wrong/missing keys and actual absence of signing privilege under the isolated deployment, not just inspect the UI.
+
+## Rehearse a transfer hold without a wallet
+
+Use the Node-only `openWalletPreflight` in `operator.mjs` for **synthetic reservations only**. There is no network, signing, proof, transfer, or activation switch. This checks whether two operators can consume the same obligation, not whether a contract rejects a double spend.
+
+- Supply one trusted durable `path` for the exercise, the holder's exact `scopeBytes` and independently `approvedScopeDigest`, `clock` (UTC milliseconds), `limits` (`units` and `fees` as positive decimal strings), and distinct trusted host objects under `principals`: `owner`, `holder`, `operator`, `observer`. Never let a browser choose another database, role, clock or budget. Keep the original journal across processes; a missing or rolled-back journal is a hold, not a new allowance.
+- `grant(owner, request)` records a single-use decision. Use exactly `grantId`, `obligation`, `operation` (SHA-256 of the separately reviewed transfer terms), `artifact` (reviewed executable SHA-256), `recipient` (the other holder), `units`, `fees` and `expiresAt` (UTC milliseconds). Use lowercase hexadecimal digests and decimal strings for synthetic costs. Never use real balances, openings, keys or witness material. Retain the returned `binding` for reconciliation.
+- `reserve(holder, request)` claims the obligation with holder consent. `begin(operator, request)` records an **unknown** outcome, not a send. A lost response must not trigger another attempt. `stop(owner)` or `stop(holder)` prevents further use but preserves uncertainty. Use `inspect(operator)` or `inspect(observer)` to check held totals across restarts.
+- `reconcile(observer, { obligation, binding, outcome, evidence })` requires an independent observation of `applied` or `not-applied` and its unused SHA-256 digest. This is an assertion by the trusted observer, not verification of a ledger receipt. Either disposition consumes the original allowance. Close each handle with `close()`.
 
 ## Gates before a wallet trial
 
