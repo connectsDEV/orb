@@ -6,13 +6,12 @@ import { createHash } from 'node:crypto';
 import { copyFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
-const [revision, source, unpacked, output] = process.argv.slice(2);
-assert.equal(process.argv.length, 6, 'Expected REVISION VERIFIED_STAGE CLEAN_UNPACK NEW_CONSUMER');
+const [revision, source, unpacked, output, cliPath] = process.argv.slice(2);
+assert.equal(process.argv.length, 7, 'Expected REVISION VERIFIED_STAGE CLEAN_UNPACK NEW_CONSUMER NPM_CLI_JS');
 assert.match(revision, /^[a-f0-9]{40}$/u);
 const stage = realpathSync(source), tree = realpathSync(unpacked), consumer = resolve(output);
 const cli = join(import.meta.dirname, 'source.mjs');
-const npmRoot = join(dirname(process.execPath), 'node_modules/npm');
-const npm = join(npmRoot, 'bin/npm-cli.js');
+const npm = realpathSync(cliPath);
 const read = path => JSON.parse(readFileSync(path, 'utf8'));
 const hash = (path, method = 'sha256', format = 'hex') => createHash(method).update(readFileSync(path)).digest(format);
 const write = (file, value) => writeFileSync(join(consumer, file), `${JSON.stringify(value, null, 2)}\n`, { flag: 'wx' });
@@ -20,7 +19,7 @@ const npmRun = (cwd, ...args) => execFileSync(process.execPath, [npm, ...args, '
   '--no-audit', '--no-fund', '--no-update-notifier', '--strict-peer-deps'], { cwd, timeout: 300_000, maxBuffer: 8_000_000 });
 const verify = (...args) => execFileSync(process.execPath, [cli, ...args], { encoding: 'utf8', timeout: 60_000 });
 assert.equal(process.versions.node, '26.13.1');
-assert.equal(read(join(npmRoot, 'package.json')).version, '12.2.3');
+assert.equal(execFileSync(process.execPath, [npm, '--version'], { encoding: 'utf8' }).trim(), '12.2.3');
 verify('verify-platform', revision, stage);
 mkdirSync(consumer);
 const packs = join(consumer, 'packs');

@@ -54,12 +54,12 @@ Do not publish any output.
 Use Node 26.13.1, npm 12.2.3 and a fresh directory outside the checkout. Use only the reviewed offline cache for Kit, the renderer peers and the three `platform/releases` parser dependencies. No global links, install scripts or downloads. Keep the verified unpack intact until every tarball has been checked.
 
 ```sh
-node tools/release/install-consumer.mjs REVISION STAGE CLEAN_UNPACK NEW_CONSUMER
+node tools/release/install-consumer.mjs REVISION STAGE CLEAN_UNPACK NEW_CONSUMER NPM_CLI_JS
 cd NEW_CONSUMER
 node optional-consumer.mjs
 ```
 
-The installer runs the pack check for every reviewed package. It combines the Kit lock with the six exact runtime entries from the renderer lock, adds the verified local tarballs and refuses extra dependency paths, links or changed external versions, URLs or integrity pins. Save the resulting hashes privately. The consumer exercises public interfaces, not interactive renderer play, native execution or proof generation. Source-only packages stay inside the export: they need their original tree, integration files or dependency locks and have no standalone installation claim.
+Pass the trusted absolute `npm-cli.js` path for npm 12.2.3 as `NPM_CLI_JS`, not a project-supplied file. A system npm launcher can select a different version from the copy bundled with Node. The installer runs the pack check for every reviewed package. It combines the Kit lock with the six exact runtime entries from the renderer lock, adds the verified local tarballs and refuses extra dependency paths, links or changed external versions, URLs or integrity pins. Save the resulting hashes privately. The consumer exercises public interfaces, not interactive renderer play, native execution or proof generation. Source-only packages stay inside the export: they need their original tree, integration files or dependency locks and have no standalone installation claim.
 
 For the separate release exercise, use a second verified unpack, not the installed consumer. From its root install the parser lock with `npm ci --prefix platform/releases --offline --ignore-scripts --no-audit --no-fund`. Copy `tools/release/clean-rollback.mjs` from the reviewed checkout to this root. Run `node clean-rollback.mjs` and retain its UTF-8 JSON output outside the unpack. This first pass inspects the two built-in release plans and prepares their rollback records in memory. It does not publish, open a listener, admit a player or perform rollback.
 
