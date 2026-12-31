@@ -62,7 +62,7 @@ export function createZipperControl({clock, currentRun, canDrive, resetLocal}) {
       sample[axis] = amount;
     }
     refresh();
-    return lease !== undefined && port.submit(ticket, sample);
+    return lease !== undefined && port.submit(ticket, Object.freeze(sample));
   }
 
   function sample(native) {
