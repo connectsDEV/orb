@@ -1,0 +1,90 @@
+{
+  "repository": "snowmaker/under-the-street",
+  "revision": "a8bfd728ce18a61726455ac066bbdab09cd51c81",
+  "inputs": [
+    { "path": "CREDITS.md", "blob": "87f16ec5226a4d95602f154c6674f630993186cf", "role": "notice" },
+    { "path": "LICENSE", "blob": "d3c92700cc186b2cd6891e5e147fa8676d001956", "role": "notice" },
+    { "path": "LICENSE-ASSETS.md", "blob": "5cc39b0992cd37b3da3df9b082b718cbe53ae981", "role": "notice" },
+    { "path": "package-lock.json", "blob": "fa236621c4d5789627419b354f3447044cf993cb", "role": "lock" },
+    { "path": "package.json", "blob": "0e7aa8c5f136ea62af91aa27a47e91ebb6f9f398", "role": "lock" },
+    { "path": "scripts/build.mjs", "blob": "bdc9c53160b3a8538e1249333ebed52ca13952dc", "role": "source" },
+    { "path": "src/gpr.js", "blob": "6e9eb015776ffa40506f44da87a41d6b92d18cec", "role": "source" },
+    { "path": "src/ground-tools.js", "blob": "001f914746a19ed7e4ed3d0ca7bbb5546f0c778c", "role": "source" },
+    { "path": "src/main.js", "blob": "60ed1f530c68ae0941c0133141e7565d3035fe58", "role": "source" },
+    { "path": "src/simulation.js", "blob": "baf8d2fdafad9e1957128ef5679bfdfe5a499716", "role": "source" }
+  ],
+  "edits": [
+    {
+      "path": "src/main.js",
+      "offset": 0,
+      "remove": 0,
+      "insert": "import { createRadarCrew } from '../bagle-adapter.mjs';\n"
+    },
+    {
+      "path": "src/main.js",
+      "offset": 1306,
+      "remove": 0,
+      "insert": "const radar = createRadarCrew({ clock: () => Math.floor(performance.now()) });\nlet radarPublish, radarReceipt;\nfunction radarAvailable() {\n  const S = game.state;\n  return !qa && !document.hidden && !graphicsLost && mode === 'play' &&\n    game.tool === 3 && S?.started && !S.done && S.spec.tools.includes(3);\n}\nexport function connectRadarHost(publish) {\n  if (qa || radarPublish || typeof publish !== 'function') throw new Error('Radar host unavailable.');\n  radarPublish = publish;\n  return Object.freeze({\n    bind: grant => !!radarAvailable() && radar.bind(grant),\n    revoke: radar.revoke,\n    expire: radar.expire,\n    submit: (ticket, action) => !!radarAvailable() && radar.submit(ticket, action),\n  });\n}\n"
+    },
+    {
+      "path": "src/main.js",
+      "offset": 1332,
+      "remove": 0,
+      "insert": "  onRadar(S, tool, scanAtCart) {\n    if (radarPublish && radarAvailable()) radarReceipt = radar.step(S, tool, scanAtCart);\n  },\n"
+    },
+    {
+      "path": "src/main.js",
+      "offset": 2641,
+      "remove": 0,
+      "insert": "  radar.handBack();\n"
+    },
+    {
+      "path": "src/main.js",
+      "offset": 15653,
+      "remove": 19,
+      "insert": "{\n      radar.handBack();\n      secondary.cancel();\n    }"
+    },
+    {
+      "path": "src/main.js",
+      "offset": 21602,
+      "remove": 0,
+      "insert": "  if (radarReceipt) {\n    const receipt = radarReceipt;\n    radarReceipt = undefined;\n    radarPublish(receipt);\n  }\n"
+    },
+    { "path": "src/main.js", "offset": 23390, "remove": 0, "insert": "if (qa) " },
+    { "path": "src/main.js", "offset": 23414, "remove": 0, "insert": "if (qa) " },
+    { "path": "src/main.js", "offset": 23436, "remove": 0, "insert": "if (qa) " },
+    { "path": "src/main.js", "offset": 23657, "remove": 0, "insert": "if (qa) " },
+    { "path": "src/main.js", "offset": 24082, "remove": 0, "insert": "if (qa) " },
+    { "path": "src/main.js", "offset": 24194, "remove": 0, "insert": "if (qa) " },
+    {
+      "path": "src/simulation.js",
+      "offset": 18189,
+      "remove": 0,
+      "insert": "tool !== 3 || "
+    },
+    {
+      "path": "src/simulation.js",
+      "offset": 18254,
+      "remove": 17,
+      "insert": "    const minutesDebited = 5;\n    S.clock += minutesDebited;"
+    },
+    {
+      "path": "src/simulation.js",
+      "offset": 18454,
+      "remove": 0,
+      "insert": "    return minutesDebited;\n"
+    },
+    {
+      "path": "src/simulation.js",
+      "offset": 18458,
+      "remove": 0,
+      "insert": "  function scanAtCart() {\n    return scan(S.cart.x * PX);\n  }\n"
+    },
+    {
+      "path": "src/simulation.js",
+      "offset": 22217,
+      "remove": 0,
+      "insert": "        if (tool === 3) UT.onRadar?.(S, tool, scanAtCart);\n"
+    }
+  ]
+}
