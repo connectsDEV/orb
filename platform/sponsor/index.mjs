@@ -234,7 +234,7 @@ export function openSponsorship({ directory, approval, approvedDigest }, {
     const attemptId = id(), decisionId = alias(pins.releaseId, ...scopeKeys.map(key => scope[key]), binding.seatId, binding.revision);
     const messages = makeMessages({ activity, publicState: first.publicState });
     const deadline = Math.min(expiresAt, first.deadline);
-    if (admitAttempt && admitAttempt(deadline) !== true) return { status: 'denied' };
+    if (admitAttempt && admitAttempt(deadline, attemptId) !== true) return { status: 'denied' };
     const remaining = deadline - Date.now();
     if (remaining <= 0) return { status: 'late' };
     const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(Math.min(remaining, 2_147_483_647))]);

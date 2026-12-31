@@ -154,8 +154,16 @@ for (const delivery of ['lost', 'measured']) test(`managed ${delivery} reply ret
     for (const role of ['creator', 'payer', 'recipient']) book.consent(actors[role], request);
     return request;
   }
-  let action, request, phaseAtGateway;
+  let action, request, phaseAtGateway, alternate;
   const f = await setup(t, { operator: actors.operator, servedModel: 'vendor/model', agentService: null, openAdapter(config, hooks) {
+    if (alternate) {
+      const directory = `${config.directory}-alternate`;
+      if (alternate === 'standalone') {
+        t.after(() => rmSync(directory, { recursive: true, force: true }));
+        return openSponsorship({ ...config, directory }, { ...hooks, completeSynthetic: () => complete(2) });
+      }
+      return first.openAllocation(actors.operator, request, { ...config, directory }, hooks);
+    }
     if (request) return first.openAllocation(actors.operator, request, config, hooks);
     const { approval } = config;
     const quote = managedQuote(approval.scope, approval.funding.pins.releaseId, approval.otari.servedModel, '0.0102391');
@@ -235,6 +243,19 @@ for (const delivery of ['lost', 'measured']) test(`managed ${delivery} reply ret
     const otherPin = f.adapter.attestStatement(actors.auditor, { ...pin, statementPin: digest(otherBill) });
     assert.throws(() => f.adapter.reconcileStatement(actors.operator, otherPin,
       { usage: [unrelated], statement: otherBill }), /unresolved/);
+    // A genuine receipt in a separate store under identical terms cannot
+    // resolve the missing receipt from the managed dispatch.
+    alternate = 'standalone';
+    await f.restart();
+    f.activate();
+    await f.run(await f.reserve());
+    alternate = 'recovery';
+    await f.restart();
+    const replacement = managedEvidence(f.read());
+    const substituted = f.adapter.attestStatement(actors.auditor,
+      { dispatchId: held.dispatchId, statementPin: digest(replacement.statement) });
+    assert.throws(() => f.adapter.reconcileStatement(actors.operator, substituted,
+      { usage: [replacement.row], statement: replacement.statement }), /not the original dispatched attempt/);
     assert.throws(() => second.reserve(actors.operator, fresh), /aggregate/);
     assert.deepEqual(second.read(actors.auditor, action.obligation), held);
   } else {
@@ -298,11 +319,8 @@ test('managed evidence compares only separately billed hosted costs, never the t
   bundled.activate();
   await bundled.run(await bundled.reserve());
   const included = bundled.read();
-  const [attempt] = included.attempts;
   const terms = { ...quote, scope: included.scope, allocationId: included.allocationId };
-  const usageRow = { ...row, request_group_id: attempt.requestGroupId };
-  const bill = { ...statement, allocationId: included.allocationId,
-    rows: [{ receiptId: attempt.receiptId, generationId: attempt.requestGenerationId, payer: 'operator-balance', usageRow }] };
+  const { row: usageRow, statement: bill } = managedEvidence(included);
   const held = compareManaged({ charges: included, effects: bundled.effects(), quote: terms, usage: [usageRow], statement: bill },
     { quotePin: digest(terms), statementPin: digest(bill) });
   assert.equal(held.reason, 'compute-already-included');

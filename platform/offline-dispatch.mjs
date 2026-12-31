@@ -91,6 +91,9 @@ export function openOfflineDispatch({ path, policy: terms, policyDigest, adapter
         FOREIGN KEY (grant_digest) REFERENCES w_dispatch_grant(digest)
       ) STRICT;
     `);
+    if (profile.validAttempt) db.exec(`CREATE TABLE IF NOT EXISTS w_dispatch_attempt (
+      obligation TEXT PRIMARY KEY REFERENCES w_dispatch_claim(obligation), attempt_id TEXT NOT NULL UNIQUE
+    ) STRICT`);
     sql('INSERT OR IGNORE INTO w_dispatch_policy (singleton, digest) VALUES (1, ?)').run(policyDigest);
     requireDispatch(sql('SELECT digest FROM w_dispatch_policy').get().digest === policyDigest, 'registry belongs to a different policy');
   } catch (error) {
@@ -262,7 +265,7 @@ export function openOfflineDispatch({ path, policy: terms, policyDigest, adapter
         return recoveryStatus(row, now).phase;
       });
     },
-    dispatch(actor, request) {
+    dispatch(actor, request, attemptId) {
       authorize(actor, 'operator');
       return atomic(now => {
         const { action, binding } = requestFor(request, now);
@@ -272,6 +275,10 @@ export function openOfflineDispatch({ path, policy: terms, policyDigest, adapter
         withinLimits(now);
         // This commit is the simulated send, not permission to send a real transaction. A lost reply stays unknown.
         sql("UPDATE w_dispatch_claim SET phase = 'unknown' WHERE obligation = ?").run(action.obligation);
+        if (profile.validAttempt) {
+          requireDispatch(profile.validAttempt(attemptId), 'original attempt required');
+          sql('INSERT INTO w_dispatch_attempt (obligation, attempt_id) VALUES (?, ?)').run(action.obligation, attemptId);
+        }
         return status({ ...row, phase: 'unknown' });
       });
     },
@@ -296,6 +303,10 @@ export function openOfflineDispatch({ path, policy: terms, policyDigest, adapter
       requireDispatch(observation, 'exact independent attestation required on this handle');
       return atomic(() => {
         const row = unknownFor(observation);
+        if (profile.validAttempt) {
+          const attempt = sql('SELECT attempt_id FROM w_dispatch_attempt WHERE obligation = ?').get(row.obligation);
+          requireDispatch(attempt && attempt.attempt_id === observation.attemptId, 'not the original dispatched attempt');
+        }
         if (profile.checkObservation) profile.checkObservation(observation, claimedAction(row), requireDispatch);
         checkExposure(row, observation);
         const { assetStroops, feeStroops, usdMicros } = observation.actual;

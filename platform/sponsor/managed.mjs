@@ -56,7 +56,10 @@ const profile = {
     grant.executableHash === policy.executableHash && validAction(grant.actions[0], policy) &&
     grant.parameterHash === digest(grant.actions[0]),
   claimScope: () => '',
-  validObservation: observation => hexId(observation.obligation) && observation.outcome === 'confirmed' && usdOnly(observation.actual),
+  validAttempt: hexId,
+  reportFields: ['attemptId'],
+  validObservation: observation => hexId(observation.obligation) && hexId(observation.attemptId) &&
+    observation.outcome === 'confirmed' && usdOnly(observation.actual),
   canConsent: (actor, actors) => consents.some(role => actors[role] === actor),
   consentRole: (actor, actors) => consents.find(role => actors[role] === actor),
   stopScope(actor, actors, authorize) { authorize(actor, 'owner', 'operator', ...consents); },
@@ -79,16 +82,18 @@ export function openManagedDispatch(config, principals, clock = Date.now) {
       units(quote.feeUsd) === (services.bagleFee ? BigInt(services.bagleFee.quantity) * units(services.bagleFee.rate) : 0n),
     'Managed request differs from sponsorship.');
     const recoveryOnly = book.reservationPhase(actor, pinned) !== 'reserved';
-    let decisionDeadline;
+    let decisionDeadline, attemptId;
     const allocation = openSponsorship(sponsorship, {
       ...hooks, recoveryOnly,
-      admitAttempt(deadline) {
+      admitAttempt(deadline, id) {
+        if (book.reservationPhase(actor, pinned) !== 'reserved') return false;
         decisionDeadline = deadline;
-        return book.reservationPhase(actor, pinned) === 'reserved';
+        attemptId = id;
+        return true;
       },
       completeSynthetic(body, signal) {
         // Recheck atomically at handoff. A gateway reply is not independent payer evidence.
-        book.dispatch(actor, pinned);
+        book.dispatch(actor, pinned, attemptId);
         insist(Date.now() < decisionDeadline, 'Managed decision expired during dispatch.');
         return completeSynthetic(body, signal);
       },
@@ -116,7 +121,7 @@ export function openManagedDispatch(config, principals, clock = Date.now) {
       insist(result.status === 'fixture-matched' && result.rows.length === 1, 'Managed statement remains unresolved.');
       const actual = { assetStroops: '0', feeStroops: '0', usdMicros: String(ceilingMicros(units(result.comparisonUsd))) };
       const evidence = book.attest(auditor, { obligation, dispatchId: pin.dispatchId, outcome: 'confirmed',
-        evidenceDigest: pin.statementPin, actual });
+        attemptId: result.rows[0].attemptId, evidenceDigest: pin.statementPin, actual });
       return book.reconcile(actor, evidence);
     }
     return Object.freeze({ ...allocation, attestStatement, reconcileStatement });

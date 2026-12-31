@@ -12,6 +12,8 @@ Obtain separate creator, payer and recipient consent before `reserve`. Use `open
 
 A comparison alone leaves the full cap held. On the original allocation or its recovery handle, call `attestStatement(auditor, { dispatchId, statementPin })` with the original dispatch ID and the digest of the independently checked synthetic statement. On that same handle, call `reconcileStatement(operator, attestation, { usage, statement })`. A single matched attempt replaces the hold once with the provider cost plus separate fee rounded up together to whole USD micros. The confirmed amount still counts against the shared ceiling. Missing receipts, mismatched pins or unresolved charges leave the full cap held. After reopening, obtain a fresh attestation if still unknown. This confirms only fixture cost exposure, not game delivery or a collectible charge.
 
+The journal records the original attempt ID before the synthetic provider sees the request. A receipt from another attempt under identical terms cannot settle it. Older unknown dispatches without this binding stay held.
+
 ## Compare hosted Otari charges offline
 
 `compareManaged({ charges, effects, quote, usage, statement }, { quotePin, statementPin })` from `@bagle/sponsor/managed` checks a **controlled, redacted fixture**, not an invoice or payment instruction. Use `read(operator)` and `readEffects(operator)` from the same adapter. Pin the approved quote and independently obtained statement with `digest` before comparison. The quote binds the scope, allocation, provider, model, total USD cap, cumulative `meterCapsUsd` for input, cache read, cache write and output, and separate fee per measured attempt. A bundled agent service is ineligible. The optional fee must match the previously declared Bagle fee.
