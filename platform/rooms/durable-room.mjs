@@ -51,17 +51,18 @@ export class DurableRoom {
     check(!this.#poisoned, 'unavailable');
     if (!this.#prepared) {
       if (!creating && !this.storage.sql.exec("SELECT 1 FROM sqlite_schema WHERE name = 'rooms'").next().value) return null;
-      const { definition: game, nextWake, clock = Date.now, control, onAlarm } = await this.openGame(this.scope);
+      const { definition: game, nextWake, clock = Date.now, control, onAlarm, assertCurrent } = await this.openGame(this.scope);
       check(typeof nextWake === 'function' && typeof clock === 'function', 'unavailable');
       const definition = gameDefinition(game);
       check(definition.public.projectId === this.scope.projectId && definition.public.buildId === this.scope.buildId, 'unsupported_game');
       const store = openDurableJournal(this.storage, () => {
         this.#poisoned = true;
         this.onStorageFailure?.();
-      });
-      this.#prepared = { definition, store, clock, nextWake, control, onAlarm,
+      }, assertCurrent);
+      this.#prepared = { definition, store, clock, nextWake, control, onAlarm, assertCurrent,
         graceMs: this.graceMs, idleMs: this.idleMs, exchangeTimeoutMs: this.exchangeTimeoutMs };
     }
+    this.#prepared.assertCurrent?.();
     if (this.#room) return this.#room;
     const { store, definition } = this.#prepared;
     const snapshot = store.load(this.scope);
@@ -186,7 +187,7 @@ export class DurableRoom {
       socket.close(1008, 'Authorization expired');
     }
     await room.settleClock(true);
-    await this.#prepared.onAlarm?.({ tick: room.tick, serverTimeMs: room.time });
+    await this.#prepared.onAlarm?.({ tick: room.tick, serverTimeMs: room.time }, room);
     await this.schedule();
   }
 

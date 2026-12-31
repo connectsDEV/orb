@@ -5,17 +5,23 @@ import {
 const schema = `
   CREATE TABLE IF NOT EXISTS recoverable_game_head (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-    binding TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence >= 0)
+    binding TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence >= 0), owner INTEGER NOT NULL
   ) STRICT;
   CREATE TABLE IF NOT EXISTS recoverable_game_log (
     sequence INTEGER PRIMARY KEY CHECK (sequence > 0),
     binding TEXT NOT NULL, message_id TEXT NOT NULL UNIQUE,
     request TEXT NOT NULL, reply TEXT
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS recoverable_game_reads (
+    message_id TEXT PRIMARY KEY, request TEXT NOT NULL, reply TEXT NOT NULL
   ) STRICT;`;
 
 // An advance is a read for this build: it has no timed turns, frames or events.
 const mutation = new Set(['membership', 'submit', 'checkpoint']);
 const member = ({ memberId, authority }) => id(memberId) && (authority === null || authorityValid(authority));
+const validFrame = frame => fields(frame, ['seatId','generation','epoch','frame','sampleTick','expiresAtMs','value']) &&
+  id(frame.seatId) && int(frame.generation, 1) && int(frame.epoch, 1) && int(frame.frame) &&
+  int(frame.sampleTick) && int(frame.expiresAtMs) && frame.value === null;
 const validData = {
   membership: data => fields(data, ['memberId', 'change', 'authority']) && member(data) &&
     (['join', 'leave'].includes(data.change) ? data.authority === null :
@@ -29,7 +35,7 @@ const validData = {
   project: data => fields(data, ['memberId', 'authority', 'tick', 'serverTimeMs']) && member(data) &&
     int(data.tick) && int(data.serverTimeMs),
   advance: data => fields(data, ['tick', 'serverTimeMs', 'frames']) && int(data.tick) &&
-    int(data.serverTimeMs) && Array.isArray(data.frames),
+    int(data.serverTimeMs) && Array.isArray(data.frames) && data.frames.every(validFrame),
 };
 const validResult = {
   membership: result => fields(result, ['accepted']) && typeof result.accepted === 'boolean',
@@ -57,12 +63,13 @@ export function openRecoverableGame({ definition, scope, stamp, storage }) {
   const binding = canonical({ scope, stamp });
   const { sql } = storage;
   const first = (statement, ...parameters) => sql.exec(statement, ...parameters).toArray()[0];
-  const head = () => first('SELECT binding, sequence FROM recoverable_game_head WHERE singleton = 1');
+  const head = () => first('SELECT binding, sequence, owner FROM recoverable_game_head WHERE singleton = 1');
   sql.exec(schema);
   if (!head()) {
     storage.transactionSync(() => {
-      check(!first('SELECT sequence FROM recoverable_game_log LIMIT 1'), 'unavailable');
-      sql.exec('INSERT INTO recoverable_game_head VALUES (1, ?, 0) ON CONFLICT(singleton) DO NOTHING', binding);
+      check(!first('SELECT sequence FROM recoverable_game_log LIMIT 1') &&
+        !first('SELECT message_id FROM recoverable_game_reads LIMIT 1'), 'unavailable');
+      sql.exec('INSERT INTO recoverable_game_head VALUES (1, ?, 0, 0) ON CONFLICT(singleton) DO NOTHING', binding);
     });
   }
   const saved = head();
@@ -119,6 +126,16 @@ export function openRecoverableGame({ definition, scope, stamp, storage }) {
     remember(request, row.request, reply);
   }
   check(sequence === saved.sequence, 'unavailable');
+  // An equal log length is not a lease: reopening fences the earlier owner
+  // even before the first mutation by its successor.
+  const owner = storage.transactionSync(() => {
+    const row = first(`UPDATE recoverable_game_head SET owner = owner + 1
+      WHERE singleton = 1 AND binding = ? AND sequence = ? AND owner = ? RETURNING owner`,
+    binding, sequence, saved.owner);
+    check(int(row?.owner, 1), 'unavailable');
+    return row.owner;
+  });
+  const pending = new Set();
 
   function guarded(work) {
     check(!poisoned, 'unavailable');
@@ -128,7 +145,7 @@ export function openRecoverableGame({ definition, scope, stamp, storage }) {
 
   function current() {
     const row = head();
-    check(row?.binding === binding && row.sequence === sequence, 'unavailable');
+    check(row?.binding === binding && row.sequence === sequence && row.owner === owner, 'unavailable');
   }
 
   function dispatch(request) {
@@ -139,11 +156,23 @@ export function openRecoverableGame({ definition, scope, stamp, storage }) {
       check(prior.text === canonical(request), 'conflict');
       return guarded(() => { current(); return decode(prior.reply); });
     }
-    if (!mutation.has(request.op)) {
-      return guarded(() => { current(); return decode(invoke(request)); });
-    }
-
     const text = canonical(request);
+    const recorded = guarded(() => {
+      current();
+      return first('SELECT request, reply FROM recoverable_game_reads WHERE message_id = ?', request.messageId);
+    });
+    if (recorded) {
+      check(recorded.request === text, 'conflict');
+      return decode(recorded.reply);
+    }
+    if (!mutation.has(request.op)) {
+      return guarded(() => storage.transactionSync(() => {
+        current();
+        const reply = invoke(request);
+        sql.exec('INSERT INTO recoverable_game_reads VALUES (?, ?, ?)', request.messageId, text, reply);
+        return decode(reply);
+      }));
+    }
     // Use the same stable JSON input live and on replay (including key order).
     request = decode(text);
     const previous = submission(request, 'conflict');
@@ -151,7 +180,7 @@ export function openRecoverableGame({ definition, scope, stamp, storage }) {
       const next = sequence + 1;
       storage.transactionSync(() => {
         const updated = first(`UPDATE recoverable_game_head SET sequence = ?
-          WHERE singleton = 1 AND binding = ? AND sequence = ? RETURNING sequence`, next, binding, sequence);
+          WHERE singleton = 1 AND binding = ? AND sequence = ? AND owner = ? RETURNING sequence`, next, binding, sequence, owner);
         check(updated?.sequence === next, 'unavailable');
         sql.exec('INSERT INTO recoverable_game_log VALUES (?, ?, ?, ?, NULL)', next, binding, request.messageId, text);
       });
@@ -165,7 +194,9 @@ export function openRecoverableGame({ definition, scope, stamp, storage }) {
         check(updated?.sequence === sequence, 'unavailable');
       });
       remember(request, text, reply);
-      return decode(reply);
+      const response = decode(reply);
+      if (request.op === 'submit' && response.result.status === 'proposed') pending.add(request.data.submissionId);
+      return response;
     });
   }
 
@@ -175,8 +206,14 @@ export function openRecoverableGame({ definition, scope, stamp, storage }) {
       guarded(current);
       return dispatch;
     } },
-    // DurableRoom schedules after commands, even when the room kept a proposed
-    // receipt after an unavailable exchange. Refuse servicing that owner further.
-    nextWake() { guarded(current); return null; },
+    assertCurrent() { guarded(current); },
+    nextWake() { guarded(current); return pending.size ? 0 : null; },
+    async onAlarm(_, room) {
+      for (const submissionId of pending) {
+        const { status } = await room.lookup(submissionId);
+        if (status !== 'proposed') await room.acknowledge(submissionId, status);
+        pending.delete(submissionId);
+      }
+    },
   };
 }

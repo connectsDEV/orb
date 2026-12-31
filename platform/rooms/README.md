@@ -19,7 +19,11 @@ write or ambiguous acknowledgment fences the handle. Reopen the same database
 and reconcile the existing submission; a room reservation without a committed
 game command must stay unresolved. Do not use this replay model for external
 calls, payments, wall-clock decisions or games with nondeterministic effects.
-The whole log is retained for this short match, with no compaction.
+The whole log and read receipts are retained for this short match, with no
+compaction. Opening a new owner fences the previous handle, including writes
+to the room journal. The live alarm reconciles submitted moves by outcome
+lookup; it never replays a provider operation. Local reads and writes here do
+not measure bucket traffic or imply a distributed lease.
 
 After separate approval, point `BAGLE_BELLWAKE_B_DIR` at a trusted immutable
 local directory containing the reviewed `server.mjs` and `rules.mjs`. From

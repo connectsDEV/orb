@@ -205,12 +205,12 @@ if (process.argv[2] === '--recover-bellwake') {
 
       const staleCalls = [];
       const stale = open({ definition: instrument(definition, staleCalls) }).definition.exchange({ scope });
-      const cut = game(request('checkpoint', 'cut', { tick: 7 })).result;
+      assert.throws(() => game(join), { code: 'unavailable' });
+      const cut = stale(request('checkpoint', 'cut', { tick: 7 })).result;
+      const fresh = open().definition.exchange({ scope });
       assert.throws(() => stale({ ...claim, messageId: 'late-claim' }), { code: 'unavailable' });
       assert.throws(() => stale(claim), { code: 'unavailable' });
-      assert.deepEqual(staleCalls.map(({ messageId }) => messageId), [claim.messageId, join.messageId]);
-
-      const fresh = open().definition.exchange({ scope });
+      assert.deepEqual(staleCalls.map(({ messageId }) => messageId), [claim.messageId, join.messageId, 'cut']);
       assert.deepEqual(fresh(claim).result, { accepted: false });
       assert.deepEqual(fresh(request('restore', 'restore', cut)).result, { restored: true });
       assert.deepEqual(fresh(request('restore', 'wrong-cut', { ...cut, tick: 8 })).result, { restored: false });
@@ -224,6 +224,52 @@ if (process.argv[2] === '--recover-bellwake') {
       assert.deepEqual(reopened(request('lookup', 'lookup', { submissionId: 'attempt' })).result, { status: 'rejected' });
       db.prepare("UPDATE recoverable_game_log SET reply = replace(reply, 'false', 'true') WHERE message_id = ?").run(claim.messageId);
       assert.throws(() => open(), { code: 'unavailable' });
+    } finally { db.close(); }
+  });
+
+  test('recorded reads survive intervening mutations and restart; invalid frames never enter the game', optIn, async () => {
+    const definition = await archivedDefinition();
+    const db = new DatabaseSync(':memory:');
+    try {
+      const options = { definition, scope, stamp: artifactStamp(definition), storage: localStorage(db) };
+      const open = () => openRecoverableGame(options).definition.exchange({ scope });
+      const game = open();
+      const read = request('restore', 'read', { checkpointId: `${scope.roomId}:1`, tick: 1 });
+      assert.equal(game(read).result.restored, false);
+      assert.throws(() => game(request('checkpoint', 'read', { tick: 1 })), { code: 'conflict' });
+      game(request('checkpoint', 'new', { tick: 1 }));
+      const reopened = open();
+      assert.equal(reopened(read).result.restored, false);
+      assert.equal(reopened({ ...read, messageId: 'again' }).result.restored, true);
+      const frame = { seatId: 'amber', generation: 1, epoch: 1, frame: 0, sampleTick: 0, expiresAtMs: 1, value: null };
+      for (const bad of [null, { ...frame, value: 5 }, { ...frame, unexpected: 1 }]) {
+        assert.throws(() => reopened(request('advance', 'advance', { tick: 1, serverTimeMs: 1, frames: [bad] })), { code: 'forbidden' });
+      }
+      assert.deepEqual(reopened(request('advance', 'advance', { tick: 1, serverTimeMs: 1, frames: [frame] })).result.events, []);
+    } finally { db.close(); }
+  });
+
+  test('live alarms reconcile three consecutive sails and a successor fences the original owner before close', optIn, async () => {
+    const definition = await archivedDefinition();
+    const db = new DatabaseSync(':memory:');
+    try {
+      const room = harness(db, definition, []);
+      await room.create(selection);
+      const a = await claim(room, 'Ada', 'amber');
+      const b = await claim(room, 'Bert', 'teal');
+      for (const [i, player] of [a, b, a].entries()) {
+        const move = await nextAction(room, player, `sail-${i}`);
+        const { result } = await command(room, player.link, 'action', move);
+        assert.equal(result.status, 'proposed');
+        assert.ok(await room.storage.getAlarm());
+        await room.alarm();
+        assert.equal((await command(room, player.link, 'action', move)).result.status, 'applied');
+        assert.equal((await command(room, player.link, 'snapshot')).result.public.turns, i + 1);
+      }
+      const successor = harness(db, definition, []);
+      await successor.start();
+      await assert.rejects(() => room.command(host, wire('close')), { code: 'unavailable' });
+      assert.equal((await successor.open()).state.closed, false);
     } finally { db.close(); }
   });
 
@@ -266,6 +312,7 @@ if (process.argv[2] === '--recover-bellwake') {
           await assert.rejects(() => room.command(teal.link, wire('action', right)), { code: 'unavailable' });
           assert.equal(armed, false);
           await assert.rejects(() => room.command(teal.link, wire('snapshot')), { code: 'unavailable' });
+          await assert.rejects(() => room.command(host, wire('close')), { code: 'unavailable' });
         } else {
           assert.equal((await command(room, teal.link, 'action', right)).result.status, 'proposed');
           acknowledgedBoard = (await command(room, teal.link, 'snapshot')).result.public;

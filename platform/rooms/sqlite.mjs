@@ -10,7 +10,7 @@ export function sqliteStatements(sql) {
   }) };
 }
 
-export function openDurableJournal(storage, storageFailed) {
+export function openDurableJournal(storage, storageFailed, assertCurrent) {
   const { sql } = storage;
   const db = sqliteStatements(sql);
   const [fingerprint, delivery] = storage.transactionSync(() => {
@@ -44,7 +44,13 @@ export function openDurableJournal(storage, storageFailed) {
   let poisoned = false;
   function write(work) {
     if (poisoned) throw new RoomError('unavailable');
-    try { return work(); }
+    try {
+      if (!assertCurrent) return work();
+      return storage.transactionSync(() => {
+        assertCurrent();
+        return work();
+      });
+    }
     catch {
       // A rollback can leave the Room's heap ahead of SQLite. Do not let any later
       // write use that Room's cursor, authority or staged outbox mutations.
@@ -57,11 +63,13 @@ export function openDurableJournal(storage, storageFailed) {
   function commit(room, settle) {
     return write(() => {
       if (!staged.length) return settle ? settle() : journal.save(room);
-      storage.transactionSync(() => {
+      const applyStaged = () => {
         settle?.();
         for (const apply of staged) apply();
         journal.save(room);
-      });
+      };
+      if (assertCurrent) applyStaged();
+      else storage.transactionSync(applyStaged);
       staged.length = 0;
     });
   }
