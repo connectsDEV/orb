@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gameDefinition } from '../room/definition.mjs';
 import { ROOM_VERSION } from '../room/protocol.mjs';
 import { carrier, DurableRoom } from './durable-room.mjs';
-import { openRecoverableGame } from './recoverable-game.mjs';
+import { openConditionalGame, openRecoverableGame } from './recoverable-game.mjs';
 
 // Raw git show bytes at a14caed0036ccab4b1c30dba3a113e847153fd9d:.agents/context/bellwake/build-b/.
 const hashes = {
@@ -183,9 +183,239 @@ async function recover({ path, peers, actions, submissionIds, before, acknowledg
   } finally { db.close(); }
 }
 
+// One shared object with linearizable CAS and independently injectable failed or
+// lost acknowledgments. It is neither a bucket implementation nor a lease service.
+function conditionalObject() {
+  let object = null;
+  let version = 0;
+  return {
+    get writes() { return version; },
+    handle(fault = () => {}) {
+      return {
+        async read() { await fault('read'); return object; },
+        async readVersion() { await fault('read'); return object?.version ?? null; },
+        async compareAndSwap(expected, value) {
+          await fault('before');
+          if (expected !== (object?.version ?? null)) return null;
+          const committed = object = Object.freeze({ version: String(++version), value });
+          await fault('after');
+          return committed.version;
+        },
+      };
+    },
+  };
+}
+
+function conditionalGames(definition) {
+  const object = conditionalObject();
+  return {
+    object,
+    open: (fault, calls = [], overrides = {}) => openConditionalGame({
+      definition: instrument(definition, calls), scope, stamp: artifactStamp(definition), storage: object.handle(fault),
+      ...overrides,
+    }),
+  };
+}
+
+const amber = { seatId: 'amber', generation: 1 };
+const amberMember = 'amber-member';
+const projection = request('project', 'projection', { memberId: amberMember, authority: amber, tick: 0, serverTimeMs: startMs });
+const statusOf = submissionId => request('lookup', 'lookup', { submissionId });
+
+async function conditionalMove(game, submissionId = 'first-sail') {
+  const dispatch = game.definition.exchange({ scope });
+  assert.deepEqual((await dispatch(request('membership', 'join', { memberId: amberMember, change: 'join', authority: null }))).result,
+    { accepted: true });
+  assert.deepEqual((await dispatch(request('membership', 'claim', { memberId: amberMember, change: 'claim', authority: amber }))).result,
+    { accepted: true });
+  const { result: { choices, decisionId } } = await dispatch(projection);
+  assert.equal(choices[0].kind, 'sail');
+  return request('submit', 'submit', { ...amber, memberId: amberMember, submissionId,
+    revision: 1, decisionId, deadlineMs: null, choice: choices[0] });
+}
+
 if (process.argv[2] === '--recover-bellwake') {
   await recover(JSON.parse(process.argv[3]));
 } else {
+  test('conditional takeover restores one game sequence without adding tick writes or replaying a move', optIn, async () => {
+    const { object, open } = conditionalGames(await archivedDefinition());
+    const firstCalls = [];
+    const first = await open(undefined, firstCalls);
+    const dispatch = first.definition.exchange({ scope });
+    const move = await conditionalMove(first);
+    const cut = (await dispatch(request('checkpoint', 'cut', { tick: 4 }))).result;
+    const receipt = await dispatch(move);
+    assert.deepEqual(receipt.result, { status: 'proposed' });
+    assert.deepEqual(submits(firstCalls), ['first-sail']);
+    assert.equal((await first.head()).sequence, 4);
+    assert.equal(await first.nextWake(), 0);
+
+    const writes = object.writes;
+    for (let tick = 5; tick < 15; tick++) {
+      const advance = request('advance', `advance-${tick}`, { tick, serverTimeMs: startMs + tick, frames: [] });
+      assert.deepEqual((await dispatch(advance)).result, { events: [] });
+      assert.equal((await dispatch({ ...projection, data: { ...projection.data, tick } })).result.public.turns, 1);
+    }
+    assert.equal(object.writes, writes);
+    await assert.rejects(dispatch({ ...move, op: 'advance', data: { tick: 1, serverTimeMs: startMs, frames: [] } }),
+      { code: 'conflict' });
+    const firstHead = await first.head();
+    const calls = [];
+    const next = await open(undefined, calls);
+    const replay = next.definition.exchange({ scope });
+    await assert.rejects(dispatch(move), { code: 'unavailable' });
+    await assert.rejects(first.nextWake(), { code: 'unavailable' });
+    assert.deepEqual(await next.head(), { owner: firstHead.owner + 1, sequence: 4 });
+    assert.deepEqual((await replay(request('restore', 'restore', cut))).result, { restored: true });
+    const claim = request('membership', 'claim', { memberId: amberMember, change: 'claim', authority: amber });
+    assert.deepEqual((await replay(claim)).result, { accepted: true });
+    assert.deepEqual((await replay({ ...claim, messageId: 'repeat-grant' })).result, { accepted: false });
+    assert.deepEqual(await replay(move), receipt);
+    assert.deepEqual((await replay({ ...move, messageId: 'alias' })).result, receipt.result);
+    await assert.rejects(replay({ ...move, messageId: 'changed', data: { ...move.data, generation: 2 } }), { code: 'conflict' });
+    assert.deepEqual((await replay(statusOf('first-sail'))).result, { status: 'applied' });
+    const { result: { public: board } } = await replay(projection);
+    assert.equal(board.turns, 1);
+    assert.equal(board.ships[0], move.data.choice.destination);
+    assert.deepEqual(submits(calls), ['first-sail']);
+    assert.deepEqual(await next.alarm(), [{ submissionId: 'first-sail', status: 'applied' }]);
+    await next.acknowledgeAlarm('first-sail');
+    const completed = object.writes;
+    await next.acknowledgeAlarm('first-sail');
+    assert.equal(object.writes, completed);
+    assert.equal(await next.nextWake(), null);
+    assert.deepEqual(await next.alarm(), []);
+    assert.deepEqual((await replay(statusOf('first-sail'))).result, { status: 'applied' });
+  });
+
+  for (const phase of ['before', 'after']) {
+    test(`conditional append failure ${phase} commit fences the old handle and restores only committed moves`, optIn, async () => {
+      const { open } = conditionalGames(await archivedDefinition());
+      let armed = false;
+      const calls = [];
+      const first = await open(point => {
+        if (armed && point === phase) {
+          armed = false;
+          throw new Error('storage disconnected');
+        }
+      }, calls);
+      const dispatch = first.definition.exchange({ scope });
+      const move = await conditionalMove(first);
+      armed = true;
+      await assert.rejects(dispatch(move), { code: 'unavailable' });
+      assert.deepEqual(submits(calls), []);
+      await assert.rejects(dispatch(projection), { code: 'unavailable' });
+      await assert.rejects(first.alarm(), { code: 'unavailable' });
+
+      const restoredCalls = [];
+      const restored = await open(undefined, restoredCalls);
+      const replay = restored.definition.exchange({ scope });
+      const committed = phase === 'after';
+      assert.equal((await restored.head()).sequence, committed ? 3 : 2);
+      assert.equal((await replay(projection)).result.public.turns, committed ? 1 : 0);
+      assert.deepEqual((await replay(statusOf('first-sail'))).result, { status: committed ? 'applied' : 'unknown' });
+      assert.equal(await restored.nextWake(), committed ? 0 : null);
+      if (committed) assert.deepEqual((await replay(move)).result, { status: 'proposed' });
+      assert.deepEqual(submits(restoredCalls), committed ? ['first-sail'] : []);
+    });
+
+    test(`conditional alarm completion failure ${phase} commit does not erase the durable game receipt`, optIn, async () => {
+      const { open } = conditionalGames(await archivedDefinition());
+      let armed = false;
+      const first = await open(point => {
+        if (armed && point === phase) {
+          armed = false;
+          throw new Error('alarm storage disconnected');
+        }
+      });
+      const move = await conditionalMove(first);
+      await first.definition.exchange({ scope })(move);
+      const outcome = { submissionId: 'first-sail', status: 'applied' };
+      assert.deepEqual(await first.alarm(), [outcome]);
+      armed = true;
+      await assert.rejects(first.acknowledgeAlarm('first-sail'), { code: 'unavailable' });
+      await assert.rejects(first.head(), { code: 'unavailable' });
+      const restored = await open();
+      assert.deepEqual(await restored.alarm(), phase === 'after' ? [] : [outcome]);
+      await restored.acknowledgeAlarm('first-sail');
+      assert.equal(await restored.nextWake(), null);
+      assert.deepEqual((await restored.definition.exchange({ scope })(statusOf('first-sail'))).result, { status: 'applied' });
+    });
+  }
+
+  test('a stale conditional alarm cannot clear the successor wake, and concurrent acquisition has one winner', optIn, async () => {
+    const { open } = conditionalGames(await archivedDefinition());
+    let armed = false;
+    let entered, release;
+    const inWrite = new Promise(resolve => { entered = resolve; });
+    const blocked = new Promise(resolve => { release = resolve; });
+    const prior = await open(async point => {
+      if (armed && point === 'before') { entered(); await blocked; }
+    });
+    const dispatch = prior.definition.exchange({ scope });
+    await dispatch(await conditionalMove(prior));
+    armed = true;
+    const stale = prior.acknowledgeAlarm('first-sail');
+    const refused = assert.rejects(stale, { code: 'unavailable' });
+    await inWrite;
+    let winner;
+    try {
+      const results = await Promise.allSettled([open(), open()]);
+      assert.deepEqual(results.filter(result => result.status === 'rejected').map(result => result.reason.code), ['unavailable']);
+      winner = results.find(result => result.status === 'fulfilled').value;
+    } finally { release(); }
+    await refused;
+    assert.deepEqual(await winner.alarm(), [{ submissionId: 'first-sail', status: 'applied' }]);
+    await assert.rejects(dispatch(projection), { code: 'unavailable' });
+  });
+
+  test('takeover while an append acknowledgment is in flight reconstructs the move only on the successor', optIn, async () => {
+    const { open } = conditionalGames(await archivedDefinition());
+    let armed = false;
+    let entered, release;
+    const acknowledged = new Promise(resolve => { entered = resolve; });
+    const blocked = new Promise(resolve => { release = resolve; });
+    const calls = [];
+    const first = await open(async point => {
+      if (armed && point === 'after') { entered(); await blocked; }
+    }, calls);
+    const dispatch = first.definition.exchange({ scope });
+    const move = await conditionalMove(first);
+    armed = true;
+    const refused = assert.rejects(dispatch(move), { code: 'unavailable' });
+    await acknowledged;
+    try {
+      const recovered = await open();
+      const replay = recovered.definition.exchange({ scope });
+      assert.equal((await recovered.head()).sequence, 3);
+      assert.equal((await replay(projection)).result.public.turns, 1);
+      assert.deepEqual((await replay(move)).result, { status: 'proposed' });
+    } finally { release(); }
+    await refused;
+    assert.deepEqual(submits(calls), []);
+  });
+
+  test('conditional game refuses an incompatible binding, malformed frame and unreadable object', optIn, async () => {
+    const { object, open } = conditionalGames(await archivedDefinition());
+    let failRead = false;
+    const game = await open(point => {
+      if (failRead && point === 'read') throw new Error('unavailable storage');
+    });
+    await assert.rejects(open(undefined, [], { stamp: 'changed-artifact' }), { code: 'unsupported_game' });
+    await assert.rejects(open(undefined, [], { scope: { ...scope, roomId: 'different' } }), { code: 'unsupported_game' });
+    const dispatch = game.definition.exchange({ scope });
+    await assert.rejects(dispatch(request('advance', 'bad-frame', { tick: 1, serverTimeMs: 1, frames: [null] })),
+      { code: 'forbidden' });
+    assert.equal((await game.head()).sequence, 0);
+    failRead = true;
+    await assert.rejects(game.alarm(), { code: 'unavailable' });
+    failRead = false;
+    await assert.rejects(game.head(), { code: 'unavailable' });
+    const storage = object.handle();
+    await storage.compareAndSwap((await storage.read()).version, '{"format":1}');
+    await assert.rejects(open(), { code: 'unavailable' });
+  });
+
   test('a stale or mismatched handle cannot extend or reinterpret a Bellwake log', optIn, async () => {
     const definition = await archivedDefinition();
     const db = new DatabaseSync(':memory:');

@@ -37,6 +37,50 @@ Without the directory the game cases are skipped. Neither the game files nor
 a distributed runtime are supplied. This is not proof of leader election,
 bucket durability, encrypted transport, or a hosted failover time.
 
+## Rehearse conditional object recovery in Node
+
+`openConditionalGame` in `recoverable-game.mjs` wraps the same pinned Bellwake B
+exchange with an **asynchronous** game journal. It is a separate preparation
+path: `DurableRoom` still uses its synchronous SQLite room journal for
+admissions, seat receipts and delivery. The conditional path is not a
+drop-in replacement for that room store and does not run a WebSocket host.
+
+Give each room one object in a trusted store. `read()` must return `null` or
+`{ version, value }`, where `value` is a string; `readVersion()` returns just
+the current version, or `null` if absent. Both reads must be linearizable.
+`compareAndSwap(expected, value)` must atomically create only if absent when
+`expected` is `null`, or replace only that version otherwise. It returns a new,
+never-reused version on success and `null` on a failed condition. Do not
+delete, roll back or overwrite a live journal outside this contract. A write
+can throw even if it committed. No retry is automatic; discard the fenced
+handle, explicitly acquire a successor and look up the existing submission.
+Opening the adapter is an explicit ownership transfer, not lease expiry or
+leader election. `head()` reports the acquired owner generation and committed
+game sequence.
+
+Only membership, submissions and checkpoints are journaled. Replaying a
+journaled request returns its deterministic reply; a different payload with
+the same mutation message ID or submission ID is refused. Advance, projection,
+lookup and restore are live reads rather than durable receipts, so the caller
+must reserve mutation IDs for mutations. In particular, each physics tick adds
+no writes. This short-match journal rewrites the object on a committed change
+and has no compaction. Do not use it to replay payments, provider calls or
+other external effects.
+
+Each committed submission also leaves a durable wake until `acknowledgeAlarm`
+succeeds. `nextWake()` returns `0` when terminal lookups are due immediately
+and `null` otherwise; `alarm()` returns their outcomes. The host must poll or
+arrange to wake from that state on takeover and acknowledge a submission only
+after its outcome is durable at the consumer. Delivery can repeat until then;
+the consumer must deduplicate by submission ID. Wake completion is fenced by
+the same CAS, not by a separate host timer or an asynchronous timer masquerading
+as a synchronous transaction.
+
+With the verified archive as above, `node --test --test-name-pattern='conditional|takeover while' recoverable-game.test.mjs`
+runs local asynchronous object conformance. That store is in-process only.
+It does not demonstrate a bucket, remote failover, encrypted links, measured
+outage, write latency or cost.
+
 ## Reproducible local comparison
 
 This exercise requires a supported, isolated host with permission to install and run the toolchains. Do not run a migration or start Cloudflare services from the evidence checkout. Use Node 26.13.1, npm 12.2.3 and separate locked dependencies in this directory and `../cf`. The control lock keeps its historical metadata name; this directory contains the maintained transport, not the archived prototype. `cf` 1.4.0 is primary. Its local delegate needs a declared Wrangler installation. The staging command links the reviewed installations into a fresh local project, without changing either lock. Do not copy that project as a release. Wrangler 4.177.0 and its `wrangler.jsonc` remain an independent control. The two use different configuration formats. Never apply either fixture configuration to a managed account.
