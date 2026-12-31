@@ -33,6 +33,7 @@ namespace Bagle.Room
         public string? LastCode => room?.LastCode;
         public RoomOperation? LastUncertainOperation => room?.LastUncertainOperation;
         public JObject? Projection => room?.View;
+        public RoomDecision? Decision => room?.Decision;
         public JObject? Receipt => room?.Receipt;
         public JArray? Events => room?.Events;
         public System.Collections.Generic.IReadOnlyList<JObject> Offers => room?.Offers(clock.ElapsedMilliseconds) ?? System.Array.Empty<JObject>();
@@ -56,11 +57,11 @@ namespace Bagle.Room
             return false;
         }
 
-        public bool CanAct(JToken choice) => CanConnect && room?.CanAct(choice, clock.ElapsedMilliseconds) == true;
-        public bool Act(JToken choice) => Send(RoomOperation.Action, choice);
-        public bool InputFrame(JToken value) => Send(RoomOperation.Input, value);
+        public bool CanAct(RoomDecision? decision, JToken choice) => CanConnect && room?.CanAct(decision, choice, clock.ElapsedMilliseconds) == true;
+        public bool Act(RoomDecision? decision, JToken choice) => Send(RoomOperation.Action, choice, decision);
+        public bool InputFrame(RoomDecision? decision, JToken value) => Send(RoomOperation.Input, value, decision);
         public bool Claim(string offerId) => Send(RoomOperation.Claim, new JValue(offerId));
-        public bool Revoke() => Send(RoomOperation.Revoke);
+        public bool Revoke(RoomDecision? decision) => Send(RoomOperation.Revoke, decision: decision);
         public bool Observe() => Send(RoomOperation.Observe);
         public bool Snapshot() => Send(RoomOperation.Snapshot);
         public bool Leave() => Send(RoomOperation.Leave);
@@ -82,10 +83,17 @@ namespace Bagle.Room
 
         private bool CanConnect => isActiveAndEnabled && !paused && Application.isFocused;
 
-        private bool Send(RoomOperation operation, JToken? value = null)
+        private bool Send(RoomOperation operation, JToken? value = null, RoomDecision? decision = null)
         {
             if (credential == null || Busy || !CanConnect || room == null) return false;
-            var request = room.Begin(operation, clock.ElapsedMilliseconds, value);
+            var now = clock.ElapsedMilliseconds;
+            var request = operation switch
+            {
+                RoomOperation.Action => room.BeginAction(decision, value!, now),
+                RoomOperation.Input => room.BeginInput(decision, value!, now),
+                RoomOperation.Revoke => room.BeginRevoke(decision, now),
+                _ => room.Begin(operation, now, value),
+            };
             if (request == null) return false;
             inFlight = operation;
             cancellation = new CancellationTokenSource(TimeoutMs);

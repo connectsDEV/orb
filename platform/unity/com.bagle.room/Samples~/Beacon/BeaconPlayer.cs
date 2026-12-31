@@ -16,28 +16,53 @@ namespace Bagle.Room.Samples
         private string localNotice = "Enter the approved room and participant details.";
         private long displayedVersion = -1;
         private JObject? view, receipt;
+        private RoomDecision? layoutDecision, renderedDecision, mouseDecision, keyboardDecision;
+        private bool keyboardHeld;
         private Vector2 scroll;
 
         private void Awake() => participant = GetComponent<RoomParticipant>();
         private void OnDisable()
         {
-            ClearFields();
+            ClearPresentation();
             if (participant != null) participant.Disconnect();
         }
-        private void OnApplicationFocus(bool hasFocus) { if (!hasFocus) ClearFields(); }
-        private void OnApplicationPause(bool paused) { if (paused) ClearFields(); }
+        private void OnApplicationFocus(bool hasFocus) { if (!hasFocus) ClearPresentation(); }
+        private void OnApplicationPause(bool paused) { if (paused) ClearPresentation(); }
         private void ClearFields() { credential = ""; admission = ""; }
+
+        private void ClearPresentation()
+        {
+            ClearFields();
+            displayedVersion = -1;
+            view = receipt = null;
+            layoutDecision = renderedDecision = mouseDecision = keyboardDecision = null;
+            keyboardHeld = false;
+        }
 
         private void OnGUI()
         {
             if (participant == null) return;
+            var input = Event.current;
+            var phase = input.type; // GUILayout can change the event to Used.
+            var primary = input.button == 0;
+            var activation = input.keyCode is KeyCode.Space or KeyCode.Return or KeyCode.KeypadEnter;
             var version = participant.ViewVersion;
-            if (version != displayedVersion)
+            if (phase == EventType.Layout && version != displayedVersion)
             {
                 displayedVersion = version;
                 view = participant.Projection;
                 receipt = participant.Receipt;
+                layoutDecision = participant.Decision;
             }
+            // Keep the ticket the player saw when the gesture began, even across a later repaint.
+            if (phase == EventType.MouseDown && primary) mouseDecision = renderedDecision;
+            if (phase == EventType.KeyDown && activation && !keyboardHeld)
+            {
+                keyboardDecision = renderedDecision;
+                keyboardHeld = true;
+            }
+            var invoked = phase == EventType.MouseUp && primary ? mouseDecision :
+                (phase == EventType.KeyDown || phase == EventType.KeyUp) && activation ? keyboardDecision : null;
 
             GUILayout.BeginArea(new Rect(12, 12, Math.Max(1, Math.Min(780, Screen.width - 24)), Math.Max(1, Screen.height - 24)), GUI.skin.box);
             scroll = GUILayout.BeginScrollView(scroll);
@@ -68,12 +93,17 @@ namespace Bagle.Room.Samples
                 foreach (var offer in participant.Offers)
                     if (Button($"Claim offered {offer["seatId"]} seat", !participant.Busy)) Sent(participant.Claim((string?)offer["offerId"] ?? ""));
             GUILayout.BeginHorizontal();
-            if (Button("Push", participant.CanAct(push))) Sent(participant.Act(push));
-            if (Button("Hold", participant.CanAct(hold))) Sent(participant.Act(hold));
-            if (Button("Withdraw seat authority", participant.Joined && !participant.Busy && view?["authority"] is JObject)) Sent(participant.Revoke());
+            if (Button("Push", participant.CanAct(layoutDecision, push))) Sent(participant.Act(invoked, push));
+            if (Button("Hold", participant.CanAct(layoutDecision, hold))) Sent(participant.Act(invoked, hold));
+            if (Button("Withdraw seat authority", participant.Joined && !participant.Busy && layoutDecision != null &&
+                ReferenceEquals(layoutDecision, participant.Decision))) Sent(participant.Revoke(invoked));
             GUILayout.EndHorizontal();
             GUILayout.EndScrollView();
             GUILayout.EndArea();
+
+            if (phase == EventType.Repaint) renderedDecision = layoutDecision;
+            if (phase == EventType.MouseUp && primary) mouseDecision = null;
+            if (phase == EventType.KeyUp && activation) { keyboardDecision = null; keyboardHeld = false; }
         }
 
         private void DrawBoard()

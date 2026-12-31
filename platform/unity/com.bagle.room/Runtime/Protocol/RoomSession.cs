@@ -15,11 +15,13 @@ namespace Bagle.Room
         private readonly RoomBinding binding;
         private readonly IRoomPayload payload;
         private readonly Dictionary<string, JObject> offers = new Dictionary<string, JObject>(StringComparer.Ordinal);
+        private readonly Dictionary<string, (long Generation, bool Fenced)> generations =
+            new Dictionary<string, (long, bool)>(StringComparer.Ordinal);
         private RoomOperation? pending;
         private string? claimSeat, claimOffer;
         private long sentAt, epoch, sequence, tick, frame, serverAt, clockSample;
-        private JObject? view, lastAuthority, attemptAuthority, receipt;
-        private long attemptRevision;
+        private JObject? view, lastAuthority, receipt;
+        private RoomDecision? attempted;
         private JArray? events;
         private bool freshSnapshot;
 
@@ -35,6 +37,7 @@ namespace Bagle.Room
         public RoomOperation? LastUncertainOperation { get; private set; }
         public long Change { get; private set; }
         public JObject? View => (JObject?)view?.DeepClone();
+        public RoomDecision? Decision { get; private set; }
         public JObject? Receipt => Authority != null ? (JObject?)receipt?.DeepClone() : null;
         public JArray? Events => Authority != null ? (JArray?)events?.DeepClone() : null;
         private JToken? Authority => view?["authority"] is JObject authority ? authority : null;
@@ -47,14 +50,22 @@ namespace Bagle.Room
             return available;
         }
 
-        public bool CanAct(JToken choice, long now) => !IsBusy && IsJoined && Authority != null &&
-            view!["deadlineMs"]!.Type != JTokenType.Null && EstimatedTime(now) < Number(view["deadlineMs"]!) &&
-            !AlreadyAttempted() && ContainsChoice((JArray)view["choices"]!, choice);
+        public bool CanAct(RoomDecision? decision, JToken choice, long now) => !IsBusy && IsJoined &&
+            decision is RoomDecision current && IsCurrent(current) &&
+            (current.DeadlineMs is not long deadline || EstimatedTime(now) < deadline) &&
+            !AlreadyAttempted(current) && ContainsChoice((JArray)view!["choices"]!, choice);
 
-        private bool AlreadyAttempted() => SameAuthority(Authority, attemptAuthority) && Number(view!["revision"]!) <= attemptRevision;
+        private bool IsCurrent(RoomDecision? decision) => decision != null && ReferenceEquals(Decision, decision);
+        private bool AlreadyAttempted(RoomDecision decision) => attempted != null && decision.SeatId == attempted.SeatId &&
+            decision.Generation == attempted.Generation && decision.Revision <= attempted.Revision;
         private long EstimatedTime(long now) => serverAt + Math.Max(0, now - clockSample);
 
-        public RoomRequest? Begin(RoomOperation operation, long now, JToken? value = null)
+        public RoomRequest? Begin(RoomOperation operation, long now, JToken? value = null) => BeginRequest(operation, now, value, null);
+        public RoomRequest? BeginAction(RoomDecision? decision, JToken choice, long now) => BeginRequest(RoomOperation.Action, now, choice, decision);
+        public RoomRequest? BeginInput(RoomDecision? decision, JToken value, long now) => BeginRequest(RoomOperation.Input, now, value, decision);
+        public RoomRequest? BeginRevoke(RoomDecision? decision, long now) => BeginRequest(RoomOperation.Revoke, now, null, decision);
+
+        private RoomRequest? BeginRequest(RoomOperation operation, long now, JToken? value, RoomDecision? decision)
         {
             if (IsBusy || (NeedsSnapshot && operation == RoomOperation.Poll)) return null;
             var attaching = operation == RoomOperation.Join || operation == RoomOperation.Resume;
@@ -90,12 +101,13 @@ namespace Bagle.Room
                 }
                 else if (operation == RoomOperation.Action || operation == RoomOperation.Revoke || operation == RoomOperation.Input)
                 {
-                    if (Authority is not JObject authority) return null;
-                    data = (JObject)authority.DeepClone();
+                    if (decision is not RoomDecision current || !IsCurrent(current)) return null;
+                    data["seatId"] = current.SeatId;
+                    data["generation"] = current.Generation;
                     if (operation == RoomOperation.Action)
                     {
-                        if (value == null || !CanAct(value, now)) return null;
-                        data["revision"] = view!["revision"];
+                        if (value == null || !CanAct(current, value, now)) return null;
+                        data["revision"] = current.Revision;
                         data["key"] = Guid.NewGuid().ToString("N");
                         data["choice"] = value;
                     }
@@ -121,13 +133,13 @@ namespace Bagle.Room
             events = null;
             if (operation == RoomOperation.Action)
             {
-                attemptAuthority = (JObject)Authority!.DeepClone();
-                attemptRevision = Number(view!["revision"]!);
+                attempted = decision;
                 receipt = null;
             }
             else if (operation == RoomOperation.Input) frame++;
             else if (operation == RoomOperation.Revoke || operation == RoomOperation.Leave || operation == RoomOperation.Disconnect)
             {
+                if (operation == RoomOperation.Revoke) Fence(lastAuthority);
                 ClearView();
                 receipt = null;
             }
@@ -157,8 +169,7 @@ namespace Bagle.Room
                 if (operation == RoomOperation.Poll)
                 {
                     Require(status == 200);
-                    foreach (var message in messages) CheckEvent(message);
-                    foreach (var message in messages) if (!ConsumeEvent(message, now)) break;
+                    ProcessEvents(messages, now);
                 }
                 else ProcessCommand(operation, status, messages, now);
                 pending = null;
@@ -204,7 +215,11 @@ namespace Bagle.Room
                 }
                 var code = Text(reply["error"])!;
                 if (operation == RoomOperation.Action && code == "unavailable") LastUncertainOperation = operation;
-                if (code == "revoked") receipt = null;
+                if (code == "revoked")
+                {
+                    Fence(lastAuthority);
+                    receipt = null;
+                }
                 if (code == "closed" || code == "forbidden" || !IsJoined)
                 {
                     pending = null;
@@ -212,7 +227,7 @@ namespace Bagle.Room
                 }
                 else if (operation == RoomOperation.Claim && code == "expired" && claimOffer != null)
                     offers.Remove(claimOffer);
-                else if (code == "revoked" || code == "stale" || code == "unavailable" || operation == RoomOperation.Leave)
+                else if (code == "revoked" || code == "stale" || code == "unavailable" || operation == RoomOperation.Revoke || operation == RoomOperation.Leave)
                     RequireSnapshot();
                 SetStatus(operation, code);
                 return;
@@ -233,20 +248,24 @@ namespace Bagle.Room
                 Require(operation == RoomOperation.Resume || (messages.Count == 1 && receivedOffers.Count == 0 && Null(result["projection"]!["authority"])));
                 var first = nextSequence - messages.Count + 1;
                 Require(first >= 1 && (epoch == 0 || first > sequence));
-                for (var i = 0; i < messages.Count - 1; i++)
+                var catchUp = new Delivery[messages.Count - 1];
+                for (var i = 0; i < catchUp.Length; i++)
                 {
-                    CheckEvent(messages[i]);
+                    catchUp[i] = DecodeEvent(messages[i]);
                     Require(Cursor(messages[i], "epoch") == nextEpoch && Cursor(messages[i], "sequence") == first + i &&
-                        Text(messages[i]["result"]!["name"]) != "projection");
+                        catchUp[i].Kind != DeliveryKind.Projection);
                 }
+                var projection = (JObject)result["projection"]!;
+                var retained = lastAuthority != null && SameAuthority(lastAuthority, projection["authority"] as JObject);
+                SetProjection(projection);
                 Consume(reply);
                 freshSnapshot = false;
                 MemberId = Text(result["memberId"]);
                 IsJoined = true;
-                offers.Clear();
-                SetProjection((JObject)result["projection"]!);
-                for (var i = 0; i < messages.Count - 1; i++) ApplyEvent(messages[i], now);
-                // The resume reply, not an earlier targeted event, has the final offer set.
+                // An offer in catch-up is superseded by the authoritative offer set in the resume reply.
+                if (retained)
+                    foreach (var delivery in catchUp)
+                        if (delivery.Kind != DeliveryKind.Offer) ApplyEvent(delivery, now);
                 offers.Clear();
                 foreach (JObject offer in receivedOffers) RememberOffer(offer, now);
             }
@@ -256,8 +275,8 @@ namespace Bagle.Room
                 if (operation == RoomOperation.Snapshot || operation == RoomOperation.Observe)
                 {
                     CheckProjection(result);
-                    Consume(reply);
                     SetProjection((JObject)result);
+                    Consume(reply);
                 }
                 else
                 {
@@ -271,13 +290,16 @@ namespace Bagle.Room
                         _ => false,
                     };
                     Require(valid);
+                    if (operation == RoomOperation.Claim) SetAuthority((JObject)result, fresh: true);
                     Consume(reply);
                     if (operation == RoomOperation.Action) receipt = (JObject)result;
                     else if (operation == RoomOperation.Claim || operation == RoomOperation.Revoke) RequireSnapshot();
                     else if (operation == RoomOperation.Leave)
                     {
                         MemberId = null;
-                        lastAuthority = attemptAuthority = null;
+                        lastAuthority = null;
+                        attempted = null;
+                        generations.Clear();
                         epoch = sequence = serverAt = 0;
                         pending = null;
                         LoseConnection();
@@ -304,49 +326,79 @@ namespace Bagle.Room
                 Integer(value["revision"]) && (Null(value["deadlineMs"]) || Integer(value["deadlineMs"])) && value["choices"] is JArray &&
                 (Null(value["authority"]) || ValidAuthority(value["authority"])) && payload.Public(value["public"]!));
             var choices = (JArray)value["choices"]!;
-            if (Null(value["authority"])) Require(Null(value["private"]) && choices.Count == 0 && Null(value["deadlineMs"]));
-            else
-            {
-                Require(payload.Private(value["private"]!));
-                foreach (var choice in choices) Require(payload.Choice(choice));
-            }
+            var revision = Number(value["revision"]!);
+            if (Null(value["authority"])) Require(Null(value["private"]) && revision == 0);
+            if (revision == 0) Require(choices.Count == 0 && Null(value["deadlineMs"]));
+            if (!Null(value["private"])) Require(payload.Private(value["private"]!));
+            if (choices.Count == 0) return;
+            var unique = new HashSet<JToken>(JToken.EqualityComparer);
+            foreach (var choice in choices) Require(payload.Choice(choice) && unique.Add(choice));
         }
 
-        private void CheckEvent(JObject envelope)
+        private enum DeliveryKind { Projection, Offer, Outcome, Game }
+
+        private readonly struct Delivery
         {
-            var item = envelope["result"];
-            Require(envelope.ContainsKey("epoch") && Exact(item, "name", "value") && Id(item!["name"]));
-            var value = item!["value"]!;
-            switch (Text(item["name"]))
-            {
-                case "projection": CheckProjection(value); break;
-                case "offer": Require(ValidOffer(value)); break;
-                case "outcome": Require(ValidReceipt(value) && Text(value["status"]) != "proposed"); break;
-                default: Require(payload.Event(Text(item["name"])!, value)); break;
-            }
+            internal DeliveryKind Kind { get; }
+            internal JObject Envelope { get; }
+            internal JObject Item { get; }
+            internal Delivery(DeliveryKind kind, JObject envelope, JObject item) { Kind = kind; Envelope = envelope; Item = item; }
         }
 
-        private bool ConsumeEvent(JObject envelope, long now)
+        private Delivery DecodeEvent(JObject envelope)
         {
-            var nextEpoch = Cursor(envelope, "epoch");
-            var nextSequence = Cursor(envelope, "sequence");
-            if (nextEpoch < epoch || (nextEpoch == epoch && nextSequence <= sequence)) return true;
-            Require(nextEpoch == epoch);
-            if (nextSequence != sequence + 1) { RequireSnapshot(); return false; }
-            Consume(envelope);
-            ApplyEvent(envelope, now);
-            return true;
-        }
-
-        private void ApplyEvent(JObject envelope, long now)
-        {
-            var item = (JObject)envelope["result"]!;
+            if (envelope["result"] is not JObject item) throw new FormatException();
+            Require(envelope.ContainsKey("epoch") && Exact(item, "name", "value") && Id(item["name"]));
             var value = item["value"]!;
-            switch (Text(item["name"]))
+            var name = Text(item["name"])!;
+            switch (name)
             {
-                case "projection": SetProjection((JObject)value); break;
-                case "offer": RememberOffer((JObject)value, now); break;
+                case "projection":
+                    CheckProjection(value);
+                    return new Delivery(DeliveryKind.Projection, envelope, item);
+                case "offer":
+                    Require(ValidOffer(value));
+                    return new Delivery(DeliveryKind.Offer, envelope, item);
                 case "outcome":
+                    Require(ValidReceipt(value) && Text(value["status"]) != "proposed");
+                    return new Delivery(DeliveryKind.Outcome, envelope, item);
+                default:
+                    Require(payload.Event(name, value));
+                    return new Delivery(DeliveryKind.Game, envelope, item);
+            }
+        }
+
+        private void ProcessEvents(List<JObject> messages, long now)
+        {
+            List<Delivery>? accepted = null;
+            var cursor = sequence;
+            foreach (var envelope in messages)
+            {
+                Require(envelope.ContainsKey("epoch"));
+                var nextEpoch = Cursor(envelope, "epoch");
+                var nextSequence = Cursor(envelope, "sequence");
+                if (nextEpoch < epoch || (nextEpoch == epoch && nextSequence <= cursor)) continue;
+                Require(nextEpoch == epoch);
+                if (nextSequence != cursor + 1) { RequireSnapshot(); return; }
+                (accepted ??= new List<Delivery>()).Add(DecodeEvent(envelope));
+                cursor = nextSequence;
+            }
+            if (accepted == null) return;
+            foreach (var delivery in accepted)
+            {
+                if (delivery.Kind == DeliveryKind.Projection) SetProjection((JObject)delivery.Item["value"]!);
+                Consume(delivery.Envelope);
+                if (delivery.Kind != DeliveryKind.Projection) ApplyEvent(delivery, now);
+            }
+        }
+
+        private void ApplyEvent(Delivery delivery, long now)
+        {
+            var value = delivery.Item["value"]!;
+            switch (delivery.Kind)
+            {
+                case DeliveryKind.Offer: RememberOffer((JObject)value, now); break;
+                case DeliveryKind.Outcome:
                     if (Authority != null && receipt != null && Text(value["submissionId"]) == Text(receipt["submissionId"]))
                     {
                         var old = Text(receipt["status"]);
@@ -356,7 +408,7 @@ namespace Bagle.Room
                     }
                     break;
                 default:
-                    if (Authority != null) { (events ??= new JArray()).Add(item); Change++; }
+                    if (Authority != null) { (events ??= new JArray()).Add(delivery.Item); Change++; }
                     break;
             }
         }
@@ -364,17 +416,48 @@ namespace Bagle.Room
         private void SetProjection(JObject projection)
         {
             var next = projection["authority"] as JObject;
-            if (!SameAuthority(lastAuthority, next))
+            var changed = SetAuthority(next);
+            if (next == null) Decision = null;
+            else
             {
-                lastAuthority = next;
-                receipt = null;
-                frame = 0;
-                events = null;
-                if (!SameAuthority(attemptAuthority, next)) attemptAuthority = null;
+                var revision = Number(projection["revision"]!);
+                var deadline = Null(projection["deadlineMs"]) ? (long?)null : Number(projection["deadlineMs"]!);
+                if (changed || Decision == null || Decision.Revision != revision || Decision.DeadlineMs != deadline ||
+                    !JToken.DeepEquals(view?["choices"], projection["choices"]))
+                    Decision = new RoomDecision(Text(next["seatId"])!, Number(next["generation"]!), revision, deadline);
             }
             view = projection;
             NeedsSnapshot = false;
             Change++;
+        }
+
+        private bool SetAuthority(JObject? next, bool fresh = false)
+        {
+            if (next != null)
+            {
+                var seat = Text(next["seatId"])!;
+                var generation = Number(next["generation"]!);
+                Require(!generations.TryGetValue(seat, out var prior) || generation > prior.Generation ||
+                    (!fresh && generation == prior.Generation && !prior.Fenced));
+                generations[seat] = (generation, false);
+            }
+            if (SameAuthority(lastAuthority, next)) return false;
+            Fence(lastAuthority);
+            lastAuthority = next;
+            receipt = null;
+            frame = 0;
+            events = null;
+            attempted = null;
+            return true;
+        }
+
+        private void Fence(JObject? authority)
+        {
+            if (authority == null) return;
+            var seat = Text(authority["seatId"])!;
+            var generation = Number(authority["generation"]!);
+            if (!generations.TryGetValue(seat, out var prior) || prior.Generation <= generation)
+                generations[seat] = (generation, true);
         }
 
         private void RememberOffer(JObject offer, long now)
@@ -400,7 +483,7 @@ namespace Bagle.Room
         }
 
         private void RequireSnapshot() { NeedsSnapshot = true; ClearView(); }
-        private void ClearView() { view = null; offers.Clear(); events = null; Change++; }
+        private void ClearView() { view = null; Decision = null; offers.Clear(); events = null; Change++; }
         private void SetStatus(RoomOperation operation, string code) { LastOperation = operation; LastCode = code; Change++; }
         private static long Cursor(JObject reply, string field) => Number(reply[field]!);
         private static bool ContainsChoice(JArray choices, JToken value)

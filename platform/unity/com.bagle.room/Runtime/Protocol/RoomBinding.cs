@@ -56,6 +56,18 @@ namespace Bagle.Room
         bool Event(string name, JToken value);
     }
 
+    /// <summary>A session-issued ticket for the decision and seat displayed with a set of controls.</summary>
+    public sealed class RoomDecision
+    {
+        public string SeatId { get; }
+        public long Generation { get; }
+        public long Revision { get; }
+        public long? DeadlineMs { get; }
+
+        internal RoomDecision(string seatId, long generation, long revision, long? deadlineMs)
+        { SeatId = seatId; Generation = generation; Revision = revision; DeadlineMs = deadlineMs; }
+    }
+
     public enum RoomOperation { Join, Resume, Observe, Poll, Snapshot, Claim, Revoke, Action, Input, Leave, Disconnect }
 
     public sealed class RoomRequest

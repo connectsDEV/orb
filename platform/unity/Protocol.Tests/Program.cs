@@ -21,7 +21,10 @@ static class Program
         RefuseInvalidReceiptsAndRedirects();
         ScopeAndEpochAreNotHints();
         RejectAdmissionAndDefinitionMismatches();
-        Console.WriteLine("6 offline Room v2 participant scenarios passed.");
+        RenderedDecisionDoesNotRetarget();
+        UntimedDecisionAcceptsAbsentPrivateObservation();
+        StaleEventsDoNotReopenRevokedGenerations();
+        Console.WriteLine("9 offline Room v2 participant scenarios passed.");
     }
 
     static void JoinAndClaim()
@@ -41,11 +44,11 @@ static class Program
         Require(room.NeedsSnapshot && room.Begin(RoomOperation.Action, 0, "push") == null, "claim reply alone must not authorize a move");
         Send(room, RoomOperation.Snapshot);
         Reply(room, Envelope(5, Holder()));
-        var action = Parse(Send(room, RoomOperation.Action, "push"))["data"]!;
+        var action = Parse(Act(room, "push"))["data"]!;
         Require((string?)action["seatId"] == "R" && (long?)action["generation"] == 2 && (long?)action["revision"] == 3 && (string?)action["choice"] == "push",
             "action must use the server's current authority and revision");
         Reply(room, Envelope(6, Receipt("mine", "proposed")));
-        Require((string?)room.Receipt?["status"] == "proposed" && room.Begin(RoomOperation.Action, 0, "hold") == null,
+        Require((string?)room.Receipt?["status"] == "proposed" && room.BeginAction(room.Decision, "hold", 0) == null,
             "a proposal is not applied and must not allow another decision in that turn");
         Send(room, RoomOperation.Poll);
         Reply(room, Envelope(7, Event("outcome", Receipt("unrelated", "applied"))));
@@ -58,34 +61,37 @@ static class Program
     static void RevokeAndRejectStaleInput()
     {
         var room = Seated();
-        Require(room.Begin(RoomOperation.Input, 100, JValue.CreateNull()) == null, "input expires exactly at the maximum sample age");
-        Require(room.Begin(RoomOperation.Action, 3000, "push") == null, "the projected deadline is exclusive");
-        var frame = Parse(Send(room, RoomOperation.Input, JValue.CreateNull()))["data"]!;
+        var decision = room.Decision;
+        Require(room.BeginInput(decision, JValue.CreateNull(), 100) == null, "input expires exactly at the maximum sample age");
+        Require(room.BeginAction(decision, "push", 3000) == null, "the projected deadline is exclusive");
+        var frame = Parse(room.BeginInput(decision, JValue.CreateNull(), 0) ?? throw new Exception("live input refused"))["data"]!;
         Require((long?)frame["epoch"] == 1 && (long?)frame["frame"] == 0 && (long?)frame["sampleTick"] == 35 && (long?)frame["generation"] == 2,
             "input must use the issued server tick and lease epoch");
         Reply(room, Envelope(6, new JObject()));
-        Send(room, RoomOperation.Revoke);
+        Require(room.BeginRevoke(decision, 0) != null, "current rendered seat should be withdrawable");
         Require(room.View == null && room.Receipt == null, "withdrawal must synchronously fence the local view");
         Reply(room, Envelope(7, new JObject { ["status"] = "draining" }));
         Send(room, RoomOperation.Snapshot);
         Reply(room, Envelope(8, Spectator()));
-        Require(room.View?["private"]?.Type == JTokenType.Null && room.Begin(RoomOperation.Action, 0, "push") == null,
+        Require(room.View?["private"]?.Type == JTokenType.Null && room.BeginAction(decision, "push", 0) == null,
             "revoked participant must be a spectator with no private state or sendable action");
     }
 
     static void ResumeDoesNotResendAnUncertainAction()
     {
         var room = Seated();
-        Send(room, RoomOperation.Action, "push");
+        var previous = room.Decision;
+        Act(room, "push");
         room.LoseConnection();
         Require(room.View == null && room.LastUncertainOperation == RoomOperation.Action, "lost reply must not be misreported as a rejection");
         var resume = Parse(Send(room, RoomOperation.Resume))["data"]!;
         Require((string?)resume["memberId"] == "member-a" && (long?)resume["after"]?["sequence"] == 5, "resume must carry the last consumed cursor, not a new decision");
         Reply(room, Envelope(7, Member(Holder()), epoch: 2));
-        Require(room.Begin(RoomOperation.Action, 0, "push") == null, "the same decision must stay disabled after uncertain delivery");
+        Require(room.BeginAction(room.Decision, "push", 0) == null, "the same decision must stay disabled after uncertain delivery");
         Send(room, RoomOperation.Observe);
         Reply(room, Envelope(8, Holder(4), epoch: 2));
-        Require(room.Begin(RoomOperation.Action, 0, "hold") != null, "a new revision may take fresh user input");
+        Require(room.BeginAction(previous, "hold", 0) == null, "a ticket from before the connection loss must not survive resume");
+        Act(room, "hold");
     }
 
     static void RefuseInvalidReceiptsAndRedirects()
@@ -98,16 +104,16 @@ static class Program
         })
         {
             var room = Seated();
-            Send(room, RoomOperation.Action, "push");
+            Act(room, "push");
             Require(!room.Accept(200, "application/x-ndjson", Encoding.UTF8.GetBytes(reply + "\n"), 0) &&
                 room.Receipt == null && room.LastUncertainOperation == RoomOperation.Action, "invalid action response must fail closed without a receipt");
         }
         var redirected = Seated();
-        Send(redirected, RoomOperation.Action, "push");
+        Act(redirected, "push");
         Require(!redirected.Accept(307, "application/x-ndjson", Encode(Envelope(6, Receipt("mine", "applied"))), 0) && redirected.View == null,
             "a redirect is not a valid command reply");
         var refused = Seated();
-        Send(refused, RoomOperation.Action, "push");
+        Act(refused, "push");
         var error = Envelope(6, new JObject());
         error.Remove("result");
         error["error"] = "revoked";
@@ -163,6 +169,101 @@ static class Program
             "claim success for a different seat is not a valid reply to this offer");
     }
 
+    static void RenderedDecisionDoesNotRetarget()
+    {
+        var room = Seated();
+        var previous = room.Decision;
+        var other = Seated();
+        Require(other.BeginAction(previous, "push", 0) == null, "a ticket from a different session must not match even an identical wire binding");
+        Send(room, RoomOperation.Observe);
+        Reply(room, Envelope(6, Holder()));
+        Require(room.CanAct(previous, "push", 0), "an identical refresh must not invalidate a displayed choice");
+        Send(room, RoomOperation.Poll);
+        Reply(room, Envelope(7, Event("projection", Holder(4))));
+        Require(room.BeginAction(previous, "push", 0) == null && room.BeginInput(previous, JValue.CreateNull(), 0) == null &&
+            room.BeginRevoke(previous, 0) == null, "delayed callbacks cannot silently bind to the next decision");
+
+        var withdrawn = room.Decision;
+        Require(room.BeginRevoke(withdrawn, 0) != null, "withdraw the current generation");
+        Reply(room, Envelope(8, new JObject { ["status"] = "vacant" }));
+        Send(room, RoomOperation.Snapshot);
+        Reply(room, Envelope(9, Spectator()));
+        Send(room, RoomOperation.Poll);
+        Reply(room, Envelope(10, Event("offer", Offer())));
+        Send(room, RoomOperation.Claim, "offer-a");
+        Reply(room, Envelope(11, Authority(3)));
+        Send(room, RoomOperation.Snapshot);
+        Reply(room, Envelope(12, Holder(4, 3)));
+        Require(room.BeginRevoke(withdrawn, 0) == null && room.BeginAction(withdrawn, "push", 0) == null,
+            "a callback cannot act for or withdraw a successor generation even when the decision revision matches");
+        var data = Parse(Act(room, "push"))["data"]!;
+        Require((long?)data["generation"] == 3 && (long?)data["revision"] == 4, "a fresh ticket should send under the replacement lease");
+    }
+
+    static void UntimedDecisionAcceptsAbsentPrivateObservation()
+    {
+        var room = Seated(new ObjectOnlyObservation());
+        Send(room, RoomOperation.Observe);
+        var untimed = Holder(4);
+        untimed["private"] = JValue.CreateNull();
+        untimed["deadlineMs"] = JValue.CreateNull();
+        Reply(room, Envelope(6, untimed));
+        Require(room.View?["private"]?.Type == JTokenType.Null && room.BeginAction(room.Decision, "push", 60000) != null,
+            "an untimed holder with no private observation can still act");
+
+        foreach (var invalid in new[]
+        {
+            new JObject { ["distanceToHome"] = 4, ["intent"] = new JObject { ["choice"] = "push", ["status"] = "rejected" } },
+            new JObject { ["distanceToHome"] = 4, ["intent"] = null, ["unexpected"] = true },
+        })
+        {
+            var other = Seated(new ObjectOnlyObservation());
+            Send(other, RoomOperation.Poll);
+            var projection = Holder();
+            projection["private"] = invalid;
+            Require(!other.Accept(200, "application/x-ndjson", Encode(Envelope(6, Event("projection", projection))), 0) &&
+                other.View == null && other.Decision == null, "malformed private data must not refresh the board or controls");
+        }
+    }
+
+    static void StaleEventsDoNotReopenRevokedGenerations()
+    {
+        var room = Seated();
+        var recorded = Event("intentRecorded", new JObject { ["submissionId"] = "mine", ["seatId"] = "R", ["turn"] = 3 });
+        Send(room, RoomOperation.Poll);
+        Reply(room, Envelope(6, recorded), Envelope(7, Event("projection", Spectator())));
+        Require(room.Events == null && room.Decision == null, "an earlier directed event must not survive revocation in its delivery batch");
+        Send(room, RoomOperation.Poll);
+        Reply(room, Envelope(6, Event("outcome", Receipt("mine", "proposed"))));
+        Require(room.IsJoined && room.Events == null, "stale events must not be applied or take down the current spectator view");
+        Send(room, RoomOperation.Poll);
+        Require(!room.Accept(200, "application/x-ndjson", Encode(Envelope(8, Event("projection", Holder()))), 0) && room.Decision == null,
+            "a newer delivery sequence does not revive a previously fenced generation");
+
+        var reconnecting = Seated();
+        reconnecting.LoseConnection();
+        Send(reconnecting, RoomOperation.Resume);
+        Reply(reconnecting, Envelope(6, recorded, epoch: 2), Envelope(7, Member(Holder(4, 3)), epoch: 2));
+        Require(reconnecting.Events == null, "resume must not publish catch-up private events for a different generation");
+        Send(reconnecting, RoomOperation.Poll);
+        Reply(reconnecting, Envelope(8, Event("intentRecorded", new JObject
+        {
+            ["submissionId"] = "replacement", ["seatId"] = "R", ["turn"] = 4,
+        }), epoch: 2));
+        Require((string?)reconnecting.Events?[0]?["value"]?["submissionId"] == "replacement",
+            "the new authority can still receive its fresh directed event");
+    }
+
+    sealed class ObjectOnlyObservation : IRoomPayload
+    {
+        private readonly BeaconPayload schema = new();
+        public bool Public(JToken value) => schema.Public(value);
+        public bool Private(JToken value) => value is JObject && schema.Private(value);
+        public bool Choice(JToken value) => schema.Choice(value);
+        public bool Input(JToken value) => schema.Input(value);
+        public bool Event(string name, JToken value) => schema.Event(name, value);
+    }
+
     static void ObserveAndOffer(RoomSession room)
     {
         Send(room, RoomOperation.Observe);
@@ -171,9 +272,9 @@ static class Program
         Reply(room, Envelope(3, Event("offer", Offer())));
     }
 
-    static RoomSession Seated()
+    static RoomSession Seated(IRoomPayload? payload = null)
     {
-        var room = NewSession();
+        var room = new RoomSession(Bind(), payload ?? new BeaconPayload());
         Send(room, RoomOperation.Join, "once");
         Reply(room, Envelope(1, Member(Spectator())));
         ObserveAndOffer(room);
@@ -185,6 +286,7 @@ static class Program
     }
 
     static RoomRequest Send(RoomSession room, RoomOperation op, JToken? value = null) => room.Begin(op, 0, value) ?? throw new Exception($"{op} was not sent");
+    static RoomRequest Act(RoomSession room, JToken choice) => room.BeginAction(room.Decision, choice, 0) ?? throw new Exception("live action refused");
     static JObject Parse(RoomRequest request) => JObject.Parse(request.Body!);
     static void Reply(RoomSession room, params JObject[] messages) => Require(room.Accept(200, "application/x-ndjson; charset=utf-8", Encode(messages), 0), "valid carrier reply rejected");
     static byte[] Encode(params JObject[] messages) => Encoding.UTF8.GetBytes(string.Join("\n", Array.ConvertAll(messages, m => m.ToString(Formatting.None))) + "\n");
@@ -200,11 +302,11 @@ static class Program
         ["gameId"] = "beacon", ["definitionVersion"] = "2.1", ["memberId"] = "member-a", ["projection"] = projection, ["offers"] = new JArray(offers),
     };
     static JObject Board() => new() { ["position"] = 4, ["turn"] = 3, ["resolvedTurn"] = 2, ["L"] = "Ada:1", ["R"] = "Cy:2", ["winner"] = null };
-    static JObject Authority() => new() { ["seatId"] = "R", ["generation"] = 2 };
-    static JObject Holder(long revision = 3) => new()
+    static JObject Authority(long generation = 2) => new() { ["seatId"] = "R", ["generation"] = generation };
+    static JObject Holder(long revision = 3, long generation = 2) => new()
     {
         ["public"] = Board(), ["private"] = new JObject { ["distanceToHome"] = 4, ["intent"] = null },
-        ["choices"] = new JArray("push", "hold"), ["revision"] = revision, ["deadlineMs"] = 5000, ["authority"] = Authority(),
+        ["choices"] = new JArray("push", "hold"), ["revision"] = revision, ["deadlineMs"] = 5000, ["authority"] = Authority(generation),
     };
     static JObject Spectator() => new()
     {
