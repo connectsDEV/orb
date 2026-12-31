@@ -16,13 +16,14 @@ export function openCompanionControl(arena, { seatId, clock }) {
     }
   } });
   controls.set(arena, {
-    step: (robot, player, dt, move) => port.step({ robot, player, dt, move }),
+    step: port.step,
     discard: () => port.step(),
     close: () => { port = undefined; },
   });
   return Object.freeze({
     bind: grant => port !== undefined && hasSeat() && port.bind(grant),
     revoke: grant => port !== undefined && port.revoke(grant),
+    expire: () => port === undefined || port.expire(),
     submit(ticket, input) {
       if (!port || !canMove() || !input || typeof input !== 'object' ||
           Object.keys(input).length !== 2 || !Object.hasOwn(input, 'seatId') || !Object.hasOwn(input, 'side')) return false;
@@ -35,7 +36,7 @@ export function openCompanionControl(arena, { seatId, clock }) {
 
 /** Called only after the native incapacitation and special companion behavior checks. */
 export function stepCompanionControl(arena, robot, player, dt, move) {
-  return controls.get(arena)?.step(robot, player, dt, move);
+  return controls.get(arena)?.step({ robot, player, dt, move });
 }
 
 /** Drop a decision when the native movement branch did not run on this tick. */

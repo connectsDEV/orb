@@ -66,6 +66,18 @@ test('not ready, wrong actor, rescue, and a native special behavior cannot defer
   assert.deepEqual(moves, []);
 });
 
+test('an idle referee can expire the grant before play and never revive it on a newer carrier', () => {
+  const { arena, control, advance } = fixture({ live: false });
+  assert.equal(control.bind(grant()), true);
+  assert.equal(control.expire(), false);
+  advance(200);
+  assert.equal(control.expire(), true);
+  arena.live = true;
+  assert.equal(control.bind(grant({ ...member, epoch: 2 })), false);
+  closeCompanionControl(arena);
+  assert.equal(control.expire(), true);
+});
+
 test('resume drops the queued old epoch; revoke and expiry fence handback', () => {
   const { control, moves, step, advance } = fixture();
   assert.equal(control.bind(grant()), true);
