@@ -99,7 +99,8 @@ export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal
       await accepted('advance', tick, frames);
       // A completed step lets the host look up native outcomes in Room order.
       // Never wait for a callback from the same Room turn or retransmit an item.
-      settleItems();
+      // Once halt starts, the final drain exclusively owns any remaining IDs.
+      if (!halting) settleItems();
       return true;
     },
     enqueueItem(order) {

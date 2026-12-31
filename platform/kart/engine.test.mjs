@@ -239,6 +239,40 @@ test('creator close joins an earlier missing receipt and refreshes its original 
   assert.equal(ch.calls.filter(op => op === 'enqueue').length, 1);
 });
 
+test('a tick during final drain cannot start a second lookup for the other seat', async t => {
+  const first = Promise.withResolvers();
+  const halted = Promise.withResolvers();
+  const ch = await channel(t, ({ op, seq }) => {
+    if (op === 'halt') halted.resolve();
+    return { seq, result: op === 'read'
+      ? { tactical: false, phase: 'racing', standings: [], decisionId: 'pickup', chargeId: 'charge', deadlineMs: null }
+      : true };
+  }, (_, submissionId) => submissionId === 'host' ? first.promise : { submissionId, status: 'rejected' });
+  await ch.race.start();
+  const send = (op, data, key) => ch.race.engine.request(message(op, data, `${op}-${key}`), ch.options.signal);
+  async function propose(seatId) {
+    const authority = { seatId, generation: 1 };
+    const memberId = `driver-${seatId}`;
+    await send('membership', { change: 'claim', memberId, authority }, seatId);
+    await send('project', { memberId, authority, tick: 0, serverTimeMs: Date.now() }, seatId);
+    const { result } = await send('submit', { ...authority, memberId, revision: 1,
+      submissionId: seatId, decisionId: 'pickup', deadlineMs: null, choice: 'use-now' }, seatId);
+    assert.equal(result.status, 'proposed');
+  }
+  const advance = tick => send('advance', { tick, serverTimeMs: Date.now(), frames: [] }, tick);
+  await propose('host');
+  await advance(1);
+  await propose('guest');
+  const close = ch.race.closeRoom({ scope, memberId: null, request: async () => ({ result: {} }) });
+  await halted.promise;
+  await advance(2);
+  assert.deepEqual(ch.lookups.map(r => r.id), ['host']);
+  first.resolve({ submissionId: 'host', status: 'applied' });
+  await close;
+  assert.deepEqual(ch.lookups.map(r => r.id), ['host', 'guest']);
+  assert.equal(ch.calls.filter(op => op === 'enqueue').length, 2);
+});
+
 test('an unresolved final receipt prevents orderly close without replaying the item', async t => {
   const { ch } = await pendingItem(t, (_, submissionId) => ({ submissionId, status: 'proposed' }));
   await assert.rejects(ch.race.closeRoom({ scope, memberId: null, request: assert.fail }), unavailable);
