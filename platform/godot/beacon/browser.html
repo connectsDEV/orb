@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Beacon · Room participant</title>
+  <link rel="stylesheet" href="/peer.css">
+  <script type="module" src="/browser.mjs"></script>
+</head>
+<body>
+  <main>
+    <header><h1>Beacon</h1><span>Room v2 · Local trial</span></header>
+    <p id="status" role="status">Enter the one-time invitation from your operator.</p>
+    <section id="entry">
+      <label for="invite">Private invitation</label>
+      <div><input id="invite" type="password" autocomplete="off" maxlength="4096" spellcheck="false"><button id="connect">Connect</button></div>
+    </section>
+    <section id="session" hidden>
+      <h2 id="seat"></h2>
+      <p id="turn"></p>
+      <ol aria-label="Beacon lane"></ol>
+      <p id="position"></p>
+      <p id="intent"></p>
+      <p id="receipt" aria-live="polite"></p>
+      <div><button id="claim">Claim offered seat</button><button id="push">Push</button><button id="hold">Hold</button></div>
+      <div><button id="refresh">Refresh</button><button id="revoke">Withdraw</button><button id="disconnect">Disconnect</button></div>
+    </section>
+    <footer>Push toward your end of the lane. Opposing pushes cancel. A missed choice counts as Hold.</footer>
+  </main>
+</body>
+</html>

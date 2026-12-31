@@ -30,6 +30,14 @@ The original Beacon rules and [exact transcript](../../docs/beacon-v2.json) rema
 
 The default Node replay uses in-memory sockets. `beacon/wss.test.mjs` is a separate opt-in, authorized Node-only loopback trial with ephemeral TLS trust and single-use participant credentials. It exercises the game and room upgrades, not an exported Godot client, browser focus or deployed isolation.
 
+### Prepare a browser peer
+
+Use `openPairedRoom` in `beacon/paired-room.mjs` from the trusted local controller. Supply a fresh journal directory and `transport` with the reviewed TLS `key`, `cert`, `WebSocketServer` and certificate-verifying Node `WebSocket`. Without a game factory this runs the first-party Node reference, **not** an engine. The HTTPS asset list serves only the peer and its modules. The browser must trust the disposable certificate in its own process; do not change the machine trust store.
+
+- `invite('Ada', 'browser')` returns a page URL and a separate one-use invitation valid for up to 60 seconds. Open the page and enter the invitation in the private field. Transfer invitations over a private channel only. Do not log or put them in a URL. Use a separate tab per participant. A disconnect or loss of focus clears the view. Return to the same tab with a fresh invitation for the same name to resume.
+- After the participant connects, call `offer('Ada', 'L')`. The participant chooses **Refresh**, then **Claim offered seat**. Repeat with Bo on R. Pick Push or Hold once per turn. Use `advanceTo(3000)` for the first cutoff and refresh both views to inspect the result. `committedCount()` counts game effects, not requests. Always `await stop()` in a `finally` block.
+- The same-origin browser route is `/browser/room`. The opt-in `desktop: true` route `/desktop/room` accepts the native header shape separately. For future approved controller use, `invite(name, 'desktop')` and `invite(name, 'web')` give endpoint, one-use handle, room scope and admission fields for the sample UI. Neither option starts a player. The stock Web export needs a separately reviewed shell compatible with the restrictive script policy. No engine trial or live authorization follows from a browser-only run.
+
 Offline only:
 
 ```sh

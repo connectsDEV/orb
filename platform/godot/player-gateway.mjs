@@ -5,7 +5,7 @@ const headers = credential => ({ Authorization: `Bearer ${credential}`, 'Content
 
 /** Mount on a WebSocket server with enforced WSS, origin policy and connection limits. Only the
  * configured local public Room SDK carrier is used; never use a URL supplied by a peer. */
-export function createPlayerGateway({ url, scope, authorize, available = () => true, timeoutMs = 2000 }) {
+export function createPlayerGateway({ url, scope, authorize, joined, available = () => true, timeoutMs = 2000 }) {
   const local = new URL(url);
   requireThat(local.origin === url && local.protocol === 'http:' && local.hostname === '127.0.0.1' &&
     !!local.port && scopeValid(scope) && typeof authorize === 'function' && typeof available === 'function' &&
@@ -67,6 +67,10 @@ export function createPlayerGateway({ url, scope, authorize, available = () => t
           const messages = text === '' ? [] : text.slice(0, -1).split('\n').map(decode);
           if (!available()) { close(4000, 'authority interrupted'); return; }
           if (poll && !response.ok) { close(1008, 'session unavailable'); return; }
+          if (!poll && message.request.op === 'join' && response.ok && !closed) {
+            const memberId = messages.at(-1)?.result?.memberId;
+            if (id(memberId)) joined?.(abort.signal, memberId);
+          }
           send({ id: message.id, messages });
         } catch (error) {
           if (!credential) {

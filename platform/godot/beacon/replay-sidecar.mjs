@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { createRoomClient, RoomError } from '../../room/client.mjs';
+import { sdkSocketPeer } from './peer.mjs';
 import { beacon, openLocalBeacon } from '../../room/beacon/local.mjs';
 import { createBeaconGame } from '../../room/beacon/game.mjs';
 import { openBeaconGameStore } from '../../room/beacon/game-store.mjs';
@@ -43,75 +43,6 @@ function originalGame(options) {
   } catch (error) { store.close(); throw error; }
 }
 
-function sdkSocketPeer({ url, token, onEvent }, acquire) {
-  let started, socket, dropped, pending, count = 0;
-  async function connect() {
-    const { Socket, socketUrl, handle, release } = acquire();
-    try { socket = new Socket(socketUrl); }
-    catch { release(); throw new RoomError('unavailable'); }
-    let finishDrop;
-    dropped = new Promise(resolve => { finishDrop = resolve; });
-    return new Promise((resolve, reject) => {
-      const fail = () => {
-        const error = new RoomError('unavailable');
-        release();
-        reject(error);
-        pending?.reject(error);
-        pending = undefined;
-      };
-      const sendAuth = () => {
-        try { socket.send(JSON.stringify({ op: 'authenticate', token: handle })); }
-        catch { fail(); socket.close(); }
-      };
-      const receive = event => {
-        let value;
-        try { value = JSON.parse(event.data); }
-        catch { fail(); socket.close(); return; }
-        if (value?.op === 'authenticated') { resolve(); return; }
-        if (!pending || value?.id !== pending.id || !Array.isArray(value.messages)) {
-          fail();
-          socket.close();
-          return;
-        }
-        const { resolve: settle } = pending;
-        pending = undefined;
-        settle(value.messages);
-      };
-      socket.addEventListener('error', fail);
-      socket.addEventListener('open', sendAuth, { once: true });
-      socket.addEventListener('message', receive);
-      socket.addEventListener('close', () => {
-        socket.removeEventListener('error', fail);
-        socket.removeEventListener('open', sendAuth);
-        socket.removeEventListener('message', receive);
-        fail();
-        finishDrop();
-      }, { once: true });
-    });
-  }
-  return createRoomClient({ url, token, onEvent, async fetch(path, options) {
-    if (path.pathname === '/disconnect') {
-      socket?.close();
-      await dropped;
-      return new Response(null, { status: 204 });
-    }
-    await (started ??= connect());
-    if (socket.readyState !== 1) throw new RoomError('unavailable');
-    const id = String(++count);
-    const messages = await new Promise((resolve, reject) => {
-      pending = { id, resolve, reject };
-      try {
-        socket.send(JSON.stringify({ id, ...(path.pathname === '/events' ? { poll: true } : { request: JSON.parse(options.body) }) }));
-      } catch {
-        pending = undefined;
-        socket.close();
-        reject(new RoomError('unavailable'));
-      }
-    });
-    return new Response(messages.map(message => `${JSON.stringify(message)}\n`).join(''), { headers: { 'Content-Type': 'application/x-ndjson' } });
-  } });
-}
-
 /** Offline compositor: exact public room operations, original Beacon (or its native port),
  * private JSON-lines engine pipe and the application frames used on the two WSS connections. */
 export async function openSidecarBeacon(options, gameFactory = originalGame, transport) {
@@ -132,10 +63,38 @@ export async function openSidecarBeacon(options, gameFactory = originalGame, tra
     const authority = openAuthorityBroker({ filename: join(context.directory, 'authority.sqlite'), scope,
       profile: beacon, clock: context.clock, onInterruption: interruptRoutes,
       reconcile: options.withholdOutcomeResponses ? undefined : (scope, submissionId) => local.acknowledge(scope, submissionId) });
+    const available = () => active === session && authority.ready;
+    const invitations = new WeakMap();
+    function issue(args, socketUrl, principal) {
+      requireThat(available() && socketUrl, 'unavailable');
+      gateway ??= createPlayerGateway({ url: args.url, scope, available,
+        authorize(handle, _scope, connection) {
+          const entry = handles.get(handle);
+          handles.delete(handle);
+          if (!available() || !entry || entry.expires <= performance.now()) return null;
+          if (entry.principal) invitations.set(connection, entry.principal);
+          return entry.token;
+        },
+        joined(connection, memberId) {
+          const principal = invitations.get(connection);
+          invitations.delete(connection);
+          if (principal) {
+            local.label(memberId, principal);
+            transport.pairedPlayer.joined(principal, memberId);
+          }
+        },
+      });
+      const handle = randomBytes(32).toString('base64url');
+      handles.set(handle, { token: args.token, principal, expires: performance.now() + 60_000 });
+      return { socketUrl, handle, release: () => handles.delete(handle) };
+    }
     const session = {
       authority,
+      paired(args, target, principal) {
+        const endpoint = target === 'desktop' ? listener.desktopPlayerUrl : listener.browserPlayerUrl;
+        return { ...issue(args, endpoint, principal), origin: listener.origin, scope };
+      },
       player(args) {
-        const available = () => active === session && authority.ready;
         if (!transport) {
           const peer = createPlayerGateway({ url: args.url, scope, available,
             authorize: value => value === 'fixture-player' ? args.token : null });
@@ -144,20 +103,7 @@ export async function openSidecarBeacon(options, gameFactory = originalGame, tra
             handle: 'fixture-player', release: () => gateways.delete(peer) }));
         }
         requireThat(available() && listener, 'unavailable');
-        gateway ??= createPlayerGateway({ url: args.url, scope, available,
-          authorize(handle) {
-            if (!available()) return null;
-            const credential = handles.get(handle);
-            handles.delete(handle);
-            return credential;
-          },
-        });
-        return sdkSocketPeer(args, () => {
-          requireThat(available(), 'unavailable');
-          const handle = randomBytes(32).toString('base64url');
-          handles.set(handle, args.token);
-          return { Socket: transport.WebSocket, socketUrl: listener.playerUrl, handle, release: () => handles.delete(handle) };
-        });
+        return sdkSocketPeer(args, () => ({ ...issue(args, listener.playerUrl), Socket: transport.WebSocket }));
       },
     };
     active = session;
@@ -182,7 +128,7 @@ export async function openSidecarBeacon(options, gameFactory = originalGame, tra
       })));
       engine = { request: pipe.request, close() { engineLifetime.abort(); pipe.close(); } };
       if (transport) listener = await listenBeaconWss({ key: transport.key, cert: transport.cert, WebSocketServer: transport.WebSocketServer,
-        acceptGame: authority.accept,
+        acceptGame: authority.accept, pairedPlayer: transport.pairedPlayer,
         acceptPlayer(socket) {
           if (!gateway) { socket.close(1008, 'unavailable'); return; }
           gateway.accept(socket);
@@ -234,6 +180,11 @@ export async function openSidecarBeacon(options, gameFactory = originalGame, tra
       const useSocketPeer = transport || (!factory && principal === 'Dee');
       if (useSocketPeer) requireThat(active, 'unavailable');
       return local.connect(principal, onEvent, useSocketPeer ? active.player : factory);
+    },
+    pair(principal, target) {
+      requireThat(typeof transport?.pairedPlayer?.joined === 'function' && active?.authority.ready &&
+        ['browser', 'web', 'desktop'].includes(target), 'unavailable');
+      return local.connect(principal, undefined, args => active.paired(args, target, principal));
     },
     async restart(scope) {
       try {
