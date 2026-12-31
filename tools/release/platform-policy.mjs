@@ -11,6 +11,8 @@ const tools = [...kitToolPaths, 'tools/release/combined-policy.mjs',
 const additional = `
 tools/release/PLATFORM.md evidence/synthetic.json evidence/stellar-synthetic.json
 platform/achievement/README.md
+platform/achievement/portable/contract.mjs platform/achievement/portable/source.mjs platform/achievement/portable/destination.mjs
+platform/achievement/portable/portable.test.mjs platform/achievement/portable/race-worker.mjs
 platform/cf/cloudflare.config.ts platform/cf/package-lock.json platform/cf/package.json platform/cf/project.mjs platform/cf/wrangler.config.ts
 platform/console/README.md
 platform/deploy/README.md platform/deploy/authority.test.mjs platform/deploy/bundle.mjs platform/deploy/cli.mjs platform/deploy/deploy.test.mjs platform/deploy/index.mjs platform/deploy/participant.mjs platform/deploy/peer.mjs platform/deploy/rehearse.mjs platform/deploy/simulation.mjs platform/deploy/tls.mjs
