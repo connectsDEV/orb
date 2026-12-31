@@ -85,7 +85,7 @@ for (const { name, root, files } of receipts) {
     assert.equal(hash(path), hash(join(tree, root, file)), `${name}: ${file}`);
   }
 }
-copyFileSync(join(import.meta.dirname, 'optional-consumer.mjs'), join(consumer, 'optional-consumer.mjs'));
+copyFileSync(join(tree, 'tools/release/optional-consumer.mjs'), join(consumer, 'optional-consumer.mjs'));
 console.log(JSON.stringify({ revision, scope: 'private offline install; run optional-consumer.mjs separately',
   lock: hash(join(consumer, 'package-lock.json')), external: Object.keys(result).length - 1 - inputs.length,
   packages: receipts.map(({ name, version, sha256, files }) => ({ name, version, sha256, files: files.length })) }, null, 2));

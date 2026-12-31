@@ -4,7 +4,8 @@ import { platformNativePaths, review } from './policy.mjs';
 import { packageInventory } from './platform-pack.mjs';
 
 const tools = [...kitToolPaths, 'tools/release/combined-policy.mjs',
-  'tools/release/platform-policy.mjs', 'tools/release/platform-pack.mjs'];
+  'tools/release/platform-policy.mjs', 'tools/release/platform-pack.mjs',
+  'tools/release/optional-consumer.mjs', 'tools/release/clean-rollback.mjs', 'tools/release/install-consumer.mjs'];
 
 // Reuse reviewed source paths from the narrower profiles, not their entry,
 // live evidence, or receipts. Enroll additional tracked files by exact name.
@@ -137,6 +138,7 @@ const approvedUrls = new Map([
     https + 'developers.stellar.org/docs/data/apis/horizon/api-reference/resources/accounts/object']],
   ['platform/releases/beacon-trial.test.mjs', controlOrigins('bagle.test')],
   ['platform/renderers/install.mjs', [registry]],
+  ['tools/release/install-consumer.mjs', [registry]],
   ['platform/room/beacon/README.md', [http + '127.0.0.1:…/']],
   ['platform/room/input-browser-host.mjs', [http + '${address']],
   ['platform/rooms/conformance.mjs', [http + '127.0.0.1:PORT']],

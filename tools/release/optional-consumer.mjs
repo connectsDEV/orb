@@ -163,8 +163,10 @@ await check('Godot: copy the add-on alone and resolve the separate sample scene 
   }
 });
 
-const [practicePolicy, rivalPolicy, tournament] = await Promise.all([
-  installed('@bagle/practice-policy'), installed('@bagle/rival-policy'), installed('@bagle/tournament'),
+// The tournament checks both installed policy digests before loading either.
+const tournament = await installed('@bagle/tournament');
+const [practicePolicy, rivalPolicy] = await Promise.all([
+  installed('@bagle/practice-policy'), installed('@bagle/rival-policy'),
 ]);
 const projection = (seatId, position, turn, choices = ['push', 'hold']) => ({
   authority: seatId === null ? null : { seatId, generation: 1 }, choices, public: { position, turn },
