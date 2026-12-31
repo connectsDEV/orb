@@ -1,3 +1,7 @@
+// #120's independently reviewed CLI build. Its hybrid constructor is offline-only;
+// the shared ABI cannot establish the network guard of substituted bytes.
+export const OFFLINE_POLICY_WASM = 'd1aac7abcde475b55335188ce22b593627bf70b5cf06d59d63fde1eac91ca1ac';
+
 export function checkContractInterface(Spec, wasm) {
   let spec;
   try {

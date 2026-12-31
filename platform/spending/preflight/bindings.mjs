@@ -11,18 +11,34 @@ export const exact = (value, keys) => value !== null && typeof value === 'object
 export function requireCondition(condition, message) {
   if (!condition) throw new Error(message);
 }
-const select = (value, keys) => Object.fromEntries(keys.map(key => [key, value[key]]));
+export const select = (value, keys) => Object.fromEntries(keys.map(key => [key, value[key]]));
 const bindingDigest = (domain, value) => sha256(JSON.stringify([domain, value]));
-const quantity = value => typeof value === 'string' && /^(0|[1-9][0-9]{0,38})$/.test(value) && BigInt(value) < 2n ** 127n;
-const fits = (value, bound) => quantity(value) && BigInt(value) <= BigInt(bound);
+export const quantity = value => typeof value === 'string' && /^(0|[1-9][0-9]{0,38})$/.test(value) && BigInt(value) < 2n ** 127n;
+export const fits = (value, bound) => quantity(value) && BigInt(value) <= BigInt(bound);
 const expiry = (value, bound) => Number.isSafeInteger(value) && value > 0 && value <= bound;
-const limitKeys = ['maximumTotal', 'maximumDaily', 'perResourceFee', 'perInclusionFee', 'totalFees'];
+export const limitKeys = ['maximumTotal', 'maximumDaily', 'perResourceFee', 'perInclusionFee', 'totalFees'];
 const immutableKeys = ['source', 'projectId', 'buildId', 'networkId', 'account', 'asset', 'merchant',
   'administratorAccount', 'coApproverAccount', 'policySignerAccount', 'transactionSource', 'feePayerAccount',
   ...limitKeys, 'expiresAt', 'expiresLedger'];
 const intentKeys = ['scope', 'networkId', 'revision', 'obligation', 'nonce', 'invocation', 'transactionSource',
   'feePayerAccount', 'resourceFee', 'inclusionFee', 'expiresAt', 'expiresLedger'];
 const transferKeys = ['contract', 'function', 'from', 'to', 'amount', 'children'];
+
+export function readBinding(bindingJson, reviewedBindingSha256) {
+  const bindingSha256 = sha256(bindingJson);
+  requireCondition(bindingSha256 === reviewedBindingSha256, 'Binding evidence SHA-256 differs from the independent pin.');
+  try {
+    const bundle = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bindingJson));
+    return { bindingSha256, bundle };
+  } catch (cause) {
+    throw new Error('Binding evidence must be a UTF-8 JSON bundle.', { cause });
+  }
+}
+
+export function checkCeilings(policy, ceilings) {
+  requireCondition(exact(ceilings, limitKeys) && limitKeys.every(key => quantity(ceilings[key]) && fits(policy[key], ceilings[key])),
+    'Operator spending or fee ceilings exceed the independent review.');
+}
 
 export function checkBindings(bundle, wasmSha256, ceilings) {
   requireCondition(exact(bundle, ['wasmSha256', 'registryId', 'approvedDigest', 'policy', 'plan', 'proposal']) &&
@@ -35,8 +51,7 @@ export function checkBindings(bundle, wasmSha256, ceilings) {
   'Hybrid account, administrator, co-approver, limited signer, transaction source and fee payer must be distinct.');
   requireCondition(spendingPolicyDigest(bundle.registryId, policy) === bundle.approvedDigest,
     'Operator genesis approval does not match its registry and policy.');
-  requireCondition(exact(ceilings, limitKeys) && limitKeys.every(key => quantity(ceilings[key]) && fits(policy[key], ceilings[key])),
-    'Operator spending or fee ceilings exceed the independent review.');
+  checkCeilings(policy, ceilings);
 
   const scope = bindingDigest('bagle/spending/hybrid-scope/v1', select(policy, immutableKeys));
   checkPlan(policy, scope, plan);
