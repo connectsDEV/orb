@@ -1,0 +1,38 @@
+{
+  "repository": "snowmaker/recycling-sorter",
+  "revision": "69d4d2c64dc93c977b435c5912c9c06219dd7bc7",
+  "inputs": [
+    { "path": "CREDITS.md", "blob": "7e8def7c2cf2ff0b598aa7a8f649381c9d5e9440", "role": "notice" },
+    { "path": "LICENSE", "blob": "d3c92700cc186b2cd6891e5e147fa8676d001956", "role": "notice" },
+    { "path": "LICENSE-ASSETS.md", "blob": "7f254cfbf69e6e498a7ba9ac8fe3e49f4c8bc52a", "role": "notice" },
+    { "path": "scripts/build.sh", "blob": "c2eb8e64f07c0425b280641bd23690629dec7083", "role": "source" },
+    { "path": "scripts/pack.mjs", "blob": "d067362e950ac83587362ea6be4f9652517ec348", "role": "source" },
+    { "path": "scripts/shell.html", "blob": "60866313f221966304395aea58679437a7cab203", "role": "source" },
+    { "path": "web/carts.js", "blob": "1436053648536ef17c4c54e899b34f163960cec5", "role": "source" },
+    { "path": "web/game.js", "blob": "821c670d96d95fe84349034a791ad56fdc4f9b67", "role": "source" },
+    { "path": "web/pick-zone.js", "blob": "ae3891e9df996bbbe6d9398dd808c5262d1e13fe", "role": "source" },
+    { "path": "web/vendor/THREE-LICENSE.txt", "blob": "cf781430404b0ae0ba7d8dea3457a3515dd7c9b9", "role": "notice" }
+  ],
+  "edits": [
+    { "path": "scripts/pack.mjs", "offset": 538, "remove": 0, "insert": " if(parent===resolve(root,'game.js')&&path===resolve(root,'../bagle-adapter.mjs')||\n    parent===resolve(root,'../bagle-adapter.mjs')&&path===resolve(root,'../bagle-lease.mjs'))return path;\n" },
+    { "path": "web/game.js", "offset": 0, "remove": 0, "insert": "import {createPresortPort} from '../bagle-adapter.mjs';\n" },
+    { "path": "web/game.js", "offset": 13542, "remove": 44, "insert": "function sortInto(it, cat, method='toss', offer) {\n" },
+    { "path": "web/game.js", "offset": 13628, "remove": 0, "insert": "  if(offer&&(!ch||offer.item!==it||bagleCurrentPick()!==offer))return;\n  bagleWindow=null;\n" },
+    { "path": "web/game.js", "offset": 14985, "remove": 12, "insert": "    return offer?'bounced':undefined;\n" },
+    { "path": "web/game.js", "offset": 16265, "remove": 0, "insert": "  if(offer)return 'sorted';\n" },
+    { "path": "web/game.js", "offset": 16467, "remove": 0, "insert": " bagleWindow=null;\n" },
+    { "path": "web/game.js", "offset": 17876, "remove": 0, "insert": "let bagleStep,bagleWindow=null,bagleWindowId=0;\n" },
+    { "path": "web/game.js", "offset": 19001, "remove": 0, "insert": " if(bagleWindow&&focus!==chosen)bagleWindow=null;\n" },
+    { "path": "web/game.js", "offset": 19729, "remove": 0, "insert": "function bagleCurrentPick(){\n const it=stationLive&&S.running&&!S.paused&&!S.bookOpen&&!S.dialog&&!S.stop&&\n  !practice.active&&!grab&&!loupe.expanded&&!deviceOut&&visible&&!document.hidden&&drawnPick&&visiblePick();\n if(!it||it!==focus){bagleWindow=null;return null;}\n if(bagleWindow?.item!==it){\n  bagleWindow={item:it,itemId:`item-${it.id}`,windowId:`pick-${++bagleWindowId}`,itemName:it.name};\n }\n return bagleWindow;\n}\nfunction consumeOutline(){\n bagleWindow=null;\n if(drawnPick!==undefined)drawnPick=null;else simConsumed=true;\n}\nfunction skipPick(it){\n it.skipped=true;shortcuts.record('skip',false);\n}\nfunction bagleDecide(itemId,windowId,choice){\n const offer=bagleCurrentPick();\n if(!offer||offer.itemId!==itemId||offer.windowId!==windowId)return;\n if(choice==='pass'){\n  consumeOutline();skipPick(offer.item);syncPick();return 'passed';\n }\n const result=sortInto(offer.item,choice,'keys',offer);\n if(result!==undefined){consumeOutline();syncPick();}\n return result;\n}\n" },
+    { "path": "web/game.js", "offset": 19927, "remove": 64, "insert": " consumeOutline();\n" },
+    { "path": "web/game.js", "offset": 20008, "remove": 49, "insert": "  skipPick(it);" },
+    { "path": "web/game.js", "offset": 27086, "remove": 0, "insert": " bagleWindow=null;\n" },
+    { "path": "web/game.js", "offset": 28568, "remove": 0, "insert": " bagleWindow=null;\n" },
+    { "path": "web/game.js", "offset": 33740, "remove": 0, "insert": "    bagleWindow=null;\n" },
+    { "path": "web/game.js", "offset": 40482, "remove": 0, "insert": "  bagleStep?.();\n" },
+    { "path": "web/game.js", "offset": 43053, "remove": 0, "insert": " bagleWindow=null;\n" },
+    { "path": "web/game.js", "offset": 44807, "remove": 0, "insert": " bagleWindow=null;\n" },
+    { "path": "web/game.js", "offset": 54145, "remove": 0, "insert": "  if(bagleWindow&&bagleWindow.item!==pick)bagleWindow=null;\n" },
+    { "path": "web/game.js", "offset": 57699, "remove": 0, "insert": "document.addEventListener('bagle:presort-connect',event=>{\n if(bagleStep)return;\n const {seatId,clock,receive,onDecision}=event.detail??{};\n if(typeof seatId!=='string'||!seatId||typeof clock!=='function'||typeof receive!=='function'||\n    (onDecision!==undefined&&typeof onDecision!=='function'))return;\n const {step,...controller}=createPresortPort({seatId,clock,readPick:bagleCurrentPick,decide:bagleDecide});\n bagleStep=()=>{\n  const result=step();\n  if(result&&onDecision)queueMicrotask(()=>onDecision(result));\n };\n receive(Object.freeze(controller));\n});\ndocument.dispatchEvent(new Event('bagle:presort-ready'));\n" }
+  ]
+}
