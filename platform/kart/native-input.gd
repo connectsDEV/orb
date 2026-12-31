@@ -119,7 +119,7 @@ func advance(tick: int, frames: Dictionary) -> bool:
 	if not _attached() or _interrupted or _motion_in_flight or tick <= _tick:
 		return false
 	_tick = tick
-	if _race.state == "done" or (frames.is_empty() and _pending.is_empty()):
+	if _race.state == "done":
 		return true
 	for seat in frames:
 		if not _slots.has(seat):
@@ -130,7 +130,7 @@ func advance(tick: int, frames: Dictionary) -> bool:
 			holder["epoch"] = frame["epoch"]
 			_motion[seat] = frame
 	# AI can drive while a tactical action still needs a physical decision.
-	if _motion.is_empty() and _pending.is_empty():
+	if _motion.is_empty() and _queued_items.is_empty():
 		return true
 	_motion_in_flight = true
 	# SceneTree emits physics_frame after the driver's _physics_process, so the
