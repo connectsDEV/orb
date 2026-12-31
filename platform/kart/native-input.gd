@@ -7,8 +7,10 @@ var _clock_bounds: Callable
 var _slots: Dictionary = {}
 var _seats_by_kart: Dictionary = {}
 var _bindings: Dictionary = {}
-var _frames: Dictionary = {}
+var _motion: Dictionary = {}
+var _motion_in_flight := false
 var _pickups: Dictionary = {}
+var _queued_items: Dictionary = {}
 var _outcomes: Dictionary = {}
 var _tick := -1
 var _interrupted := false
@@ -51,8 +53,9 @@ func binding(member_id: String, seat: String, generation: int, active: bool) -> 
 		return true # A repeat fence for an older lease cannot displace its successor.
 	elif generation == previous_generation and previous.get("member") != null and previous["member"] != member_id:
 		return false
-	_bindings[seat] = {"member": member_id if active else null, "generation": generation}
-	_frames.erase(seat)
+	_bindings[seat] = {"member": member_id if active else null, "generation": generation, "epoch": 0}
+	_motion.erase(seat)
+	_reject_queued(seat)
 	return true
 
 func read(seat: Variant) -> Dictionary:
@@ -61,36 +64,59 @@ func read(seat: Variant) -> Dictionary:
 	var kart = _slots.get(seat)
 	return {"phase": _race.state, "chargeId": _charge(kart), "decisionId": _decision(kart)}
 
-func stage(tick: int, frames: Dictionary) -> bool:
-	if not _attached() or _interrupted or tick <= _tick:
+## Do not acknowledge a frame which can still be consumed by a later native tick.
+func advance(tick: int, frames: Dictionary) -> bool:
+	if not _attached() or _interrupted or _motion_in_flight or tick <= _tick:
 		return false
 	_tick = tick
-	_frames = frames
-	return true
+	if frames.is_empty():
+		return true
+	_motion_in_flight = true
+	for seat in frames:
+		var holder: Dictionary = _bindings.get(seat, {})
+		var frame: Dictionary = frames[seat]
+		if holder.get("member") != null and frame["generation"] == holder["generation"] and frame["epoch"] >= holder["epoch"]:
+			holder["epoch"] = frame["epoch"]
+			_motion[seat] = frame
+	# At most the next existing race step takes the batch. If no step ran (paused, or no
+	# physics tick this frame), drop it before completing this call.
+	await _race.get_tree().process_frame
+	_motion.clear()
+	_motion_in_flight = false
+	return _attached() and not _interrupted
 
 func interrupt() -> void:
-	# A cached frame is never usable after the trusted native channel is fenced.
 	_interrupted = true
-	_frames.clear()
+	_motion.clear()
+	for order in _queued_items.values():
+		_outcomes[order["submissionId"]] = "rejected"
+	_queued_items.clear()
 
 ## Called only by the existing native race step. No second clock or physics loop.
-func drive_inputs() -> Dictionary:
-	var inputs: Dictionary = {}
-	if _bindings.is_empty():
-		return inputs
-	var bounds := PackedInt64Array()
-	if not _interrupted and not _frames.is_empty() and _clock_bounds.is_valid():
-		bounds = _clock_bounds.call()
-	for seat in _bindings:
-		var binding_: Dictionary = _bindings[seat]
-		if binding_["member"] == null:
-			continue
-		var motion: Dictionary = _frames.get(seat, {})
-		# A held seat without a fresh sample is neutral, not AI. Revocation removes it from this map.
-		inputs[_slots[seat]] = motion["value"] if (not motion.is_empty() and motion["generation"] == binding_["generation"]
-			and bounds.size() == 2 and motion["issuedAtMs"] <= bounds[0] and bounds[0] <= bounds[1]
-			and bounds[1] < motion["expiresAtMs"]) else {}
-	return inputs
+func take_motion() -> Variant:
+	if _motion.is_empty():
+		return null
+	var frames := _motion
+	_motion = {}
+	return frames
+
+func holds(kart) -> bool:
+	var holder = _bindings.get(_seats_by_kart.get(kart))
+	return holder != null and holder.get("member") != null
+
+func drive_input(kart, frames: Variant) -> Dictionary:
+	# A held seat without a fresh sample is neutral, not AI.
+	if _interrupted or frames == null or not _clock_bounds.is_valid():
+		return {}
+	var seat = _seats_by_kart.get(kart)
+	var motion = frames.get(seat)
+	var holder = _bindings.get(seat)
+	if motion == null or holder == null or holder.get("member") == null or motion["generation"] != holder["generation"] or motion["epoch"] != holder["epoch"]:
+		return {}
+	var bounds: PackedInt64Array = _clock_bounds.call()
+	if bounds.size() != 2 or motion["issuedAtMs"] > bounds[0] or bounds[0] > bounds[1] or bounds[1] >= motion["expiresAtMs"]:
+		return {}
+	return motion["value"]
 
 func pickup(kart) -> void:
 	if _seats_by_kart.has(kart):
@@ -100,18 +126,43 @@ func _decision(kart) -> Variant:
 	return str(_pickups[kart]) if _pickups.has(kart) else null
 
 func _charge(kart) -> Variant:
-	if _interrupted or kart == null or _race.state != "racing" or kart.finished or kart.item < 0 or kart.item_count != 1 or kart.roulette_t > 0.0 or kart.spin_t > 0.0:
+	if _interrupted or kart == null or _race.state != "racing" or kart.finished or kart.item_count != 1 or not _race._can_use_item(kart):
 		return null
 	return _decision(kart)
 
-func use_item(order: Dictionary) -> void:
+func _owns_item(order: Dictionary) -> bool:
+	var holder: Dictionary = _bindings.get(order["seatId"], {})
+	return _attached() and not _interrupted and holder.get("member") == order["memberId"] and holder.get("generation") == order["generation"]
+
+func _reject_queued(seat: String) -> void:
+	if _queued_items.has(seat):
+		_outcomes[_queued_items[seat]["submissionId"]] = "rejected"
+		_queued_items.erase(seat)
+
+func enqueue_item(order: Dictionary) -> void:
 	var submission: String = order["submissionId"]
 	if _outcomes.has(submission):
 		return
 	var seat: String = order["seatId"]
-	var holder: Dictionary = _bindings.get(seat, {})
-	var kart = _slots.get(seat)
-	if not _attached() or holder.get("member") != order["memberId"] or holder.get("generation") != order["generation"] or _charge(kart) != order["chargeId"]:
+	if not _owns_item(order) or _queued_items.has(seat):
+		_outcomes[submission] = "rejected"
+		return
+	_outcomes[submission] = "proposed"
+	_queued_items[seat] = order
+
+## Called only from Race.step, which the original game does not invoke while paused.
+func apply_items() -> void:
+	if _queued_items.is_empty():
+		return
+	var orders = _queued_items
+	_queued_items = {}
+	for order in orders.values():
+		_commit_item(order)
+
+func _commit_item(order: Dictionary) -> void:
+	var submission: String = order["submissionId"]
+	var kart = _slots.get(order["seatId"])
+	if not _owns_item(order) or _charge(kart) != order["chargeId"]:
 		_outcomes[submission] = "rejected"
 		return
 	var before: int = kart.item_count

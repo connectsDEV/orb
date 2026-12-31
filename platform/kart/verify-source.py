@@ -12,8 +12,8 @@ INPUTS = {
     "scripts/main.gd": (15374, "719e7be2fc4faa16311c9b746a5ff024cbc25510"),
     "scripts/race.gd": (21049, "a2a29f3f1c5f72d3d01b7d1e54d5866e1a0c1f78"),
 }
-PATCH_SHA256 = "45f37b73314e6e6df33eabc3a9f217c694937e14f362279dd33dce676b3d31b0"
-RACE_SHA256 = "739a319fb86f2b13533f215060860090f8e95026aa7f9aef1bc473675efdef52"
+PATCH_SHA256 = "131f5f41cfb5e895d89874ff7624ee3743f7538f1f39df761114732c238db6a3"
+RACE_SHA256 = "0bf9343e995be5d6c7cc1590452e4019f713123e64bdc40fe15e2733dd7f7b85"
 HUNK = re.compile(rb"^@@ -(\d+),(\d+) \+(\d+),(\d+) @@\n", re.MULTILINE)
 
 

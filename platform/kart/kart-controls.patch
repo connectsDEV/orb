@@ -4,26 +4,30 @@
  var _world: Node3D
 +var room_input = null # Opt-in, configured only by the trusted game authority.
  var fov_bonus := 0.0
-@@ -48,2 +49,3 @@
+@@ -48,2 +49,5 @@
  func clear() -> void:
-+	room_input = null
++	if room_input != null:
++		room_input.interrupt()
++		room_input = null
  	if _world:
-@@ -135,2 +137,3 @@
+@@ -135,2 +139,5 @@
  		return
-+	var remote = room_input.drive_inputs() if room_input != null else null
++	if room_input != null:
++		room_input.apply_items()
++	var remote = room_input.take_motion() if room_input != null else null
  	t_total += dt
-@@ -154,3 +157,3 @@
+@@ -154,3 +161,3 @@
  				k.lap_start = 0.0
 -				if k != player and rng.randf() < 0.5:
-+				if k != player and (remote == null or not remote.has(k)) and rng.randf() < 0.5:
++				if k != player and (room_input == null or not room_input.holds(k)) and rng.randf() < 0.5:
  					k.add_boost(rng.randf_range(0.3, 0.9))
-@@ -165,7 +168,12 @@
+@@ -165,7 +172,12 @@
  		var controlled: bool = k == player and not k.finished
-+		var room_held: bool = remote != null and remote.has(k)
++		var room_held: bool = room_input != null and room_input.holds(k)
  		if controlled and k.magnet_t <= 0.0:
  			inp = pin
 +		elif room_held and not k.finished and k.magnet_t <= 0.0:
-+			inp = remote[k]
++			inp = room_input.drive_input(k, remote)
  		else:
  			inp = _ai_input(k, k.magnet_t > 0.0 or k.finished)
 -		if k != player:
@@ -31,13 +35,22 @@
 +			k.speed_mult = 0.8 if k.finished else 1.0
 +		elif k != player:
  			k.speed_mult = _rubber(k)
-@@ -190,2 +198,4 @@
+@@ -190,2 +202,4 @@
  				k.item_count = 1
 +				if room_input != null:
 +					room_input.pickup(k)
  				k.ai_item_t = rng.randf_range(0.6, 3.0)
-@@ -196,3 +206,3 @@
+@@ -196,3 +210,3 @@
  				_use_item(k)
 -		elif k != player and not k.finished:
 +		elif k != player and not k.finished and not room_held:
  			_ai_items(k, dt)
+@@ -391,4 +405,7 @@
+ # ---------------------------------------------------------------- items
++func _can_use_item(k) -> bool:
++	return not (k.item < 0 or k.roulette_t > 0.0 or k.spin_t > 0.0)
++
+ func _use_item(k) -> void:
+-	if k.item < 0 or k.roulette_t > 0.0 or k.spin_t > 0.0:
++	if not _can_use_item(k):
+ 		return

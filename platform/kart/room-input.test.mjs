@@ -6,39 +6,74 @@ import { bindKartRoom } from './room-input.mjs';
 const project = { projectId: 'kart-fixture', buildId: 'source-only' };
 const selection = { gameId: 'turbo-tots-kart', definitionVersion: 'kart-input/1' };
 const seatId = 'rival';
+const wing = 'wing';
 const drive = { steer: -0.75, throttle: 0.8, brake: 0, drift: true };
 const countersteer = { ...drive, steer: 1, drift: false };
 
 async function fixture(t) {
   const time = 1000;
-  const state = { staging: {}, effects: [], attempts: [], charge: '1', decision: '1', holder: null };
+  const state = { motion: {}, effects: [], attempts: [], fences: [], charge: '1', decision: '1', holders: new Map() };
   const results = new Map();
+  const items = new Map();
+  let motionForStep = {};
+  function step() {
+    if (state.paused) return;
+    const now = time + (state.physicsMs ?? 0);
+    state.motion = {};
+    for (const [seat, frame] of Object.entries(motionForStep)) {
+      if (state.holders.get(seat)?.generation === frame.generation && frame.issuedAtMs <= now && now < frame.expiresAtMs) {
+        state.motion[seat] = frame;
+      }
+    }
+    motionForStep = {};
+    for (const [seat, order] of items) {
+      items.delete(seat);
+      state.beforeCommit?.();
+      if (order.chargeId !== state.charge || state.holders.get(seat)?.generation !== order.generation) {
+        results.set(order.submissionId, 'rejected');
+        continue;
+      }
+      state.charge = null;
+      state.effects.push(order);
+      results.set(order.submissionId, 'applied');
+    }
+  }
   // Only the game-owned ports are substituted. No Kart movement/item rules are run in Node.
   const race = {
     binding(memberId, seat, generation, active) {
-      if (seat !== seatId) return !active;
-      state.holder = active ? { memberId, seat, generation } : null;
-      delete state.staging[seat];
+      if (seat !== seatId && seat !== wing) return !active;
+      if (!active && state.failFence) {
+        state.failFence = false;
+        throw new Error('fence reply lost before native delivery');
+      }
+      if (active) state.holders.set(seat, { memberId, generation });
+      else {
+        state.holders.delete(seat);
+        delete motionForStep[seat];
+        const order = items.get(seat);
+        if (order) {
+          results.set(order.submissionId, 'rejected');
+          items.delete(seat);
+        }
+      }
       return true;
     },
     read(seat) {
       return { phase: 'racing', chargeId: seat === seatId ? state.charge : null, decisionId: seat === seatId ? state.decision : null };
     },
-    stage(_tick, frames) {
-      state.staging = { ...frames };
+    async advance(_tick, frames) {
+      motionForStep = { ...frames };
+      await state.beforeStep?.();
+      step();
+      motionForStep = {};
       return true;
     },
-    useItem(order) {
+    enqueueItem(order) {
       state.attempts.push(order);
-      state.beforeCommit?.();
-      if (order.chargeId !== state.charge) {
-        results.set(order.submissionId, 'rejected');
-        return;
-      }
-      state.charge = null;
-      state.effects.push(order);
-      results.set(order.submissionId, 'applied');
+      items.set(order.seatId, order);
+      results.set(order.submissionId, 'proposed');
       if (state.loseReply) throw new Error('native reply lost');
+      return state.enqueueReply;
     },
     lookup(submissionId) {
       return state.hideReceipt ? 'unknown' : results.get(submissionId) ?? 'unknown';
@@ -53,6 +88,7 @@ async function fixture(t) {
         state.lastFrames = request.data.frames;
         if (state.injectFrames) request.data.frames = state.injectFrames;
       }
+      if (request.op === 'membership' && request.data.change === 'revoke') state.fences.push(request.messageId);
       return receive(request, signal);
     };
   };
@@ -71,12 +107,12 @@ async function fixture(t) {
     const { result } = await offer(client, seat);
     return (await client.request('claim', { offerId: result.offerId })).result;
   }
-  return { host, scope, creator, connect, join, claim, offer, state, advance: () => host.advance(scope) };
+  return { host, scope, creator, connect, join, claim, offer, state, step, advance: () => host.advance(scope) };
 }
 
 const snapshot = client => client.request('snapshot', {});
 const sample = ({ epoch, tick }, lease, frame, value) => ({ ...lease, epoch, sampleTick: tick, frame, value });
-const motion = f => f.state.staging[seatId]?.value;
+const motion = (f, seat = seatId) => f.state.motion[seat]?.value;
 
 async function item(client, lease) {
   const { result: { choices, revision } } = await snapshot(client);
@@ -104,13 +140,18 @@ test('a participant steers a leased rival; motion is latest-wins, drops at trans
   await assert.rejects(driver.request('input', sample(view, lease, 0, drive)), { code: 'stale' });
   await f.advance();
   assert.deepEqual(motion(f), countersteer);
+  assert.equal(f.state.motion[seatId].epoch, view.epoch);
   assert.deepEqual(f.state.effects, []);
-  f.state.transitMs = 99;
+  f.state.physicsMs = 99;
   await f.advance();
   assert.deepEqual(motion(f), countersteer);
+  f.state.physicsMs = 100;
+  await f.advance();
+  assert.equal(f.state.holders.get(seatId).memberId, driver.memberId);
+  assert.equal(motion(f), undefined);
+  f.state.physicsMs = 0;
   f.state.transitMs = 100;
   await f.advance();
-  assert.equal(f.state.holder.memberId, driver.memberId);
   assert.equal(motion(f), undefined);
 });
 
@@ -128,10 +169,10 @@ test('a resume clears old input and handback fences both the participant and del
   const resume = await resumed.request('resume', { ...selection, memberId: old.memberId, after: old.cursor }, f.scope);
   assert(resume.epoch > oldFrame.epoch);
   assert.deepEqual(resume.result.projection.authority, lease);
+  f.step(); // Native physics before any new Room advance must not reuse the previous epoch's sample.
+  assert.equal(motion(f), undefined);
   await assert.rejects(old.request('input', { ...oldFrame, frame: 8 }), { code: 'forbidden' });
   await assert.rejects(resumed.request('input', { ...oldFrame, frame: 8 }), { code: 'stale' });
-  await f.advance();
-  assert.equal(motion(f), undefined);
   await resumed.request('input', sample(await snapshot(resumed), lease, 0, countersteer));
   await f.advance();
   assert.deepEqual(motion(f), countersteer);
@@ -140,7 +181,8 @@ test('a resume clears old input and handback fences both the participant and del
   assert.equal(motion(f), undefined);
   f.state.injectFrames = null;
   assert.deepEqual((await f.creator.request('revoke', lease)).result, { status: 'vacant' });
-  assert.equal(f.state.holder, null);
+  f.step();
+  assert.equal(f.state.holders.has(seatId), false);
   assert.equal(motion(f), undefined);
   await assert.rejects(resumed.request('input', sample(await snapshot(resumed), lease, 1, drive)), { code: 'revoked' });
   const renewed = await f.claim(next);
@@ -163,6 +205,8 @@ test('a lost native reply drains a revoked seat until the original item effect i
   f.state.loseReply = f.state.hideReceipt = true;
   const proposal = (await driver.request('action', press)).result;
   assert.equal(proposal.status, 'proposed');
+  assert.deepEqual(f.state.effects, []);
+  await f.advance();
   assert.deepEqual((await driver.request('action', press)).result, proposal);
   await assert.rejects(driver.request('action', { ...press, choice: { useItem: 'changed' } }), { code: 'conflict' });
   await assert.rejects(driver.request('action', { ...press, key: 'second' }), { code: 'pending_effect' });
@@ -192,6 +236,7 @@ test('a changed pickup is rejected by native at commit; a fresh pickup uses a fr
   f.state.beforeCommit = () => { f.state.charge = f.state.decision = '2'; };
   const original = (await driver.request('action', press)).result;
   assert.equal(original.status, 'proposed');
+  await f.advance();
   assert.deepEqual(await f.host.reconcile(f.scope, original.submissionId), { ...original, status: 'rejected' });
   assert.deepEqual(f.state.effects, []);
   f.state.beforeCommit = null;
@@ -199,6 +244,94 @@ test('a changed pickup is rejected by native at commit; a fresh pickup uses a fr
   const freshPress = { ...await item(driver, lease), key: 'new pickup' };
   assert.deepEqual(freshPress.choice, { useItem: '2' });
   const fresh = (await driver.request('action', freshPress)).result;
+  await f.advance();
   assert.deepEqual(await f.host.reconcile(f.scope, fresh.submissionId), { ...fresh, status: 'applied' });
   assert.deepEqual(f.state.effects.map(({ chargeId }) => chargeId), ['2']);
+});
+
+test('resume waits for the in-flight motion cut, then new physics cannot read its old sample', async t => {
+  const f = await fixture(t);
+  const old = await f.join('driver');
+  const lease = await f.claim(old);
+  await old.request('input', sample(await snapshot(old), lease, 0, drive));
+  const entered = Promise.withResolvers();
+  const retire = Promise.withResolvers();
+  f.state.beforeStep = () => { entered.resolve(); return retire.promise; };
+  const advancing = f.advance();
+  await entered.promise;
+  const resumed = f.connect('driver');
+  let completed = false;
+  const resume = resumed.request('resume', { ...selection, memberId: old.memberId, after: old.cursor }, f.scope)
+    .then(reply => { completed = true; return reply; });
+  await new Promise(resolve => setImmediate(resolve));
+  const crossedCut = completed;
+  retire.resolve();
+  await advancing;
+  await resume;
+  assert.equal(crossedCut, false);
+  f.step();
+  assert.equal(motion(f), undefined);
+});
+
+test('an ambiguous motion delivery cannot authorize a resumed connection', async t => {
+  const f = await fixture(t);
+  const old = await f.join('driver');
+  const lease = await f.claim(old);
+  await old.request('input', sample(await snapshot(old), lease, 0, drive));
+  f.state.beforeStep = () => { throw new Error('motion completion lost'); };
+  await assert.rejects(f.advance(), { code: 'unavailable' });
+  const resumed = f.connect('driver');
+  await assert.rejects(resumed.request('resume', { ...selection, memberId: old.memberId, after: old.cursor }, f.scope),
+    { code: 'unavailable' });
+  assert.deepEqual((await f.creator.request('revoke', lease)).result, { status: 'vacant' });
+  f.step();
+  assert.equal(motion(f), undefined);
+});
+
+test('an unavailable native fence retries the same Room message and clears the old seat', async t => {
+  const f = await fixture(t);
+  const old = await f.join('driver');
+  const next = await f.join('other');
+  const lease = await f.claim(old);
+  await old.request('input', sample(await snapshot(old), lease, 0, drive));
+  await f.advance();
+  f.state.failFence = true;
+  assert.deepEqual((await f.creator.request('revoke', lease)).result, { status: 'draining' });
+  assert.equal(f.state.holders.get(seatId).generation, lease.generation);
+  await f.advance();
+  assert.equal(f.state.fences.length, 2);
+  assert.equal(f.state.fences[0], f.state.fences[1]);
+  assert.equal(f.state.holders.has(seatId), false);
+  assert.equal(motion(f), undefined);
+  assert.equal((await f.claim(next)).generation, lease.generation + 1);
+});
+
+test('a hung item reply neither commits while paused nor stalls motion, lookup or a native fence', async t => {
+  const f = await fixture(t);
+  const driver = await f.join('driver');
+  const other = await f.join('other');
+  const lease = await f.claim(driver);
+  const otherLease = await f.claim(other, wing);
+  const press = await item(driver, lease);
+  f.state.paused = true;
+  const delivery = Promise.withResolvers();
+  f.state.enqueueReply = delivery.promise;
+  try {
+    const proposed = (await driver.request('action', press)).result;
+    assert.equal(proposed.status, 'proposed');
+    await f.advance();
+    assert.deepEqual(f.state.effects, []);
+    assert.deepEqual(await f.host.reconcile(f.scope, proposed.submissionId), proposed);
+
+    f.state.paused = false;
+    await other.request('input', sample(await snapshot(other), otherLease, 0, countersteer));
+    await f.advance();
+    assert.deepEqual(motion(f, wing), countersteer);
+    assert.deepEqual(await f.host.reconcile(f.scope, proposed.submissionId), { ...proposed, status: 'applied' });
+    assert.deepEqual((await f.creator.request('revoke', lease)).result, { status: 'vacant' });
+    assert.equal(f.state.holders.has(seatId), false);
+    assert.equal(f.state.attempts.length, 1);
+  } finally {
+    delivery.resolve();
+  }
 });

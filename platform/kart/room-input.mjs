@@ -31,11 +31,20 @@ export function bindKartRoom({ projectId, buildId, openRace }) {
       const messages = new Map();
       const submissions = new Map();
       let tick = -1;
+      let motionUncertain = false;
       let tail = Promise.resolve();
       const owner = (memberId, seatId, generation) => {
         const lease = leases.get(seatId);
-        return lease?.memberId === memberId && lease.generation === generation;
+        return lease?.active === true && lease.memberId === memberId && lease.generation === generation;
       };
+      async function fence(memberId, seatId, generation) {
+        const lease = leases.get(seatId);
+        const matches = lease?.memberId === memberId && lease.generation === generation;
+        if (matches) lease.active = false;
+        const accepted = await race.binding(memberId, seatId, generation, false);
+        if (matches && accepted) leases.delete(seatId);
+        return accepted;
+      }
 
       async function dispatch(op, data) {
         switch (op) {
@@ -46,16 +55,14 @@ export function bindKartRoom({ projectId, buildId, openRace }) {
               if (change === 'claim') {
                 if (leases.has(seatId)) return { accepted: false };
                 const accepted = await race.binding(memberId, seatId, generation, true);
-                if (accepted) leases.set(seatId, { memberId, generation, epoch: 0, frame: -1 });
+                if (accepted) leases.set(seatId, { memberId, generation, active: true, epoch: 0, frame: -1 });
                 return { accepted };
               }
-              if (owner(memberId, seatId, generation)) leases.delete(seatId);
-              return { accepted: await race.binding(memberId, seatId, generation, false) };
+              return { accepted: await fence(memberId, seatId, generation) };
             }
             if (change === 'leave') {
               for (const [seatId, lease] of leases) if (lease.memberId === memberId) {
-                if (!await race.binding(memberId, seatId, lease.generation, false)) return { accepted: false };
-                leases.delete(seatId);
+                if (!await fence(memberId, seatId, lease.generation)) return { accepted: false };
               }
             }
             return { accepted: true };
@@ -78,7 +85,10 @@ export function bindKartRoom({ projectId, buildId, openRace }) {
             if (!owner(memberId, seatId, generation) || useItem !== decisionId) return { status: 'rejected' };
             // Record possible dispatch before calling native. Even if the reply never arrives, only lookup may follow.
             submissions.set(submissionId, fingerprint);
-            await race.useItem({ submissionId, memberId, seatId, generation, chargeId: useItem });
+            // An enqueue reply (including a rejection or a hung delivery) is not an outcome.
+            // Native orders enqueue, physics commits, and fences; only lookup can resolve this ID.
+            void Promise.resolve().then(() => race.enqueueItem({ submissionId, memberId, seatId, generation, chargeId: useItem }))
+              .catch(() => {});
             return { status: 'proposed' };
           }
           case 'advance': {
@@ -88,17 +98,26 @@ export function bindKartRoom({ projectId, buildId, openRace }) {
             for (const sample of data.frames) {
               const { seatId, generation, epoch, frame, sampleTick, expiresAtMs, value } = sample;
               const lease = leases.get(seatId);
-              if (!lease || lease.generation !== generation || epoch < lease.epoch ||
+              if (!lease?.active || lease.generation !== generation || epoch < lease.epoch ||
                   (epoch === lease.epoch && frame < lease.frame)) continue;
               const basis = canonical([sampleTick, expiresAtMs, value]);
               if (epoch === lease.epoch && frame === lease.frame && basis !== lease.basis) continue;
               Object.assign(lease, { epoch, frame, basis });
               const issuedAtMs = expiresAtMs - maxInputAgeMs;
               if (issuedAtMs <= now && now < expiresAtMs && sampleTick <= data.tick) {
-                frames[seatId] = { generation, issuedAtMs, expiresAtMs, value };
+                frames[seatId] = { generation, epoch, issuedAtMs, expiresAtMs, value };
               }
             }
-            if (!await race.stage(data.tick, frames)) throw new RoomError('unavailable');
+            let retired;
+            try {
+              // A reply retires all these samples, whether consumed by physics or dropped.
+              // Never let a successful resume cross an ambiguous native motion delivery.
+              retired = await race.advance(data.tick, frames);
+            } catch (error) {
+              motionUncertain = true;
+              throw error;
+            }
+            if (!retired) throw new RoomError('unavailable');
             tick = data.tick;
             return { events: [] };
           }
@@ -122,14 +141,23 @@ export function bindKartRoom({ projectId, buildId, openRace }) {
         const previous = messages.get(messageId);
         if (previous) {
           if (previous.fingerprint !== fingerprint) throw new RoomError('conflict');
-          return previous.reply;
+          if (previous.reply) return previous.reply;
         }
+        const entry = previous ?? { fingerprint };
+        const retryFence = op === 'membership' && (data.change === 'revoke' || data.change === 'leave');
         const reply = tail.then(async () => {
-          if (signal.aborted) throw new RoomError('unavailable');
+          if (signal.aborted || (motionUncertain && !retryFence && op !== 'lookup')) throw new RoomError('unavailable');
           return { version, scope, messageId, result: await dispatch(op, data) };
         });
-        tail = reply.catch(() => {}); // A lost reply cannot reorder the next native call or poison the queue.
-        messages.set(messageId, { fingerprint, reply });
+        entry.reply = reply;
+        messages.set(messageId, entry);
+        const settled = reply.catch(() => {
+          // Room sends the same message ID after an unavailable fence. Retain its fingerprint,
+          // but let that exact idempotent request reach native again.
+          if (retryFence) entry.reply = null;
+        });
+        // Receipt reads wait behind prior commands, but do not hold the game clock while in transit.
+        if (op !== 'lookup') tail = settled;
         return reply;
       };
     },
