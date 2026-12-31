@@ -93,7 +93,7 @@ platform/web.test.mjs
 const excluded = new Set(`
 platform/contributors/README.md platform/fleet/audit/README.md platform/market/README.md platform/metering/README.md
 platform/kart/README.md platform/kart/LICENSE.upstream platform/kart/kart-controls.patch platform/kart/native-input.gd
-platform/kart/room-input.mjs platform/kart/room-input.test.mjs platform/kart/verify-source.py
+platform/kart/handoff.test.mjs platform/kart/room-input.mjs platform/kart/room-input.test.mjs platform/kart/verify-source.py
 platform/ports/README.md platform/ports/lease.mjs platform/ports/lease.test.mjs platform/ports/overlay.mjs platform/ports/overlay.test.mjs
 platform/rooms/conditional-process.test.mjs platform/rooms/conditional-process-fixture.mjs platform/rooms/conditional-process.md
 platform/releases/README.md platform/renderers/README.md platform/routes/README.md platform/spending/README.md

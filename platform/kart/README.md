@@ -27,6 +27,20 @@ For byte-level review, append `--output artifacts/kart-source-ce4a874e/overlay` 
 
 [Observed before correction](https://github.com/brianzilla/orbit/issues/188#issuecomment-8247150904): four blobs and the MIT notice matched, mutated race bytes were refused before output, and four Room tests passed. The independent reviews found gaps in epoch retirement, fence retry and item delivery that those tests did not cover. These results do not apply to the corrected patch or added refusal cases; run the checks again on the reviewed candidate.
 
+## Continuous two-seat Room check
+
+[#189](https://github.com/brianzilla/orbit/issues/189) starts from the source-only [review base `1734a96f`](https://github.com/brianzilla/orbit/commit/1734a96f3cee53c7d28a4a9ac2465d2e81c74dca): the adapter and focused boundary cases existed, but there was no sustained two-seat handoff through the public Room. The [added test](handoff.test.mjs) leaves Room, the kart adapter, and the native overlay unchanged. The deterministic game-port fixture lives only in the private test, not in a package or export. It records incoming control frames, keeps signed steering counters, and spends a synthetic item charge on a tick. Those counters are not kart positions or physics.
+
+From the repository root with Node 26.13.1, run `node entry/link.mjs` once in a clean checkout to resolve the first-party packages, then:
+
+```sh
+node --test platform/kart/handoff.test.mjs
+```
+
+The check uses one in-memory authoritative Room with real participant SDKs and no socket. It asserts six consecutive ticks, with rival/wing counters `(-1, 1)`, `(-0.5, 0.5)`, `(-0.5, 1.5)`, `(0.5, 1)`, `(0.5, 2)`, and `(0, 1.5)`. The wing seat keeps its authority and private choice throughout. Replaying the same item request before and after settlement yields one submission, one enqueue, one effect on the second tick and one private terminal receipt; neither the spectator, the wing holder nor the replacement sees the rival’s choice or receipt. A reordered frame returns `stale`, an unauthorized seat/generation returns `revoked`, and trying to spend the consumed decision with fresh authority returns `already_acted`. Both transfers increase the rival’s generation. A frame queued before revocation does not cross the vacant tick, and handback continues the same counters without resetting the Room or restoring the charge.
+
+This uses no upstream files, game/editor execution, media, hosting or external network, and earns no gameplay credit. Game-native movement, item and race rules, the engine bridge, recovery, and all live acceptance and permission checks remain outside this test and unchanged.
+
 ## Game-owned seam
 
 - With no adapter attached, the original `main.gd` still collects keyboard, gamepad and touch input, manages focus/pause and calls the same `race.step`. The overlay adds the opt-in hooks in `race.gd` and shares the existing item eligibility check; native `kart.gd`, physics, local items, saves and results stay in place.
