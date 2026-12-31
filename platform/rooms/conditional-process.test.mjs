@@ -24,13 +24,22 @@ function childProcess(defer, directory, mode) {
     cwd: directory, env: { ...(SystemRoot && { SystemRoot }), BAGLE_CONDITIONAL_PROCESS_CUT: cutOptIn },
     stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
   });
-  // Keep a non-rejecting exit observation for cleanup, including spawn failure.
-  const closed = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })));
-  child.on('error', () => {});
+  // Windows can emit disconnect and exit without close when the parent
+  // disconnects IPC. No child stdio is piped here: exit is the lifetime fence.
+  const exited = new Promise(resolve => {
+    child.once('exit', (code, signal) => resolve({ code, signal }));
+    child.once('error', error => { if (child.pid === undefined) resolve({ error }); });
+  });
+  async function stop() {
+    if (child.connected) child.disconnect();
+    const result = await exited;
+    if (result.error) throw result.error;
+    return result;
+  }
   defer(async () => {
     // A disconnect requests ordinary fixture exit even while the CAS reply is parked.
-    if (child.connected) child.disconnect();
-    await closed;
+    const result = await stop();
+    if (mode === 'recover') assert.deepEqual(result, { code: 0, signal: null });
   });
   function wait(event) {
     return new Promise((resolve, reject) => {
@@ -42,14 +51,15 @@ function childProcess(defer, directory, mode) {
         else resolve(value);
       }
       function exit() { failed(new Error(`fixture exited before ${event}`)); }
-      function cleanup() { child.off('message', message); child.off('close', exit); child.off('error', failed); }
+      function cleanup() { child.off('message', message); child.off('exit', exit); child.off('error', failed); }
       child.on('message', message);
-      child.once('close', exit);
+      child.once('exit', exit);
       child.once('error', failed);
     });
   }
   return {
     ready: wait('ready'),
+    stop,
     wait,
     control(op, data) {
       const reply = wait(op);
@@ -64,7 +74,7 @@ function childProcess(defer, directory, mode) {
       assert.equal(child.exitCode, null);
       assert.equal(child.signalCode, null);
       assert.ok(child.kill('SIGKILL'), 'hard-stop only this owned child');
-      assert.deepEqual(await closed, { code: null, signal: 'SIGKILL' });
+      assert.deepEqual(await exited, { code: null, signal: 'SIGKILL' });
     },
   };
 }
@@ -166,9 +176,31 @@ async function restoreSignal(db, rooms) {
     { submissionId: proposal.submissionId, status: 'applied' });
 }
 
+async function checkCleanExit() {
+  const directory = await mkdtemp(join(tmpdir(), 'orbit-room-process-cut-'));
+  const resources = [];
+  try {
+    const child = childProcess(cleanup => resources.push(cleanup), directory, 'initial');
+    const { url } = await child.ready;
+    const peer = await participant(cleanup => resources.push(cleanup), await pinnedWebSocket(), url, 'keeper');
+    const { admission } = await child.control('admit');
+    assert.ok(successful(await peer.send('join', { ...selection, admission })).result.memberId);
+    await resources.pop()();
+    assert.deepEqual(await child.stop(), { code: 0, signal: null });
+  } finally {
+    for (const cleanup of resources.reverse()) await cleanup();
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+const normalExitControl = process.argv.length === 3 && process.argv[2] === '--owned-normal-exit' &&
+  process.env.BAGLE_CONDITIONAL_PROCESS_CUT === cutOptIn;
+
 if (!authorized) {
   test('replayed signal checkpoint identifies the cut without erasing later committed moves', checkCheckpoint);
   test('a fresh Signal Stack room restores a leased seat, its pending wake and exact outcome', checkJournal);
+  if (normalExitControl) test('owned child exits normally after a connected participant disconnects',
+    { timeout: 12_000 }, checkCleanExit);
 }
 
 test('conditional room owned process cut after action commit', {
@@ -177,6 +209,7 @@ test('conditional room owned process cut after action commit', {
   // Sequential prerequisites inside this test, not independent runner jobs.
   checkCheckpoint();
   await checkJournal();
+  await checkCleanExit();
   const Ws = await pinnedWebSocket();
   const directory = await mkdtemp(join(tmpdir(), 'orbit-room-process-cut-'));
   const resources = [];

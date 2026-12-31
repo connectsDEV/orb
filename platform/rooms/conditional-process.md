@@ -1,6 +1,8 @@
 # Private: conditional room owned-process cut
 
-Do not run until the separately reviewed pre-run package and exact owner decision required by [issue #126](https://github.com/brianzilla/orbit/issues/126#issuecomment-8259451061) are recorded and current. Bind the revision and hashes of the Node executable, operative source, installed kit `ws` and lock, and the exact command and parameters. Approve the IPv4 loopback sockets, owned child stop, disposable local state, operator, expiry, abort/unknown handling, teardown and disclosure separately from any distributed exercise. No upstream game, installation, credentials, external network, fees or deployment are needed or allowed.
+Do not run until the separately reviewed pre-run package and exact owner decision required by [Rehearse distributed self-hosting and object failover](https://github.com/brianzilla/orbit/issues/126#issuecomment-8259451061) are recorded and current. Bind the revision and hashes of the Node executable, operative source, installed kit `ws` and lock, and the exact command and parameters. Approve the IPv4 loopback sockets, owned child stop, disposable local state, operator, expiry, abort/unknown handling, teardown and disclosure separately from any distributed exercise. No upstream game, installation, credentials, external network, fees or deployment are needed or allowed.
+
+After authorization, use `--owned-normal-exit` in place of `--owned-action-commit-cut` below to exercise only the checkpoint, journal and normal socket/child teardown controls. The full command also runs these first and must observe a clean child exit before starting the separate interrupted pair. The normal control never sends a signal to a child.
 
 From the checkout root with the reviewed Node and installed kit dependency, the only hard-stop opt-in is this exact pair of environment value and per-case argument (PowerShell):
 
