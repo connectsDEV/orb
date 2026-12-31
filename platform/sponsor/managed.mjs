@@ -6,6 +6,8 @@ import { reconcile } from './reconcile.mjs';
 
 // Retain original decimal strings from the restricted export, never JS floats.
 const scale = 10n ** 18n;
+const micro = scale / 1_000_000n;
+const ceilingMicros = amount => (amount + micro - 1n) / micro;
 function units(value) {
   insist(value !== null && validUsd(value), 'Expected exact USD decimal.');
   const [whole, fraction = ''] = value.split('.');
@@ -35,8 +37,7 @@ function validAction(action, policy) {
   // The allocation-wide cap includes the separate fee. Never round a fractional micro down.
   const cap = units(quote.capUsd);
   const maximum = meters.reduce((sum, name) => sum + units(quote.meterCapsUsd[name]), units(quote.feeUsd));
-  const micro = scale / 1_000_000n;
-  return maximum > 0n && maximum <= cap && BigInt(action.costs.usdMicros) === (cap + micro - 1n) / micro;
+  return maximum > 0n && maximum <= cap && BigInt(action.costs.usdMicros) === ceilingMicros(cap);
 }
 
 const profile = {
@@ -55,6 +56,7 @@ const profile = {
     grant.executableHash === policy.executableHash && validAction(grant.actions[0], policy) &&
     grant.parameterHash === digest(grant.actions[0]),
   claimScope: () => '',
+  validObservation: observation => hexId(observation.obligation) && observation.outcome === 'confirmed' && usdOnly(observation.actual),
   canConsent: (actor, actors) => consents.some(role => actors[role] === actor),
   consentRole: (actor, actors) => consents.find(role => actors[role] === actor),
   stopScope(actor, actors, authorize) { authorize(actor, 'owner', 'operator', ...consents); },
@@ -62,7 +64,7 @@ const profile = {
 
 /** One synthetic hosted attempt per allocation. Only a reserved request can reach the fixture. */
 export function openManagedDispatch(config, principals, clock = Date.now) {
-  const { operator } = principals;
+  const { operator, auditor } = principals;
   const book = openOfflineDispatch(config, principals, clock, profile);
   function openAllocation(actor, request, sponsorship, hooks) {
     const pinned = structuredClone(request);
@@ -78,7 +80,7 @@ export function openManagedDispatch(config, principals, clock = Date.now) {
     'Managed request differs from sponsorship.');
     const recoveryOnly = book.reservationPhase(actor, pinned) !== 'reserved';
     let decisionDeadline;
-    return openSponsorship(sponsorship, {
+    const allocation = openSponsorship(sponsorship, {
       ...hooks, recoveryOnly,
       admitAttempt(deadline) {
         decisionDeadline = deadline;
@@ -91,6 +93,33 @@ export function openManagedDispatch(config, principals, clock = Date.now) {
         return completeSynthetic(body, signal);
       },
     });
+
+    // The auditor pins the original statement, not a caller-supplied comparison
+    // or amount. Only the operator can read the allocation and apply the cut.
+    const pins = new WeakMap();
+    const obligation = pinned.action.obligation;
+    function attestStatement(actor, { dispatchId, statementPin }) {
+      insist(actor === auditor && isHash(statementPin), 'Independent payer statement pin required.');
+      const claim = book.read(actor, obligation);
+      insist(claim?.phase === 'unknown' && claim.dispatchId === dispatchId, 'Expected the original unknown dispatch.');
+      const attestation = Object.freeze({});
+      pins.set(attestation, { dispatchId, statementPin });
+      return attestation;
+    }
+    function reconcileStatement(actor, attestation, { usage, statement }) {
+      const pin = pins.get(attestation);
+      insist(actor === operator && pin, 'Operator and matching statement attestation required.');
+      insist(book.reservationPhase(actor, pinned) === 'unknown', 'Expected the original unknown dispatch.');
+      const result = compareManaged({ charges: allocation.read(actor), effects: allocation.readEffects(actor),
+        quote, usage: structuredClone(usage), statement: structuredClone(statement) },
+      { quotePin: digest(quote), statementPin: pin.statementPin });
+      insist(result.status === 'fixture-matched' && result.rows.length === 1, 'Managed statement remains unresolved.');
+      const actual = { assetStroops: '0', feeStroops: '0', usdMicros: String(ceilingMicros(units(result.comparisonUsd))) };
+      const evidence = book.attest(auditor, { obligation, dispatchId: pin.dispatchId, outcome: 'confirmed',
+        evidenceDigest: pin.statementPin, actual });
+      return book.reconcile(actor, evidence);
+    }
+    return Object.freeze({ ...allocation, attestStatement, reconcileStatement });
   }
   const { approve, revoke, consent, reserve, read, stop, close } = book;
   return Object.freeze({ approve, revoke, consent, reserve, read, stop, close, [Symbol.dispose]: close, openAllocation });

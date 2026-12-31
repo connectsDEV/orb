@@ -215,15 +215,43 @@ for (const delivery of ['lost', 'measured']) test(`managed ${delivery} reply ret
   const fresh = approve(second, { ...action, adapterId: 'second', obligation: other, quote: { ...action.quote, allocationId: other } });
   assert.throws(() => second.reserve(actors.operator, fresh), /aggregate/);
   assert.equal(second.read(actors.auditor, other), null);
+
+  const { row, statement } = managedEvidence(f.read());
+  const pin = { dispatchId: held.dispatchId, statementPin: digest(statement) };
+  const evidence = { usage: [row], statement };
+  assert.throws(() => f.adapter.attestStatement(actors.operator, pin), /Independent/);
+  assert.throws(() => f.adapter.attestStatement(actors.auditor, { ...pin, dispatchId: '00'.repeat(32) }), /original unknown/);
+  const attestation = f.adapter.attestStatement(actors.auditor, pin);
+  const settle = cut => f.adapter.reconcileStatement(actors.operator, attestation, cut);
+  assert.throws(() => f.adapter.reconcileStatement(actors.auditor, attestation, evidence), /Operator/);
+  assert.throws(() => settle({ ...evidence, statement: { ...statement, rows: [] } }), /payer statement/);
+  assert.throws(() => settle({ ...evidence, usage: [] }), /unresolved/);
+  assert.deepEqual(second.read(actors.auditor, action.obligation), held);
+  if (delivery === 'lost') {
+    assert.throws(() => settle(evidence), /Invalid or duplicate Otari attempt/);
+    const unrelated = { ...row, request_group_id: 'ef'.repeat(16) };
+    const otherBill = { ...statement, rows: [{ receiptId: 'ab'.repeat(16), generationId: 'cd'.repeat(16),
+      payer: 'operator-balance', usageRow: unrelated }] };
+    const otherPin = f.adapter.attestStatement(actors.auditor, { ...pin, statementPin: digest(otherBill) });
+    assert.throws(() => f.adapter.reconcileStatement(actors.operator, otherPin,
+      { usage: [unrelated], statement: otherBill }), /unresolved/);
+    assert.throws(() => second.reserve(actors.operator, fresh), /aggregate/);
+    assert.deepEqual(second.read(actors.auditor, action.obligation), held);
+  } else {
+    const settled = settle(evidence);
+    assert.deepEqual(settled, { ...held, phase: 'confirmed', evidenceDigest: pin.statementPin, costs: costs('10239') });
+    assert.throws(() => settle(evidence), /original unknown/);
+    assert.throws(() => second.reserve(actors.operator, retry), /already claimed/);
+    second.close();
+    second = open('second');
+    assert.deepEqual(second.read(actors.auditor, action.obligation), settled);
+    assert.equal(second.reserve(actors.operator, fresh).phase, 'reserved');
+  }
+  assert.equal(f.calls.length, 1);
 });
 
-test('managed evidence compares only separately billed hosted costs, never the token tariff or estimated gateway total', async t => {
-  const f = await setup(t, { agentService: null, gateway: i => complete(i, '1', { gatewayCost: estimated, providerCost: reported }) });
-  f.activate();
-  await f.run(await f.reserve());
-  const charges = f.read(), effects = f.effects();
+function managedEvidence(charges) {
   const [a] = charges.attempts;
-  const quote = managedQuote(charges.scope, charges.allocationId, charges.servedModel, '0.010239');
   const row = { id: 'ab'.repeat(16), request_group_id: a.requestGroupId, attempt_count: 1, attempt_position: 1,
     provider, model: charges.servedModel, deployment_paid: true, source: 'gateway', status: 'success',
     billing_meters: { input: '4', cache_read: '2', cache_write: '1', output: '1' }, cost: '0.000239',
@@ -232,6 +260,16 @@ test('managed evidence compares only separately billed hosted costs, never the t
       .map(([meter, units, rate_per_million, cost]) => ({ meter, units, rate_per_million, cost })) };
   const statement = { source: 'synthetic-operator-statement', currency: 'USD', allocationId: charges.allocationId,
     rows: [{ receiptId: a.receiptId, generationId: a.requestGenerationId, payer: 'operator-balance', usageRow: structuredClone(row) }] };
+  return { row, statement };
+}
+
+test('managed evidence compares only separately billed hosted costs, never the token tariff or estimated gateway total', async t => {
+  const f = await setup(t, { agentService: null, gateway: i => complete(i, '1', { gatewayCost: estimated, providerCost: reported }) });
+  f.activate();
+  await f.run(await f.reserve());
+  const charges = f.read(), effects = f.effects();
+  const { row, statement } = managedEvidence(charges);
+  const quote = managedQuote(charges.scope, charges.allocationId, charges.servedModel, '0.010239');
   const compare = (entry = row, terms = quote, bill = statement) => compareManaged(
     { charges, effects, quote: terms, usage: [entry], statement: bill }, { quotePin: digest(terms), statementPin: digest(bill) });
   const result = compare();
