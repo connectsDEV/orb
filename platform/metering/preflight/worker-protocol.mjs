@@ -3,13 +3,11 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { delta, first, next } from '../../service-evidence/exercise.mjs';
-import { choice, encodeFrame, readFrames } from './worker-wire.mjs';
+import { checkBinding, choice, encodeCommand, pipeId, profile, readFrames, validScope } from './worker-wire.mjs';
 
 const program = fileURLToPath(new URL('./worker-child.mjs', import.meta.url));
 const source = 'synthetic-offline';
 const channel = 'authenticated-inherited-ipc';
-const timeoutMs = 10_000;
-const lifetimeMs = 30_000;
 const trial = [
   { promptIds: 10, outputIds: 2, decodeEntries: 2, sampleEntries: 2, requiredCumulativeStroops: 20 },
   { promptIds: 0, outputIds: 3, decodeEntries: 3, sampleEntries: 3, requiredCumulativeStroops: 35 },
@@ -31,11 +29,11 @@ const cuts = [
 /** Consume the three reports in order and return only validated, redacted evidence. */
 export function openWorkerTrace() {
   let cut = 0, sequence = 0, context;
-  return (action, trace, reportedCounts) => {
+  return (action, trace, reportedCounts, firstChallenge) => {
     const expected = cuts[cut];
     requireWorker(expected && expected.action === action && Array.isArray(trace) && trace.length === expected.events.length, 'invalid trace cut');
-    const binding = context ?? trace[0]?.context;
-    requireWorker(typeof binding === 'string' && /^[0-9a-f]{32}$/.test(binding), 'invalid trace context');
+    const binding = context ?? firstChallenge;
+    requireWorker(pipeId(binding), 'invalid trace context');
     const counts = { promptIds: 0, outputIds: 0, decodeEntries: 0, sampleEntries: 0 };
     const events = expected.events.map((eventShape, index) => {
       const observed = trace[index];
@@ -55,58 +53,101 @@ export function openWorkerTrace() {
   };
 }
 
-/** A single-use controller for the fixed first-party child and existing fixture ledger. */
+/** The only process factory: the fixed first-party inert wire peer. */
 export function openFixtureWorker(lifetime, f, cpu) {
+  return openWorkerHost(lifetime, f, cpu, () =>
+    spawn(process.execPath, [program], { stdio: ['pipe', 'pipe', 'ignore'], env: {}, windowsHide: true }));
+}
+
+function lostReply() {
+  // Never disclose raw output, stream/parser diagnostics, or a local path.
+  return new Error('Offline worker: invalid or lost pipe reply.');
+}
+
+// These host transitions use the compiled worker wire profile over inherited
+// pipes. This checkout deliberately supplies only the inert process factory.
+function openWorkerHost(lifetime, f, cpu, connect) {
   requireWorker(cpu?.status === 'proposal-only' && cpu.limits?.channel === channel && cpu.limits.externalEgress === false &&
-    cpu.limits.generationsInFlight === 1 && cpu.limits.retries === 0 && cpu.trial?.tariff === 'synthetic-only' &&
+    cpu.limits.generationsInFlight === 1 && cpu.limits.retries === 0 &&
+    cpu.limits.nativeStepSeconds * 1000 === profile.stepMs && cpu.limits.runSeconds * 1000 === profile.runMs &&
+    cpu.trial?.tariff === 'synthetic-only' &&
     cpu.trial.maximumStroops === 35 && isDeepStrictEqual(cpu.trial.steps, trial), 'unreviewed fixture trial');
   const { operator, provider, player } = f.roles;
-  let state = 'new', child, replies, exited, runTimer, scope, one, two;
+  let state = 'new', child, exited, endOfReplies, runTimer, runUntil, request, scope, one, two, firstCommand, secondCommand;
   const steps = [], trace = [];
   const acceptTrace = openWorkerTrace();
 
   function close() {
     state = 'closed';
     clearTimeout(runTimer);
-    if (child && child.exitCode === null && child.signalCode === null && !child.killed) child.kill();
+    request?.reject(lostReply());
+    request = undefined;
+    if (child) {
+      child.stdin.destroy();
+      if (child.exitCode === null && child.signalCode === null && !child.killed) child.kill();
+    }
     return exited;
   }
   lifetime.after(close);
 
   function openPipe() {
-    child = spawn(process.execPath, [program], { stdio: ['pipe', 'pipe', 'ignore'], env: {}, windowsHide: true });
+    runUntil = performance.now() + profile.runMs;
+    child = connect();
     exited = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })));
     child.on('error', close);
     child.stdin.on('error', close);
-    replies = readFrames(child.stdout);
-    runTimer = setTimeout(close, lifetimeMs);
+    runTimer = setTimeout(close, profile.runMs);
+    endOfReplies = collectReplies();
+  }
+
+  async function collectReplies() {
+    try {
+      for await (const frame of readFrames(child.stdout, { onBytes: () => requireWorker(request, 'unsolicited pipe bytes') })) {
+        const { resolve } = request;
+        request = undefined;
+        resolve(frame);
+      }
+      if (state === 'releasing' && !request) return true;
+    } catch {
+      // Partial frames and framing or stream errors never qualify.
+    }
+    close();
+    return false;
   }
 
   async function exchange(action, step, authorization) {
-    requireWorker(state !== 'closed' && child.exitCode === null && child.signalCode === null, 'pipe closed');
+    requireWorker(!request && state !== 'closed' && child.exitCode === null && child.signalCode === null, 'pipe closed');
+    const now = performance.now();
+    const until = Math.min(now + profile.stepMs, runUntil);
+    requireWorker(now < until, 'pipe deadline expired');
     const release = action === 'release';
-    const challenge = randomUUID().replaceAll('-', '');
-    const command = encodeFrame({ action, scope, stepId: step.stepId, authorization, challenge });
-    const timer = setTimeout(close, timeoutMs);
+    const command = { action, scope, stepId: step.stepId, authorization, challenge: randomUUID().replaceAll('-', '') };
+    requireWorker(checkBinding(command, firstCommand, secondCommand), 'invalid command binding');
+    const frame = encodeCommand(command);
+    const timer = setTimeout(close, until - now);
     try {
-      if (release) child.stdin.end(command);
-      else child.stdin.write(command);
-      const { value: response } = await replies.next();
-      const { trace: events, counts: reportedCounts, ...envelope } = response ?? {};
-      const expected = { action, stepId: step.stepId, challenge, ...(release ? { choice } : {}) };
-      requireWorker(state !== 'closed' && isDeepStrictEqual(envelope, expected), 'invalid or lost pipe reply');
-      const accepted = acceptTrace(action, events, reportedCounts);
+      const reply = new Promise((resolve, reject) => {
+        request = { resolve, reject };
+        if (release) child.stdin.end(frame); // The real worker waits for EOF before replying.
+        else child.stdin.write(frame);
+      });
+      const { trace: events, counts: reportedCounts, ...envelope } = await reply;
+      const { stepId, challenge } = command;
+      const expected = { action, stepId, challenge, ...(release ? { choice } : {}) };
+      requireWorker(state !== 'closed' && performance.now() < until && isDeepStrictEqual(envelope, expected), 'invalid or lost pipe reply');
+      const accepted = acceptTrace(action, events, reportedCounts, challenge);
       if (release) {
-        const end = await replies.next();
+        const cleanEof = await endOfReplies;
         const { code, signal } = await exited;
-        requireWorker(state !== 'closed' && end.done && code === 0 && signal === null, 'unclean pipe release');
+        requireWorker(state !== 'closed' && performance.now() < until && cleanEof && child.stdin.writableFinished &&
+          code === 0 && signal === null, 'unclean pipe release');
         clearTimeout(runTimer);
-      }
+      } else if (action === 'first') firstCommand = command;
+      else secondCommand = command;
       trace.push(...accepted.events);
       return { choice: envelope.choice, counts: accepted.counts };
     } catch {
-      // A stream or parser failure can contain unreviewed bytes; report only loss.
-      throw new Error('Offline worker: invalid or lost pipe reply.');
+      throw lostReply();
     } finally {
       clearTimeout(timer);
     }
@@ -127,6 +168,7 @@ export function openFixtureWorker(lifetime, f, cpu) {
   }
 
   function gate() {
+    requireWorker(state !== 'closed' && (runUntil === undefined || performance.now() < runUntil), 'pipe closed or run deadline expired');
     const offer = f.service.offer(operator, first.grantId);
     const book = f.meter.snapshot(operator);
     requireWorker(!offer.stopped && !book.stopped && !offer.expired && offer.funded && offer.consent.sponsor &&
@@ -137,7 +179,10 @@ export function openFixtureWorker(lifetime, f, cpu) {
       grantId: offer.grantId, decisionId: offer.decisionId, generation: offer.requestGeneration,
       providerId: offer.providerId, servedModel: offer.servedModel };
     if (scope) requireWorker(isDeepStrictEqual(scope, binding), 'replaced worker scope');
-    else scope = binding;
+    else {
+      requireWorker(validScope(binding), 'invalid worker scope');
+      scope = Object.freeze(binding);
+    }
     return book;
   }
 
@@ -150,7 +195,11 @@ export function openFixtureWorker(lifetime, f, cpu) {
 
   function authorize(book, step, previous, increment, cumulative) {
     const { measurement, authorization: proof, authorizationEvidenceId } = boundStep(book, step, 'authorized');
-    requireWorker(authorizationEvidenceId && proof?.authorizationId === step.stepId && proof.measurementId === measurement?.evidenceId &&
+    const cut = steps[step.sequence - 1];
+    requireWorker(cut && measurement?.usage?.promptTokens === String(cut.promptIds) &&
+      measurement.usage.outputTokens === String(cut.outputIds) && measurement.providerId === scope.providerId &&
+      measurement.tariffStroops === increment && authorizationEvidenceId && proof?.authorizationId === step.stepId &&
+      proof.measurementId === measurement.evidenceId &&
       proof.previousCumulativeStroops === previous && proof.incrementStroops === increment && proof.cumulativeStroops === cumulative &&
       book.lastAuthorizationId === step.stepId && book.authorizedStroops === cumulative, 'matching durable cumulative authorization required');
     return { stepId: step.stepId, cumulativeStroops: cumulative };

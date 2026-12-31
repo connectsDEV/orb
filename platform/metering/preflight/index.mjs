@@ -1,13 +1,17 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { compiledReceipt, nativeSources } from './compiled.mjs';
+import { profile, scopeFields } from './worker-wire.mjs';
 
 const root = new URL('../../../', import.meta.url);
 const revision = '4c11c4f55c1a8c6fa6c56b437c2a1eee433fafac';
 const entry = 'platform/metering/preflight/index.mjs';
 const parameterFile = 'platform/metering/preflight/plan.json';
 const cpuFile = 'platform/metering/preflight/cpu.json';
+const cpuPlanSha256 = '560e9900d59de9b1dbda408433323630049d630feb0208eff314f58655811c4a';
+const adapterFiles = ['platform/metering/preflight/worker-protocol.mjs', 'platform/metering/preflight/worker-wire.mjs'];
 const executableFiles = [entry, 'platform/metering/preflight/routes.mjs', 'platform/metering/preflight/service.mjs',
-  'platform/metering/preflight/worker-protocol.mjs', 'platform/metering/preflight/worker-child.mjs', 'platform/metering/preflight/worker-wire.mjs',
+  ...adapterFiles, 'platform/metering/preflight/worker-child.mjs', 'platform/metering/preflight/compiled.mjs',
   'platform/local-artifacts.mjs', 'platform/metering/preflight/staging.mjs',
   'platform/offline-dispatch.mjs', 'platform/routes/audit.mjs', 'platform/routes/dispatch.mjs', 'platform/routes/index.mjs',
   'platform/metering/core.mjs', 'platform/metering/index.mjs', 'platform/metering/pricing.mjs', 'platform/metering/registry.mjs',
@@ -37,7 +41,7 @@ export function reviewedPlan(bytes) {
 }
 
 export function reviewedCpuPlan(bytes) {
-  return reviewedJson(bytes, '560e9900d59de9b1dbda408433323630049d630feb0208eff314f58655811c4a');
+  return reviewedJson(bytes, cpuPlanSha256);
 }
 
 /** Inventory the current local bytes. Neither hashes nor fixture results confer authority. */
@@ -48,13 +52,18 @@ export function inspectPackage() {
   const dependencyLocks = hashes(relatedLocks);
   const configuration = hashes(['platform/room/package.json', 'tools/stellar/package.json', 'evidence/synthetic.json']);
   const executableHash = sha256(JSON.stringify({ sources, routedDependencyLock: dependencyLocks[relatedLocks[0]], configuration }));
+  const adapter = { profile, scopeFields, cpuPlanSha256, fixturePlanSha256: sha256(parameters), compiledReceipt,
+    nativeSources: hashes(nativeSources.map(name => `platform/metering/native/${name}`)),
+    hostSources: Object.fromEntries(adapterFiles.map(path => [path, sources[path]])), executableHash, nodeVersion: process.version };
   return {
     schema: 'bagle/sponsored-run-preflight/v1', status: 'live-blocked',
     cpuStaging: { manifest: reviewedCpuPlan(cpu), fileSha256: sha256(cpu), mayAcquire: false, mayRun: false },
+    nativeAdapter: { ...adapter, scopeSha256: sha256(JSON.stringify(adapter)), status: 'inert-peer-only',
+      mayRun: false, mayDispatch: false },
     local: { source: 'synthetic-offline', revision, revisionKind: 'preparation-base-not-candidate', executableHash, sources,
       executable: { entry, sha256: sources[entry], nodeVersion: process.version }, dependencyLocks, configuration,
       parameters: reviewedPlan(parameters), parameterHash: sha256(parameters),
-      endpoints: [], protocol: 'fixture XDR, synthetic-not-mpp room metering and ordered inert child IPC' },
+      endpoints: [], protocol: 'fixture XDR, synthetic-not-mpp room metering and compiled-worker wire against the inert child' },
     exposure: { externalAssets: '0', fees: '0', usd: '0' },
     live: { ready: false, mayDispatch: false, supportedEndpoints: [], blockers: [
       { id: 'candidate', missing: 'Reviewed integrated live source revision, dependency closure, executable, configuration and immutable parameter hashes; existing offline binaries and locks are not a candidate.' },
@@ -98,8 +107,16 @@ if (import.meta.main) {
       console.error('CPU staging refused. Check the local directory, exact inventory, file sizes and SHA-256 pins.');
       process.exitCode = 1;
     }
+  } else if (command === 'check-compiled' && extra.length === 1) {
+    try {
+      const { inspectCompiled } = await import('./compiled.mjs');
+      console.log(JSON.stringify(await inspectCompiled(extra[0], inspectPackage().nativeAdapter), null, 2));
+    } catch {
+      console.error('Compiled receipt refused. Check the local directory, exact inventory, file sizes, source and SHA-256 pins.');
+      process.exitCode = 1;
+    }
   } else if (extra.length || !['inspect', 'check'].includes(command)) {
-    console.error('Usage: node platform/metering/preflight/index.mjs [inspect|check|check-inputs <trusted-directory>]');
+    console.error('Usage: node platform/metering/preflight/index.mjs [inspect|check|check-inputs <trusted-directory>|check-compiled <trusted-directory>]');
     process.exitCode = 2;
   } else {
     try {

@@ -5,6 +5,7 @@ import { linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync }
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { compareInputs } from './staging.mjs';
+import { inspectCompiled, reviewedCompiledManifest } from './compiled.mjs';
 import { test } from 'node:test';
 import { checkPackage, inspectPackage, reviewedCpuPlan, reviewedPlan } from './index.mjs';
 import { reconcile } from '../../service-evidence/reconcile.mjs';
@@ -78,10 +79,32 @@ test('input comparison checks the full immutable layout before trusting any byte
   }
 });
 
+test('compiled receipt inspection refuses unexpected files and unpinned manifests without reflecting them', async t => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'private-marker-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const { nativeAdapter } = inspectPackage();
+  await assert.rejects(inspectCompiled(root, nativeAdapter), /inventory/);
+  const unreviewed = Buffer.from('{"status":"compiled-only","private":"private-marker"}');
+  assert.throws(() => reviewedCompiledManifest(unreviewed), { message: 'Unreviewed compiled receipt.' });
+  mkdirSync(join(root, 'notices'));
+  for (const file of ['libc++.dll', 'libunwind.dll', 'orbit_cpu_meter_worker.exe', 'manifest.json']) {
+    writeFileSync(join(root, file), unreviewed);
+  }
+  await assert.rejects(inspectCompiled(root, nativeAdapter), /Unreviewed compiled receipt/);
+  const { status, stdout, stderr } = spawnSync(process.execPath, [join(import.meta.dirname, 'index.mjs'), 'check-compiled', root],
+    { encoding: 'utf8' });
+  assert.equal(status, 1);
+  assert.equal(stdout, '');
+  assert.match(stderr, /Compiled receipt refused/);
+  assert.doesNotMatch(stderr, /private-marker/);
+});
+
 test('inspection separates the local byte closure from missing live inputs', () => {
   const report = inspectPackage();
   assert.equal(report.status, 'live-blocked');
   assert.equal(report.live.mayDispatch, false);
+  assert.equal(report.nativeAdapter.mayRun, false);
+  assert.equal(report.nativeAdapter.compiledReceipt.sha256, 'ac00d7803ba42933d619271bb57a827f2e93f68f00ec60ad9f211da160d40c0a');
   assert.deepEqual(report.live.supportedEndpoints, []);
   assert.ok(report.live.blockers.some(({ id, missing }) => id === 'provider' && /incremental usage/.test(missing)));
   assert.ok(report.live.blockers.some(({ id, missing }) => id === 'consent-and-authority' && /separate provider-cost and testnet decisions/.test(missing)));

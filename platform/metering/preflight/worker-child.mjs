@@ -1,17 +1,7 @@
-import { randomUUID } from 'node:crypto';
-import { isDeepStrictEqual } from 'node:util';
-import { choice, encodeFrame, readFrames, scopeFields } from './worker-wire.mjs';
-
-const pipeId = value => typeof value === 'string' && /^[0-9a-f]{32}$/.test(value);
-const exact = (value, fields) => value != null && Object.keys(value).length === fields.length &&
-  fields.every(field => Object.hasOwn(value, field));
-const validScope = scope => exact(scope, scopeFields) && scopeFields.every(key => key === 'seatGeneration'
-  ? Number.isSafeInteger(scope[key]) && scope[key] > 0 : typeof scope[key] === 'string' && scope[key].length > 0);
-const matches = (proof, id, total) => isDeepStrictEqual(proof, { stepId: id, cumulativeStroops: total });
+import { checkBinding, choice, encodeFrame, readFrames } from './worker-wire.mjs';
 
 // Markers remain private to this inert context. Only positions and sample ordinals go on the pipe.
-function openContext() {
-  const id = randomUUID().replaceAll('-', '');
+function openContext(id) {
   const positions = [];
   let pending, trace = [], sequence = 0;
   let prompted = 0, sampled = 0, decodes = 0, samples = 0;
@@ -25,7 +15,7 @@ function openContext() {
     const sample = pending?.ordinal ?? null;
     const length = sample === null ? promptLength : 1;
     decodes++;
-    record('decode-entry', { position, length, sample });
+    record('decode-entry', { length, position, sample });
     if (pending) {
       positions.push(pending.marker);
       pending = undefined;
@@ -33,7 +23,7 @@ function openContext() {
       for (let i = 0; i < promptLength; i++) positions.push(i + 1);
       prompted += positions.length - position;
     }
-    record('decode-result', { position, length: positions.length - position, sample });
+    record('decode-result', { length: positions.length - position, position, sample });
   }
 
   function sample() {
@@ -72,31 +62,29 @@ async function reply(context, frame) {
 }
 
 try {
-  let scope, first, second, context;
-  for await (const message of readFrames(process.stdin)) {
-    if (!exact(message, ['action', 'scope', 'stepId', 'authorization', 'challenge']) ||
-      !pipeId(message.stepId) || !pipeId(message.challenge)) break;
-    const { action, stepId: id, authorization, challenge } = message;
-    const envelope = { action, stepId: id, challenge };
-    if (!first && action === 'first' && validScope(message.scope) && authorization === null) {
-      scope = message.scope;
-      first = id;
-      context = openContext();
-      await reply(context, { ...envelope, counts: context.run(10, 2, 20) });
-    } else if (first && !second && action === 'continue' && isDeepStrictEqual(message.scope, scope) && id !== first &&
-      matches(authorization, first, '20')) {
-      second = id;
-      context.authorize(authorization);
-      await reply(context, { ...envelope, counts: context.run(0, 3, 35) });
-    } else if (second && action === 'release' && isDeepStrictEqual(message.scope, scope) && id === second &&
-      matches(authorization, second, '35')) {
+  let first, second, context;
+  const commands = readFrames(process.stdin, { commands: true });
+  for await (const message of commands) {
+    if (!checkBinding(message, first, second)) break;
+    const { action, stepId, authorization, challenge } = message;
+    const envelope = { action, stepId, challenge };
+    if (action === 'release') {
+      if (!(await commands.next()).done) break;
       context.authorize(authorization);
       context.release();
       await reply(context, { ...envelope, choice });
       process.exitCode = 0;
       break;
+    }
+    if (process.stdin.readableEnded || process.stdin.readableLength > 0) break;
+    if (action === 'first') {
+      first = message;
+      context = openContext(challenge);
+      await reply(context, { ...envelope, counts: context.run(10, 2, 20) });
     } else {
-      break;
+      second = envelope;
+      context.authorize(authorization);
+      await reply(context, { ...envelope, counts: context.run(0, 3, 35) });
     }
   }
 } catch {

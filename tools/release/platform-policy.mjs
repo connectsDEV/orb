@@ -28,7 +28,7 @@ platform/godot/package.json platform/godot/player-gateway.mjs platform/godot/pro
 platform/identity/README.md platform/inventory/README.md platform/lobby/README.md platform/lobby/browser-check.mjs
 platform/lap-rule/circuit.go platform/lap-rule/consumer.test.mjs platform/lap-rule/go.mod platform/lap-rule/go.sum platform/lap-rule/lap_rule_test.go platform/lap-rule/main.go platform/lap-rule/verify-lap.mjs
 platform/metering/preflight/cpu.json platform/metering/preflight/index.mjs platform/metering/preflight/plan.json platform/metering/preflight/preflight.test.mjs platform/metering/preflight/routes.mjs platform/metering/preflight/service.mjs
-platform/local-artifacts.mjs platform/metering/preflight/staging.mjs
+platform/local-artifacts.mjs platform/metering/preflight/staging.mjs platform/metering/preflight/compiled.mjs
 platform/metering/native/CMakeLists.txt platform/metering/native/README.md platform/metering/native/gate.h platform/metering/native/gate_test.cpp
 platform/metering/native/wire.cpp platform/metering/native/wire.h platform/metering/native/worker.cpp
 platform/metering/preflight/worker-child.mjs platform/metering/preflight/worker-protocol.mjs platform/metering/preflight/worker-protocol.test.mjs platform/metering/preflight/worker-wire.mjs

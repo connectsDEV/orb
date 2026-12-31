@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { exercise, first, next } from '../../service-evidence/exercise.mjs';
 import cpu from './cpu.json' with { type: 'json' };
 import { openFixtureWorker, openWorkerTrace } from './worker-protocol.mjs';
-import { encodeFrame, readFrames, scopeFields } from './worker-wire.mjs';
+import { encodeCommand, encodeFrame, profile, readFrames, scopeFields } from './worker-wire.mjs';
 
 async function start(t) {
   const f = await exercise(t);
@@ -73,17 +74,18 @@ function openPipe(t) {
   const child = spawn(process.execPath, [fileURLToPath(new URL('./worker-child.mjs', import.meta.url))],
     { stdio: ['pipe', 'pipe', 'ignore'], env: {}, windowsHide: true });
   const closed = once(child, 'close');
+  child.stdin.on('error', () => {}); // A refused command can close stdin before the write drains.
   t.after(async () => {
     if (child.exitCode === null && child.signalCode === null) child.kill();
     await closed;
   });
   const replies = readFrames(child.stdout);
   const scope = Object.fromEntries(scopeFields.map(field => [field, field === 'seatGeneration' ? 1 : `fixture-${field}`]));
-  return { closed, replies, async request(action, n, authorization, end = false) {
-    const frame = encodeFrame({ action, scope, stepId: String(n).repeat(32), authorization,
-      challenge: String(n + Number(end)).repeat(32) });
-    if (end) child.stdin.end(frame);
-    else child.stdin.write(frame);
+  const command = (action, n, authorization, challenge = n) =>
+    ({ action, scope, stepId: String(n).repeat(32), authorization, challenge: String(challenge).repeat(32) });
+  const send = (raw, end = false) => end ? child.stdin.end(raw) : child.stdin.write(raw);
+  return { closed, replies, command, send, async request(action, n, authorization, end = false) {
+    send(encodeFrame(command(action, n, authorization, n + Number(end))), end);
     return (await replies.next()).value;
   } };
 }
@@ -100,9 +102,10 @@ test('trace consumer refuses reordered or replaced child observations even with 
 
   const afterFirst = () => {
     const accept = openWorkerTrace();
-    accept('first', one.trace, one.counts);
+    accept('first', one.trace, one.counts, one.challenge);
     return accept;
   };
+  assert.throws(() => openWorkerTrace()('first', one.trace, one.counts, 'a'.repeat(32)), /invalid trace event/);
   const [gate, ...work] = two.trace;
   const renumber = events => events.map((event, i) => ({ ...event, sequence: gate.sequence + i }));
   const wrongContext = work[0].context === 'a'.repeat(32) ? 'b'.repeat(32) : 'a'.repeat(32);
@@ -115,6 +118,7 @@ test('trace consumer refuses reordered or replaced child observations even with 
     ['missing result', two.trace.filter((_, i) => i !== 2)],
     ['missing report', undefined],
     ['extra private field', [gate, { ...work[0], token: 'private test marker' }, ...work.slice(1)]],
+    ['failed native entry', [gate, work[0], { ...work[1], ok: false }, ...work.slice(2)]],
   ]) {
     assert.throws(() => afterFirst()('continue', events, two.counts), { message: /^Offline worker: invalid trace/ }, label);
   }
@@ -133,6 +137,74 @@ test('the child emits no continuation report for an inexact 20-stroop gate', { t
   assert.ok(await pipe.request('first', 1, null));
   assert.equal(await pipe.request('continue', 2, proof(1, '19'), true), undefined);
   assert.deepEqual(await pipe.closed, [1, null]);
+});
+
+test('the fixed peer accepts the full native frame budget and holds one context across fresh challenges', { timeout: 10_000 }, async t => {
+  const pipe = openPipe(t);
+  const command = pipe.command('first', 1, null);
+  command.scope.seatGeneration = Number.MAX_SAFE_INTEGER;
+  command.scope.servedModel = 'Qwen-0.5B_Instruct~:/@+=';
+  const frame = encodeCommand(command).trimEnd();
+  pipe.send(frame + ' '.repeat(profile.maxFrameBytes - frame.length - 1) + '\n');
+  const { value: started } = await pipe.replies.next();
+  assert.equal(started.challenge, command.challenge);
+  assert.ok(started.trace.every(event => event.context === command.challenge));
+  const { trace } = await pipe.request('continue', 2, proof(1, '20'));
+  assert.ok(trace.every(event => event.context === command.challenge));
+  assert.equal((await pipe.request('release', 2, proof(2, '35'), true)).choice, 'push');
+  assert.equal((await pipe.replies.next()).done, true);
+  assert.deepEqual(await pipe.closed, [0, null]);
+});
+
+test('the fixed peer rejects malformed commands before reporting work', { timeout: 10_000 }, async t => {
+  const probes = [
+    ['duplicate key', (frame) => frame.replace('{', '{"action":"first",')],
+    ['escaped key', (frame) => frame.replace('action', '\\u0061ction')],
+    ['CRLF', (frame) => frame.replace('\n', '\r\n')],
+    ['illegal scope ASCII', (frame) => frame.replace('fixture-servedModel', 'bad!name')],
+    ['unsafe generation', (frame) => frame.replace('"seatGeneration":1', '"seatGeneration":9007199254740992')],
+    ['missing LF', (frame) => frame.trimEnd()],
+    ['oversized', (frame) => frame.trimEnd().padEnd(profile.maxFrameBytes) + '\n'],
+    ['pipelined', (frame) => frame + frame],
+  ];
+  for (const [label, corrupt] of probes) {
+    const pipe = openPipe(t);
+    pipe.send(corrupt(encodeCommand(pipe.command('first', 1, null))), true);
+    assert.equal((await pipe.replies.next()).done, true, label);
+    assert.deepEqual(await pipe.closed, [1, null], label);
+  }
+});
+
+test('the fixed peer rejects a replayed challenge, replaced scope and trailing data after release', { timeout: 10_000 }, async t => {
+  for (const replace of [
+    command => ({ ...command, challenge: '1'.repeat(32) }),
+    command => ({ ...command, scope: { ...command.scope, roomId: 'elsewhere' } }),
+  ]) {
+    const pipe = openPipe(t);
+    assert.ok(await pipe.request('first', 1, null));
+    pipe.send(encodeCommand(replace(pipe.command('continue', 2, proof(1, '20')))), true);
+    assert.equal((await pipe.replies.next()).done, true);
+    assert.deepEqual(await pipe.closed, [1, null]);
+  }
+  const pipe = openPipe(t);
+  assert.ok(await pipe.request('first', 1, null));
+  assert.ok(await pipe.request('continue', 2, proof(1, '20')));
+  pipe.send(encodeCommand(pipe.command('release', 2, proof(2, '35'), 3)));
+  pipe.send('x', true);
+  assert.equal((await pipe.replies.next()).done, true);
+  assert.deepEqual(await pipe.closed, [1, null]);
+});
+
+test('host framing reassembles split ASCII input but cannot accept duplicate replies or incomplete tails', async () => {
+  const parse = chunks => readFrames(Readable.from(chunks.map(chunk => Buffer.from(chunk))));
+  const split = parse(['{"action":', '"release"}\n']);
+  assert.deepEqual((await split.next()).value, { action: 'release' });
+  assert.equal((await split.next()).done, true);
+  await assert.rejects(parse(['{"action":"continue","action":"release"}\n']).next(), /Invalid worker frame/);
+  await assert.rejects(parse(['{}\n{}\n']).next(), /Trailing worker input/);
+  const trailing = parse(['{}\n', 'x']);
+  assert.deepEqual((await trailing.next()).value, {});
+  await assert.rejects(trailing.next(), /Truncated worker frame/);
 });
 
 test('unknown authorization does not start step two, even after restart; it cannot re-enter a closed pipe', async t => {
