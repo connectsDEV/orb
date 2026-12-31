@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { beacon } from '../../room/beacon/local.mjs';
 import { createPlayerGateway } from '../player-gateway.mjs';
 import { pairedAdmissions } from './paired-room.mjs';
-import { ROOM_VERSION } from '../wire.mjs';
+import { ROOM_VERSION, id } from '../wire.mjs';
 import { memoryWebSocket } from '../test-carriers.mjs';
 import { openSidecarBeacon } from './replay-sidecar.mjs';
 import { checkBeaconPair } from './paired-evidence.mjs';
@@ -223,7 +223,7 @@ test('the paired gateway keeps a single admission through refused and interrupte
       const [event] = await rejected.reply;
       const response = JSON.parse(event.data);
       const { messageId } = response.messages[0];
-      assert.match(messageId, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+      assert.ok(id(messageId));
       assert.deepEqual(response, {
         id: 'join', messages: [{
           version: ROOM_VERSION, messageId, tick: 0, serverTimeMs: startMs,
