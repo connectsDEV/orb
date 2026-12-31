@@ -135,18 +135,28 @@ export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal
       async metrics() {
         checkLive();
         requireReady(startedAt !== undefined);
-        const ages = await command('metrics');
+        const { ages, drivers } = await command('metrics');
         requireReady(Array.isArray(ages) && ages.length === game.maxInputAgeMs &&
           ages.every(n => Number.isSafeInteger(n) && n >= 0));
         const samples = ages.reduce((total, count) => total + count, 0);
-        requireReady(Number.isSafeInteger(samples));
+        let applied = 0;
+        for (const seat of ['host', 'guest']) {
+          const row = drivers[seat];
+          requireReady(['received', 'taken', 'fenced', 'missing', 'noClock', 'early', 'expired', 'applied']
+            .every(key => Number.isSafeInteger(row[key]) && row[key] >= 0));
+          requireReady(row.applied <= row.taken && row.taken <= row.received &&
+            (row.minAgeMs === null && row.maxAgeMs === null && !row.applied ||
+             Number.isSafeInteger(row.minAgeMs) && Number.isSafeInteger(row.maxAgeMs) && row.minAgeMs <= row.maxAgeMs));
+          applied += row.applied;
+        }
+        requireReady(Number.isSafeInteger(samples) && applied === samples);
         function percentile(p) {
           if (!samples) return null;
           let rank = Math.ceil(samples * p);
           return ages.findIndex(count => (rank -= count) <= 0);
         }
         // Compact JSON + LF equivalents, not TCP, WSS or rendered-player traffic.
-        return { samples, p50Ms: percentile(0.5), p95Ms: percentile(0.95),
+        return { samples, drivers, p50Ms: percentile(0.5), p95Ms: percentile(0.95),
           elapsedMs: performance.now() - startedAt, requestBytes, responseBytes };
       },
     });

@@ -19,13 +19,14 @@ var _outcomes: Dictionary = {}
 var _tick := -1
 var _interrupted := false
 var _input_ages: Array[int] = []
+var _drivers: Dictionary = {}
 
 func _init() -> void:
 	_input_ages.resize(INPUT_WINDOW_MS)
 	_input_ages.fill(0)
 
-func metrics() -> Array[int]:
-	return _input_ages.duplicate()
+func metrics() -> Dictionary:
+	return {"ages": _input_ages.duplicate(), "drivers": _drivers.duplicate(true)}
 
 ## Bind one configured Quick Race before its physics steps. Indices are original grid slots.
 ## clock_bounds returns [earliest, latest] as PackedInt64Array in Room server ms, or empty if unknown.
@@ -57,6 +58,12 @@ func attach(race, slots: Dictionary, clock_bounds: Callable, assists: Dictionary
 		item_seats[kart] = seat
 	_race = race
 	_slots = by_seat
+	for seat in _slots:
+		_drivers[seat] = {
+			"received": 0, "taken": 0, "fenced": 0, "missing": 0,
+			"noClock": 0, "early": 0, "expired": 0, "applied": 0,
+			"minAgeMs": null, "maxAgeMs": null,
+		}
 	_seats_by_kart = by_kart
 	_tactical_seats = tactical
 	_item_seats_by_kart = item_seats
@@ -126,9 +133,12 @@ func advance(tick: int, frames: Dictionary) -> bool:
 			continue
 		var holder = _bindings.get(seat)
 		var frame: Dictionary = frames[seat]
+		_drivers[seat].received += 1
 		if holder != null and holder.get("member") != null and frame["generation"] == holder["generation"] and frame["epoch"] >= holder["epoch"]:
 			holder["epoch"] = frame["epoch"]
 			_motion[seat] = frame
+		else:
+			_drivers[seat].fenced += 1
 	# AI can drive while a tactical action still needs a physical decision.
 	if _motion.is_empty() and _queued_items.is_empty():
 		return true
@@ -158,6 +168,8 @@ func take_motion() -> Variant:
 		return null
 	var frames := _motion
 	_motion = {}
+	for seat in frames:
+		_drivers[seat].taken += 1
 	return frames
 
 func holds(kart) -> bool:
@@ -166,19 +178,32 @@ func holds(kart) -> bool:
 
 func drive_input(kart, frames: Variant) -> Dictionary:
 	# A held seat without a fresh sample is neutral, not AI.
-	if _interrupted or frames == null:
+	var seat = _seats_by_kart[kart]
+	var sample: Dictionary = _drivers[seat]
+	if _interrupted or frames == null or not frames.has(seat):
+		sample.missing += 1
 		return {}
-	var seat = _seats_by_kart.get(kart)
-	var motion = frames.get(seat)
+	var motion: Dictionary = frames[seat]
 	var holder = _bindings.get(seat)
-	if motion == null or holder == null or holder.get("member") == null or motion["generation"] != holder["generation"] or motion["epoch"] != holder["epoch"]:
+	if holder == null or holder.get("member") == null or motion["generation"] != holder["generation"] or motion["epoch"] != holder["epoch"]:
+		sample.fenced += 1
 		return {}
 	var bounds := _trusted_bounds()
-	if bounds.is_empty() or motion["issuedAtMs"] > bounds[0] or bounds[1] >= motion["expiresAtMs"]:
+	if bounds.is_empty():
+		sample.noClock += 1
 		return {}
 	var age: int = bounds[1] - motion["issuedAtMs"]
-	if age >= _input_ages.size():
+	if sample.minAgeMs == null or age < sample.minAgeMs:
+		sample.minAgeMs = age
+	if sample.maxAgeMs == null or age > sample.maxAgeMs:
+		sample.maxAgeMs = age
+	if motion["issuedAtMs"] > bounds[0]:
+		sample.early += 1
 		return {}
+	if bounds[1] >= motion["expiresAtMs"] or age >= INPUT_WINDOW_MS:
+		sample.expired += 1
+		return {}
+	sample.applied += 1
 	_input_ages[age] += 1
 	return motion["value"]
 

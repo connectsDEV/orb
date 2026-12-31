@@ -54,7 +54,10 @@ function message(op, data, messageId) {
 
 test('authority accepts one start, reports native age ranks and never forwards a substituted scope', async t => {
   const counts = Array(100).fill(0);
-  const ch = await channel(t, ({ op, seq }) => ({ seq, result: op === 'metrics' ? counts : true }));
+  const driver = { received: 0, taken: 0, fenced: 0, missing: 0, noClock: 0, early: 0, expired: 0,
+    applied: 0, minAgeMs: null, maxAgeMs: null };
+  const drivers = { host: { ...driver }, guest: { ...driver } };
+  const ch = await channel(t, ({ op, seq }) => ({ seq, result: op === 'metrics' ? { ages: counts, drivers } : true }));
   const { race } = ch;
   await race.start();
   await assert.rejects(race.start(), unavailable);
@@ -62,12 +65,17 @@ test('authority accepts one start, reports native age ranks and never forwards a
   counts[0] = 10;
   counts[57] = 9;
   counts[99] = 1;
+  Object.assign(drivers.host, { received: 20, taken: 20, applied: 20, minAgeMs: 0, maxAgeMs: 99 });
+  Object.assign(drivers.guest, { received: 2, taken: 2, expired: 2, minAgeMs: 100, maxAgeMs: 135 });
   const cut = await race.metrics();
   assert.deepEqual([cut.samples, cut.p50Ms, cut.p95Ms], [20, 0, 57]);
+  assert.deepEqual(cut.drivers.guest, drivers.guest);
+  drivers.guest.applied = 1;
+  await assert.rejects(race.metrics(), unavailable);
   const advance = message('advance', { tick: 1, serverTimeMs: Date.now(), frames: [] }, 'move');
   await assert.rejects(race.engine.request({ ...advance, scope: { ...scope, roomId: 'other' } }, ch.options.signal),
     { code: 'forbidden' });
-  assert.deepEqual(ch.calls, ['setup', 'advance', 'start', 'metrics', 'metrics']);
+  assert.deepEqual(ch.calls, ['setup', 'advance', 'start', 'metrics', 'metrics', 'metrics']);
   assert(ch.closed());
 });
 
