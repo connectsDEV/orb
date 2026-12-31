@@ -8,6 +8,7 @@ const { hash, xdr } = createRequire(new URL('../../tools/stellar/package.json', 
 
 export const ROUTE_RPC_AUDIT_VERSION = 'bagle/sponsor-routes/rpc-audit/v1';
 const eventId = /^(\d{19})-(\d{10})$/;
+const finalTransactionGroup = 0xfffff;
 const revision = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const isLedger = n => Number.isInteger(n) && n > 0 && n <= 0x7fff_ffff;
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -69,9 +70,16 @@ function readLedgers(replies, times) {
     requireEvidence(header.ledgerSeq === row.sequence && header.scpValue.closeTime === BigInt(closeTime) &&
       Buffer.from(history.hash.value).toString('hex') === row.hash && Buffer.from(hash(header.toXDR())).toString('hex') === row.hash,
     'getLedgers fields do not match the ledger header XDR');
+    // Core v30/CAP-88 compares effective milliseconds from the SCP value.
+    // RPC timestamps and older XDR values still expose only whole seconds.
+    const { ext } = header.scpValue;
+    const inMilliseconds = ext.type === 'stellarValueSignedMs' || ext.type === 'stellarValueEmptyTxSetMs';
+    const effectiveTime = inMilliseconds ? ext.value.closeTimeMs : BigInt(closeTime) * 1000n;
+    requireEvidence(!inMilliseconds || (header.ledgerVersion >= 30 && effectiveTime / 1000n === BigInt(closeTime)),
+      'invalid millisecond ledger close time in the SCP value');
     noteTime(times, row.sequence, closeTime, 'ledger header close time');
     checkHistory(page, row.sequence, 'getLedgers', times);
-    ledgers.set(row.sequence, { hash: row.hash, closeTime });
+    ledgers.set(row.sequence, { hash: row.hash, closeTime, effectiveTime });
   }
   return ledgers;
 }
@@ -96,19 +104,32 @@ function readEvents(reply, ledger, closeTime, times) {
       (!Object.hasOwn(event, 'inSuccessfulContractCall') || typeof event.inSuccessfulContractCall === 'boolean'),
     'invalid or repeated event in the native SAC page');
     const toid = BigInt(position[1]);
-    const transactionIndex = Number((toid >> 12n) & 0xfffffn);
+    const transactionIndex = Number((toid >> 12n) & BigInt(finalTransactionGroup));
     const operationIndex = Number(toid & 0xfffn);
-    requireEvidence((toid >> 32n) === BigInt(ledger) && transactionIndex > 0 && transactionIndex === event.transactionIndex &&
+    requireEvidence((toid >> 32n) === BigInt(ledger) && transactionIndex === event.transactionIndex &&
       operationIndex === event.operationIndex && Number(position[2]) <= 0xffff_ffff, 'event position differs from its cursor');
     const txHash = event.txHash;
-    const priorHash = slots.get(transactionIndex), priorSlot = hashes.get(txHash);
-    requireEvidence((priorHash === undefined || priorHash === txHash) && (priorSlot === undefined || priorSlot === transactionIndex),
-      'conflicting hash or position at an event transaction slot');
-    slots.set(transactionIndex, txHash);
-    hashes.set(txHash, transactionIndex);
     const topic = event.topic ?? [];
-    for (const value of topic) canonicalXdr(xdr.ScVal, value, 'event topic');
-    canonicalXdr(xdr.ScVal, event.value, 'event value');
+    const value = canonicalXdr(xdr.ScVal, event.value, 'event value');
+    if (transactionIndex === 0 || transactionIndex === finalTransactionGroup) {
+      // RPC v26 groups before-all debits and after-all refunds by (0,0) and (maxTx,0),
+      // respectively. Their event suffix, not their shared Tx field, is the identity.
+      requireEvidence(operationIndex === 0 && topic.length === 2 && value.type === 'scvI128', 'invalid native SAC fee sentinel');
+      const name = canonicalXdr(xdr.ScVal, topic[0], 'event topic');
+      const payer = canonicalXdr(xdr.ScVal, topic[1], 'event topic');
+      const amount = (value.value.hi << 64n) | value.value.lo;
+      requireEvidence(name.type === 'scvSymbol' && name.value === 'fee' &&
+        payer.type === 'scvAddress' && payer.value.type === 'scAddressTypeAccount' &&
+        (transactionIndex === 0 ? amount > 0n : amount < 0n), 'invalid native SAC fee sentinel');
+    } else {
+      // A transaction's own post-apply events (op=max), unlike the shared fee groups, retain its real slot.
+      const priorHash = slots.get(transactionIndex), priorSlot = hashes.get(txHash);
+      requireEvidence((priorHash === undefined || priorHash === txHash) && (priorSlot === undefined || priorSlot === transactionIndex),
+        'conflicting hash or position at an event transaction slot');
+      slots.set(transactionIndex, txHash);
+      hashes.set(txHash, transactionIndex);
+      for (const encoded of topic) canonicalXdr(xdr.ScVal, encoded, 'event topic');
+    }
     prior = event.id;
     return { id: event.id, ledger, type: 'contract', contractId: XLM_SAC, txHash, transactionIndex, operationIndex,
       inSuccessfulContractCall: event.inSuccessfulContractCall, topic, value: event.value };
@@ -192,6 +213,8 @@ export function auditRouteRpcExport({ archive, review, reviewDigest, manifest, a
   const captures = archive.transfers.map(record => {
     const rpcTx = result(record?.transaction, 'getTransaction');
     requireEvidence(rpcTx.status === 'SUCCESS' && rpcTx.feeBump === false, 'transaction reply does not show a successful non-fee-bump transaction');
+    requireEvidence(Number.isInteger(rpcTx.applicationOrder) && rpcTx.applicationOrder > 0 &&
+      rpcTx.applicationOrder < finalTransactionGroup, 'transaction does not have a real event application position');
     const pin = reviewed.get(rpcTx.txHash);
     requireEvidence(pin, 'reply does not match a reviewed transaction hash');
     requireEvidence(!seen.has(rpcTx.txHash), 'transaction reply replay');
@@ -230,11 +253,16 @@ export function auditRouteRpcExport({ archive, review, reviewDigest, manifest, a
     return capture;
   });
   requireEvidence(usedLedgers.size === ledgers.size, 'unexpected ledger anchors outside the reviewed evidence');
-  let previous = 0;
+  let previous = 0, previousEffective = 0n;
   for (const sequence of [...times.keys()].sort((a, b) => a - b)) {
     const seconds = times.get(sequence);
     requireEvidence(seconds >= previous, 'ledger close times move backwards in sequence order');
     previous = seconds;
+    const anchor = ledgers.get(sequence);
+    if (anchor) {
+      requireEvidence(anchor.effectiveTime > previousEffective, 'effective ledger close times must strictly increase across anchors');
+      previousEffective = anchor.effectiveTime;
+    }
   }
   const report = auditSponsorRoutes({ manifest, approvedDigest: review.auditManifestDigest, opening, closing, captures, allocations });
   return { ...report, evidence: report.evidence.map(row => ({ ...row, ...observed.get(row.transactionHash) })),

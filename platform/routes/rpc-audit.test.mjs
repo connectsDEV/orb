@@ -9,17 +9,23 @@ import { ROUTE_AUDIT_VERSION } from '@bagle/sponsor-routes/audit';
 import { routeFixture } from '../../tools/stellar/routes-v2-fixture.mjs';
 import { auditRouteRpcExport, ROUTE_RPC_AUDIT_VERSION } from './rpc-audit.mjs';
 
-const { hash, xdr } = createRequire(new URL('../../tools/stellar/package.json', import.meta.url))('@stellar/stellar-sdk');
+const { Address, hash, nativeToScVal, xdr } = createRequire(new URL('../../tools/stellar/package.json', import.meta.url))('@stellar/stellar-sdk');
 const time = 1798329600;
 const closeTime = ledger => time + Math.min(ledger, 99);
 const closedAt = ledger => new Date(closeTime(ledger) * 1000).toISOString().replace('.000Z', 'Z');
 const zeroHash = Buffer.alloc(32);
 
-function ledgerAnchor(sequence, seconds = closeTime(sequence)) {
+function ledgerAnchor(sequence, seconds = closeTime(sequence), fraction = sequence === 100 ? 200 : 100) {
+  // The unsigned fixture makes no consensus claim; it carries the Protocol 30 value layout.
+  const lcValueSignature = new xdr.LedgerCloseValueSignature({
+    nodeId: xdr.PublicKey.publicKeyTypeEd25519(zeroHash), signature: Buffer.alloc(0),
+  });
+  const ext = xdr.StellarValueExt.stellarValueSignedMs(new xdr.StellarValueSignedMsValue({
+    closeTimeMs: BigInt(seconds) * 1000n + BigInt(fraction), lcValueSignature,
+  }));
   const header = new xdr.LedgerHeader({ ledgerVersion: 30, ledgerSeq: sequence, previousLedgerHash: zeroHash,
     txSetResultHash: zeroHash, bucketListHash: zeroHash,
-    scpValue: new xdr.StellarValue({ txSetHash: zeroHash, closeTime: BigInt(seconds), upgrades: [],
-      ext: xdr.StellarValueExt.stellarValueBasic() }),
+    scpValue: new xdr.StellarValue({ txSetHash: zeroHash, closeTime: BigInt(seconds), upgrades: [], ext }),
     totalCoins: 0n, feePool: 0n, inflationSeq: 0, idPool: 0n, baseFee: 100, baseReserve: 5000000, maxTxSetSize: 1000,
     skipList: Array(4).fill(zeroHash), ext: xdr.LedgerHeaderExt.v0() });
   const digest = Buffer.from(hash(header.toXDR()));
@@ -207,6 +213,59 @@ test('method-specific history times agree with canonical ledger header bytes and
       events.result.latestLedgerCloseTime = String(closeTime(92));
     }
   }), /close times move backwards/i);
+});
+
+test('Protocol 30 permits the same RPC second only when anchored effective close times increase', t => {
+  const { audit, replace } = fixture(t);
+  assert.equal(audit().matches, true);
+  assert.throws(replace(a => { a.ledgers.at(-1).result.ledgers[0] = ledgerAnchor(100, closeTime(100), 100); }),
+    /effective ledger close times/i);
+  assert.throws(replace(a => { a.ledgers.at(-1).result.ledgers[0] = ledgerAnchor(100, closeTime(100), 1000); }),
+    /millisecond ledger close time/i);
+});
+
+test('shared fee debit and refund cursors preserve both transactions and never replace their allocation events', t => {
+  const { replace, review, f } = fixture(t);
+  const refundSlot = 0xfffff;
+  const fee = xdr.ScVal.scvSymbol('fee').toXDR('base64');
+  const cursor = (tx, op, event) => `${String((90n << 32n) | (BigInt(tx) << 12n) | BigInt(op)).padStart(19, '0')}-${String(event).padStart(10, '0')}`;
+  function withFees(archive, change = () => {}) {
+    for (const [pageIndex, { events }] of archive.transfers.slice(0, 2).entries()) {
+      const transfers = events.result.events;
+      const group = (tx, amount) => transfers.map(({ txHash, ledger, ledgerClosedAt, type, contractId }, i) => ({
+        txHash, ledger, ledgerClosedAt, type, contractId, id: cursor(tx, 0, i), transactionIndex: tx, operationIndex: 0,
+        inSuccessfulContractCall: true, topic: [fee, Address.fromString(i === 0 ? f.sourceA : f.sourceB).toScVal().toXDR('base64')],
+        value: nativeToScVal(amount, { type: 'i128' }).toXDR('base64'),
+      }));
+      const debits = group(0, 1000200n), refunds = group(refundSlot, -100n);
+      change({ transfers, debits, refunds, pageIndex });
+      events.result.events = [...debits, ...transfers, ...refunds];
+    }
+  }
+  const audit = replace(archive => withFees(archive))();
+  assert.equal(audit.matches, true);
+  assert.deepEqual(audit.evidence.filter(row => row.ledger === 90).map(row => [row.transactionHash, row.applicationOrder, row.eventId]),
+    review.transactions.slice(0, 2).map(({ transactionHash, eventId }, i) => [transactionHash, i + 1, eventId]));
+  assert.throws(replace(archive => withFees(archive, ({ debits, pageIndex }) => {
+    if (pageIndex === 1) [debits[0].txHash, debits[1].txHash] = [debits[1].txHash, debits[0].txHash];
+  })), /conflicting complete event pages/i);
+  assert.throws(replace(archive => withFees(archive, ({ refunds, pageIndex }) => {
+    if (pageIndex === 1) refunds.pop();
+  })), /conflicting complete event pages/i);
+  assert.throws(replace(archive => withFees(archive, ({ debits, transfers }) => {
+    debits[0] = { ...debits[0], topic: transfers[0].topic, value: transfers[0].value };
+  })), /fee sentinel/i);
+  assert.throws(replace(archive => withFees(archive, ({ debits, refunds }) => {
+    refunds[0].value = debits[0].value;
+  })), /fee sentinel/i);
+  assert.throws(replace(archive => withFees(archive, ({ refunds }) => {
+    refunds[0].id = cursor(refundSlot, 1, 0);
+    refunds[0].operationIndex = 1;
+  })), /fee sentinel/i);
+  assert.throws(replace(archive => withFees(archive, ({ transfers, refunds }) => {
+    // A post-transaction event still carries its real transaction's index, unlike the post-ledger sentinel.
+    transfers.splice(1, 0, { ...refunds[1], id: cursor(1, 0xfff, 0), transactionIndex: 1, operationIndex: 0xfff });
+  })), /event transaction slot/i);
 });
 
 test('complete pages agree on each position and cannot assign two hashes to one transaction slot', t => {
