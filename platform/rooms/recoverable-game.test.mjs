@@ -72,8 +72,10 @@ function localStorage(db, fault = () => {}) {
       return result;
     },
     async getAlarm() { return db.prepare('SELECT deadline FROM local_alarm').get()?.deadline ?? null; },
-    async setAlarm(deadline) { db.prepare('INSERT OR REPLACE INTO local_alarm VALUES (1, ?)').run(deadline); },
-    async deleteAlarm() { db.exec('DELETE FROM local_alarm'); },
+    writeAlarmSync(deadline) {
+      if (deadline === null) db.exec('DELETE FROM local_alarm');
+      else db.prepare('INSERT OR REPLACE INTO local_alarm VALUES (1, ?)').run(deadline);
+    },
   };
 }
 
@@ -203,14 +205,14 @@ if (process.argv[2] === '--recover-bellwake') {
       assert.throws(() => open({ stamp: 'different-artifact' }), { code: 'unsupported_game' });
       assert.equal(calls.length, 2);
 
-      const staleCalls = [];
-      const stale = open({ definition: instrument(definition, staleCalls) }).definition.exchange({ scope });
+      const secondCalls = [];
+      const second = open({ definition: instrument(definition, secondCalls) }).definition.exchange({ scope });
       assert.throws(() => game(join), { code: 'unavailable' });
-      const cut = stale(request('checkpoint', 'cut', { tick: 7 })).result;
+      const cut = second(request('checkpoint', 'cut', { tick: 7 })).result;
       const fresh = open().definition.exchange({ scope });
-      assert.throws(() => stale({ ...claim, messageId: 'late-claim' }), { code: 'unavailable' });
-      assert.throws(() => stale(claim), { code: 'unavailable' });
-      assert.deepEqual(staleCalls.map(({ messageId }) => messageId), [claim.messageId, join.messageId, 'cut']);
+      assert.throws(() => second({ ...claim, messageId: 'late-claim' }), { code: 'unavailable' });
+      assert.throws(() => second(claim), { code: 'unavailable' });
+      assert.deepEqual(secondCalls.map(({ messageId }) => messageId), [claim.messageId, join.messageId, 'cut']);
       assert.deepEqual(fresh(claim).result, { accepted: false });
       assert.deepEqual(fresh(request('restore', 'restore', cut)).result, { restored: true });
       assert.deepEqual(fresh(request('restore', 'wrong-cut', { ...cut, tick: 8 })).result, { restored: false });
@@ -270,6 +272,36 @@ if (process.argv[2] === '--recover-bellwake') {
       await successor.start();
       await assert.rejects(() => room.command(host, wire('close')), { code: 'unavailable' });
       assert.equal((await successor.open()).state.closed, false);
+    } finally { db.close(); }
+  });
+
+  test('a stale scheduler cannot erase the final lookup after immediate close', optIn, async () => {
+    const definition = await archivedDefinition();
+    const db = new DatabaseSync(':memory:');
+    try {
+      const prior = harness(db, definition, []);
+      await prior.create(selection);
+      const calls = [];
+      const successor = harness(db, definition, calls);
+      let lookupDeadline;
+      prior.storage.getAlarm = async () => {
+        await successor.start();
+        const player = await claim(successor, 'Ada', 'amber');
+        const move = await nextAction(successor, player, 'last');
+        assert.equal((await command(successor, player.link, 'action', move)).result.status, 'proposed');
+        await command(successor, host, 'close');
+        lookupDeadline = await successor.storage.getAlarm();
+        assert.ok(lookupDeadline);
+        return lookupDeadline;
+      };
+      await assert.rejects(() => prior.schedule(), { code: 'unavailable' });
+      assert.equal(await successor.storage.getAlarm(), lookupDeadline);
+      const advances = calls.filter(call => call.op === 'advance').length;
+      await successor.alarm();
+      assert.equal(db.prepare('SELECT status FROM submissions').get().status, 'applied');
+      assert.equal(await successor.storage.getAlarm(), null);
+      assert.equal(calls.filter(call => call.op === 'advance').length, advances);
+      assert.equal(submits(calls).length, 1);
     } finally { db.close(); }
   });
 

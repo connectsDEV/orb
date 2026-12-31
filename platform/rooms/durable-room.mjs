@@ -51,7 +51,8 @@ export class DurableRoom {
     check(!this.#poisoned, 'unavailable');
     if (!this.#prepared) {
       if (!creating && !this.storage.sql.exec("SELECT 1 FROM sqlite_schema WHERE name = 'rooms'").next().value) return null;
-      const { definition: game, nextWake, clock = Date.now, control, onAlarm, assertCurrent } = await this.openGame(this.scope);
+      const { definition: game, nextWake, clock = Date.now, control, onAlarm, assertCurrent, needsReconciliation } =
+        await this.openGame(this.scope);
       check(typeof nextWake === 'function' && typeof clock === 'function', 'unavailable');
       const definition = gameDefinition(game);
       check(definition.public.projectId === this.scope.projectId && definition.public.buildId === this.scope.buildId, 'unsupported_game');
@@ -59,7 +60,7 @@ export class DurableRoom {
         this.#poisoned = true;
         this.onStorageFailure?.();
       }, assertCurrent);
-      this.#prepared = { definition, store, clock, nextWake, control, onAlarm, assertCurrent,
+      this.#prepared = { definition, store, clock, nextWake, control, onAlarm, assertCurrent, needsReconciliation,
         graceMs: this.graceMs, idleMs: this.idleMs, exchangeTimeoutMs: this.exchangeTimeoutMs };
     }
     this.#prepared.assertCurrent?.();
@@ -199,6 +200,8 @@ export class DurableRoom {
     let deadline = Infinity;
     for (const socket of this.sockets.values()) deadline = Math.min(deadline, socket.expiresAtMs);
     if (room.needsCleanup()) deadline = Math.min(deadline, now + 1000);
+    // Closed rooms may still owe a terminal lookup, but never a simulation tick.
+    if (this.#prepared.needsReconciliation?.()) deadline = Math.min(deadline, now + 1);
     if (!room.state.closed) {
       if (this.#prepared.clock === Date.now) {
         for (const member of room.state.members.values()) {
@@ -210,11 +213,18 @@ export class DurableRoom {
       if (wake !== null) deadline = Math.min(deadline, wake);
     }
     const alarm = await this.storage.getAlarm();
-    if (deadline === Infinity) {
-      if (alarm !== null) await this.storage.deleteAlarm();
-    } else {
-      const at = Math.max(now + 1, deadline);
-      if (alarm !== at) await this.storage.setAlarm(at);
+    const at = deadline === Infinity ? null : Math.max(now + 1, deadline);
+    const { assertCurrent } = this.#prepared;
+    if (assertCurrent) {
+      // The fenced local adapter supplies a synchronous SQLite alarm writer.
+      // The asynchronous Worker alarm API is not a transactional lease.
+      this.storage.transactionSync(() => {
+        assertCurrent();
+        if (alarm !== at) this.storage.writeAlarmSync(at);
+      });
+    } else if (alarm !== at) {
+      if (at === null) await this.storage.deleteAlarm();
+      else await this.storage.setAlarm(at);
     }
   }
 }

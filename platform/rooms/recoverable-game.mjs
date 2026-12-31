@@ -61,6 +61,7 @@ export function openRecoverableGame({ definition, scope, stamp, storage }) {
   const choiceValid = schemaCheck(definition.schemas.choice);
   scope = Object.freeze({ ...scope });
   const binding = canonical({ scope, stamp });
+  check(typeof storage.writeAlarmSync === 'function', 'unsupported_game');
   const { sql } = storage;
   const first = (statement, ...parameters) => sql.exec(statement, ...parameters).toArray()[0];
   const head = () => first('SELECT binding, sequence, owner FROM recoverable_game_head WHERE singleton = 1');
@@ -207,7 +208,8 @@ export function openRecoverableGame({ definition, scope, stamp, storage }) {
       return dispatch;
     } },
     assertCurrent() { guarded(current); },
-    nextWake() { guarded(current); return pending.size ? 0 : null; },
+    needsReconciliation: () => pending.size > 0,
+    nextWake() { guarded(current); return null; },
     async onAlarm(_, room) {
       for (const submissionId of pending) {
         const { status } = await room.lookup(submissionId);

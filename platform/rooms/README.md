@@ -10,7 +10,10 @@ The room journal holds admissions and receipts, not the game's board. For the
 reviewed Bellwake B server only, `openRecoverableGame` in `recoverable-game.mjs`
 adapts its synchronous in-memory exchange to `DurableRoom.openGame`. Pass the
 unchanged definition, exact room scope, reviewed artifact stamp and a separate
-SQLite store per room. Use the same store for the room and its game log.
+SQLite store per room. Start with a fresh store, then reopen that same store
+for the room and game log. The host must implement `writeAlarmSync(deadline)`
+inside the caller's SQLite transaction, clearing the alarm for `null`.
+The asynchronous Worker alarm API is not a replacement for this local fence.
 The stamp must cover the executable game bytes, not just the public schema.
 
 The adapter logs commands before applying them. On restart it rebuilds the
@@ -22,7 +25,8 @@ calls, payments, wall-clock decisions or games with nondeterministic effects.
 The whole log and read receipts are retained for this short match, with no
 compaction. Opening a new owner fences the previous handle, including writes
 to the room journal. The live alarm reconciles submitted moves by outcome
-lookup; it never replays a provider operation. Local reads and writes here do
+lookup even if the host closes before confirmation. It never replays a
+provider operation. Local reads and writes here do
 not measure bucket traffic or imply a distributed lease.
 
 After separate approval, point `BAGLE_BELLWAKE_B_DIR` at a trusted immutable
