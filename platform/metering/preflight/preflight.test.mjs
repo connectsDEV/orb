@@ -23,6 +23,7 @@ test('CPU preparation binds the reviewed inputs and pause without authorizing ac
   assert.equal(mayAcquire, false);
   assert.equal(mayRun, false);
   assert.equal(manifest.source.archiveSha256, null);
+  assert.equal(manifest.source.localGitArchive.sha256, 'cfa9a91c5ca809465b2e8999949a51d257ae78c43cdd7bf33fabda8557d26f9e');
   assert.equal(manifest.inputs.reduce((total, item) => total + item.bytes, 0), 763613739);
   assert.equal(manifest.limits.logicalPositions, 128);
   assert.equal(manifest.limits.expectedPaddedPositions, 256);
@@ -33,6 +34,7 @@ test('CPU preparation binds the reviewed inputs and pause without authorizing ac
     { inputs: rest },
     { inputs: [...manifest.inputs, cmake] },
     { source: { ...manifest.source, gitTree: manifest.source.revision } },
+    { source: { ...manifest.source, localGitArchive: cmake } },
     { limits: { ...manifest.limits, logicalPositions: 256 } },
     { trial: { ...manifest.trial, steps: manifest.trial.steps.slice(1) } },
     { mayRun: true, prompt: 'private-marker' },
@@ -45,12 +47,16 @@ test('CPU preparation binds the reviewed inputs and pause without authorizing ac
 test('input comparison checks the full immutable layout before trusting any bytes', async t => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), 'private-marker-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const pins = ['alpha', 'bravo'].map(file => ({ file, bytes: 5, sha256: createHash('sha256').update(file).digest('hex') }));
+  const pin = file => ({ file, bytes: 5, sha256: createHash('sha256').update(file).digest('hex') });
+  const pins = { inputs: [pin('alpha')], source: { localGitArchive: pin('bravo') } };
   const first = join(root, 'alpha'), second = join(root, 'bravo');
   writeFileSync(first, 'alpha');
   await assert.rejects(compareInputs(root, pins), /inventory/);
   writeFileSync(second, 'bravo');
   assert.deepEqual(await compareInputs(root, pins), { matchedFiles: 2, totalBytes: 10 });
+  writeFileSync(second, 'other');
+  await assert.rejects(compareInputs(root, pins), /digest mismatch/);
+  writeFileSync(second, 'bravo');
   writeFileSync(first, 'other');
   await assert.rejects(compareInputs(root, pins), /digest mismatch/);
   writeFileSync(second, 'shortened');

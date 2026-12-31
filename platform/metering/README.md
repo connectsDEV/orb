@@ -4,9 +4,11 @@
 
 ## Inspect the integrated run package without dispatch
 
-`inspect` and `check` include a separate `cpuStaging` proposal. Compare the four expected byte counts and SHA-256 values in `cpu.json` to independently staged files **only after separate approval**. The llama.cpp Git tree is not an archive digest. A missing digest, unresolved dependency or unverified host holds the build. The manifest pins the proposed inputs, not installed binaries. Neither command downloads, builds or runs a model.
+`inspect` and `check` include a separate `cpuStaging` proposal. Neither command downloads, builds or runs a model. **Only after separate staging approval**, put the four original files named in `cpu.json` and `llama.cpp-7b923e60.tar` in one immutable, egress-denied local directory.
 
-After separate staging approval, run `node platform/metering/preflight/index.mjs check-inputs <trusted-directory>` against an immutable, egress-denied local directory containing only the four original files named in the manifest. The checker refuses redirects, hard links, missing or extra names, size differences and digest mismatches. It streams bytes without extracting archives or loading weights into a model. Even a match leaves the separate source tree, build, runtime and dispatch unverified and unauthorized.
+The fifth file is the uncompressed, prefix-free [reviewed local Git archive](https://github.com/brianzilla/orbit/issues/162#issuecomment-8241415207), not a publisher download. The recorded recipe used Git 2.56.1.windows.2 in the verified bare source repository: `git -c core.attributesFile=/dev/null archive --format=tar --output=llama.cpp-7b923e60.tar 7b923e60af99239b876f33c192b736623ab573cf`. A matching tree alone does not imply identical archive bytes.
+
+Run `node platform/metering/preflight/index.mjs check-inputs <trusted-directory>`. It refuses redirects, hard links, missing or extra names, size differences and digest mismatches. It streams bytes without extracting archives or loading weights. `inputs-and-local-source-matched` means all five files match the reviewed pins, not that a publisher signed the tar or that the host, build, runtime or dispatch is approved.
 
 `check` runs a fixed, inert Node child over inherited IPC for the first decision. Two callers compete for one obligation. The winner pauses after ten simulated prompt IDs and two outputs while the operator reopens its book. Only the confirmed 20 test stroops permit three more outputs in that child; only the cumulative 35 permit release to the game. `fixture.workerEvidence` reports synthetic counts, not measured inference. Stop or uncertain authorization must not start another increment or a replacement worker.
 

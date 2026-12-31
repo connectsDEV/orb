@@ -37,7 +37,7 @@ export function reviewedPlan(bytes) {
 }
 
 export function reviewedCpuPlan(bytes) {
-  return reviewedJson(bytes, 'c8df8c5769d9b2251404de75fa2e958801da4b648c4129b0df95bda92e183e6d');
+  return reviewedJson(bytes, '560e9900d59de9b1dbda408433323630049d630feb0208eff314f58655811c4a');
 }
 
 /** Inventory the current local bytes. Neither hashes nor fixture results confer authority. */
@@ -90,8 +90,8 @@ if (import.meta.main) {
       const inventory = inspectPackage();
       const { compareInputs } = await import('./staging.mjs');
       const { manifest, fileSha256 } = inventory.cpuStaging;
-      const result = await compareInputs(extra[0], manifest.inputs);
-      console.log(JSON.stringify({ ...result, manifestSha256: fileSha256, status: 'four-inputs-matched-source-unverified',
+      const result = await compareInputs(extra[0], manifest);
+      console.log(JSON.stringify({ ...result, manifestSha256: fileSha256, status: 'inputs-and-local-source-matched',
         mayAcquire: false, mayBuild: false, mayRun: false, mayDispatch: false }));
     } catch {
       // Filesystem errors may contain local paths or unreviewed file names.

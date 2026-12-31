@@ -4,9 +4,10 @@ import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { artifactRoot, requirePlainPath } from '../../local-artifacts.mjs';
 
-// Inputs are the four entries from the reviewed plan, never a user manifest.
-// Check the entire directory before streaming even one (potentially large) file.
-export async function compareInputs(directory, inputs) {
+// Check the entire reviewed inventory before streaming any large file.
+// Compare the local Git archive as bytes, never extract it or run Git here.
+export async function compareInputs(directory, manifest) {
+  const inputs = [manifest.source.localGitArchive, ...manifest.inputs];
   const root = await artifactRoot(directory);
   const names = new Set(await readdir(root));
   if (names.size !== inputs.length || inputs.some(input => !names.delete(input.file))) {
