@@ -74,7 +74,7 @@ export function bindKartRoom({ projectId, buildId, openRace }) {
             if (change === 'claim' || change === 'revoke') {
               const { seatId, generation } = authority;
               if (change === 'claim') {
-                if (leases.has(seatId) || seatId.length > 512 || memberId.length > 512) return { accepted: false };
+                if (race.halted || leases.has(seatId) || seatId.length > 512 || memberId.length > 512) return { accepted: false };
                 const { tactical } = await nativeReply(race.read(seatId), signal);
                 if (typeof tactical !== 'boolean') throw new RoomError('unavailable');
                 const accepted = await nativeReply(race.binding(memberId, seatId, generation, true), signal);
@@ -124,7 +124,7 @@ export function bindKartRoom({ projectId, buildId, openRace }) {
             const lease = ownedLease(memberId, seatId, generation);
             const hold = Object.hasOwn(choice, 'holdItem');
             const chargeId = hold ? choice.holdItem : choice.useItem;
-            if (!lease || lease.chargeId == null || (hold && !lease.tactical) || lease.chargeId !== chargeId ||
+            if (race.halted || !lease || lease.chargeId == null || (hold && !lease.tactical) || lease.chargeId !== chargeId ||
                 lease.decisionId !== decisionId || lease.deadlineMs !== deadlineMs ||
                 (deadlineMs !== null && clock() >= deadlineMs)) return { status: 'rejected' };
             // Record possible dispatch before calling native. Even if the reply never arrives, only lookup may follow.

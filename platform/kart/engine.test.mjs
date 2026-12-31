@@ -118,6 +118,31 @@ test('enrollment drops early throttle and refuses an oversized seat without losi
   assert(ch.options.broker.ready);
 });
 
+test('orderly creator close stops autonomous physics before closing admission and retains receipt access', async t => {
+  const ch = await channel(t, ({ seq, op }) => {
+    assert.equal(op, 'halt');
+    return { seq, result: true };
+  });
+  const { race, options } = ch;
+  await race.start();
+  const creator = { scope, memberId: null, async request(op) {
+    assert.equal(op, 'close');
+    assert.equal(ch.calls.at(-1), 'halt');
+    return { result: {} };
+  } };
+  await assert.rejects(race.closeRoom({ ...creator, scope: { ...scope, roomId: 'wrong' } }), unavailable);
+  await race.closeRoom(creator);
+  await assert.rejects(race.closeRoom(creator), unavailable);
+  const claim = await race.engine.request(message('membership', {
+    memberId: 'late', authority: { seatId: 'host', generation: 1 }, change: 'claim',
+  }, 'late-claim'), options.signal);
+  assert.deepEqual(claim.result, { accepted: false });
+  const lookup = await race.engine.request(message('lookup', { submissionId: 'no-confirmation' }, 'lookup'), options.signal);
+  assert.deepEqual(lookup.result, { status: 'unknown' });
+  assert.deepEqual(ch.calls, ['setup', 'advance', 'start', 'halt']);
+  assert(!ch.closed());
+});
+
 test('a crossed native response interrupts the race rather than retiring the wrong input batch', async t => {
   const ch = await channel(t, ({ seq }) => ({ seq: seq - 1, result: true }));
   const { race } = ch;

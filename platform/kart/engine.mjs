@@ -13,6 +13,7 @@ export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal
   let tail = Promise.resolve();
   let startedAt;
   let firstInputMs;
+  let halting = false;
   const awaitingCut = new Set();
   let lease;
   const assignment = { scope: { ...scope }, profile: { ...profile }, epoch };
@@ -58,6 +59,7 @@ export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal
     return result;
   }
   const race = {
+    get halted() { return halting; },
     async binding(...args) {
       const active = await command('binding', ...args);
       requireReady(typeof active === 'boolean');
@@ -131,6 +133,24 @@ export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal
         await accepted('start');
         firstInputMs = Date.now() + 1;
         return true;
+      },
+      async closeRoom(creator) {
+        checkLive();
+        const { projectId, buildId, roomId } = assignment.scope;
+        requireReady(firstInputMs !== undefined && !halting && creator.scope?.projectId === projectId &&
+          creator.scope.buildId === buildId && creator.scope.roomId === roomId && creator.memberId === null);
+        halting = true;
+        firstInputMs = undefined;
+        try {
+          // Quiesce physics first. Leave the pipe open for ordered revocations
+          // and lookup of any action the native step already decided.
+          await accepted('halt');
+          checkLive();
+          return await creator.request('close', {});
+        } catch (error) {
+          close();
+          throw error;
+        }
       },
       async metrics() {
         checkLive();

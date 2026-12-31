@@ -25,6 +25,7 @@ var _seq: int = 0
 var _race: Race
 var _port: RoomInput
 var _started: bool = false
+var _halted: bool = false
 var _clock_failed: bool = false
 var _last_wall_ms: float = 0.0
 var _origin_offset_ms: float = 0.0
@@ -36,6 +37,9 @@ func _initialize() -> void:
 	if DisplayServer.get_name() != "headless":
 		quit(1)
 		return
+	# Headless Godot sleeps between idle mailbox reads even with physics
+	# running. Bound that idle delay here, never on a graphical client.
+	OS.low_processor_usage_mode_sleep_usec = 2000
 	if _clock_bounds().is_empty() or _reader.start(_read_stdin) != OK:
 		quit(1)
 
@@ -70,7 +74,7 @@ func _process(_delta: float) -> bool:
 	return false
 
 func _physics_process(delta: float) -> bool:
-	if _stopping or not _started or _race.state == "done":
+	if _stopping or _halted or not _started or _race.state == "done":
 		return false
 	_sample_wall_ms()
 	if not _clock_failed:
@@ -192,6 +196,8 @@ func _dispatch(op: String, args: Array) -> Variant:
 			var generation: int = _integer(args[2], 1)
 			if generation < 0:
 				return null
+			if _halted and args[3]:
+				return false
 			return _port.binding(args[0], args[1], generation, args[3])
 		"read":
 			if args.size() != 1 or (args[0] != null and not _text(args[0])):
@@ -213,6 +219,12 @@ func _dispatch(op: String, args: Array) -> Variant:
 			if args.size() != 1 or not _text(args[0]):
 				return null
 			return _port.lookup(args[0])
+		"halt":
+			if not args.is_empty() or not _started or _halted:
+				return null
+			_halted = true
+			_port.close_items()
+			return true
 		"metrics":
 			if not args.is_empty():
 				return null
