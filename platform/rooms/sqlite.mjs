@@ -78,6 +78,9 @@ export function openDurableJournal(storage, storageFailed, assertCurrent) {
   // and removal with the recipient's new delivery cursor.
   return {
     ...journal,
+    syncAlarm: assertCurrent && ((previous, deadline) => write(() => {
+      if (previous !== deadline) storage.writeAlarmSync(deadline);
+    })),
     save: commit,
     step(room) { return write(() => journal.step(room)); },
     reserve(scope, action) { return write(() => journal.reserve(scope, action)); },

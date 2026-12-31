@@ -73,6 +73,7 @@ function localStorage(db, fault = () => {}) {
     },
     async getAlarm() { return db.prepare('SELECT deadline FROM local_alarm').get()?.deadline ?? null; },
     writeAlarmSync(deadline) {
+      stage = 'alarm-write';
       if (deadline === null) db.exec('DELETE FROM local_alarm');
       else db.prepare('INSERT OR REPLACE INTO local_alarm VALUES (1, ?)').run(deadline);
     },
@@ -274,6 +275,40 @@ if (process.argv[2] === '--recover-bellwake') {
       assert.equal((await successor.open()).state.closed, false);
     } finally { db.close(); }
   });
+
+  for (const phase of ['commit', 'acknowledgment']) {
+    test(`alarm ${phase} failure fences the old room and preserves one move across recovery`, optIn, async () => {
+      const definition = await archivedDefinition();
+      const db = new DatabaseSync(':memory:');
+      try {
+        let armed = false;
+        const room = harness(db, definition, [], (stage, point) => {
+          if (armed && stage === 'alarm-write' && phase === point) {
+            armed = false;
+            throw new Error('alarm interruption');
+          }
+        });
+        await room.create(selection);
+        const amber = await claim(room, 'Ada', 'amber');
+        const saved = room.attachment(amber.link);
+        const move = await nextAction(room, amber, 'interrupted-wake');
+        armed = true;
+        await assert.rejects(() => room.command(amber.link, wire('action', move)), { code: 'unavailable' });
+        assert.equal(armed, false);
+        assert.equal((await room.storage.getAlarm()) !== null, phase === 'acknowledgment');
+        await assert.rejects(() => room.command(host, wire('close')), { code: 'unavailable' });
+        const calls = [];
+        const recovered = harness(db, definition, calls);
+        await recovered.start();
+        const { board, outcomes, link } = await resume(recovered, saved);
+        assert.equal(board.turns, 1);
+        assert.equal(outcomes.length, 1);
+        assert.equal(outcomes[0].status, 'applied');
+        assert.deepEqual((await command(recovered, link, 'action', move)).result, outcomes[0]);
+        assert.deepEqual(submits(calls), [outcomes[0].submissionId]);
+      } finally { db.close(); }
+    });
+  }
 
   test('a stale scheduler cannot erase the final lookup after immediate close', optIn, async () => {
     const definition = await archivedDefinition();

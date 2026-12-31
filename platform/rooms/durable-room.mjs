@@ -214,14 +214,10 @@ export class DurableRoom {
     }
     const alarm = await this.storage.getAlarm();
     const at = deadline === Infinity ? null : Math.max(now + 1, deadline);
-    const { assertCurrent } = this.#prepared;
-    if (assertCurrent) {
-      // The fenced local adapter supplies a synchronous SQLite alarm writer.
-      // The asynchronous Worker alarm API is not a transactional lease.
-      this.storage.transactionSync(() => {
-        assertCurrent();
-        if (alarm !== at) this.storage.writeAlarmSync(at);
-      });
+    const { store } = this.#prepared;
+    if (store.syncAlarm) {
+      // Journal writes and alarm changes share the same owner and failure fence.
+      store.syncAlarm(alarm, at);
     } else if (alarm !== at) {
       if (at === null) await this.storage.deleteAlarm();
       else await this.storage.setAlarm(at);
