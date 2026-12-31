@@ -28,6 +28,28 @@ const phases = ['reviewed', 'activated', 'rolledBack'];
 const instanceKey = xdr.ScVal.scvLedgerKeyContractInstance();
 const tag = xdr.ScVal.scvExecutableTag('seasonal-badges');
 
+// Nonempty cells are the actual award/selection ledgers of this exercise, not values derived from the reader's rules.
+const inventoryCuts = {
+  reviewed: {
+    a: { spring: 95, equipped: ['spring', 96] },
+    b: { spring: 95, other: 94, equipped: ['spring', 96] },
+    pinned: { spring: 95, equipped: ['spring', 96] },
+    late: null,
+  },
+  activated: {
+    a: { spring: 95, summer: 102, equipped: ['summer', 103] },
+    b: { spring: 95, summer: 103, other: 94, equipped: ['summer', 103] },
+    pinned: { spring: 95, equipped: ['spring', 96] },
+    late: { summer: 103, equipped: ['summer', 104] },
+  },
+  rolledBack: {
+    a: { spring: 95, summer: 102, equipped: ['summer', 103] },
+    b: { spring: 95, summer: 103, other: 94, equipped: ['summer', 103] },
+    pinned: { spring: 95, equipped: ['spring', 96] },
+    late: { summer: 103, equipped: ['summer', 104] },
+  },
+};
+
 function fixture() {
   const codes = [wasm(65), wasm(66), wasm(67)];
   const [wasmHash, baselineHash, candidateHash] = codes.map(sha256);
@@ -94,16 +116,17 @@ function fixture() {
     }
     for (const [role, issuer] of Object.entries(issuers)) {
       const { id, creator, project } = issuer;
-      const missing = reviewed && role === 'late';
-      const wrote = !reviewed && role !== 'pinned';
-      instance(role, id, missing ? null : role === 'pinned' ? direct(baselineHash) : ref,
+      const inventoryAtCut = inventoryCuts[phase][role];
+      instance(role, id, !inventoryAtCut ? null : role === 'pinned' ? direct(baselineHash) : ref,
         { Factory: addr(factory.id), Issuer: struct({ creator: addr(creator), project: bytes(project) }) }, role === 'late' ? 103 : 93);
-      for (const [badge, owned] of [[inventory.prior, role !== 'late'], [inventory.next, wrote], [inventory.other, role === 'b']]) {
+      for (const badge of ['spring', 'summer', 'other']) {
+        const awardLedger = inventoryAtCut?.[badge];
         contractData(`${role}:${badge}`, id, storageKey('Badge', addr(inventory.player), symbol(badge)),
-          owned ? xdr.ScVal.scvVoid() : null, badge === inventory.next ? 104 : 95);
+          awardLedger ? xdr.ScVal.scvVoid() : null, awardLedger);
       }
+      const equipped = inventoryAtCut?.equipped;
       contractData(`${role}:equipped`, id, storageKey('Equipped', addr(inventory.player)),
-        missing ? null : symbol(wrote ? inventory.next : inventory.prior), wrote ? 104 : 95);
+        equipped ? symbol(equipped[0]) : null, equipped?.[1]);
     }
     captures[phase] = { format: 'bagle/fleet-testnet-state/v1', network: { passphrase: Networks.TESTNET },
       ledger: { id: hash, sequence, headerXdr: header.toXDR('base64') }, request: { keys: requested },
@@ -176,9 +199,28 @@ for (const [name, phase, mutate, error] of [
   ['wrong rollback release ID', 'activated', (c, k, p) => changeFactory(c, k, 'Rollback', struct({
     id: u32(8), prior: struct({ hash: bytes(p.baselineHash), version: u32(1) }),
   })), /rollback record.*release ID/],
+  ['reviewed proposal with a higher release counter', 'reviewed', (c, k) => changeFactory(c, k, 'LastId', u32(8)), /release counter.*reviewed/],
+  ['rollback record alongside a reviewed Classic proposal', 'reviewed', (c, k, p) => changeFactory(c, k, 'Rollback', struct({
+    id: u32(6), prior: struct({ hash: bytes(p.baselineHash), version: u32(1) }),
+  })), /reviewed.*rollback record/],
   ['rollback record still live after supposed rollback', 'rolledBack', (c, k, p) => changeFactory(c, k, 'Rollback', struct({
     id: u32(7), prior: struct({ hash: bytes(p.baselineHash), version: u32(1) }),
   })), /rollback record was not consumed/],
+  ['existing award predating its issuer', 'reviewed', (c, k) => {
+    row(c, k['b:other']).lastModifiedLedgerSeq = 92;
+  }, /b badge other.*issuer creation/],
+  ['new award predating activation', 'activated', (c, k) => {
+    row(c, k['a:summer']).lastModifiedLedgerSeq = 101;
+  }, /a badge summer.*activation window/],
+  ['late award predating late instance creation', 'activated', (c, k) => {
+    row(c, k['late:summer']).lastModifiedLedgerSeq = 102;
+  }, /late badge summer.*issuer creation/],
+  ['selection predating the selected award', 'activated', (c, k) => {
+    row(c, k['b:equipped']).lastModifiedLedgerSeq = 102;
+  }, /b equipped.*predates its award/],
+  ['a new selection written after the activated cut', 'rolledBack', (c, k) => {
+    row(c, k['late:equipped']).lastModifiedLedgerSeq = 108;
+  }, /late equipped.*activation window/],
   ['malformed XDR', 'activated', (c, k) => { row(c, k.resolver).xdr = 'AAAAAA=='; }, /resolver.*invalid XDR/],
   ['duplicate row', 'activated', (c, k) => { c.snapshot.entries.push({ ...row(c, k.resolver) }); }, /duplicate/],
   ['non-Testnet source', 'activated', c => { c.network.passphrase = Networks.PUBLIC; }, /Testnet/],
@@ -198,6 +240,21 @@ test('intakes a reviewed cut without invented future ledger pins', () => {
   assert.equal(report.cut.ledgerHash, cuts.reviewed.hash);
   assert.equal(report.operation, 'held');
 });
+
+for (const [phase, entry, changedLedger, error] of [
+  ['activated', 'b:other', 95, /b other award.*modified between cuts/],
+  ['rolledBack', 'late:summer', 104, /late next award.*modified between cuts/],
+  ['rolledBack', 'late:equipped', 103, /late selection.*modified between cuts/],
+  ['activated', 'pinned:equipped', 97, /pinned selection.*modified between cuts/],
+]) {
+  test(`rejects a different ${entry} modification ledger at ${phase} even when the payload and cut window agree`, () => {
+    const { pins, captures, keys } = fixture();
+    row(captures[phase], keys[entry]).lastModifiedLedgerSeq = changedLedger;
+    // The contradiction only appears when the separately valid cuts are compared.
+    observeFleetTestnetCut(pins, phase, JSON.stringify(captures[phase]));
+    assert.throws(() => verifyFleetTestnetState(pins, serialize(captures)), error);
+  });
+}
 
 test('rejects a stale resolver even if its payload agrees with activated state', () => {
   const { pins, captures, keys } = fixture();

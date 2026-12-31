@@ -92,11 +92,15 @@ function dataKey(contract, key) {
     durability: xdr.ContractDataDurability.persistent }));
 }
 
+function codePins({ factory, baselineHash, candidateHash }) {
+  return [['factory code', factory.wasmHash], ['baseline code', baselineHash], ['candidate code', candidateHash]];
+}
+
 function observationKeys(plan) {
   const keys = new Map();
   const add = (label, key) => keys.set(label, base64(key));
-  const { factory, baselineHash, candidateHash, issuers, inventory } = plan;
-  for (const [label, hash] of [['factory code', factory.wasmHash], ['baseline code', baselineHash], ['candidate code', candidateHash]])
+  const { factory, issuers, inventory } = plan;
+  for (const [label, hash] of codePins(plan))
     add(label, xdr.LedgerKey.contractCode(new xdr.LedgerKeyContractCode({ hash })));
   const owner = address(factory.id), instanceKey = xdr.ScVal.scvLedgerKeyContractInstance();
   add('factory instance', dataKey(owner, instanceKey));
@@ -234,12 +238,17 @@ function checkProposal(state, pins, phase) {
       same(arm(review.get('probe'), 'scvAddress', label), address(pins.review.probe)) &&
       same(review.get('phase'), variant('Reviewed')), `${label}: wrong release ID, expiration, probe or review phase`);
     checkRelease(review.get('candidate'), pins.candidateHash, 2, `${label} candidate`);
+    requireThat(arm(state.get('LastId'), 'scvU32', 'release counter') === pins.releaseId,
+      'release counter differs from the reviewed proposal ID');
+    requireThat(!state.has('Rollback'), 'reviewed Classic cut contains an unexpected rollback record');
     requireThat(!state.has('Stopped') || arm(state.get('Stopped'), 'scvBool', 'Stop') === false, 'factory was stopped at reviewed cut');
     requireThat(!state.has('StoppedEnrolled') || arm(state.get('StoppedEnrolled'), 'scvU32', 'enrolled Stop') === 0,
       'enrolled project was stopped at reviewed cut');
     return;
   }
   requireThat(!state.has('Review'), `${phase}: proposal review was not consumed`);
+  // Other proposals can have been proposed and canceled after activation.
+  requireThat(arm(state.get('LastId'), 'scvU32', 'release counter') >= pins.releaseId, 'release counter predates pinned release');
   if (phase === 'activated') {
     const label = 'rollback record';
     const rollback = struct(state.get('Rollback'), ['id', 'prior'], label);
@@ -252,12 +261,12 @@ function checkIssuer(entries, pins, role, phase, resolverLedger) {
   const label = `${role} instance`;
   const written = phase !== 'reviewed' && role !== 'pinned';
   const absent = phase === 'reviewed' && role === 'late';
-  let modified = null;
+  const reviewedLedger = pins.cuts.reviewed.sequence;
+  let creationLedger;
   if (absent) requireThat(!entries.has(label), 'late instance was already present at reviewed cut');
   else {
-    const observed = instance(entries, role);
-    modified = observed.modified;
-    const { executable, state } = observed;
+    const { executable, state, modified } = instance(entries, role);
+    creationLedger = modified;
     const { project, creator } = pins.issuers[role];
     requireThat(state.size === 2 && same(arm(state.get('Factory'), 'scvAddress', label), address(pins.factory.id)),
       `${label}: wrong factory binding`);
@@ -272,28 +281,47 @@ function checkIssuer(entries, pins, role, phase, resolverLedger) {
       requireThat(same(ref.executableOwner, address(pins.factory.id)) && ref.tag.toStringStrict() === liveTag,
         `${role} executable: wrong resolver owner or tag`);
     }
-    const reviewedLedger = pins.cuts.reviewed.sequence;
-    requireThat(role === 'late' ? modified > reviewedLedger && modified <= pins.cuts.activated.sequence &&
-      (phase !== 'activated' || modified >= resolverLedger) : modified <= reviewedLedger,
+    requireThat(role === 'late' ? creationLedger > reviewedLedger && creationLedger <= pins.cuts.activated.sequence &&
+      (phase !== 'activated' || creationLedger >= resolverLedger) : creationLedger <= reviewedLedger,
     `${label}: instance modification does not match its enrollment cut`);
   }
   const { prior, next, other } = pins.inventory;
-  for (const [badge, owned] of [[prior, role !== 'late'], [next, written], [other, role === 'b']]) {
+  // A lone rollback cut has no activation resolver row. Use the cut window,
+  // then compare its write coordinates to the activated cut when both are supplied.
+  const firstActivationLedger = phase === 'activated' ? resolverLedger : reviewedLedger + 1;
+  const lastActivationLedger = pins.cuts.activated?.sequence;
+  const ledgers = { instance: creationLedger };
+  for (const [field, badge, owned] of [['prior award', prior, role !== 'late'], ['next award', next, written], ['other award', other, role === 'b']]) {
     const entryLabel = `${role} badge ${badge}`;
-    if (owned) arm(required(entries, entryLabel).value.val, 'scvVoid', entryLabel);
-    else requireThat(!entries.has(entryLabel), `${entryLabel}: unexpected inventory entry`);
+    if (!owned) {
+      requireThat(!entries.has(entryLabel), `${entryLabel}: unexpected inventory entry`);
+      continue;
+    }
+    const { value, modified } = required(entries, entryLabel);
+    arm(value.val, 'scvVoid', entryLabel);
+    requireThat(modified >= creationLedger, `${entryLabel}: award predates issuer creation`);
+    if (badge === next) requireThat(modified >= firstActivationLedger && modified <= lastActivationLedger,
+      `${entryLabel}: award falls outside the activation window`);
+    else requireThat(modified <= reviewedLedger, `${entryLabel}: existing award postdates the reviewed cut`);
+    ledgers[field] = modified;
   }
   const equipped = `${role} equipped`;
   if (absent) requireThat(!entries.has(equipped), `${equipped}: unexpected selection`);
-  else requireThat(arm(required(entries, equipped).value.val, 'scvSymbol', equipped) === (written ? next : prior),
-    `${equipped}: wrong selected badge`);
-  return modified;
+  else {
+    const { value, modified } = required(entries, equipped);
+    requireThat(arm(value.val, 'scvSymbol', equipped) === (written ? next : prior), `${equipped}: wrong selected badge`);
+    requireThat(modified >= ledgers[written ? 'next award' : 'prior award'], `${equipped}: selection predates its award`);
+    if (written) requireThat(modified <= lastActivationLedger, `${equipped}: selection falls outside the activation window`);
+    else requireThat(modified <= reviewedLedger, `${equipped}: original selection postdates the reviewed cut`);
+    ledgers.selection = modified;
+  }
+  return ledgers;
 }
 
 function observe(pins, phase, serialized, keys) {
   const cut = pins.cuts[phase];
   const entries = snapshotEntries(json(serialized, 8 * 1024 * 1024, phase), cut, keys);
-  for (const [label, expected] of [['factory code', pins.factory.wasmHash], ['baseline code', pins.baselineHash], ['candidate code', pins.candidateHash]]) {
+  for (const [label, expected] of codePins(pins)) {
     const { code, hash } = required(entries, label).value;
     requireThat(hash.toString() === expected && code.length > wasmMagic.length && wasmMagic.every((byte, i) => code[i] === byte) &&
       sha256(code) === expected, `${label}: wrong Wasm bytes`);
@@ -303,7 +331,6 @@ function observe(pins, phase, serialized, keys) {
     'factory executable: wrong Wasm hash');
   checkRelease(factory.state.get('Baseline'), pins.baselineHash, 1, 'baseline');
   checkProposal(factory.state, pins, phase);
-  requireThat(arm(factory.state.get('LastId'), 'scvU32', 'release counter') >= pins.releaseId, 'release counter predates pinned release');
 
   const activated = phase === 'activated';
   const releaseHash = activated ? pins.candidateHash : pins.baselineHash;
@@ -344,8 +371,13 @@ export function verifyFleetTestnetState(pins, serialized) {
   exact(serialized, phases, 'serialized cuts');
   const cuts = phases.map(phase => observe(pins, phase, serialized[phase], keys));
   for (const [index, role] of roles.entries()) {
-    const ledgers = cuts.slice(role === 'late' ? 1 : 0).map(cut => cut.issuerLedgers[index]);
-    requireThat(ledgers.every(ledger => ledger === ledgers[0]), `${role} instance was modified between cuts`);
+    const [reviewed, activated, rolledBack] = cuts.map(cut => cut.issuerLedgers[index]);
+    for (const [entry, ledger] of Object.entries(activated)) {
+      const prior = reviewed[entry];
+      const changedOnActivation = entry === 'selection' && role !== 'pinned';
+      requireThat(ledger === rolledBack[entry] && (prior === undefined || changedOnActivation || ledger === prior),
+        `${role} ${entry} was modified between cuts`);
+    }
   }
   return { ...held, factory: pins.factory.id, releaseId: pins.releaseId, cuts: cuts.map(cut => cut.summary) };
 }
