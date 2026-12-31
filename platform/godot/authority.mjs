@@ -31,6 +31,9 @@ export function openAuthorityBroker({ filename, scope, profile, clock = Date.now
         phase TEXT NOT NULL DEFAULT 'new', grant TEXT, expires INTEGER, session TEXT, cut TEXT
       ) STRICT;
       CREATE TABLE IF NOT EXISTS possible_submission (id TEXT PRIMARY KEY) STRICT;
+      CREATE TABLE IF NOT EXISTS live_process (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1), epoch INTEGER NOT NULL
+      ) STRICT;
     `);
     db.prepare('INSERT OR IGNORE INTO authority (singleton, project, build, room, game, definition) VALUES (1, ?, ?, ?, ?, ?)')
       .run(scope.projectId, scope.buildId, scope.roomId, profile.gameId, profile.definitionVersion);
@@ -40,15 +43,17 @@ export function openAuthorityBroker({ filename, scope, profile, clock = Date.now
   } catch (error) { db.close(); throw error; }
   const read = db.prepare('SELECT epoch, phase, grant, expires, session, cut FROM authority');
   const mint = db.prepare(`UPDATE authority SET epoch = epoch + 1, grant = ?, expires = ?, phase = 'offered'
-    WHERE epoch = ? AND (phase IN ('new', 'frozen') OR (phase = 'offered' AND expires <= ?))`);
+    WHERE epoch = ? AND NOT EXISTS (SELECT 1 FROM live_process)
+      AND (phase IN ('new', 'frozen') OR (phase = 'offered' AND expires <= ?))`);
   const takeOver = db.prepare(`UPDATE authority SET epoch = epoch + 1, grant = ?, expires = ?, session = NULL, phase = 'offered'
-    WHERE epoch = ? AND phase IN ('ready', 'await_restore', 'recovering') AND cut IS NOT NULL`);
+    WHERE epoch = ? AND phase IN ('ready', 'await_restore', 'recovering') AND cut IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM live_process)`);
   const abortUnrestorable = db.prepare(`UPDATE authority SET grant = NULL, expires = NULL, session = NULL, phase = 'interrupted'
     WHERE epoch = ? AND phase = 'ready' AND cut IS NULL`);
   const claim = db.prepare(`UPDATE authority SET session = ?, phase = ?, grant = NULL, expires = NULL
     WHERE epoch = ? AND phase = 'offered' AND grant = ? AND expires > ?`);
   const freezeEpoch = db.prepare(`UPDATE authority SET phase = ?, session = NULL, grant = NULL, expires = NULL
-    WHERE epoch = ? AND phase <> 'interrupted' AND (phase <> 'frozen' OR ? = 'interrupted')`);
+    WHERE epoch = ? AND phase NOT IN ('interrupted', 'draining') AND (phase <> 'frozen' OR ? = 'interrupted')`);
   const saved = db.prepare('UPDATE authority SET cut = ? WHERE epoch = ? AND session = ?');
   const move = db.prepare('UPDATE authority SET phase = ? WHERE epoch = ? AND session = ? AND phase = ?');
   const reserve = db.prepare(`INSERT OR IGNORE INTO possible_submission SELECT ? FROM authority
@@ -81,7 +86,8 @@ export function openAuthorityBroker({ filename, scope, profile, clock = Date.now
     const epoch = connection?.epoch ?? ownedEpoch;
     const row = read.get();
     const ownsCurrent = epoch === ownedEpoch && epoch === row.epoch;
-    const phase = ownsCurrent && (terminal || (!row.cut && row.session)) ? 'interrupted' : 'frozen';
+    const phase = connection?.liveProcess ? 'draining' :
+      ownsCurrent && (terminal || (!row.cut && row.session)) ? 'interrupted' : 'frozen';
     const changed = ownsCurrent && freezeEpoch.run(phase, epoch, phase).changes === 1;
     dispose(connection, phase);
     if (changed || (connection && !ownsCurrent)) onInterruption(phase);
@@ -247,6 +253,29 @@ export function openAuthorityBroker({ filename, scope, profile, clock = Date.now
         signal?.addEventListener('abort', cancel, { once: true });
         try { send(connection, 'request', { request }); } catch { cancel(); }
       });
+    },
+    // A memory-only simulation cannot restore a checkpoint in a second process.
+    // Seal before starting physics. The seal survives broker crashes and is never
+    // recycled, even if the child exits cleanly. A new race needs a new room.
+    sealLiveProcess(assignment, exited) {
+      requireThat(matches(assignment?.scope, scopeValid, scope) && matches(assignment?.profile, profileValid, profile) &&
+        assignment.epoch === ownedEpoch && exited instanceof Promise, 'forbidden');
+      return withAuthority((signal, lease) => {
+        const connection = active;
+        lease.persist(() => {
+          const insert = db.prepare('INSERT OR IGNORE INTO live_process VALUES (1, ?)');
+          requireThat(insert.run(connection.epoch).changes === 1, 'conflict');
+        });
+        connection.liveProcess = true;
+        exited.then(() => {
+          if (closed) return;
+          if (!connection.closed) fence(connection);
+          if (closed) return;
+          const finish = db.prepare("UPDATE authority SET phase = 'interrupted' WHERE epoch = ? AND phase = 'draining'");
+          if (finish.run(connection.epoch).changes) onInterruption('interrupted');
+        }, () => { if (!closed) fence(connection); });
+        return Object.freeze({ signal, assertCurrent: lease.assertCurrent });
+      }, true);
     },
     withSession(work) { return withAuthority(work, false); },
     withReady(work) { return withAuthority(work, true); },

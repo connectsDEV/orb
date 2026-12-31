@@ -24,6 +24,8 @@ Issue the grant and accept its connection on the same broker handle. After a cle
 
 The local Beacon compositor uses `withSession` to serialize each synchronous game-journal write with broker takeover. The native Beacon factory requires that commit guard; a successful WSS write or a last-seen epoch is not a substitute. A split deployment must qualify an equivalent durable commit fence before running irreversible work.
 
+For a local memory-only game that **cannot** restore physics, call `sealLiveProcess(assignment, pipe.exited)` on the ready broker before starting play. This permanently prevents takeover or reissue for the room, even after a crash. Stop the dedicated child on the returned signal, check `assertCurrent()` at each operation, and keep clients interrupted while the broker is `draining`. A kill request is not an exit. Keep the broker open until confirmed exit changes its state to `interrupted`; without confirmation, never reopen that room. Do not use this mode as a recoverable checkpoint or permission to settle an uncertain effect.
+
 ## Fixture and evidence
 
 The original Beacon rules and [exact transcript](../../docs/beacon-v2.json) remain unchanged. Integration files are confined here: `addons/` carries the public room client, `beacon/player.gd` renders only recipient projections, `beacon/authority.gd` computes the original turn rules, and `beacon/native.mjs` journals the simulation. The lane, decisions, cutoff, and win conditions remain game-specific; no imported art or game-specific privilege is required to reuse the add-on.

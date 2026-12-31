@@ -6,6 +6,8 @@ const RoomInput = preload("res://scripts/room_input.gd")
 const StrictJson = preload("res://addons/bagle_room/strict_json.gd")
 const MAX_LINE_BYTES: int = 8192 # Includes the LF.
 const MAX_SAFE_INT: int = 9007199254740991
+const DRIVERS = {"host": 0, "guest": 1}
+const ASSISTS = {"tactics": "guest"}
 const CLOCK_MARGIN_MS: float = 20.0
 const CLOCK_DRIFT_MS: float = 32.0
 const MAX_CLOCK_SAMPLE_MS: float = 8.0
@@ -166,7 +168,7 @@ func _decode_line(line: String) -> Variant:
 
 func _dispatch(op: String, args: Array) -> Variant:
 	if op == "setup":
-		if _race != null or args.size() != 1:
+		if _race != null or args.size() != 2 or args[1] != RoomInput.INPUT_WINDOW_MS:
 			return null
 		var room_seed: int = _integer(args[0], 1, 2147483647)
 		if room_seed < 0 or _clock_bounds().is_empty():
@@ -175,7 +177,7 @@ func _dispatch(op: String, args: Array) -> Variant:
 		root.add_child(_race)
 		_race.setup(0, "quick", [0, 1, 2, 3], -1, PackedFloat32Array(), room_seed)
 		_port = RoomInput.new()
-		return true if _port.attach(_race, {"host": 0, "guest": 1}, _clock_bounds, {"tactics": "guest"}) else null
+		return true if _port.attach(_race, DRIVERS, _clock_bounds, ASSISTS) else null
 	if _port == null:
 		return null
 	match op:
@@ -185,28 +187,32 @@ func _dispatch(op: String, args: Array) -> Variant:
 			_started = true
 			return true
 		"binding":
-			if args.size() != 4 or not _text(args[0]) or not _seat(args[1]) or not args[3] is bool:
+			if args.size() != 4 or not _text(args[0]) or not _text(args[1]) or not args[3] is bool:
 				return null
 			var generation: int = _integer(args[2], 1)
 			if generation < 0:
 				return null
 			return _port.binding(args[0], args[1], generation, args[3])
 		"read":
-			if args.size() != 1 or (args[0] != null and not _seat(args[0])):
+			if args.size() != 1 or (args[0] != null and not _text(args[0])):
 				return null
 			return _port.read(args[0])
 		"advance":
-			if args.size() != 2 or not args[1] is Dictionary:
+			if args.size() != 2 or not args[1] is Dictionary or (not _started and not args[1].is_empty()):
 				return null
 			var tick: int = _integer(args[0], 0)
 			if tick < 0 or not _normalize_frames(args[1]):
 				return null
 			return await _port.advance(tick, args[1])
 		"enqueue":
-			if args.size() != 1 or not _normalize_order(args[0]):
+			if not _started or args.size() != 1 or not _normalize_order(args[0]):
 				return null
+			var submission_id: String = args[0]["submissionId"]
 			_port.enqueue_item(args[0])
-			return true # Delivery to the port, not a receipt for a native effect.
+			if _port.lookup(submission_id) == "proposed":
+				await physics_frame
+			# A success here retires the pipe command. Only lookup reports the outcome.
+			return true if _port.lookup(submission_id) in ["applied", "rejected"] else null
 		"lookup":
 			if args.size() != 1 or not _text(args[0]):
 				return null
@@ -220,7 +226,7 @@ func _dispatch(op: String, args: Array) -> Variant:
 func _normalize_frames(frames: Dictionary) -> bool:
 	for seat: Variant in frames:
 		var frame: Variant = frames[seat]
-		if (seat != "host" and seat != "guest") or not _has_keys(frame, ["generation", "epoch", "issuedAtMs", "expiresAtMs", "value"]):
+		if not DRIVERS.has(seat) or not _has_keys(frame, ["generation", "epoch", "issuedAtMs", "expiresAtMs", "value"]):
 			return false
 		var motion: Variant = frame["value"]
 		if not _has_keys(motion, ["steer", "throttle", "brake", "drift"]) or not motion["drift"] is bool:
@@ -229,7 +235,7 @@ func _normalize_frames(frames: Dictionary) -> bool:
 			return false
 		if not _normalize_integer(frame, "generation", 1) or not _normalize_integer(frame, "epoch", 1) or not _normalize_integer(frame, "issuedAtMs", 0) or not _normalize_integer(frame, "expiresAtMs", 1):
 			return false
-		if frame["expiresAtMs"] - frame["issuedAtMs"] != 100:
+		if frame["expiresAtMs"] - frame["issuedAtMs"] != RoomInput.INPUT_WINDOW_MS:
 			return false
 	return true
 
@@ -251,7 +257,7 @@ func _has_keys(value: Variant, keys: Array) -> bool:
 	return true
 
 func _seat(value: Variant) -> bool:
-	return value == "host" or value == "guest" or value == "tactics"
+	return DRIVERS.has(value) or ASSISTS.has(value)
 
 func _text(value: Variant, maximum: int = 512) -> bool:
 	return value is String and not value.is_empty() and value.length() <= maximum

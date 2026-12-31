@@ -72,6 +72,42 @@ test('the authority grant is single use, strict-expiry, and bound to project, bu
   await assert.rejects(attach(otherRoomProcess, grant, never).ready, code('unavailable'));
 });
 
+test('a live-only process fences takeover until exit and never reopens a memory-only race', async t => {
+  const phases = [];
+  const open = await offlineTest(t, { onInterruption: phase => phases.push(phase) });
+  const broker = open();
+  const contender = open();
+  const grant = broker.issueGrant();
+  const remote = attach(broker, grant, req => reply(req, cut));
+  await remote.ready;
+  const exit = Promise.withResolvers();
+  assert.throws(() => broker.sealLiveProcess(grant, exit.promise), code('unavailable'));
+  await broker.exchange(command('checkpoint', { tick: 4 }));
+  broker.confirmCheckpoint(cut);
+  for (const wrong of [{ epoch: grant.epoch + 1 }, { scope: { ...scope, roomId: 'another' } },
+    { profile: { ...profile, gameId: 'another' } }]) {
+    assert.throws(() => broker.sealLiveProcess({ ...grant, ...wrong }, exit.promise), code('forbidden'));
+  }
+  const lease = broker.sealLiveProcess(grant, exit.promise);
+  assert.throws(() => broker.sealLiveProcess(grant, exit.promise), code('conflict'));
+  assert.throws(() => contender.recoverOwner(grant.epoch), code('conflict'));
+  assert(broker.ready);
+  broker.freeze();
+  await remote.done;
+  assert(lease.signal.aborted);
+  assert.throws(lease.assertCurrent, code('unavailable'));
+  assert.equal(contender.status, 'draining');
+  assert.throws(() => contender.issueGrant(), code('unavailable'));
+  assert.throws(() => contender.recoverOwner(grant.epoch), code('conflict'));
+  exit.resolve();
+  await exit.promise;
+  assert.deepEqual(phases, ['draining', 'interrupted']);
+  broker.close();
+  const reopened = open();
+  assert.equal(reopened.status, 'interrupted');
+  assert.throws(() => reopened.issueGrant(), code('unavailable'));
+});
+
 test('loss fences stale epoch replies, preserves unknown submissions and resumes from the only confirmed cut', async t => {
   const interruptions = [];
   const open = await offlineTest(t, { onInterruption: phase => interruptions.push(phase) });

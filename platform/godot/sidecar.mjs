@@ -96,9 +96,11 @@ export function startEngine({ executable, args, cwd, env, timeoutMs }) {
   // Explicit runtime allowlist supplied by the local supervisor; never inherit sidecar credentials.
   const child = spawn(executable, args, { cwd, env: env ?? {}, shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
   const pipe = openJsonLines({ input: child.stdout, output: child.stdin, timeoutMs });
+  // A kill request is not proof of exit. An unconfirmed launch never releases a fence.
+  const exited = new Promise(resolve => child.once('exit', resolve));
   child.once('error', pipe.close).once('exit', pipe.close);
   return Object.freeze({
-    request: pipe.request,
+    request: pipe.request, exited,
     close() { pipe.close(); child.kill(); },
   });
 }

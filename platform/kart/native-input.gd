@@ -2,6 +2,8 @@ extends RefCounted
 ## Copy to scripts/room_input.gd beside the pinned game with kart-controls.patch.
 ## Trusted game authority only; this object never receives participant messages.
 
+const INPUT_WINDOW_MS := 100
+
 var _race
 var _clock_bounds: Callable
 var _slots: Dictionary = {}
@@ -19,7 +21,7 @@ var _interrupted := false
 var _input_ages: Array[int] = []
 
 func _init() -> void:
-	_input_ages.resize(100)
+	_input_ages.resize(INPUT_WINDOW_MS)
 	_input_ages.fill(0)
 
 func metrics() -> Array[int]:
@@ -130,9 +132,9 @@ func advance(tick: int, frames: Dictionary) -> bool:
 	if _motion.is_empty():
 		return true
 	_motion_in_flight = true
-	# At most the next existing race step takes the batch. If no step ran (paused, or no
-	# physics tick this frame), drop it before completing this call.
-	await _race.get_tree().process_frame
+	# SceneTree emits physics_frame after the driver's _physics_process, so the
+	# next physics step has taken or dropped this batch before it is retired.
+	await _race.get_tree().physics_frame
 	_motion.clear()
 	_motion_in_flight = false
 	return _attached() and not _interrupted
