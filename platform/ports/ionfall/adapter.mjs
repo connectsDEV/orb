@@ -5,6 +5,9 @@ const commandFields = ['moveX', 'moveY', 'viewYaw', 'viewPitch', 'held', 'pressM
 const frameFields = [...windowFields, ...commandFields];
 const authorityFields = ['memberId', 'generation', 'epoch'];
 const bindingFields = [...authorityFields, 'expiresAtMs'];
+const ticketFields = [...authorityFields, 'sequence'];
+const sampleTimeFields = ['sampledAtMs', 'sampleExpiresAtMs'];
+const MAX_SAMPLE_AGE_MS = 100;
 const between = (n, min, max) => Number.isSafeInteger(n) && n >= min && n <= max;
 const exact = (value, fields) => value !== null && typeof value === 'object' && !Array.isArray(value) &&
   Object.keys(value).length === fields.length && fields.every(key => Object.hasOwn(value, key));
@@ -21,13 +24,22 @@ function capture(frame) {
   return Object.freeze(input);
 }
 
+function fresh({ sampledAtMs, sampleExpiresAtMs }, now) {
+  return between(sampledAtMs, 0, now) && Number.isSafeInteger(sampleExpiresAtMs) &&
+    sampleExpiresAtMs > now && sampleExpiresAtMs - sampledAtMs <= MAX_SAMPLE_AGE_MS;
+}
+
 /** Trusted host-side adapter for one already-selected native bot. No transport or game state. */
 export function createIonfallControl({ seatId, clock, native }) {
   if (typeof native?.bind !== 'function' || typeof native?.revoke !== 'function' ||
-      typeof native?.submit !== 'function') throw new TypeError('Expected trusted IONFALL host callbacks.');
-  const port = controlPort({ seatId, clock, apply({ ticket, frame }, window) {
-    if (!exact(window, windowFields) || !windowFields.every(key => frame[key] === window[key])) return false;
-    return native.submit(ticket, frame) === true;
+      typeof native?.sample !== 'function' || typeof native?.submit !== 'function') {
+    throw new TypeError('Expected trusted IONFALL host callbacks.');
+  }
+  const issued = new WeakSet();
+  const port = controlPort({ seatId, clock, apply(sample, window) {
+    if (!exact(window, windowFields) || !windowFields.every(key => sample.frame[key] === window[key]) ||
+        !fresh(sample, clock())) return false;
+    return native.submit(sample) === true;
   } });
   return Object.freeze({
     bind(binding) {
@@ -47,12 +59,22 @@ export function createIonfallControl({ seatId, clock, native }) {
       const revoked = native.revoke(identity) === true;
       return retired && revoked;
     },
-    submit(ticket, frame) {
-      if (!ticket || typeof ticket !== 'object' || Array.isArray(ticket)) return false;
+    sample(ticket, frame) {
+      if (!exact(ticket, ticketFields)) return;
       const input = capture(frame);
-      if (!input) return false;
+      if (!input) return;
       const identity = Object.freeze({ ...ticket });
-      return port.submit(identity, { ticket: identity, frame: input });
+      const stamp = native.sample(identity, input);
+      if (!exact(stamp, sampleTimeFields)) return;
+      const { sampledAtMs, sampleExpiresAtMs } = stamp;
+      const sample = Object.freeze({ ticket: identity, frame: input, sampledAtMs, sampleExpiresAtMs });
+      if (!fresh(sample, clock())) return;
+      issued.add(sample);
+      return sample;
+    },
+    submit(sample) {
+      if (!issued.delete(sample) || !fresh(sample, clock())) return false;
+      return port.submit(sample.ticket, sample);
     },
     step: port.step,
     expire: port.expire,
