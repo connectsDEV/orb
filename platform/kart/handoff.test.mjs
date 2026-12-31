@@ -4,7 +4,12 @@ import { connectLocal, createRoomHost } from '@bagle/room/node';
 import { bindKartRoom } from './room-input.mjs';
 
 const project = { projectId: 'kart-handoff', buildId: 'fixture-only' };
-const selection = { gameId: 'turbo-tots-kart', definitionVersion: 'kart-input/1' };
+const selection = { gameId: 'turbo-tots-kart', definitionVersion: 'kart-input/2' };
+const standings = [
+  { slot: 0, lap: 1, x: 300, y: -200, z: 900, place: 2, finishMs: null, dnf: false },
+  { slot: 1, lap: 1, x: -140, y: 0, z: 360, place: 3, finishMs: null, dnf: false },
+  { slot: 2, lap: 1, x: 81, y: 240, z: -320, place: 1, finishMs: null, dnf: false },
+];
 const left = { steer: -1, throttle: 0.75, brake: 0, drift: true };
 const right = { steer: 1, throttle: 0.5, brake: 0, drift: false };
 const trimLeft = { steer: -0.5, throttle: 0, brake: 0.25, drift: false };
@@ -13,7 +18,7 @@ const trimRight = { steer: 0.5, throttle: 1, brake: 0, drift: true };
 function gamePort() {
   const holders = new Map();
   const charges = new Map([['rival', 'rival-pickup'], ['wing', 'wing-pickup']]);
-  const decisions = new Map(charges);
+  const decisions = new Map([['rival', 'rival-decision'], ['wing', 'wing-decision']]);
   const outcomes = new Map();
   const orders = [];
   const effects = [];
@@ -35,7 +40,8 @@ function gamePort() {
         return true;
       },
       read(seatId) {
-        return { phase: 'racing', chargeId: charges.get(seatId) ?? null, decisionId: decisions.get(seatId) ?? null };
+        return { phase: 'racing', standings, chargeId: charges.get(seatId) ?? null, decisionId: decisions.get(seatId) ?? null,
+          tactical: false, deadlineMs: null };
       },
       advance(tick, frames) {
         // Test counters only, not kart positions or a model of physics. Keep the received frames
@@ -48,7 +54,8 @@ function gamePort() {
           const order = orders[consumedOrders++];
           const { seatId, memberId, generation, chargeId, submissionId } = order;
           const holder = holders.get(seatId);
-          if (holder?.memberId === memberId && holder.generation === generation && charges.get(seatId) === chargeId) {
+          if (holder?.memberId === memberId && holder.generation === generation && charges.get(seatId) === chargeId &&
+              order.decision === 'use-now' && order.deadlineMs === null) {
             charges.set(seatId, null);
             effects.push({ tick, ...order });
             outcomes.set(submissionId, 'applied');
@@ -75,7 +82,7 @@ async function sendFrame(client, lease, frame, value) {
 }
 
 function projection(authority, revision = 0, choices = []) {
-  return { public: { phase: 'racing' }, private: null, choices, revision, deadlineMs: null, authority };
+  return { public: { phase: 'racing', standings }, private: null, choices, revision, deadlineMs: null, authority };
 }
 
 test('two kart seats share one Room through an item commit, takeover and handback', async t => {
@@ -209,7 +216,8 @@ test('two kart seats share one Room through an item commit, takeover and handbac
   assert.deepEqual(final.scope, scope);
   assert.equal(final.tick, startTick + 6);
   assert.deepEqual(final.result, projection(handback, revision));
-  const order = { ...originalLease, memberId: original.memberId, chargeId: 'rival-pickup', submissionId: receipt.submissionId };
+  const order = { ...originalLease, memberId: original.memberId, chargeId: 'rival-pickup', submissionId: receipt.submissionId,
+    decision: 'use-now', deadlineMs: null };
   assert.deepEqual(fixture.orders, [order]);
   assert.deepEqual(fixture.effects, [{ tick: startTick + 2, ...order }]);
   await pollOriginal();

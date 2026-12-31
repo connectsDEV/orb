@@ -6,6 +6,8 @@ var _race
 var _clock_bounds: Callable
 var _slots: Dictionary = {}
 var _seats_by_kart: Dictionary = {}
+var _tactical_seats: Dictionary = {}
+var _item_seats_by_kart: Dictionary = {}
 var _bindings: Dictionary = {}
 var _motion: Dictionary = {}
 var _motion_in_flight := false
@@ -14,10 +16,19 @@ var _queued_items: Dictionary = {}
 var _outcomes: Dictionary = {}
 var _tick := -1
 var _interrupted := false
+var _input_ages: Array[int] = []
+
+func _init() -> void:
+	_input_ages.resize(100)
+	_input_ages.fill(0)
+
+func metrics() -> Array[int]:
+	return _input_ages.duplicate()
 
 ## Bind one configured Quick Race before its physics steps. Indices are original grid slots.
 ## clock_bounds returns [earliest, latest] as PackedInt64Array in Room server ms, or empty if unknown.
-func attach(race, slots: Dictionary, clock_bounds: Callable) -> bool:
+## assists maps additional tactical seats to driver seats, not to grid slots.
+func attach(race, slots: Dictionary, clock_bounds: Callable, assists: Dictionary = {}) -> bool:
 	if _race != null or race.room_input != null or race.mode != "quick" or race.state != "countdown" or slots.is_empty():
 		return false
 	var by_seat: Dictionary = {}
@@ -31,9 +42,22 @@ func attach(race, slots: Dictionary, clock_bounds: Callable) -> bool:
 			return false
 		by_seat[seat] = kart
 		by_kart[kart] = seat
+	var tactical: Dictionary = {}
+	var item_seats := by_kart.duplicate()
+	for seat in assists:
+		var driver = assists[seat]
+		if not seat is String or seat.is_empty() or by_seat.has(seat) or not driver is String or not by_seat.has(driver):
+			return false
+		var kart = by_seat[driver]
+		if item_seats[kart] != driver:
+			return false
+		tactical[seat] = kart
+		item_seats[kart] = seat
 	_race = race
 	_slots = by_seat
 	_seats_by_kart = by_kart
+	_tactical_seats = tactical
+	_item_seats_by_kart = item_seats
 	_clock_bounds = clock_bounds
 	race.room_input = self
 	return true
@@ -42,7 +66,7 @@ func _attached() -> bool:
 	return is_instance_valid(_race) and _race.room_input == self
 
 func binding(member_id: String, seat: String, generation: int, active: bool) -> bool:
-	if not _slots.has(seat):
+	if not _slots.has(seat) and not _tactical_seats.has(seat):
 		return not active
 	var previous: Dictionary = _bindings.get(seat, {})
 	var previous_generation: int = previous.get("generation", 0)
@@ -59,25 +83,53 @@ func binding(member_id: String, seat: String, generation: int, active: bool) -> 
 	return true
 
 func read(seat: Variant) -> Dictionary:
+	var result := {"phase": "idle", "standings": [], "chargeId": null, "decisionId": null, "tactical": false, "deadlineMs": null}
 	if not _attached():
-		return {"phase": "idle", "chargeId": null, "decisionId": null}
-	var kart = _slots.get(seat)
-	return {"phase": _race.state, "chargeId": _charge(kart), "decisionId": _decision(kart)}
+		return result
+	result["phase"] = _race.state
+	result["standings"] = _standings()
+	result["tactical"] = _tactical_seats.has(seat)
+	var kart = _item_kart(seat)
+	var pickup_state = _pickups.get(kart)
+	if pickup_state != null and (not result["tactical"] or pickup_state["deadlineMs"] != null):
+		result["decisionId"] = pickup_state["id"]
+		# Room binds the cutoff to the decision, including after use, hold or expiry.
+		result["deadlineMs"] = pickup_state["deadlineMs"]
+		result["chargeId"] = _charge(kart, pickup_state)
+	return result
+
+func _standings() -> Array:
+	var rows: Array = []
+	rows.resize(_race.karts.size())
+	for slot in rows.size():
+		var kart = _race.karts[slot]
+		var dnf: bool = _race.state == "done" and not kart.finished
+		rows[slot] = {
+			"slot": slot, "lap": maxi(0, kart.lap),
+			"x": roundi(kart.pos.x * 1000.0), "y": roundi(kart.pos.y * 1000.0), "z": roundi(kart.pos.z * 1000.0),
+			"place": null if dnf else kart.place,
+			"finishMs": roundi(kart.finish_time * 1000.0) if kart.finished else null, "dnf": dnf,
+		}
+	return rows
 
 ## Do not acknowledge a frame which can still be consumed by a later native tick.
 func advance(tick: int, frames: Dictionary) -> bool:
 	if not _attached() or _interrupted or _motion_in_flight or tick <= _tick:
 		return false
 	_tick = tick
-	if frames.is_empty():
+	if frames.is_empty() or _race.state == "done":
 		return true
-	_motion_in_flight = true
 	for seat in frames:
-		var holder: Dictionary = _bindings.get(seat, {})
+		if not _slots.has(seat):
+			continue
+		var holder = _bindings.get(seat)
 		var frame: Dictionary = frames[seat]
-		if holder.get("member") != null and frame["generation"] == holder["generation"] and frame["epoch"] >= holder["epoch"]:
+		if holder != null and holder.get("member") != null and frame["generation"] == holder["generation"] and frame["epoch"] >= holder["epoch"]:
 			holder["epoch"] = frame["epoch"]
 			_motion[seat] = frame
+	if _motion.is_empty():
+		return true
+	_motion_in_flight = true
 	# At most the next existing race step takes the batch. If no step ran (paused, or no
 	# physics tick this frame), drop it before completing this call.
 	await _race.get_tree().process_frame
@@ -88,6 +140,12 @@ func advance(tick: int, frames: Dictionary) -> bool:
 func interrupt() -> void:
 	_interrupted = true
 	_motion.clear()
+	close_items()
+
+func is_interrupted() -> bool:
+	return _interrupted
+
+func close_items() -> void:
 	for seat in _queued_items.keys():
 		_reject_queued(seat)
 
@@ -105,33 +163,84 @@ func holds(kart) -> bool:
 
 func drive_input(kart, frames: Variant) -> Dictionary:
 	# A held seat without a fresh sample is neutral, not AI.
-	if _interrupted or frames == null or not _clock_bounds.is_valid():
+	if _interrupted or frames == null:
 		return {}
 	var seat = _seats_by_kart.get(kart)
 	var motion = frames.get(seat)
 	var holder = _bindings.get(seat)
 	if motion == null or holder == null or holder.get("member") == null or motion["generation"] != holder["generation"] or motion["epoch"] != holder["epoch"]:
 		return {}
-	var bounds: PackedInt64Array = _clock_bounds.call()
-	if bounds.size() != 2 or motion["issuedAtMs"] > bounds[0] or bounds[0] > bounds[1] or bounds[1] >= motion["expiresAtMs"]:
+	var bounds := _trusted_bounds()
+	if bounds.is_empty() or motion["issuedAtMs"] > bounds[0] or bounds[1] >= motion["expiresAtMs"]:
 		return {}
+	var age: int = bounds[1] - motion["issuedAtMs"]
+	if age >= _input_ages.size():
+		return {}
+	_input_ages[age] += 1
 	return motion["value"]
 
+func _trusted_bounds() -> PackedInt64Array:
+	if not _clock_bounds.is_valid():
+		return PackedInt64Array()
+	var bounds: PackedInt64Array = _clock_bounds.call()
+	return bounds if bounds.size() == 2 and bounds[0] <= bounds[1] else PackedInt64Array()
+
+func _item_kart(seat: Variant) -> Variant:
+	if _tactical_seats.has(seat):
+		return _tactical_seats[seat]
+	var kart = _slots.get(seat)
+	return kart if _item_seats_by_kart.get(kart) == seat else null
+
+func has_assist(kart) -> bool:
+	return _tactical_seats.has(_item_seats_by_kart.get(kart))
+
 func pickup(kart) -> void:
-	if _seats_by_kart.has(kart):
-		_pickups[kart] = int(_pickups.get(kart, 0)) + 1
+	if not _item_seats_by_kart.has(kart):
+		return
+	var previous = _pickups.get(kart)
+	var serial: int = 1 if previous == null else previous["serial"] + 1
+	var deadline: Variant = null
+	if has_assist(kart):
+		var bounds := _trusted_bounds()
+		if not bounds.is_empty():
+			# Use the lower bound to avoid extending the window past its original pickup.
+			deadline = bounds[0] + floori(kart.ai_item_t * 1000.0)
+	_pickups[kart] = {
+		"id": "%d:%d" % [_race.karts.find(kart), serial], "serial": serial, "held": false, "deadlineMs": deadline,
+	}
 
-func _decision(kart) -> Variant:
-	return str(_pickups[kart]) if _pickups.has(kart) else null
-
-func _charge(kart) -> Variant:
-	if _interrupted or kart == null or _race.state != "racing" or kart.finished or kart.item_count != 1 or not _race._can_use_item(kart):
+func _charge(kart, pickup_state: Dictionary) -> Variant:
+	if _interrupted or _race.state != "racing" or kart.finished or pickup_state["held"] or kart.item_count != 1 or not _race._can_use_item(kart):
 		return null
-	return _decision(kart)
+	if has_assist(kart):
+		var deadline = pickup_state["deadlineMs"]
+		var bounds := _trusted_bounds()
+		if deadline == null or bounds.is_empty() or bounds[1] >= deadline:
+			return null
+	return pickup_state["id"]
+
+## Only a fresh native item-box contact can supersede unspent held or expired stock.
+func replace_item(kart) -> bool:
+	if not has_assist(kart) or _queued_items.has(_item_seats_by_kart[kart]):
+		return false
+	var pickup_state = _pickups[kart]
+	var deadline = pickup_state["deadlineMs"]
+	if not pickup_state["held"] and deadline != null:
+		var bounds := _trusted_bounds()
+		if bounds.is_empty() or bounds[0] < deadline:
+			return false
+	kart.item = -1
+	kart.item_count = 0
+	return true
 
 func _owns_item(order: Dictionary) -> bool:
-	var holder: Dictionary = _bindings.get(order["seatId"], {})
-	return _attached() and not _interrupted and holder.get("member") == order["memberId"] and holder.get("generation") == order["generation"]
+	var holder = _bindings.get(order["seatId"])
+	return holder != null and holder.get("member") == order["memberId"] and holder.get("generation") == order["generation"]
+
+func _valid_order(kart, pickup_state: Variant, order: Dictionary) -> bool:
+	return pickup_state != null and _owns_item(order) and order["chargeId"] == pickup_state["id"] and order["deadlineMs"] == pickup_state["deadlineMs"] and \
+		(order["decision"] == "use-now" or (order["decision"] == "hold" and has_assist(kart))) and \
+		order["chargeId"] == _charge(kart, pickup_state)
 
 func _reject_queued(seat: String) -> void:
 	if _queued_items.has(seat):
@@ -143,26 +252,28 @@ func enqueue_item(order: Dictionary) -> void:
 	if _outcomes.has(submission):
 		return
 	var seat: String = order["seatId"]
-	if not _owns_item(order) or _queued_items.has(seat):
+	var kart = _item_kart(seat)
+	if not _attached() or _queued_items.has(seat) or not _valid_order(kart, _pickups.get(kart), order):
 		_outcomes[submission] = "rejected"
 		return
 	_outcomes[submission] = "proposed"
 	_queued_items[seat] = order
 
-## Called only from Race.step, which the original game does not invoke while paused.
-func apply_items() -> void:
-	if _queued_items.is_empty():
+## Called only at the native item's opportunity in Race.step.
+func apply_item(kart) -> void:
+	var seat = _item_seats_by_kart.get(kart)
+	var order = _queued_items.get(seat)
+	if order == null:
 		return
-	var orders = _queued_items
-	_queued_items = {}
-	for order in orders.values():
-		_commit_item(order)
-
-func _commit_item(order: Dictionary) -> void:
+	_queued_items.erase(seat)
 	var submission: String = order["submissionId"]
-	var kart = _slots.get(order["seatId"])
-	if not _owns_item(order) or _charge(kart) != order["chargeId"]:
+	var pickup_state = _pickups.get(kart)
+	if not _valid_order(kart, pickup_state, order):
 		_outcomes[submission] = "rejected"
+		return
+	if order["decision"] == "hold":
+		pickup_state["held"] = true
+		_outcomes[submission] = "applied"
 		return
 	var before: int = kart.item_count
 	_outcomes[submission] = "unknown"

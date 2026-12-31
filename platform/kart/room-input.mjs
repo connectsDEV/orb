@@ -14,11 +14,20 @@ async function nativeReply(result, signal) {
   finally { signal.removeEventListener('abort', abort); }
 }
 const object = properties => ({ type: 'object', properties, required: Object.keys(properties), additionalProperties: false });
-const choice = object({ useItem: { type: 'string', minLength: 1, maxLength: 64 } });
+const integer = { type: 'integer' };
+const nonnegative = { type: 'integer', minimum: 0 };
+const nullable = schema => ({ anyOf: [{ type: 'null' }, schema] });
+const charge = { type: 'string', minLength: 1, maxLength: 64 };
 const schemas = {
-  public: object({ phase: { enum: ['idle', 'countdown', 'racing', 'done'] } }),
-  private: { type: 'null' },
-  choice,
+  public: object({
+    phase: { enum: ['idle', 'countdown', 'racing', 'done'] },
+    standings: { type: 'array', items: object({
+      slot: nonnegative, lap: nonnegative, x: integer, y: integer, z: integer,
+      place: nullable({ type: 'integer', minimum: 1 }), finishMs: nullable(nonnegative), dnf: { type: 'boolean' },
+    }) },
+  }),
+  private: object({ tactical: { const: true } }),
+  choice: { anyOf: [object({ useItem: charge }), object({ holdItem: charge })] },
   input: object({
     steer: { type: 'number', minimum: -1, maximum: 1 },
     throttle: { type: 'number', minimum: 0, maximum: 1 },
@@ -36,7 +45,7 @@ const canonical = value => JSON.stringify(value, (_, item) => item && typeof ite
  * This source-only harness holds a live cut, not a recoverable checkpoint. See README.md. */
 export function bindKartRoom({ projectId, buildId, openRace }) {
   return {
-    projectId, buildId, gameId: 'turbo-tots-kart', definitionVersion: 'kart-input/1', maxInputAgeMs, schemas,
+    projectId, buildId, gameId: 'turbo-tots-kart', definitionVersion: 'kart-input/2', maxInputAgeMs, schemas,
     async exchange({ scope, clock, signal }) {
       const race = await openRace(scope, signal);
       const leases = new Map();
@@ -45,9 +54,9 @@ export function bindKartRoom({ projectId, buildId, openRace }) {
       let tick = -1;
       let motionUncertain = false;
       let tail = Promise.resolve();
-      const owner = (memberId, seatId, generation) => {
+      const ownedLease = (memberId, seatId, generation) => {
         const lease = leases.get(seatId);
-        return lease?.active === true && lease.memberId === memberId && lease.generation === generation;
+        return lease?.active && lease.memberId === memberId && lease.generation === generation ? lease : null;
       };
       async function fence(memberId, seatId, generation, signal) {
         const lease = leases.get(seatId);
@@ -66,8 +75,10 @@ export function bindKartRoom({ projectId, buildId, openRace }) {
               const { seatId, generation } = authority;
               if (change === 'claim') {
                 if (leases.has(seatId)) return { accepted: false };
+                const { tactical } = await nativeReply(race.read(seatId), signal);
+                if (typeof tactical !== 'boolean') throw new RoomError('unavailable');
                 const accepted = await nativeReply(race.binding(memberId, seatId, generation, true), signal);
-                if (accepted) leases.set(seatId, { memberId, generation, active: true, epoch: 0, frame: -1 });
+                if (accepted) leases.set(seatId, { memberId, generation, tactical, active: true, epoch: 0, frame: -1 });
                 return { accepted };
               }
               return { accepted: await fence(memberId, seatId, generation, signal) };
@@ -81,25 +92,48 @@ export function bindKartRoom({ projectId, buildId, openRace }) {
           }
           case 'project': {
             const { memberId, authority } = data;
-            const seatId = authority && owner(memberId, authority.seatId, authority.generation) ? authority.seatId : null;
-            const { phase, chargeId, decisionId } = await nativeReply(race.read(seatId), signal);
-            return { public: { phase }, private: null, choices: chargeId === null || seatId === null ? [] : [{ useItem: chargeId }],
-              deadlineMs: null, decisionId: seatId === null ? null : decisionId };
+            const lease = authority && ownedLease(memberId, authority.seatId, authority.generation);
+            const { phase, standings, chargeId, decisionId, deadlineMs } = await nativeReply(race.read(lease ? authority.seatId : null), signal);
+            for (let i = 0; i < standings.length; i++) {
+              const { slot, place, finishMs, dnf } = standings[i];
+              if (slot !== i || (dnf ? phase !== 'done' || place !== null || finishMs !== null
+                : place === null || (phase === 'done' && finishMs === null) ||
+                  ((phase === 'idle' || phase === 'countdown') && finishMs !== null))) throw new RoomError('unavailable');
+            }
+            const tactical = lease?.tactical === true;
+            // An inactive charge can retain its native decision and immutable cutoff for receipt replay.
+            const cutoff = tactical ? deadlineMs : null;
+            const available = lease && chargeId !== null && (!tactical || cutoff !== null);
+            if (lease) {
+              lease.chargeId = available ? chargeId : null;
+              lease.decisionId = decisionId;
+              lease.deadlineMs = cutoff;
+            }
+            const choices = !available ? [] : tactical ? [{ useItem: chargeId }, { holdItem: chargeId }] : [{ useItem: chargeId }];
+            return { public: { phase, standings }, private: tactical ? { tactical: true } : null, choices,
+              deadlineMs: cutoff, decisionId: lease && (!tactical || cutoff !== null) ? decisionId : null };
           }
           case 'submit': {
-            const { submissionId, memberId, seatId, generation, decisionId, choice: { useItem } } = data;
+            const { submissionId, memberId, seatId, generation, decisionId, deadlineMs, choice } = data;
             const previous = submissions.get(submissionId);
             const fingerprint = canonical(data);
             if (previous !== undefined) {
               if (previous !== fingerprint) throw new RoomError('conflict');
               return { status: 'proposed' };
             }
-            if (!owner(memberId, seatId, generation) || useItem !== decisionId) return { status: 'rejected' };
+            const lease = ownedLease(memberId, seatId, generation);
+            const hold = Object.hasOwn(choice, 'holdItem');
+            const chargeId = hold ? choice.holdItem : choice.useItem;
+            if (!lease || lease.chargeId == null || (hold && !lease.tactical) || lease.chargeId !== chargeId ||
+                lease.decisionId !== decisionId || lease.deadlineMs !== deadlineMs ||
+                (deadlineMs !== null && clock() >= deadlineMs)) return { status: 'rejected' };
             // Record possible dispatch before calling native. Even if the reply never arrives, only lookup may follow.
             submissions.set(submissionId, fingerprint);
             // An enqueue reply (including a rejection or a hung delivery) is not an outcome.
             // Native orders enqueue, physics commits, and fences; only lookup can resolve this ID.
-            void Promise.resolve().then(() => race.enqueueItem({ submissionId, memberId, seatId, generation, chargeId: useItem }))
+            void Promise.resolve().then(() => race.enqueueItem({
+              submissionId, memberId, seatId, generation, chargeId, deadlineMs, decision: hold ? 'hold' : 'use-now',
+            }))
               .catch(() => {});
             return { status: 'proposed' };
           }
@@ -110,7 +144,8 @@ export function bindKartRoom({ projectId, buildId, openRace }) {
             for (const sample of data.frames) {
               const { seatId, generation, epoch, frame, sampleTick, expiresAtMs, value } = sample;
               const lease = leases.get(seatId);
-              if (!lease?.active || lease.generation !== generation || epoch < lease.epoch ||
+              // Room validates the input shape and lease, not the game's configured seat role.
+              if (!lease?.active || lease.tactical || lease.generation !== generation || epoch < lease.epoch ||
                   (epoch === lease.epoch && frame < lease.frame)) continue;
               const basis = canonical([sampleTick, expiresAtMs, value]);
               if (epoch === lease.epoch && frame === lease.frame && basis !== lease.basis) continue;

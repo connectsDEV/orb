@@ -12,8 +12,8 @@ INPUTS = {
     "scripts/main.gd": (15374, "719e7be2fc4faa16311c9b746a5ff024cbc25510"),
     "scripts/race.gd": (21049, "a2a29f3f1c5f72d3d01b7d1e54d5866e1a0c1f78"),
 }
-PATCH_SHA256 = "131f5f41cfb5e895d89874ff7624ee3743f7538f1f39df761114732c238db6a3"
-RACE_SHA256 = "0bf9343e995be5d6c7cc1590452e4019f713123e64bdc40fe15e2733dd7f7b85"
+PATCH_SHA256 = "21c8e6107e7d8610b94647462f6f03cbe7534bb4b1d949c54a8ccf0d40bd7c73"
+RACE_SHA256 = "2780fef6358420bc093ef1c3e8c74d31257c4cf91f6a8ff504caa52f70e23629"
 HUNK = re.compile(rb"^@@ -(\d+),(\d+) \+(\d+),(\d+) @@\n", re.MULTILINE)
 
 
@@ -45,7 +45,7 @@ def apply_exact(source, diff):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inputs", type=Path, help="Pinned inert input directory")
-    parser.add_argument("--output", type=Path, help="Optional new directory for the two inert overlay scripts and upstream notice")
+    parser.add_argument("--output", type=Path, help="Optional new directory for the inert overlay scripts and upstream notice")
     args = parser.parse_args()
     inputs = {}
     for path, (size, blob) in INPUTS.items():
@@ -59,15 +59,20 @@ def main():
     require(hashlib.sha256(diff).hexdigest() == PATCH_SHA256, "Integration diff mismatch")
     race = apply_exact(inputs["scripts/race.gd"], diff)
     require(hashlib.sha256(race).hexdigest() == RACE_SHA256, "Patched race output mismatch")
-    helper = (HERE / "native-input.gd").read_bytes()
-    for name, data in (("kart-controls.patch", diff), ("scripts/race.gd (patched)", race), ("scripts/room_input.gd (new)", helper)):
+    overlay = {
+        "scripts/race.gd": race,
+        "scripts/room_input.gd": (HERE / "native-input.gd").read_bytes(),
+        "scripts/room_authority.gd": (HERE / "authority.gd").read_bytes(),
+        "LICENSE": inputs["LICENSE"],
+    }
+    print("kart-controls.patch", PATCH_SHA256)
+    for name, data in overlay.items():
         print(name, hashlib.sha256(data).hexdigest())
     if args.output is not None:
         args.output.mkdir()
         (args.output / "scripts").mkdir()
-        (args.output / "scripts/race.gd").write_bytes(race)
-        (args.output / "scripts/room_input.gd").write_bytes(helper)
-        (args.output / "LICENSE").write_bytes(inputs["LICENSE"])
+        for name, data in overlay.items():
+            (args.output / name).write_bytes(data)
 
 
 if __name__ == "__main__":

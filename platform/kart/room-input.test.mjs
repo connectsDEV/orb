@@ -4,21 +4,30 @@ import { connectLocal, createRoomHost } from '@bagle/room/node';
 import { bindKartRoom } from './room-input.mjs';
 
 const project = { projectId: 'kart-fixture', buildId: 'source-only' };
-const selection = { gameId: 'turbo-tots-kart', definitionVersion: 'kart-input/1' };
+const selection = { gameId: 'turbo-tots-kart', definitionVersion: 'kart-input/2' };
 const seatId = 'rival';
 const wing = 'wing';
+const tacticalSeat = 'box-7';
+const liveStandings = [
+  { slot: 0, lap: 0, x: -7200, y: 200, z: 5301, place: 3, finishMs: null, dnf: false },
+  { slot: 1, lap: 1, x: 150, y: -15, z: -97, place: 1, finishMs: null, dnf: false },
+  { slot: 2, lap: 0, x: 186, y: 0, z: -588, place: 2, finishMs: null, dnf: false },
+];
 const drive = { steer: -0.75, throttle: 0.8, brake: 0, drift: true };
 const countersteer = { ...drive, steer: 1, drift: false };
 
-async function fixture(t, exchangeTimeoutMs) {
-  const time = 1000;
-  const state = { motion: {}, effects: [], attempts: [], fences: [], charge: '1', decision: '1', holders: new Map() };
+async function fixture(t, { assisted = false, exchangeTimeoutMs } = {}) {
+  const itemSeat = assisted ? tacticalSeat : seatId;
+  const state = {
+    now: 1000, phase: 'racing', standings: liveStandings, motion: {}, effects: [], held: [], attempts: [],
+    fences: [], charge: '1', decision: 'pickup-1', deadlineMs: assisted ? 1100 : null, holders: new Map(),
+  };
   const results = new Map();
   const items = new Map();
   let motionForStep = {};
   function step() {
     if (state.paused) return;
-    const now = time + (state.physicsMs ?? 0);
+    const now = state.now + (state.physicsMs ?? 0);
     state.motion = {};
     for (const [seat, frame] of Object.entries(motionForStep)) {
       if (state.holders.get(seat)?.generation === frame.generation && frame.issuedAtMs <= now && now < frame.expiresAtMs) {
@@ -29,19 +38,30 @@ async function fixture(t, exchangeTimeoutMs) {
     for (const [seat, order] of items) {
       items.delete(seat);
       state.beforeCommit?.();
-      if (order.chargeId !== state.charge || state.holders.get(seat)?.generation !== order.generation) {
+      const holder = state.holders.get(seat);
+      if (seat !== itemSeat || holder?.memberId !== order.memberId || holder.generation !== order.generation ||
+          order.chargeId !== state.charge || order.chargeId === state.held.at(-1)?.chargeId ||
+          order.deadlineMs !== state.deadlineMs || (order.deadlineMs !== null && now >= order.deadlineMs)) {
         results.set(order.submissionId, 'rejected');
         continue;
       }
-      state.charge = null;
-      state.effects.push(order);
+      if (order.decision === 'hold') {
+        state.held.push(order);
+      } else {
+        if (state.blockUse) {
+          results.set(order.submissionId, 'rejected');
+          continue;
+        }
+        state.charge = null;
+        state.effects.push(order);
+      }
       results.set(order.submissionId, 'applied');
     }
   }
-  // Only the game-owned ports are substituted. No Kart movement/item rules are run in Node.
+  // Script game-owned observations and receipts only; Node does not run kart physics or item rules.
   const race = {
     binding(memberId, seat, generation, active) {
-      if (seat !== seatId && seat !== wing) return !active;
+      if (seat !== seatId && seat !== wing && seat !== itemSeat) return !active;
       if (!active && state.holdFence) {
         const held = state.holdFence;
         state.holdFence = null;
@@ -64,7 +84,12 @@ async function fixture(t, exchangeTimeoutMs) {
       return true;
     },
     read(seat) {
-      return { phase: 'racing', chargeId: seat === seatId ? state.charge : null, decisionId: seat === seatId ? state.decision : null };
+      const tactical = assisted && seat === tacticalSeat;
+      const deadlineMs = tactical ? state.deadlineMs : null;
+      const available = seat === itemSeat && state.charge !== state.held.at(-1)?.chargeId &&
+        (deadlineMs === null || state.now < deadlineMs);
+      return { phase: state.phase, standings: state.standings, chargeId: available ? state.charge : null,
+        decisionId: seat === itemSeat ? state.decision : null, tactical, deadlineMs };
     },
     async advance(_tick, frames) {
       motionForStep = { ...frames };
@@ -87,7 +112,7 @@ async function fixture(t, exchangeTimeoutMs) {
   const game = bindKartRoom({ ...project, openRace: () => race });
   const exchange = game.exchange;
   game.exchange = async context => {
-    const receive = await exchange({ ...context, clock: () => time + (state.transitMs ?? 0) });
+    const receive = await exchange({ ...context, clock: () => state.now + (state.transitMs ?? 0) });
     return (request, signal) => {
       if (request.op === 'advance') {
         state.lastFrames = request.data.frames;
@@ -97,7 +122,7 @@ async function fixture(t, exchangeTimeoutMs) {
       return receive(request, signal);
     };
   };
-  const host = createRoomHost({ clock: () => time, games: [game], exchangeTimeoutMs });
+  const host = createRoomHost({ clock: () => state.now, games: [game], exchangeTimeoutMs });
   t.after(() => host.shutdown());
   const creator = connectLocal(host, { ...project, role: 'host', principal: 'race-owner' });
   const { scope } = await creator.request('create', selection);
@@ -132,8 +157,10 @@ test('a participant steers a leased rival; motion is latest-wins, drops at trans
   const lease = await f.claim(driver);
   const view = await snapshot(driver);
   assert.deepEqual(view.result.choices, [{ useItem: '1' }]);
+  await assert.rejects(driver.request('action', { ...lease, revision: view.result.revision, key: 'hold',
+    choice: { holdItem: '1' } }), { code: 'illegal_choice' });
   assert.deepEqual((await snapshot(spectator)).result, {
-    public: { phase: 'racing' }, private: null, choices: [], revision: 0, deadlineMs: null, authority: null,
+    public: { phase: 'racing', standings: liveStandings }, private: null, choices: [], revision: 0, deadlineMs: null, authority: null,
   });
   await assert.rejects(spectator.request('input', sample(view, lease, 0, drive)), { code: 'revoked' });
   const badOffer = await f.offer(spectator, 'local-player');
@@ -228,8 +255,8 @@ test('a lost native reply drains a revoked seat until the original item effect i
   const replacement = await f.claim(next);
   assert.deepEqual((await snapshot(next)).result.choices, []);
   await assert.rejects(next.request('action', { ...press, ...replacement, key: 'cannot reuse' }), { code: 'already_acted' });
-  assert.deepEqual(f.state.effects.map(({ submissionId, memberId, generation, chargeId }) =>
-    [submissionId, memberId, generation, chargeId]), [[proposal.submissionId, driver.memberId, lease.generation, '1']]);
+  assert.deepEqual(f.state.effects, [{ ...lease, submissionId: proposal.submissionId, memberId: driver.memberId,
+    chargeId: '1', decision: 'use-now', deadlineMs: null }]);
   assert.equal(f.state.attempts.length, 1);
 });
 
@@ -238,7 +265,7 @@ test('a changed pickup is rejected by native at commit; a fresh pickup uses a fr
   const driver = await f.join('driver');
   const lease = await f.claim(driver);
   const press = await item(driver, lease);
-  f.state.beforeCommit = () => { f.state.charge = f.state.decision = '2'; };
+  f.state.beforeCommit = () => { f.state.charge = '2'; f.state.decision = 'pickup-2'; };
   const original = (await driver.request('action', press)).result;
   assert.equal(original.status, 'proposed');
   await f.advance();
@@ -252,6 +279,148 @@ test('a changed pickup is rejected by native at commit; a fresh pickup uses a fr
   await f.advance();
   assert.deepEqual(await f.host.reconcile(f.scope, fresh.submissionId), { ...fresh, status: 'applied' });
   assert.deepEqual(f.state.effects.map(({ chargeId }) => chargeId), ['2']);
+});
+
+test('an assisted kart separates steering, tactical hold and confirmed use across a handoff', async t => {
+  const f = await fixture(t, { assisted: true });
+  const driver = await f.join('first');
+  const tactician = await f.join('second');
+  const successor = await f.join('third');
+  const spectator = await f.join('spectator');
+  const steering = await f.claim(driver);
+
+  // A vacant tactical seat does not return item control to the steering lease.
+  const driverView = await snapshot(driver);
+  assert.deepEqual(driverView.result, {
+    public: { phase: 'racing', standings: liveStandings }, private: null, choices: [],
+    revision: 0, deadlineMs: null, authority: steering,
+  });
+  const tactical = await f.claim(tactician, tacticalSeat);
+  const view = await snapshot(tactician);
+  const { revision, deadlineMs } = view.result;
+  assert.notEqual(revision, 0);
+  assert.equal(deadlineMs, 1100);
+  assert.deepEqual(view.result, { ...driverView.result, private: { tactical: true },
+    choices: [{ useItem: '1' }, { holdItem: '1' }], revision, deadlineMs, authority: tactical });
+  assert.deepEqual((await snapshot(driver)).result, driverView.result);
+  assert.deepEqual((await snapshot(spectator)).result, { ...driverView.result, authority: null });
+
+  const hold = { ...tactical, revision, key: 'hold', choice: { holdItem: '1' } };
+  await assert.rejects(driver.request('action', hold), { code: 'revoked' });
+  await assert.rejects(driver.request('action', { ...hold, ...steering, choice: { useItem: '1' } }), { code: 'stale' });
+  await assert.rejects(tactician.request('action', { ...hold, choice: { useItem: '1', holdItem: '1' } }), { code: 'illegal_choice' });
+  await tactician.request('input', sample(view, tactical, 0, countersteer));
+  await driver.request('input', sample(driverView, steering, 0, drive));
+  const { result: proposed } = await tactician.request('action', hold);
+  assert.equal(proposed.status, 'proposed');
+  assert.deepEqual(await f.host.reconcile(f.scope, proposed.submissionId), proposed);
+  await f.advance();
+  assert.deepEqual(Object.keys(f.state.motion), [seatId]);
+  assert.deepEqual(motion(f), drive);
+  const receipt = { ...proposed, status: 'applied' };
+  assert.deepEqual(await f.host.reconcile(f.scope, proposed.submissionId), receipt);
+  const outcomes = async client => (await client.poll()).filter(event => event.result.name === 'outcome').map(event => event.result.value);
+  assert.deepEqual(await outcomes(tactician), [receipt]);
+  for (const client of [driver, successor, spectator]) assert.deepEqual(await outcomes(client), []);
+  const heldOrder = { ...tactical, submissionId: proposed.submissionId, memberId: tactician.memberId,
+    chargeId: '1', deadlineMs, decision: 'hold' };
+  assert.deepEqual(f.state.held, [heldOrder]);
+  assert.equal(f.state.charge, '1', 'an applied hold did not consume the item');
+  assert.deepEqual(f.state.effects, []);
+
+  assert.deepEqual((await f.creator.request('revoke', tactical)).result, { status: 'vacant' });
+  const handoff = await f.claim(successor, tacticalSeat);
+  assert.equal(handoff.generation, tactical.generation + 1);
+  const handedView = (await snapshot(successor)).result;
+  assert.deepEqual(handedView, { ...view.result, authority: handoff, choices: [] });
+  await assert.rejects(tactician.request('action', hold), { code: 'revoked' });
+  await assert.rejects(successor.request('action', hold), { code: 'revoked' });
+  await assert.rejects(successor.request('action', { ...hold, ...handoff, choice: { useItem: '1' } }), { code: 'already_acted' });
+
+  f.state.charge = '2';
+  f.state.decision = 'pickup-2';
+  f.state.deadlineMs = 1200;
+  const fresh = (await snapshot(successor)).result;
+  assert.deepEqual(fresh.choices, [{ useItem: '2' }, { holdItem: '2' }]);
+  await assert.rejects(successor.request('action', { ...hold, ...handoff }), { code: 'stale' });
+  const use = { ...handoff, revision: fresh.revision, key: 'use', choice: { useItem: '2' } };
+  const { result: using } = await successor.request('action', use);
+  assert.equal(using.status, 'proposed');
+  assert.deepEqual(f.state.effects, []);
+  await f.advance();
+  assert.deepEqual(await f.host.reconcile(f.scope, using.submissionId), { ...using, status: 'applied' });
+  const usedOrder = { ...handoff, submissionId: using.submissionId, memberId: successor.memberId,
+    chargeId: '2', deadlineMs: 1200, decision: 'use-now' };
+  assert.deepEqual(f.state.effects, [usedOrder]);
+  assert.deepEqual(f.state.attempts, [heldOrder, usedOrder]);
+  assert.deepEqual((await snapshot(successor)).result.choices, []);
+});
+
+test('tactical handoff does not renew the pickup cutoff, and enqueue cannot prove consumption', async t => {
+  const f = await fixture(t, { assisted: true });
+  const original = await f.join('first');
+  const next = await f.join('next');
+  const lease = await f.claim(original, tacticalSeat);
+  const before = (await snapshot(original)).result;
+  const stale = { ...lease, revision: before.revision, key: 'stale-lease', choice: { useItem: '1' } };
+  assert.deepEqual((await f.creator.request('revoke', lease)).result, { status: 'vacant' });
+  f.state.now = before.deadlineMs - 1;
+  const renewed = await f.claim(next, tacticalSeat);
+  const after = (await snapshot(next)).result;
+  assert.deepEqual(after, { ...before, authority: renewed });
+  await assert.rejects(next.request('action', stale), { code: 'revoked' });
+  const press = { ...stale, ...renewed, key: 'accepted-before-cutoff' };
+  f.state.enqueueReply = 'applied'; // An enqueue return value is not a game outcome.
+  const { result: proposed } = await next.request('action', press);
+  assert.equal(proposed.status, 'proposed');
+  assert.deepEqual(await f.host.reconcile(f.scope, proposed.submissionId), proposed);
+  f.state.physicsMs = 1; // Native reaches the cutoff before Room's clock does.
+  await f.advance();
+  assert.deepEqual(await f.host.reconcile(f.scope, proposed.submissionId), { ...proposed, status: 'rejected' });
+  assert.deepEqual(f.state.effects, []);
+  assert.equal(f.state.charge, '1');
+
+  f.state.now = after.deadlineMs;
+  const expired = (await snapshot(next)).result;
+  assert.deepEqual(expired, { ...after, choices: [] });
+  await assert.rejects(next.request('action', { ...press, key: 'at-cutoff' }), { code: 'expired' });
+  assert.equal(f.state.attempts.length, 1);
+
+  f.state.charge = '2';
+  f.state.decision = 'pickup-2';
+  f.state.deadlineMs = 1200;
+  f.state.blockUse = true;
+  const fresh = (await snapshot(next)).result;
+  const { result: attempted } = await next.request('action', { ...renewed, revision: fresh.revision,
+    key: 'native-refused-use', choice: { useItem: '2' } });
+  assert.equal(attempted.status, 'proposed');
+  await f.advance();
+  assert.deepEqual(await f.host.reconcile(f.scope, attempted.submissionId), { ...attempted, status: 'rejected' });
+  assert.equal(f.state.charge, '2');
+  assert.deepEqual(f.state.effects, []);
+});
+
+test('public standings preserve grid order and native finishes, and reject a projected DNF time', async t => {
+  const f = await fixture(t);
+  const spectator = await f.join('spectator');
+  const leading = { ...liveStandings[1], lap: 3, finishMs: 65003 };
+  f.state.standings = [liveStandings[0], leading, liveStandings[2]];
+  assert.deepEqual((await snapshot(spectator)).result.public, { phase: 'racing', standings: f.state.standings });
+  const trailing = { ...liveStandings[2], lap: 2, place: null, dnf: true };
+  const otherFinisher = { ...liveStandings[0], lap: 3, place: 2, finishMs: 93822 };
+  f.state.phase = 'done';
+  f.state.standings = [otherFinisher, leading, trailing];
+  assert.deepEqual((await snapshot(spectator)).result, {
+    public: { phase: 'done', standings: [otherFinisher, leading, trailing] },
+    private: null, choices: [], revision: 0, deadlineMs: null, authority: null,
+  });
+
+  f.state.standings = [otherFinisher, leading, { ...trailing, finishMs: 96500 }];
+  await assert.rejects(snapshot(spectator), { code: 'unavailable' });
+  f.state.standings = [leading, otherFinisher, trailing];
+  await assert.rejects(snapshot(spectator), { code: 'unavailable' });
+  f.state.standings = [otherFinisher, leading, { ...trailing, x: 0.25 }];
+  await assert.rejects(snapshot(spectator), { code: 'unavailable' });
 });
 
 test('resume waits for the in-flight motion cut, then new physics cannot read its old sample', async t => {
@@ -312,7 +481,7 @@ test('an unavailable native fence retries the same Room message and clears the o
 });
 
 test('a timed-out revoke retries its fence and a late reply cannot remove the new driver', async t => {
-  const f = await fixture(t, 100);
+  const f = await fixture(t, { exchangeTimeoutMs: 100 });
   const old = await f.join('driver');
   const next = await f.join('replacement');
   const lease = await f.claim(old);
