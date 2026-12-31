@@ -146,7 +146,9 @@ export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal
           // and lookup of any action the native step already decided.
           await accepted('halt');
           checkLive();
-          return await creator.request('close', {});
+          const reply = await creator.request('close', {});
+          checkLive();
+          return reply;
         } catch (error) {
           close();
           throw error;

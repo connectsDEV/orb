@@ -143,6 +143,26 @@ test('orderly creator close stops autonomous physics before closing admission an
   assert(!ch.closed());
 });
 
+test('a late creator close reply cannot confirm a race interrupted during the final fence', async t => {
+  const ch = await channel(t, ({ seq, op }) => {
+    assert.equal(op, 'halt');
+    return { seq, result: true };
+  });
+  await ch.race.start();
+  const closing = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  const result = ch.race.closeRoom({ scope, memberId: null, request(op) {
+    closing.resolve(op);
+    return reply.promise;
+  } });
+  assert.equal(await closing.promise, 'close');
+  ch.options.broker.interrupt();
+  reply.resolve({ result: {} });
+  await assert.rejects(result, unavailable);
+  assert(ch.closed());
+  assert.equal(ch.options.broker.ready, false);
+});
+
 test('a crossed native response interrupts the race rather than retiring the wrong input batch', async t => {
   const ch = await channel(t, ({ seq }) => ({ seq: seq - 1, result: true }));
   const { race } = ch;
