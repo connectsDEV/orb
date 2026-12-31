@@ -62,6 +62,8 @@ function readings(current) {
         limit: '2.7500000', selling_liabilities: '0.5000000', buying_liabilities: '0.2500000' }] } } };
 }
 
+const line = evidence => evidence.destination.account.balances[0];
+
 function review(f, current = snapshot(f), burn = BURN, standardFee = 0) {
   const evidence = readings(current);
   evidence.quote.rows[0].minimumFee = standardFee;
@@ -149,7 +151,6 @@ test('CCTP preflight refuses incorrect burn intent before a treasury proposal ex
 
 test('CCTP requires matching fee and recipient evidence at the reserve cut', t => {
   const f = fixture(t);
-  const line = e => e.destination.account.balances[0];
   for (const [alter, refusal] of [
     [e => e.quote.at--, /fee observation/],
     [e => e.quote.sourceDomain++, /fee observation/],
@@ -179,7 +180,7 @@ test('CCTP refusal fences an earlier reservation across restart', async t => {
     ['protocol fee', (f, current) => review(f, current, BURN, 1), /protocol fee/],
     ['trustline capacity', (f, current) => {
       const evidence = readings(current);
-      evidence.destination.account.balances[0].limit = '2.7499999';
+      line(evidence).limit = '2.7499999';
       observeCctpReserve(f.host, f.principals.observer, evidence);
     }, /trustline capacity/],
     ['forwarding hook', (f, current) => review(f, current, { ...BURN, hookData: `${HOOK}00` }), /recipient hook/],
@@ -199,6 +200,26 @@ test('CCTP refusal fences an earlier reservation across restart', async t => {
     f.restart();
     assert.throws(() => f.host.dispatch(p.operator, plan.planId, 'initial'), /no longer matches fresh treasury evidence/);
     assert.match(f.verify(operation, {}).stderr, /No durable synthetic dispatch/);
+  });
+});
+
+test('different viable trustline readings at one cut fence the whole lane across restart', async t => {
+  for (const obligation of [REQUEST.obligation, 'second-reserve']) await t.test(obligation, sub => {
+    const f = fixture(sub);
+    const p = f.principals;
+    const original = snapshot(f);
+    review(f, original);
+    const plan = f.host.propose(p.proposer, REQUEST);
+    grant(f, plan, 'initial');
+    f.host.reserve(p.operator, plan.planId, 'initial');
+    const other = readings({ ...original, obligation });
+    line(other).limit = '3.0000000';
+    observeCctpReserve(f.host, p.observer, other);
+    review(f, original);
+    f.restart();
+    assert.throws(() => f.host.dispatch(p.operator, plan.planId, 'initial'), /no longer matches fresh treasury evidence/);
+    review(f, { ...original, at: ++f.now });
+    assert.equal(f.host.dispatch(p.operator, plan.planId, 'initial').synthetic, true);
   });
 });
 

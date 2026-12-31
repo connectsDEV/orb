@@ -101,7 +101,8 @@ function checkRailRefusals(f, reading) {
         burn: { ...evidence.burn, ...changes } }), reason);
     }
     assert.throws(() => review(f, { ...reading, targetAvailable: '10000001' }), /not representable/);
-    evidence.destination.account.balances[0].buying_liabilities = '0.0000001';
+    const [trustline] = evidence.destination.account.balances;
+    trustline.buying_liabilities = '0.0000001';
     assert.throws(() => observeCctpReserve(host, observer, evidence), /trustline capacity/);
     abstains(f, reading, 'failed-preflight');
     return 'Wrong domain, either forwarder binding, altered hook, protocol fee, insufficient trustline capacity and nonrepresentable remainder rejected.';

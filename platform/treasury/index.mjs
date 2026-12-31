@@ -25,7 +25,8 @@ function laneStateConflicts(current, incoming) {
     current.targetAvailable !== (aligned ? incoming.targetAvailable : incoming.sourceAvailable) ||
     Object.entries(current.feeBalances).some(([purse, balance]) =>
       Object.hasOwn(incoming.feeBalances, purse) && incoming.feeBalances[purse] !== balance) ||
-    (aligned && (current.ready !== incoming.ready || !same(current.fees, incoming.fees)));
+    (aligned && (current.ready !== incoming.ready || current.trustlineDigest !== incoming.trustlineDigest ||
+      !same(current.fees, incoming.fees)));
 }
 
 function approvalsFor(plan) {

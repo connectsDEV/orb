@@ -95,8 +95,11 @@ export function feeLimits(lane, direction) {
 }
 
 export function readSnapshot(value, now) {
+  const hasTrustline = value?.lane === 'cctp' && value.direction === 'forward' && value.purpose === 'reserve' &&
+    typeof value.trustlineDigest === 'string' && /^[0-9a-f]{64}$/.test(value.trustlineDigest);
   insist(keys(value, ['project', 'obligation', 'lane', 'direction', 'purpose', 'at', 'dueAt', 'source', 'target',
-    'route', 'ready', 'sourceAvailable', 'targetAvailable', 'uncovered', 'fees', 'feeBalances']) &&
+    'route', 'ready', 'sourceAvailable', 'targetAvailable', 'uncovered', 'fees', 'feeBalances',
+    ...(hasTrustline ? ['trustlineDigest'] : [])]) &&
     value.project === PROJECT && id(value.obligation) && ['forward', 'reverse'].includes(value.direction) &&
     (value.direction === 'reverse' ? value.purpose === 'return' : ['reserve', 'verified-obligation', 'rebalance'].includes(value.purpose)) &&
     time(value.at) && time(value.dueAt) && value.at <= now && now - value.at <= FRESH && now < value.dueAt &&

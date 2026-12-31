@@ -1,4 +1,5 @@
 import { routes } from '@bagle/treasury';
+import { digest } from '../policy.mjs';
 
 const { forward, sharedUnit, target } = routes.cctp;
 const STELLAR_PER_CANONICAL_UNIT = BigInt(target.unit) / BigInt(sharedUnit);
@@ -33,6 +34,7 @@ function checkDestination(destination, snapshot, shortfall) {
   requireThat(balance - selling === BigInt(snapshot.targetAvailable), 'CCTP spendable reserve differs from destination.');
   requireThat(balance + buying + (shortfall > 0n ? BigInt(target.unit) : 0n) <= limit,
     'CCTP destination has insufficient trustline capacity.');
+  return digest(line.balance, line.buying_liabilities, line.selling_liabilities, line.limit);
 }
 
 function checkFee(quote, at) {
@@ -75,9 +77,7 @@ function reviewedSnapshot({ snapshot, burn, quote, destination }) {
   requireThat(shortfall <= 0n || shortfall % STELLAR_PER_CANONICAL_UNIT === 0n,
     'Stellar shortfall is not representable in CCTP six-decimal units.');
   requireThat(burn.amount === sharedUnit, 'CCTP burn amount must match the approved one-unit principal.');
-  checkDestination(destination, snapshot, shortfall);
-
-  return snapshot;
+  return { ...snapshot, trustlineDigest: checkDestination(destination, snapshot, shortfall) };
 }
 
 /** Review decoded unsigned burn arguments before publishing an offline reserve observation.
