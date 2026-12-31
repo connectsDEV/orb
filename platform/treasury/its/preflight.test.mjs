@@ -26,13 +26,13 @@ const i128 = value => nativeToScVal(value, { type: 'i128' });
 const { persistent, temporary } = xdr.ContractDataDurability;
 const operation = { direction: 'forward', stellarAmount: '7', sepoliaAmount: '70' };
 
-function header(sequence, closeTime) {
+function header(sequence, closeTime, previousLedgerHash = '00'.repeat(32)) {
   const nullHash = Buffer.alloc(32);
   const value = new xdr.LedgerHeader({ ledgerSeq: sequence, ledgerVersion: 27,
     scpValue: new xdr.StellarValue({ txSetHash: nullHash, closeTime: BigInt(closeTime), upgrades: [],
       ext: xdr.StellarValueExt.stellarValueBasic() }),
     totalCoins: 0n, feePool: 0n, inflationSeq: 0, idPool: 0n, baseFee: 100, baseReserve: 100,
-    maxTxSetSize: 100, previousLedgerHash: nullHash, txSetResultHash: nullHash, bucketListHash: nullHash,
+    maxTxSetSize: 100, previousLedgerHash: Buffer.from(previousLedgerHash, 'hex'), txSetResultHash: nullHash, bucketListHash: nullHash,
     skipList: [nullHash, nullHash, nullHash, nullHash], ext: xdr.LedgerHeaderExt.v0() });
   return { sequence, hash: sha256(value.toXDR()), encoded: b64(value) };
 }
@@ -42,14 +42,15 @@ function map(values, key = sym) {
 }
 
 function fixture({ observedWasm, reviewedWasm, stellarService, observedStellarChain, trustedChain, stellarLimit = 100n,
-  stellarOut = 20n, sepoliaLimit = 1000n, sepoliaIn = 150n, stellarAt = now - 5, sepoliaAt = now - 8 } = {}) {
-  const reset = header(minLedger, now - 10_000);
-  const latest = header(ledger, stellarAt);
+  stellarOut = 20n, sepoliaLimit = 1000n, sepoliaIn = 150n, stellarAt = now - 5, sepoliaAt = now - 8,
+  resetSequence = minLedger, wrongPredecessor = false } = {}) {
+  const reset = header(resetSequence, now - 10_000);
+  const latest = header(ledger, stellarAt, wrongPredecessor ? '17'.repeat(32) : reset.hash);
   const review = { operatorKind: 'stellar-js-sdk', abi: 'axelar-its-v2.1.1', expiresAt: now + 30,
     hub: `axelar1${'q'.repeat(38)}`,
     stellar: { chain: 'stellar-2026-q1-2', service: stellarService ?? contract(1), gateway: contract(2),
       token: contract(3), manager: contract(4), managerType: 2, tokenId, endpoint: 'https://stellar.example/rpc',
-      wasmSha256: reviewedWasm ?? sha256(rawWasm), reset: { sequence: minLedger, hash: reset.hash },
+      wasmSha256: reviewedWasm ?? sha256(rawWasm), reset: { sequence: resetSequence, hash: reset.hash },
       flowLimit: '100', maxAmount: '9' },
     sepolia: { chain: 'ethereum-sepolia', service: addr('11'), implementation: addr('22'), gateway: addr('33'),
       token: addr('44'), manager: addr('55'), managerType: 4, tokenId, endpoint: 'https://sepolia.example/rpc',
@@ -140,6 +141,23 @@ test('validates both directions against independently supplied pins, not deliver
       sepolia: { block: '0xb322', hash: blockHash, flowLimit: '1000' },
     });
   }
+});
+
+test('requires a direct Stellar successor to name the reviewed reset hash', () => {
+  const resetSequence = ledger - 1;
+  held(fixture({ resetSequence, wrongPredecessor: true }), 'its-stellar-reset-mismatch');
+  const linked = fixture({ resetSequence });
+  assert.deepEqual(verify(linked).stellar, {
+    ledger, hash: linked.capture.stellar.latest.response.result.id, flowLimit: '100',
+  });
+  const gap = fixture({ wrongPredecessor: true });
+  assert.equal(verify(gap).status, 'verified-deployment-snapshot');
+});
+
+test('applies absolute net flow on Stellar and directional net flow on Sepolia', () => {
+  const reverse = { ...operation, direction: 'reverse' };
+  held(fixture({ stellarOut: 108n }), 'its-stellar-flow-capacity', reverse);
+  assert.equal(verify(fixture({ sepoliaIn: 1_271n }), reverse).status, 'verified-deployment-snapshot');
 });
 
 test('holds the documented catalog vs live Stellar service WASM conflict', () => {

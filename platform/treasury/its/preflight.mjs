@@ -107,7 +107,7 @@ function canonical(type, encoded, max, reason) {
 function readHeader(encoded, expectedHash, sequence, reason) {
   const header = canonical(xdr.LedgerHeader, encoded, 4096, reason);
   requireThat(header.ledgerSeq === sequence && sha256(header.toXDR()) === expectedHash, reason);
-  return header.scpValue.closeTime;
+  return header;
 }
 
 function dataKey(contract, key, durability = persistent) {
@@ -158,10 +158,13 @@ function liveStellar(snapshot, review, now) {
   const latest = rpc(snapshot.latest, 'getLatestLedger', []);
   requireThat(ledger(latest?.sequence) && latest.sequence >= s.reset.sequence && sha(latest.id),
     'its-stellar-reset-mismatch');
-  const resetTime = readHeader(snapshot.resetHeaderXdr, s.reset.hash, s.reset.sequence, 'its-stellar-reset-mismatch');
-  const closed = readHeader(latest.headerXdr, latest.id, latest.sequence, 'invalid-its-stellar-header');
-  requireThat(latest.closeTime === closed.toString() && closed >= resetTime &&
-    (latest.sequence !== s.reset.sequence || latest.id === s.reset.hash), 'its-stellar-reset-mismatch');
+  const reset = readHeader(snapshot.resetHeaderXdr, s.reset.hash, s.reset.sequence, 'its-stellar-reset-mismatch');
+  const header = readHeader(latest.headerXdr, latest.id, latest.sequence, 'invalid-its-stellar-header');
+  const closed = header.scpValue.closeTime;
+  requireThat(latest.closeTime === closed.toString() && closed >= reset.scpValue.closeTime &&
+    (latest.sequence !== s.reset.sequence || latest.id === s.reset.hash) &&
+    (latest.sequence !== s.reset.sequence + 1 || header.previousLedgerHash.toXDR('hex') === s.reset.hash),
+    'its-stellar-reset-mismatch');
   requireThat(closed <= BigInt(now) && closed >= BigInt(now - FRESH_SECONDS), 'stale-its-stellar-ledger');
   const tokenId = nativeToScVal(Buffer.from(s.tokenId.slice(2), 'hex'));
   const epoch = nativeToScVal(closed / FLOW_WINDOW, { type: 'u64' });
@@ -210,7 +213,7 @@ function liveStellar(snapshot, review, now) {
     'its-stellar-registration-mismatch');
   requireThat(entries.has(limit) && flowValue(entries.get(limit).val) === BigInt(s.flowLimit), 'its-stellar-flow-limit-mismatch');
   // The pinned implementation defaults to zero only when the requested current-epoch temporary entry is absent.
-  return { sequence: latest.sequence, hash: latest.id, time: closed, limit: BigInt(s.flowLimit),
+  return { network: 'stellar', sequence: latest.sequence, hash: latest.id, time: closed, limit: BigInt(s.flowLimit),
     out: entries.has(outgoing) ? flowValue(entries.get(outgoing).val) : 0n,
     in: entries.has(incoming) ? flowValue(entries.get(incoming).val) : 0n };
 }
@@ -261,13 +264,14 @@ function liveSepolia(snapshot, review, now) {
     call('managerType', e.manager, 'implementationType') === BigInt(e.managerType), 'its-sepolia-registration-mismatch');
   const limit = call('flowLimit', e.manager, 'flowLimit');
   requireThat(limit === BigInt(e.flowLimit), 'its-sepolia-flow-limit-mismatch');
-  return { number: block.number, hash: block.hash, time: closed, limit,
+  return { network: SEPOLIA, number: block.number, hash: block.hash, time: closed, limit,
     in: call('flowIn', e.manager, 'flowInAmount'), out: call('flowOut', e.manager, 'flowOutAmount') };
 }
 
-function checkFlow(state, amount, outgoing, stellar) {
-  const next = (outgoing ? state.out : state.in) + amount;
-  const opposite = outgoing ? state.in : state.out;
+function checkFlow(state, amount, flow) {
+  const next = state[flow] + amount;
+  const opposite = state[flow === 'out' ? 'in' : 'out'];
+  const stellar = state.network === 'stellar';
   const ok = amount <= state.limit && (stellar
     ? next <= STELLAR_MAX && next - opposite <= state.limit && opposite - next <= state.limit
     : next <= SEPOLIA_MAX && opposite + state.limit <= SEPOLIA_MAX && next <= opposite + state.limit);
@@ -278,7 +282,8 @@ function checkFlow(state, amount, outgoing, stellar) {
  * Compare decoded, externally collected JSON-RPC receipts to an independently pinned review.
  * Captured RPC calls are `{ request, response }` pairs scoped to the endpoint in each chain record.
  * Stellar also requires the reviewed post-reset checkpoint's raw header XDR. This checks the
- * checkpoint and the service's exact on-chain chain name, not ancestry from the checkpoint.
+ * checkpoint, its direct successor if observed, and the service's exact on-chain chain name.
+ * This does not prove historical ancestry across a ledger gap.
  * Both amounts are separately reviewed local units; this does not infer precision, quote conversion,
  * authenticate the receipt provider, prove Hub state, authorize execution, or attest delivery.
  * `now` is the operator's clock in Unix seconds; capture content never controls it.
@@ -294,8 +299,8 @@ export function verifyItsSnapshot(review, capture, operation, { now = Math.floor
     const sepolia = liveSepolia(capture?.sepolia, review, now);
     requireThat(stellar.time / FLOW_WINDOW === BigInt(now) / FLOW_WINDOW &&
       sepolia.time / FLOW_WINDOW === BigInt(now) / FLOW_WINDOW, 'its-flow-window-mismatch');
-    checkFlow(stellar, BigInt(operation.stellarAmount), direction === 'forward', true);
-    checkFlow(sepolia, BigInt(operation.sepoliaAmount), direction === 'reverse', false);
+    checkFlow(stellar, BigInt(operation.stellarAmount), direction === 'forward' ? 'out' : 'in');
+    checkFlow(sepolia, BigInt(operation.sepoliaAmount), direction === 'forward' ? 'in' : 'out');
     return { status: 'verified-deployment-snapshot', tokenId: review.stellar.tokenId, direction,
       stellar: { ledger: stellar.sequence, hash: stellar.hash, flowLimit: stellar.limit.toString() },
       sepolia: { block: sepolia.number, hash: sepolia.hash, flowLimit: sepolia.limit.toString() } };
