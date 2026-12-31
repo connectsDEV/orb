@@ -54,7 +54,7 @@ export function inspectPackage() {
     local: { source: 'synthetic-offline', revision, revisionKind: 'preparation-base-not-candidate', executableHash, sources,
       executable: { entry, sha256: sources[entry], nodeVersion: process.version }, dependencyLocks, configuration,
       parameters: reviewedPlan(parameters), parameterHash: sha256(parameters),
-      endpoints: [], protocol: 'fixture XDR, synthetic-not-mpp room metering and inert child IPC' },
+      endpoints: [], protocol: 'fixture XDR, synthetic-not-mpp room metering and ordered inert child IPC' },
     exposure: { externalAssets: '0', fees: '0', usd: '0' },
     live: { ready: false, mayDispatch: false, supportedEndpoints: [], blockers: [
       { id: 'candidate', missing: 'Reviewed integrated live source revision, dependency closure, executable, configuration and immutable parameter hashes; existing offline binaries and locks are not a candidate.' },

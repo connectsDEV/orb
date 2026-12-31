@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { delta, first, next } from '../../service-evidence/exercise.mjs';
@@ -17,6 +18,43 @@ const requireWorker = (condition, reason) => {
   if (!condition) throw new Error(`Offline worker: ${reason}.`);
 };
 
+const decode = (position, length, sample) => ['decode-entry', 'decode-result'].map(event => ({ event, position, length, sample }));
+const sample = (position, ordinal) => ['sample-entry', 'sample-result'].map(event => ({ event, position, sample: ordinal }));
+const boundary = (event, cumulativeStroops) => ({ event, cumulativeStroops });
+const cuts = [
+  { action: 'first', events: [...decode(0, 10, null), ...sample(9, 1), ...decode(10, 1, 1), ...sample(10, 2), boundary('paused', 20)] },
+  { action: 'continue', events: [boundary('authorized', 20), ...decode(11, 1, 2), ...sample(11, 3),
+    ...decode(12, 1, 3), ...sample(12, 4), ...decode(13, 1, 4), ...sample(13, 5), boundary('paused', 35)] },
+  { action: 'release', events: [boundary('authorized', 35), { event: 'released' }] },
+];
+
+/** Consume the three reports in order and return only validated, redacted evidence. */
+export function openWorkerTrace() {
+  let cut = 0, sequence = 0, context;
+  return (action, trace, reportedCounts) => {
+    const expected = cuts[cut];
+    requireWorker(expected && expected.action === action && Array.isArray(trace) && trace.length === expected.events.length, 'invalid trace cut');
+    const binding = context ?? trace[0]?.context;
+    requireWorker(typeof binding === 'string' && /^[0-9a-f]{32}$/.test(binding), 'invalid trace context');
+    const counts = { promptIds: 0, outputIds: 0, decodeEntries: 0, sampleEntries: 0 };
+    const events = expected.events.map((eventShape, index) => {
+      const observed = trace[index];
+      requireWorker(isDeepStrictEqual(observed, { ...eventShape, context: binding, sequence: sequence + index + 1 }), 'invalid trace event');
+      const { context: _context, ...event } = observed;
+      if (event.event === 'decode-entry') counts.decodeEntries++;
+      if (event.event === 'decode-result' && event.sample === null) counts.promptIds += event.length;
+      if (event.event === 'sample-entry') counts.sampleEntries++;
+      if (event.event === 'sample-result') counts.outputIds++;
+      return event;
+    });
+    requireWorker(isDeepStrictEqual(reportedCounts, action === 'release' ? undefined : counts), 'invalid trace counts');
+    context = binding;
+    sequence += events.length;
+    cut++;
+    return { events, counts };
+  };
+}
+
 /** A single-use controller for the fixed first-party child and existing fixture ledger. */
 export function openFixtureWorker(lifetime, f, cpu) {
   requireWorker(cpu?.status === 'proposal-only' && cpu.limits?.channel === channel && cpu.limits.externalEgress === false &&
@@ -24,7 +62,8 @@ export function openFixtureWorker(lifetime, f, cpu) {
     cpu.trial.maximumStroops === 35 && isDeepStrictEqual(cpu.trial.steps, trial), 'unreviewed fixture trial');
   const { operator, provider, player } = f.roles;
   let state = 'new', child, replies, exited, runTimer, scope, one, two;
-  const steps = [];
+  const steps = [], trace = [];
+  const acceptTrace = openWorkerTrace();
 
   function close() {
     state = 'closed';
@@ -43,24 +82,28 @@ export function openFixtureWorker(lifetime, f, cpu) {
     runTimer = setTimeout(close, lifetimeMs);
   }
 
-  async function exchange(action, step, authorization, counts) {
+  async function exchange(action, step, authorization) {
     requireWorker(state !== 'closed' && child.exitCode === null && child.signalCode === null, 'pipe closed');
     const release = action === 'release';
-    const command = encodeFrame({ action, scope, stepId: step.stepId, authorization });
+    const challenge = randomUUID().replaceAll('-', '');
+    const command = encodeFrame({ action, scope, stepId: step.stepId, authorization, challenge });
     const timer = setTimeout(close, timeoutMs);
     try {
       if (release) child.stdin.end(command);
       else child.stdin.write(command);
       const { value: response } = await replies.next();
-      const expected = { action, stepId: step.stepId, ...(release ? { choice } : { counts }) };
-      requireWorker(state !== 'closed' && isDeepStrictEqual(response, expected), 'invalid or lost pipe reply');
+      const { trace: events, counts: reportedCounts, ...envelope } = response ?? {};
+      const expected = { action, stepId: step.stepId, challenge, ...(release ? { choice } : {}) };
+      requireWorker(state !== 'closed' && isDeepStrictEqual(envelope, expected), 'invalid or lost pipe reply');
+      const accepted = acceptTrace(action, events, reportedCounts);
       if (release) {
         const end = await replies.next();
         const { code, signal } = await exited;
         requireWorker(state !== 'closed' && end.done && code === 0 && signal === null, 'unclean pipe release');
         clearTimeout(runTimer);
       }
-      return response;
+      trace.push(...accepted.events);
+      return { choice: envelope.choice, counts: accepted.counts };
     } catch {
       // A stream or parser failure can contain unreviewed bytes; report only loss.
       throw new Error('Offline worker: invalid or lost pipe reply.');
@@ -115,7 +158,8 @@ export function openFixtureWorker(lifetime, f, cpu) {
 
   async function observeChunk(action, step, authorization, index) {
     const { requiredCumulativeStroops, ...expected } = trial[index];
-    const { counts } = await exchange(action, step, authorization, expected);
+    const { counts } = await exchange(action, step, authorization);
+    requireWorker(isDeepStrictEqual(counts, expected), 'unreviewed fixture counts');
     steps.push({ ...counts, requiredCumulativeStroops });
     const report = delta(step);
     report.usage.promptTokens = String(counts.promptIds);
@@ -155,7 +199,7 @@ export function openFixtureWorker(lifetime, f, cpu) {
       const authorization = authorize(gate(), two, '20', '15', '35');
       const result = await exchange('release', two, authorization);
       authorize(gate(), two, '20', '15', '35');
-      return { choice: result.choice, evidence: { source, channel, steps } };
+      return { choice: result.choice, evidence: { source, channel, steps, trace } };
     }),
     async stop() {
       try { f.service.stop(player); }
