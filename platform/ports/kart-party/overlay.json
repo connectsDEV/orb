@@ -1,0 +1,186 @@
+{
+  "repository": "Hum2a/kart-party",
+  "revision": "18bf6325f1daff6d79be380fcad6602944bdf3b8",
+  "inputs": [
+    {
+      "path": "LICENSE",
+      "blob": "5ba2a98f303cba535bf2d98532519de801bb2316",
+      "role": "notice"
+    },
+    {
+      "path": "THIRD_PARTY_NOTICES.md",
+      "blob": "4397596089002f9fd57929a5b95f3dd8ca1f99da",
+      "role": "notice"
+    },
+    {
+      "path": "apps/web/package.json",
+      "blob": "026dc26806b36307ae5b2c2f2059386bf27cd51f",
+      "role": "source"
+    },
+    {
+      "path": "apps/web/src/practice/local-race.ts",
+      "blob": "a1d5bd750afeea452ed7ae9cd2ee9fc7052e3d8d",
+      "role": "source"
+    },
+    {
+      "path": "apps/worker/package.json",
+      "blob": "3a5fd4871e17bc4e5cbc9a3819e3b333c08eb316",
+      "role": "source"
+    },
+    {
+      "path": "apps/worker/src/room.ts",
+      "blob": "7ad4d25e9f6b2751e396e7c9f85fd8174f570141",
+      "role": "source"
+    },
+    {
+      "path": "package-lock.json",
+      "blob": "6dc261c39b04030e5f1836db951fcad4d953edce",
+      "role": "lock"
+    },
+    {
+      "path": "package.json",
+      "blob": "a2def45d3489dbb4fc38fc3b4e36285d7eef1eca",
+      "role": "source"
+    },
+    {
+      "path": "packages/game/package.json",
+      "blob": "dd503d621f3512315db80324430ffb04d2766a98",
+      "role": "source"
+    },
+    {
+      "path": "packages/game/src/kart/kart-cpu.ts",
+      "blob": "189f145367ea42aee2e3f0f8541bd55a65496909",
+      "role": "source"
+    },
+    {
+      "path": "packages/game/src/kart/kart-race-items.ts",
+      "blob": "0dc0480610d6e32478216e19f2458e9cb926ee24",
+      "role": "source"
+    },
+    {
+      "path": "packages/game/src/kart/kart-step.ts",
+      "blob": "d4142222b30eed710bc1e8cbfdb7c243625e25ee",
+      "role": "source"
+    },
+    {
+      "path": "packages/game/src/kart/kart.ts",
+      "blob": "17b6b6c6afca967ca79502a483246eaf1f493e1e",
+      "role": "source"
+    },
+    {
+      "path": "packages/game/src/session.ts",
+      "blob": "3ebbab7805d4ef48facf5b9896a486a68c05da96",
+      "role": "source"
+    }
+  ],
+  "edits": [
+    {
+      "path": "packages/game/src/kart/kart-step.ts",
+      "offset": 1064,
+      "remove": 0,
+      "insert": "kartItemRefusal, "
+    },
+    {
+      "path": "packages/game/src/kart/kart-step.ts",
+      "offset": 1159,
+      "remove": 0,
+      "insert": "export type CpuItemPolicy = (race: KartRace, driver: Driver, use: () => boolean) => boolean;\n\n"
+    },
+    {
+      "path": "packages/game/src/kart/kart-step.ts",
+      "offset": 1379,
+      "remove": 0,
+      "insert": "  cpuItemPolicy?: CpuItemPolicy,\n"
+    },
+    {
+      "path": "packages/game/src/kart/kart-step.ts",
+      "offset": 1620,
+      "remove": 0,
+      "insert": ", cpuItemPolicy"
+    },
+    {
+      "path": "packages/game/src/kart/kart-step.ts",
+      "offset": 2136,
+      "remove": 0,
+      "insert": "  cpuItemPolicy?: CpuItemPolicy,\n"
+    },
+    {
+      "path": "packages/game/src/kart/kart-step.ts",
+      "offset": 8273,
+      "remove": 0,
+      "insert": " &&\n        !cpuItemPolicy?.(race, d, () =>\n          !kartItemRefusal(race, d.playerId) && applyUsePower(race, d, elapsed),\n        )"
+    },
+    {
+      "path": "packages/game/src/kart/kart.ts",
+      "offset": 772,
+      "remove": 0,
+      "insert": ", type CpuItemPolicy"
+    },
+    {
+      "path": "packages/game/src/kart/kart.ts",
+      "offset": 799,
+      "remove": 0,
+      "insert": "export type { CpuItemPolicy } from \"./kart-step.ts\";\n"
+    },
+    {
+      "path": "packages/game/src/kart/kart.ts",
+      "offset": 1341,
+      "remove": 0,
+      "insert": "  cpuItemPolicy?: CpuItemPolicy,\n"
+    },
+    {
+      "path": "packages/game/src/kart/kart.ts",
+      "offset": 3020,
+      "remove": 0,
+      "insert": "          cpuItemPolicy,\n"
+    },
+    {
+      "path": "packages/game/src/kart/kart.ts",
+      "offset": 3450,
+      "remove": 0,
+      "insert": "        cpuItemPolicy,\n"
+    },
+    {
+      "path": "packages/game/src/kart/kart.ts",
+      "offset": 5063,
+      "remove": 0,
+      "insert": "  cpuItemPolicy?: CpuItemPolicy,\n"
+    },
+    {
+      "path": "packages/game/src/kart/kart.ts",
+      "offset": 5732,
+      "remove": 0,
+      "insert": ", cpuItemPolicy"
+    },
+    {
+      "path": "packages/game/src/kart/kart.ts",
+      "offset": 6339,
+      "remove": 0,
+      "insert": "        cpuItemPolicy,\n"
+    },
+    {
+      "path": "packages/game/src/kart/kart.ts",
+      "offset": 6731,
+      "remove": 0,
+      "insert": "      cpuItemPolicy,\n"
+    },
+    {
+      "path": "packages/game/src/session.ts",
+      "offset": 118,
+      "remove": 0,
+      "insert": "  type CpuItemPolicy,\n"
+    },
+    {
+      "path": "packages/game/src/session.ts",
+      "offset": 2707,
+      "remove": 0,
+      "insert": "  cpuItemPolicy?: CpuItemPolicy;\n"
+    },
+    {
+      "path": "packages/game/src/session.ts",
+      "offset": 7033,
+      "remove": 0,
+      "insert": "      // A catch-up longer than the finish grace may replay this interval.\n      // Keep that pass purely native rather than consume a one-shot decision twice.\n      elapsedMs - this.race.elapsedMs <= finishGraceMs ? this.cpuItemPolicy : undefined,\n"
+    }
+  ]
+}
