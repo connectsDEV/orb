@@ -101,7 +101,8 @@ test('two kart seats share one Room through an item commit, takeover and handbac
   const spectator = await join('spectator');
   async function claim(client, seatId) {
     const { result: offer } = await creator.request('offer', { seatId, memberId: client.memberId, expiresAtMs: 2000 });
-    assert.deepEqual((await client.poll()).filter(event => event.result.name === 'offer').map(event => event.result.value), [offer]);
+    const batch = (await client.poll()).map(event => event.result);
+    assert.deepEqual(batch, [{ name: 'offer', value: offer }]);
     return (await client.request('claim', { offerId: offer.offerId })).result;
   }
   const first = await claim(original, 'rival');
@@ -188,6 +189,10 @@ test('two kart seats share one Room through an item commit, takeover and handbac
 
   assert.deepEqual((await creator.request('revoke', takeover)).result, { status: 'vacant' });
   await advance(5, [await sendFrame(wing, other, 4, right)], { rival: 0.5, wing: 2 });
+  // Drain and check the former holder's revocation before requesting a fresh offer.
+  for (const { result } of await original.poll()) {
+    assert.deepEqual(result, { name: 'projection', value: projection(null) });
+  }
   const handback = await claim(original, 'rival');
   assert(handback.generation > takeover.generation);
   await checkTransfer(original, handback);
