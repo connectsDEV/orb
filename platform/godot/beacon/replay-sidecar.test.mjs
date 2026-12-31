@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { beacon } from '../../room/beacon/local.mjs';
 import { createPlayerGateway } from '../player-gateway.mjs';
+import { pairedAdmissions } from './paired-room.mjs';
+import { ROOM_VERSION } from '../wire.mjs';
 import { memoryWebSocket } from '../test-carriers.mjs';
 import { openSidecarBeacon } from './replay-sidecar.mjs';
 import { checkBeaconPair } from './paired-evidence.mjs';
@@ -121,11 +123,11 @@ test('offline Beacon replay feeds real public replies and effects into the paire
   });
 });
 
-async function createdRoom(t, withholdOutcomeResponses) {
+async function createdRoom(t, withholdOutcomeResponses, wrapExchange) {
   const directory = await mkdtemp(join(tmpdir(), 'orbit-godot-beacon-'));
   const startMs = 1_700_000_000_000;
   let now = startMs;
-  const room = await openSidecarBeacon({ directory, startMs, clock: () => now, withholdOutcomeResponses });
+  const room = await openSidecarBeacon({ directory, startMs, clock: () => now, withholdOutcomeResponses, wrapExchange });
   t.after(async () => { await room.stop(); await rm(directory, { recursive: true, force: true }); });
   const { scope } = await room.create();
   return { room, scope, startMs, async nextTurn() { now += 3000; await room.advance(scope); } };
@@ -174,6 +176,60 @@ test('an interruption after proposal cannot commit the explicitly withheld inten
   assert.deepEqual(await room.effects(scope), []);
 });
 
+test('the paired gateway keeps a single admission through refused and interrupted joins', { timeout: 5000 }, async t => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const registered = Promise.withResolvers();
+  const { room, scope, startMs } = await createdRoom(t, false, exchange => async (request, signal) => {
+    if (request.op === 'membership' && request.data.change === 'join') {
+      entered.resolve();
+      await release.promise;
+    }
+    return exchange(request, signal);
+  });
+  const participants = pairedAdmissions(name => room.admit(scope, name, startMs + 1000));
+  const { admission } = participants.invitation('Dee');
+  async function join(data) {
+    const gateway = room.connect('Dee', undefined, ({ url, token }) => createPlayerGateway({
+      url, scope, authorize: () => token,
+      beginJoin(_connection, request) {
+        const commit = participants.beginJoin('Dee', request);
+        return memberId => { commit(memberId); registered.resolve(memberId); };
+      },
+    }));
+    const Socket = memoryWebSocket(gateway.accept);
+    const player = new Socket('wss://player.invalid/room');
+    t.after(() => player.close());
+    await once(player, 'open');
+    const authenticated = once(player, 'message');
+    player.send(JSON.stringify({ op: 'authenticate', token: 'fixture-player' }));
+    await authenticated;
+    const closed = once(player, 'close');
+    player.send(JSON.stringify({ id: 'join', request: { version: ROOM_VERSION, scope, op: 'join', data } }));
+    return { player, closed };
+  }
+  try {
+    for (const data of [{ ...beacon, admission: 'wrong' }, { ...beacon, admission, extra: true },
+      { ...beacon, admission, definitionVersion: 'wrong' }]) {
+      await (await join(data)).closed;
+      assert.equal(participants.invitation('Dee').admission, admission);
+    }
+    const { player, closed } = await join({ ...beacon, admission });
+    await entered.promise;
+    player.close();
+    await closed;
+    assert.throws(() => participants.invitation('Dee'), { code: 'unavailable' });
+    release.resolve();
+    const memberId = await registered.promise;
+    assert.deepEqual(participants.invitation('Dee'), { memberId, admission: null });
+    const replacement = room.connect('Dee');
+    const resumed = await replacement.request('resume', { ...beacon, memberId, after: null }, scope);
+    assert.equal(resumed.result.memberId, memberId);
+    const offer = await room.operator.request('offer', { seatId: 'R', memberId, expiresAtMs: startMs + 1000 });
+    const claim = await replacement.request('claim', { offerId: offer.result.offerId });
+    assert.deepEqual(claim.result, { seatId: 'R', generation: 1 });
+  } finally { release.resolve(); }
+});
 test('the player gateway resumes the same seated member without a delivery cursor', { timeout: 5000 }, async t => {
   const { room, client, scope } = await seatedRoom(t, { principal: 'Dee' });
   const { memberId } = client;

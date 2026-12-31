@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { BROWSER_PLAYER_PATH } from '../browser-player.mjs';
-import { requireThat } from '../wire.mjs';
+import { fields, ROOM_VERSION, requireThat } from '../wire.mjs';
+import { beacon } from '../../room/beacon/definition.mjs';
 import { openSidecarBeacon } from './replay-sidecar.mjs';
 
 async function peerAssets() {
@@ -35,8 +36,13 @@ export function pairedAdmissions(admit) {
       if (!admissions.has(name)) admissions.set(name, admit(name));
       return { admission: admissions.get(name) };
     },
-    beginJoin(name) {
-      requireThat(!members.has(name) && admissions.delete(name), 'unavailable');
+    beginJoin(name, request) {
+      requireThat(fields(request, 'version', 'op', 'scope', 'data') && request.version === ROOM_VERSION &&
+        request.op === 'join' && fields(request.data, 'gameId', 'definitionVersion', 'admission'));
+      const { gameId, definitionVersion, admission } = request.data;
+      requireThat(gameId === beacon.gameId && definitionVersion === beacon.definitionVersion, 'unsupported_game');
+      requireThat(admissions.has(name) && admissions.get(name) === admission, 'forbidden');
+      admissions.delete(name);
       members.set(name, null);
       return memberId => {
         requireThat(members.get(name) === null, 'unavailable');
@@ -59,17 +65,17 @@ export async function openPairedRoom({ directory, transport, gameFactory, deskto
   let elapsed = 0;
   const clock = () => startMs + elapsed;
   let scope;
-  const seats = pairedAdmissions(name => local.admit(scope, name, startMs + 45_000));
+  const participants = pairedAdmissions(name => local.admit(scope, name, startMs + 45_000));
   const local = await openSidecarBeacon({ directory, startMs, clock, idleMs: 51_000 }, gameFactory, {
     ...transport,
-    pairedPlayer: { assets, desktop, beginJoin: seats.beginJoin },
+    pairedPlayer: { assets, desktop, beginJoin: participants.beginJoin },
   });
   try {
     scope = (await local.create()).scope;
     return Object.freeze({
       async invite(name, target = 'browser') {
         requireThat(['Ada', 'Bo', 'Cy', 'Dee'].includes(name) && elapsed < 45_000);
-        const access = seats.invitation(name);
+        const access = participants.invitation(name);
         invitations.get(name)?.();
         const { handle, release, origin, socketUrl } = local.pair(name, target);
         invitations.set(name, release);
@@ -81,7 +87,7 @@ export async function openPairedRoom({ directory, transport, gameFactory, deskto
         return { endpoint: socketUrl, handle, scope, admission: access.admission };
       },
       async offer(name, seatId) {
-        const memberId = seats.member(name);
+        const memberId = participants.member(name);
         requireThat(memberId && ['L', 'R'].includes(seatId));
         await local.operator.request('offer', { memberId, seatId, expiresAtMs: clock() + 2500 }, scope);
       },
@@ -94,7 +100,7 @@ export async function openPairedRoom({ directory, transport, gameFactory, deskto
       async stop() {
         for (const release of invitations.values()) release();
         invitations.clear();
-        seats.clear();
+        participants.clear();
         await local.stop();
       },
     });

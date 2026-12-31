@@ -60,7 +60,7 @@ export function createPlayerGateway({ url, scope, authorize, beginJoin, availabl
             allowed.has(message.request.op) && scopeValid(message.request.scope) && same(message.request.scope, scope))), 'forbidden');
           // A committed admission belongs to the participant, not the socket.
           // Let its bounded response finish even if the page disappears.
-          const commitJoin = !poll && message.request.op === 'join' && beginJoin?.(abort.signal);
+          const commitJoin = !poll && message.request.op === 'join' && beginJoin?.(abort.signal, message.request);
           const response = await call(poll ? '/events' : '/command', credential, {
             method: poll ? 'GET' : 'POST', body: poll ? undefined : encode(message.request),
             signal: commitJoin ? AbortSignal.timeout(timeoutMs) : signal(),
@@ -75,7 +75,7 @@ export function createPlayerGateway({ url, scope, authorize, beginJoin, availabl
             const memberId = messages.at(-1)?.result?.memberId;
             if (id(memberId)) commitJoin(memberId);
           }
-          if (!closed) send({ id: message.id, messages });
+          send({ id: message.id, messages });
         } catch (error) {
           if (!credential) {
             try { send({ op: 'authenticate', error: 'forbidden' }); }
