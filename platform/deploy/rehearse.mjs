@@ -33,19 +33,19 @@ async function denied(work, code = 'unavailable') {
   throw new Error('Unexpected authority acceptance');
 }
 
-async function exercise(directory, bundle, admission, tls, WebSocketServer, onView) {
-  const { tenantId, gameId } = bundle.plan.snapshot.scope;
-  const build = { projectId: `${tenantId}/${gameId}`, buildId: admission.artifact };
-  const report = { artifact: admission.artifact, epochs: [], phases: [], verifiedUpgrades: 0,
+export async function exerciseAdmission({ directory, scope: { tenantId, gameId }, artifact, tls,
+  WebSocketServer, onView, onReady, foreign }) {
+  const build = { projectId: `${tenantId}/${gameId}`, buildId: artifact };
+  const report = { artifact, epochs: [], phases: [], verifiedUpgrades: 0,
     submissions: 0 };
   const { port1: notices, port2: inbox } = new MessageChannel();
   const player = openParticipant(inbox, onView);
   const startMs = 1700000000000;
-  let now = startMs, simulation, host, connection;
+  let now = startMs, opening, simulation, host, connection;
   const clock = () => now;
   const game = { ...beaconDefinition(async ({ scope }) => {
-    simulation ??= await openSimulation({ directory, scope, startMs, clock, tls, WebSocketServer, report, notices });
-    return simulation.exchange;
+    opening ??= openSimulation({ directory, scope, startMs, clock, tls, WebSocketServer, report, notices, foreign });
+    return (await opening).exchange;
   }), ...build };
   const open = () => createRoomHost({ filename: join(directory, 'room.sqlite'), games: [game], clock, exchangeTimeoutMs: 10000 });
   function connect() {
@@ -65,6 +65,7 @@ async function exercise(directory, bundle, admission, tls, WebSocketServer, onVi
     host = open();
     const operator = connectLocal(host, { ...build, role: 'host', principal: 'operator' });
     const { scope } = await operator.request('create', beacon);
+    simulation = await opening;
     report.scope = scope;
     simulation.confirm(await host.checkpoint(scope));
     await host.advance(scope);
@@ -82,6 +83,14 @@ async function exercise(directory, bundle, admission, tls, WebSocketServer, onVi
     await host.acknowledge(scope, submissionId, outcome);
     report.checkpoint = await host.checkpoint(scope);
     simulation.confirm(report.checkpoint);
+    if (onReady) await onReady({
+      async snapshot() {
+        const { result } = await player.request('snapshot', {});
+        return result.public;
+      },
+      effects: () => simulation.effects().length,
+      refuseForeign: simulation.refuseForeign,
+    });
     await simulation.drop();
     report.frozenSubmit = await denied(() => simulation.attemptSubmit(false));
 
@@ -109,7 +118,9 @@ async function exercise(directory, bundle, admission, tls, WebSocketServer, onVi
   } finally {
     try { await host?.shutdown(); }
     finally {
-      try { await simulation?.close(); }
+      // The host can time out while the broker is still starting. Close it if it opens;
+      // failed starts already clean up in openSimulation.
+      try { await opening?.then(opened => opened.close(), () => {}); }
       finally { notices.close(); player.close(); }
     }
   }
@@ -123,8 +134,10 @@ export async function rehearseBeacon({ onView } = {}) {
       deployment.build(bundle, bundle.digest);
       deployment.activate(bundle, bundle.digest);
       const admission = deployment.admit();
-      try { return await exercise(directory, bundle, admission, await issueTLS(), WebSocketServer, onView); }
-      finally { admission.end(); }
+      try {
+        return await exerciseAdmission({ directory, scope: bundle.plan.snapshot.scope, artifact: admission.artifact,
+          tls: await issueTLS(), WebSocketServer, onView });
+      } finally { admission.end(); }
     } finally { await deployment.close(); }
   });
 }

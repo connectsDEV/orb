@@ -7,7 +7,7 @@ import { requestValid, requireThat, RoomError } from '../godot/wire.mjs';
 import { beacon, createBeaconGame, openBeaconGameStore } from '../room/beacon/index.mjs';
 
 /** One disposable room. Broker-to-fork assignment; the engine receives room requests only. */
-export async function openSimulation({ directory, scope, startMs, clock, tls, WebSocketServer, report, notices }) {
+export async function openSimulation({ directory, scope, startMs, clock, tls, WebSocketServer, report, notices, foreign }) {
   const losses = new EventEmitter();
   const authority = openAuthorityBroker({ filename: join(directory, 'authority.sqlite'), scope, profile: beacon,
     callMs: 3000, onInterruption(status) {
@@ -15,8 +15,7 @@ export async function openSimulation({ directory, scope, startMs, clock, tls, We
       notices.postMessage(status);
       losses.emit('loss');
     } });
-  const checkpoint = openBeaconGameStore(join(directory, 'cut.sqlite'));
-  let listener, current, engine, store, originalGrant, submitted;
+  let checkpoint, listener, current, engine, store, originalGrant, submitted;
   const guard = work => authority.withReady((signal, lease) => lease.persist(work));
   function dispatch(request, epoch) {
     requireThat(epoch === authority.epoch && requestValid(request, scope), 'stale');
@@ -56,6 +55,17 @@ export async function openSimulation({ directory, scope, startMs, clock, tls, We
     const timer = setTimeout(() => peer.kill(), 6000);
     return { peer, closed, attached: handshake.finally(() => clearTimeout(timer)) };
   }
+  async function refuseAssignment(assignment) {
+    const probe = launch(assignment);
+    try {
+      const status = await probe.attached;
+      requireThat(status === 'forbidden', 'unavailable');
+      return status;
+    } finally {
+      probe.peer.kill();
+      await probe.closed;
+    }
+  }
   async function stopPeer() {
     if (current) {
       current.peer.kill();
@@ -69,12 +79,16 @@ export async function openSimulation({ directory, scope, startMs, clock, tls, We
   async function attach({ staleEpoch, missingCut = false } = {}) {
     await stopPeer();
     const assignment = authority.issueGrant();
-    if (assignment.epoch === 1) originalGrant = assignment;
+    if (assignment.epoch === 1) {
+      originalGrant = assignment;
+      if (foreign) {
+        report.foreignGrant = await foreign(assignment);
+        requireThat(report.foreignGrant === 'forbidden', 'unavailable');
+      }
+    }
     if (staleEpoch) {
-      current = launch(originalGrant);
-      try { report.staleGrant = await current.attached; }
-      finally { await stopPeer(); originalGrant = undefined; }
-      requireThat(report.staleGrant === 'forbidden', 'unavailable');
+      try { report.staleGrant = await refuseAssignment(originalGrant); }
+      finally { originalGrant = undefined; }
     }
     report.epochs.push(assignment.epoch);
     store = openBeaconGameStore(':memory:');
@@ -88,16 +102,20 @@ export async function openSimulation({ directory, scope, startMs, clock, tls, We
     try { authority.close(); }
     finally {
       try { await listener?.close(); }
-      finally { await stopPeer(); checkpoint.close(); }
+      finally {
+        try { await stopPeer(); }
+        finally { checkpoint?.close(); }
+      }
     }
   }
   try {
+    checkpoint = openBeaconGameStore(join(directory, 'cut.sqlite'));
     listener = await listenBeaconWss({ ...tls, WebSocketServer, acceptGame: authority.accept,
       acceptPlayer: socket => socket.close(1008, 'unavailable') });
     await attach();
   } catch (error) { await close(); throw error; }
   return {
-    exchange: authority.exchange, attach, close,
+    exchange: authority.exchange, attach, close, refuseForeign: refuseAssignment,
     confirm(cut) {
       authority.withSession((signal, lease) => lease.persist(() => {
         engine.confirmCheckpoint(cut);

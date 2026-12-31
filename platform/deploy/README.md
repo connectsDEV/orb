@@ -73,3 +73,13 @@ The command prints participant views to stderr and the final report to stdout. `
 After one committed push and a confirmed cut the exercise kills the sidecar, attempts the old assignment, injects a stale epoch on an event-bearing input response, restores fresh game state from the confirmed cut, resumes the participant and checks the original receipt. Losing the cut must interrupt, not award a result. No reward, payment, billing or signing system is connected. This is process separation for trusted local code, **not** VM isolation, a native engine, remote failover, or a managed availability claim.
 
 Ordinary focused checks: `node --test platform/deploy/deploy.test.mjs`. The controlled fixture does not count as the required developer-supplied non-showcase project, two-build review and rollback rehearsal.
+
+## Two reviewed projects on local workerd
+
+With a separate local grant, the same TLS prerequisites and the [pinned standalone executable](../releases/README.md), run from Orbit:
+
+```sh
+BAGLE_DEPLOY_TLS_TEST=1 BAGLE_BEACON_WORKERD="$WORKERD_EXE" node platform/deploy/managed.mjs
+```
+
+Use an absolute executable path. The private host checks both preview stages over loopback and runs only the reviewed Beacon revisions. Beta stays connected while Alpha rolls back new joins, drains the previous build, recovers a turn, loses its checkpoint and is suspended, restored and deleted. The JSON report contains artifact digests and public outcomes, not access grants. The room simulation and release worker have separate state. Tenant backup restores registrations, not release bytes or game saves. This exercise does not deploy a service or establish hostile-code isolation or hard CPU limits.
