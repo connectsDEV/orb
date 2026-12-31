@@ -29,7 +29,7 @@ For byte-level review, append `--output artifacts/kart-source-ce4a874e/overlay` 
 
 ## Continuous two-seat Room check
 
-[#189](https://github.com/brianzilla/orbit/issues/189) starts from the source-only [review base `1734a96f`](https://github.com/brianzilla/orbit/commit/1734a96f3cee53c7d28a4a9ac2465d2e81c74dca): the adapter and focused boundary cases existed, but there was no sustained two-seat handoff through the public Room. The [added test](handoff.test.mjs) leaves Room, the kart adapter, and the native overlay unchanged. The deterministic game-port fixture lives only in the private test, not in a package or export. It records incoming control frames, keeps signed steering counters, and spends a synthetic item charge on a tick. Those counters are not kart positions or physics.
+[Exercise kart handoff through the public Room without an engine](https://github.com/brianzilla/orbit/issues/189) starts from the source-only [review base `1734a96f`](https://github.com/brianzilla/orbit/commit/1734a96f3cee53c7d28a4a9ac2465d2e81c74dca). The kart game harness had focused boundary checks but no sustained two-seat handoff through the public Room. The [added test](handoff.test.mjs) leaves Room, the harness and the native overlay unchanged. Its private game-port fixture records control frames, totals steering inputs and spends a synthetic item charge on a tick. Those totals are not kart positions or physics.
 
 From the repository root with Node 26.13.1, run `node entry/link.mjs` once in a clean checkout to resolve the first-party packages, then:
 
