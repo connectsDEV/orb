@@ -102,7 +102,9 @@ function successful(messages) {
   return reply;
 }
 
-test('replayed signal checkpoint identifies the cut without erasing later committed moves', () => {
+const lightOnce = (lease, observed) => ({ ...lease.result, revision: observed.result.revision, key: cutKey, choice: { light: 1 } });
+
+function checkCheckpoint() {
   const exchange = definition.exchange();
   const call = (op, data) => exchange(request(op, data)).result;
   const seat = { seatId: 'signal', generation: 1 };
@@ -116,15 +118,19 @@ test('replayed signal checkpoint identifies the cut without erasing later commit
   assert.deepEqual(call('restore', cut), { restored: true });
   assert.deepEqual(call('project', keeper).public, { lamps: 1 });
   assert.deepEqual(call('lookup', { submissionId: 'lamp' }), { status: 'applied' });
-});
+}
 
-test('a fresh Signal Stack room restores a leased seat, its pending wake and exact outcome', async t => {
+async function checkJournal() {
   const db = new DatabaseSync(':memory:');
   const rooms = [];
-  t.after(async () => {
-    for (const room of rooms) await room.dispose();
-    db.close();
-  });
+  try { await restoreSignal(db, rooms); }
+  finally {
+    try { for (const room of rooms) await room.dispose(); }
+    finally { db.close(); }
+  }
+}
+
+async function restoreSignal(db, rooms) {
   const storage = openLocalConditionalStorage(db);
   let now = startMs;
   const acquire = async () => {
@@ -145,7 +151,7 @@ test('a fresh Signal Stack room restores a leased seat, its pending wake and exa
     request('offer', { memberId, seatId: 'signal', expiresAtMs }))).result;
   const lease = successful(await peer.command(request('claim', { offerId })));
   const observed = successful(await peer.command(request('observe')));
-  const action = { ...lease.result, revision: observed.result.revision, key: cutKey, choice: { light: 1 } };
+  const action = lightOnce(lease, observed);
   const proposal = successful(await peer.command(request('action', action))).result;
   assert.equal(proposal.status, 'proposed');
   const recovered = await acquire();
@@ -158,11 +164,19 @@ test('a fresh Signal Stack room restores a leased seat, its pending wake and exa
   assert.deepEqual(resumed.result.projection.public, { lamps: 1 });
   assert.deepEqual(successful(await replacement.command(request('action', action))).result,
     { submissionId: proposal.submissionId, status: 'applied' });
-});
+}
+
+if (!authorized) {
+  test('replayed signal checkpoint identifies the cut without erasing later committed moves', checkCheckpoint);
+  test('a fresh Signal Stack room restores a leased seat, its pending wake and exact outcome', checkJournal);
+}
 
 test('conditional room owned process cut after action commit', {
   skip: !authorized && 'Requires the separately approved owned-process cut command', timeout: 12_000,
 }, async t => {
+  // Sequential prerequisites inside this test, not independent runner jobs.
+  checkCheckpoint();
+  await checkJournal();
   const Ws = await pinnedWebSocket();
   const directory = await mkdtemp(join(tmpdir(), 'orbit-room-process-cut-'));
   const resources = [];
@@ -184,7 +198,7 @@ test('conditional room owned process cut after action commit', {
   const observed = successful(await player.send('observe'));
   assert.deepEqual(observed.result.public, { lamps: 0 });
   assert.deepEqual(observed.result.choices, [{ light: 1 }, { light: 2 }]);
-  const action = { ...lease.result, revision: observed.result.revision, key: cutKey, choice: { light: 1 } };
+  const action = lightOnce(lease, observed);
 
   const before = await initial.control('status');
   assert.ok(before.wake > startMs + 1);
