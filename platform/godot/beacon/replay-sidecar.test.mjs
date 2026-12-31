@@ -19,9 +19,12 @@ test('offline Beacon replay feeds real public replies and effects into the paire
   assert.equal(createHash('sha256').update(bytes).digest('hex'), '66167819ac454f87768b5f7dc69027fb058b3e41d38606affb77d8608874ffc8');
   const pin = JSON.parse(bytes);
   const { expected, evidence } = await replayOfflineBeaconEvidence(pin);
-  assert.deepEqual(evidence.report.deliveries.main.Dee, { rpc: 0, outcomes: 0 });
   assert.deepEqual(checkBeaconPair(pin, expected, evidence), { kind: 'offline', target: null });
 
+  const projectionAt = (capture, name, kind, at) => {
+    const { result } = capture.clients[name].find(frame => frame.kind === kind && frame.at === at).envelope;
+    return kind === 'resume' ? result.projection : result;
+  };
   const adaSnapshot = evidence.clients.Ada.find(({ kind, at }) => kind === 'snapshot' && at === 3000);
   const cases = [
     ['wrong room', copy => { copy.run.scope.roomId = 'different-room'; }, /run identity/],
@@ -45,6 +48,32 @@ test('offline Beacon replay feeds real public replies and effects into the paire
     ['missing receipt', copy => {
       copy.clients.Ada = copy.clients.Ada.filter(frame => frame.kind !== 'outcome');
     }, /applied receipts/],
+    ['spectator inspection substituted for a seated inspection', copy => {
+      copy.clients.Bo.find(frame => frame.kind === 'snapshot' && frame.at === 120).envelope.result =
+        projectionAt(copy, 'Dee', 'snapshot', 120);
+    }, /inspection seat/],
+    ['incomplete draining board', copy => {
+      delete projectionAt(copy, 'Bo', 'snapshot', 3120).public.R;
+    }, /inspection board/],
+    ['incomplete private inspection', copy => {
+      delete projectionAt(copy, 'Bo', 'snapshot', 120).private.distanceToHome;
+    }, /seat projection/],
+    ['other seat intent on resume', copy => {
+      projectionAt(copy, 'Ada', 'resume', 3230).private.intent = projectionAt(copy, 'Cy', 'snapshot', 3280).private.intent;
+    }, /reconnect private intent/],
+    ['earlier turn intent on resume', copy => {
+      projectionAt(copy, 'Ada', 'resume', 3230).private.intent = projectionAt(copy, 'Ada', 'snapshot', 120).private.intent;
+    }, /reconnect private intent/],
+    ['missing own intent after resume', copy => {
+      projectionAt(copy, 'Cy', 'resume', 6300).private.intent = null;
+    }, /reconnect private intent/],
+    ['missing delivery report', copy => { delete copy.report.deliveries; }, /delivery evidence/],
+    ['spectator directed delivery', copy => { copy.report.deliveries.main.Dee.rpc = 1; }, /delivery evidence/],
+    ['contradictory receipt count', copy => { copy.report.deliveries.main.Ada.outcomes = 0; }, /delivery evidence/],
+    ['missing captured directed delivery', copy => {
+      copy.clients.Ada = copy.clients.Ada.filter(frame => frame.kind !== 'intentRecorded');
+    }, /delivery evidence/],
+    ['reverse spectator delivery', copy => { copy.report.deliveries.reverse.Dee.rpc = 1; }, /delivery evidence/],
   ];
   for (const [name, alter, error] of cases) await t.test(name, () => {
     const copy = structuredClone(evidence);

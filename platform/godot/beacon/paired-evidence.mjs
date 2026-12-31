@@ -27,8 +27,8 @@ function pairedSources(run, active) {
  * (for a paired trial) exact runtime/artifact identities. Evidence never grants execution permission.
  *
  * clients[principal] is an ordered stream of { at, kind, source, envelope } records from public
- * replies and outcome events, at fixture milliseconds relative to the pinned room clock. Record join,
- * resume, action, outcome, initial/resolve snapshots for each member, and the fixture inspect snapshots.
+ * replies and directed events, at fixture milliseconds relative to the pinned room clock. Record join,
+ * resume, action, outcome, intentRecorded, initial/resolve snapshots for each member, and the fixture inspect snapshots.
  * An action also includes { action: { key, choice, seatId, generation } }, using the fixture alias for the
  * actual request key; omit request credentials, admissions and endpoints. For the two paired clients,
  * initial/resolve snapshots include the independently observed UI surface:
@@ -54,11 +54,11 @@ export function checkBeaconPair(pin, expected, evidence) {
   const frames = new Map();
   const eventIds = new Set();
   const members = new Set();
-  const outcomes = [];
+  const deliveries = [];
   const frameKey = (name, kind, at) => `${name}/${kind}/${at}`;
   for (const name of names) {
     assert(Array.isArray(evidence.clients[name]), 'invalid client evidence');
-    let member, epoch = 0, sequence = 0, lastAt = 0;
+    let member, catchup, epoch = 0, sequence = 0, lastAt = 0;
     for (const frame of evidence.clients[name]) {
       const { at, kind, source, envelope } = frame;
       assert(fields(frame, ['at', 'kind', 'source', 'envelope', ...(kind === 'action' ? ['action'] : [])],
@@ -80,18 +80,29 @@ export function checkBeaconPair(pin, expected, evidence) {
           members.add(member = result.memberId);
         } else assert(member && result.memberId === member, 'Beacon reconnect changed member');
       } else assert(member, 'Beacon observation before join');
-      assert(int(envelope.epoch, 1) && int(envelope.sequence, 1) &&
-        (attaching ? envelope.epoch > epoch : envelope.epoch === epoch && envelope.sequence > sequence), 'stale Beacon cursor');
-      ({ epoch, sequence } = envelope);
-      if (kind === 'outcome') {
-        assert(envelope.result?.name === 'outcome', 'invalid Beacon outcome event');
-        outcomes.push({ name, at, receipt: envelope.result.value });
+      const directed = kind === 'outcome' || kind === 'intentRecorded';
+      assert(int(envelope.epoch, 1) && int(envelope.sequence, 1), 'invalid Beacon cursor');
+      // The public SDK delivers catch-up events before it returns the resume reply.
+      if (catchup) {
+        assert((directed || kind === 'resume') && at === catchup.at && envelope.epoch === catchup.epoch &&
+          envelope.sequence > catchup.sequence, 'stale Beacon cursor during catch-up');
+        catchup = kind === 'resume' ? undefined : { at, epoch: envelope.epoch, sequence: envelope.sequence };
+      } else if (directed && envelope.epoch > epoch) {
+        catchup = { at, epoch: envelope.epoch, sequence: envelope.sequence };
+      } else {
+        assert(attaching ? envelope.epoch > epoch : envelope.epoch === epoch && envelope.sequence > sequence, 'stale Beacon cursor');
+      }
+      if (!catchup) ({ epoch, sequence } = envelope);
+      if (directed) {
+        assert(fields(envelope.result, ['name', 'value']) && envelope.result.name === kind, 'invalid Beacon directed event');
+        deliveries.push({ name, at, kind, value: envelope.result.value });
       } else {
         const key = frameKey(name, kind, at);
         assert(!frames.has(key), 'duplicate Beacon observation');
         frames.set(key, frame);
       }
     }
+    assert(!catchup, 'Beacon catch-up is missing its resume reply');
   }
 
   function take(name, kind, at) {
@@ -104,8 +115,9 @@ export function checkBeaconPair(pin, expected, evidence) {
 
   function projection(view) {
     assert(fields(view, snapshotFields) && Array.isArray(view.choices) && int(view.revision) &&
+      view.choices.every(choice => choice === 'push' || choice === 'hold') && new Set(view.choices).size === view.choices.length &&
       (view.deadlineMs === null || int(view.deadlineMs)), 'invalid Beacon projection');
-    if (view.authority === null) same([view.private, view.choices], [null, []], 'spectator received seat data');
+    if (view.authority === null) same([view.private, view.choices, view.revision, view.deadlineMs], [null, [], 0, null], 'spectator received seat data');
     else assert(authorityValid(view.authority) && fields(view.private, ['distanceToHome', 'intent']), 'invalid Beacon seat projection');
     return view;
   }
@@ -114,14 +126,25 @@ export function checkBeaconPair(pin, expected, evidence) {
     return holder === 'spectator' ? null : { seatId: holders.get(holder), generation: Number(holder.split(':')[1]) };
   }
 
+  function holderOn(board, name) {
+    return principalOf(board.L) === name ? board.L : principalOf(board.R) === name ? board.R : 'spectator';
+  }
+
+  function checkView(view, board, holder, intent, label) {
+    projection(view);
+    same(view.public, board, `Beacon ${label} board differs`);
+    const seat = authority(holder);
+    same(view.authority, seat, `Beacon ${label} seat differs`);
+    if (seat) {
+      same(view.private.distanceToHome, Math.abs(board.position - pin.endpoints[seat.seatId]), `Beacon ${label} distance differs`);
+      same(view.private.intent, intent, `Beacon ${label} private intent differs`);
+    } else assert(intent === null, `Beacon ${label} spectator has an expected intent`);
+  }
+
   function board(at, expectedBoard) {
     for (const name of names) {
-      const { envelope, surface } = take(name, 'snapshot', at);
-      const view = projection(envelope.result);
-      same(view.public, expectedBoard, 'Beacon public board differs');
-      const holder = ['L', 'R'].map(seat => expectedBoard[seat]).find(binding => principalOf(binding) === name);
-      same(view.authority, authority(holder ?? 'spectator'), 'Beacon displayed seat authority differs');
-      assert(view.private?.intent == null, 'Beacon resolved board contains an intent');
+      const { envelope: { result: view }, surface } = take(name, 'snapshot', at);
+      checkView(view, expectedBoard, holderOn(expectedBoard, name), null, 'resolved');
       if (pair?.has(name)) {
         const { resolvedTurn, ...displayedBoard } = expectedBoard;
         assert(surface?.visibility === 'foreground', 'Beacon visible sample is missing or hidden');
@@ -136,15 +159,23 @@ export function checkBeaconPair(pin, expected, evidence) {
   const submissions = new Map();
   const submissionIds = new Set();
   const appliedAt = new Map();
+  const intents = new Map();
+  const commit = key => {
+    const { id: submissionId, holder, choice } = submissions.get(key);
+    intents.set(holder, { submissionId, choice, status: 'applied' });
+  };
   for (const [at, op, a, b, c, d, winner] of pin.steps) {
     if (op === 'resolve') {
       currentBoard = { resolvedTurn: a, turn: a + (winner === null ? 1 : 0), position: b, L: c, R: d, winner };
+      intents.clear();
       board(at, currentBoard);
+    } else if (op === 'revoke') {
+      currentBoard[holders.get(a)] = b;
+      intents.delete(a);
     } else if (op === 'claim') currentBoard[b] = c;
     else if (op === 'resume') {
-      const resumed = projection(take(a, 'resume', at).envelope.result.projection);
-      same(resumed.authority, authority(b), 'Beacon reconnect seat differs');
-      same(resumed.public, currentBoard, 'Beacon reconnect board differs');
+      const { projection: resumed } = take(a, 'resume', at).envelope.result;
+      checkView(resumed, currentBoard, b, intents.get(b) ?? null, 'reconnect');
     } else if (op === 'action') {
       const frame = take(principalOf(a), 'action', at);
       same(frame.action, { key: b, choice: c, ...authority(a) }, 'Beacon action binding differs');
@@ -159,22 +190,54 @@ export function checkBeaconPair(pin, expected, evidence) {
       else {
         assert(!submissionIds.has(result.submissionId), 'reused Beacon submission');
         submissionIds.add(result.submissionId);
-        submissions.set(b, { id: result.submissionId, holder: a });
+        submissions.set(b, { id: result.submissionId, holder: a, choice: c, turn: currentBoard.turn });
       }
-    } else if (op === 'acknowledge' && b === 'applied' && !appliedAt.has(a)) appliedAt.set(a, at);
-    else if (op === 'inspect') {
-      const { private: privateView } = projection(take(a, 'snapshot', at).envelope.result);
-      same(privateView?.intent ?? null, b === null ? null : { submissionId: submissions.get(b)?.id, choice: c, status: d }, 'Beacon private intent differs');
+    } else if (op === 'commit') commit(a);
+    else if (op === 'acknowledge') {
+      if (b === 'applied' && !appliedAt.has(a)) {
+        appliedAt.set(a, at);
+        commit(a);
+      } else if (b === 'rejected') {
+        const seat = holders.get(submissions.get(a).holder);
+        if (currentBoard[seat] === 'draining') currentBoard[seat] = 'vacant';
+      }
+    } else if (op === 'inspect') {
+      const intent = b === null ? null : { submissionId: submissions.get(b)?.id, choice: c, status: d };
+      checkView(take(a, 'snapshot', at).envelope.result, currentBoard, holderOn(currentBoard, a), intent, 'inspection');
     }
   }
   assert(frames.size === 0, 'unexpected Beacon observations');
   same(evidence.committed, pin.effects.map(([key, holder]) => [submissions.get(key)?.id, holder]), 'Beacon committed effects differ');
-  const applied = new Map(pin.effects.map(([key, holder]) => [submissions.get(key)?.id, { name: principalOf(holder), at: appliedAt.get(key) }]));
-  for (const { name, at, receipt } of outcomes) {
-    const match = applied.get(receipt?.submissionId);
-    assert(fields(receipt, ['submissionId', 'status']) && receipt.status === 'applied' && match?.name === name && at >= match.at, 'unexpected or misdirected Beacon receipt');
-    applied.delete(receipt.submissionId);
+  const applied = new Map(pin.effects.map(([key, holder]) => {
+    const { id, turn } = submissions.get(key);
+    return [id, { name: principalOf(holder), at: appliedAt.get(key), seatId: holders.get(holder), turn }];
+  }));
+  const counts = () => Object.fromEntries(names.map(name => [name, { rpc: 0, outcomes: 0 }]));
+  const main = counts();
+  const received = new Set();
+  const directed = new Set();
+  for (const { name, at, kind, value } of deliveries) {
+    const match = applied.get(value?.submissionId);
+    assert(match?.name === name && at >= match.at, 'unexpected or misdirected Beacon delivery');
+    if (kind === 'outcome') {
+      assert(fields(value, ['submissionId', 'status']) && value.status === 'applied' &&
+        !received.has(value.submissionId), 'invalid or repeated Beacon receipt');
+      received.add(value.submissionId);
+      main[name].outcomes++;
+    } else {
+      assert(fields(value, ['submissionId', 'seatId', 'turn']) && value.seatId === match.seatId && value.turn === match.turn &&
+        !directed.has(value.submissionId), 'invalid or repeated Beacon directed delivery');
+      directed.add(value.submissionId);
+      main[name].rpc++;
+    }
   }
-  assert(applied.size === 0, 'missing Beacon applied receipts');
+  assert(received.size === applied.size, 'missing Beacon applied receipts');
+  const reverse = counts();
+  for (const [, holder] of pin.variants.find(variant => variant.case === 'reverse-first-turn').effects) {
+    const recipient = reverse[principalOf(holder)];
+    recipient.outcomes++;
+    recipient.rpc++;
+  }
+  same(evidence.report.deliveries, { main, reverse }, 'Beacon replay delivery evidence differs');
   return { kind, target: kind === 'paired' ? expected.target : null };
 }

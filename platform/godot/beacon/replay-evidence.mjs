@@ -39,7 +39,8 @@ export async function replayOfflineBeaconEvidence(pin) {
           const source = run.sources[name] ??= randomUUID();
           const at = () => options.clock() - options.startMs;
           const peer = local.connect(name, envelope => {
-            if (envelope.result.name === 'outcome') frames.push({ at: at(), kind: 'outcome', source, envelope });
+            const kind = envelope.result.name;
+            if (kind === 'outcome' || kind === 'intentRecorded') frames.push({ at: at(), kind, source, envelope });
             onEvent(envelope);
           }, factory);
           return Object.create(peer, {
