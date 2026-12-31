@@ -19,6 +19,7 @@ export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal
   const assignment = { scope: { ...scope }, profile: { ...profile }, epoch };
   let requestBytes = 0;
   let responseBytes = 0;
+  let skippedEmpty = 0;
   function close() {
     if (lifetime.signal.aborted) return;
     lifetime.abort();
@@ -71,6 +72,13 @@ export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal
       // not the first tick that happened to expose a sample, decides admission.
       for (const seat in frames) {
         if (firstInputMs === undefined || frames[seat].issuedAtMs < firstInputMs) delete frames[seat];
+      }
+      // Native physics is autonomous after start. Keep the initial handshake,
+      // every repeated sample, and the cut that settles a queued item.
+      if (firstInputMs !== undefined && awaitingCut.size === 0 && Object.keys(frames).length === 0) {
+        checkLive();
+        skippedEmpty++;
+        return true;
       }
       await accepted('advance', tick, frames);
       // A completed step lets the host look up native outcomes in Room order.
@@ -157,7 +165,10 @@ export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal
       async metrics() {
         checkLive();
         requireReady(startedAt !== undefined);
-        const { ages, drivers } = await command('metrics');
+        const { ages, drivers, timing } = await command('metrics');
+        const validTime = sample => [sample.count, sample.totalUs, sample.maxUs]
+          .every(n => Number.isSafeInteger(n) && n >= 0) && sample.maxUs <= sample.totalUs;
+        requireReady(validTime(timing.mailbox) && validTime(timing.physics));
         requireReady(Array.isArray(ages) && ages.length === game.maxInputAgeMs &&
           ages.every(n => Number.isSafeInteger(n) && n >= 0));
         const samples = ages.reduce((total, count) => total + count, 0);
@@ -169,6 +180,12 @@ export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal
           requireReady(row.applied <= row.taken && row.taken <= row.received &&
             (row.minAgeMs === null && row.maxAgeMs === null && !row.applied ||
              Number.isSafeInteger(row.minAgeMs) && Number.isSafeInteger(row.maxAgeMs) && row.minAgeMs <= row.maxAgeMs));
+          const window = timing.paired[seat];
+          requireReady(['eligible', 'delivered', 'applied', 'early', 'expired', 'noClock', 'fenced', 'missing']
+            .every(key => Number.isSafeInteger(window[key]) && window[key] >= 0));
+          requireReady(window.eligible <= 90 && window.eligible === window.delivered + window.missing &&
+            window.delivered === window.applied + window.early + window.expired + window.noClock + window.fenced &&
+            window.applied <= row.applied && validTime(window.gate) && window.gate.count === window.delivered);
           applied += row.applied;
         }
         requireReady(Number.isSafeInteger(samples) && applied === samples);
@@ -178,7 +195,7 @@ export async function openKartEngine({ scope, profile, epoch, seed, pipe, signal
           return ages.findIndex(count => (rank -= count) <= 0);
         }
         // Compact JSON + LF equivalents, not TCP, WSS or rendered-player traffic.
-        return { samples, drivers, p50Ms: percentile(0.5), p95Ms: percentile(0.95),
+        return { samples, drivers, timing, skippedEmpty, p50Ms: percentile(0.5), p95Ms: percentile(0.95),
           elapsedMs: performance.now() - startedAt, requestBytes, responseBytes };
       },
     });

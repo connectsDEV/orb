@@ -52,6 +52,8 @@ Use `gameId: "turbo-tots-kart"` and `definitionVersion: "kart-input/2"` on both 
 
 The dedicated headless process sleeps 2 ms between idle frames rather than Godot's default 6.9 ms. This reduces waiting between pipe commands at the cost of more CPU time. The physics rate and motion expiry are unchanged.
 
+`metrics().timing.paired` records each original driver's first 90 eligible steering steps, including neutral steps. Compare `applied / delivered` for freshness and `(eligible - applied) / eligible` for neutral input. A repeated live frame can count on more than one step. The native `gate` measures the wait from dispatch until that driver's physics check; `mailbox` measures waiting for the native main loop, and `physics` measures the wait for a complete step. These are overlapping monotonic intervals in microseconds; do not add them or subtract clocks across processes. `skippedEmpty` counts logical ticks after start that needed no native motion or item settlement. The Room clock, checkpoints and independent native physics continue.
+
 ### Authority and results
 
 - Send `steer`, `throttle`, `brake` and `drift` as latest-state input. The game harness drops tactical-seat motion before the native step. A held kart without fresh input is neutral; a confirmed revoke restores AI. Human-driven rivals skip AI rubber-banding and random start boosts. Magnet and finish autopilot stay native.

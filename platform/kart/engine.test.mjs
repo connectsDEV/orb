@@ -57,7 +57,10 @@ test('authority accepts one start, reports native age ranks and never forwards a
   const driver = { received: 0, taken: 0, fenced: 0, missing: 0, noClock: 0, early: 0, expired: 0,
     applied: 0, minAgeMs: null, maxAgeMs: null };
   const drivers = { host: { ...driver }, guest: { ...driver } };
-  const ch = await channel(t, ({ op, seq }) => ({ seq, result: op === 'metrics' ? { ages: counts, drivers } : true }));
+  const zero = { count: 0, totalUs: 0, maxUs: 0 };
+  const empty = { eligible: 0, delivered: 0, applied: 0, early: 0, expired: 0, noClock: 0, fenced: 0, missing: 0, gate: zero };
+  const timing = { mailbox: zero, physics: zero, paired: { host: { ...empty }, guest: { ...empty } } };
+  const ch = await channel(t, ({ op, seq }) => ({ seq, result: op === 'metrics' ? { ages: counts, drivers, timing } : true }));
   const { race } = ch;
   await race.start();
   await assert.rejects(race.start(), unavailable);
@@ -113,7 +116,7 @@ test('enrollment drops early throttle and refuses an oversized seat without losi
   await advance(2, early);
   const fresh = { ...early, frame: 2, sampleTick: 3, expiresAtMs: Date.now() + 101 };
   await advance(3, fresh);
-  assert.deepEqual(observed, [{}, {}, { host: { generation: 1, epoch: 1,
+  assert.deepEqual(observed, [{}, { host: { generation: 1, epoch: 1,
     issuedAtMs: fresh.expiresAtMs - 100, expiresAtMs: fresh.expiresAtMs, value: fresh.value } }]);
   assert(ch.options.broker.ready);
 });
@@ -206,8 +209,27 @@ test('two proposed items are reconciled after the next empty motion cut, not on 
   assert.deepEqual(ch.lookups, expected);
   await advance(2);
   assert.deepEqual(ch.lookups, expected);
+  assert.equal(ch.calls.filter(op => op === 'advance').length, 2); // Setup and the physical item cut.
 });
 
+test('an autonomous empty tick needs no round trip, but fresh repeated motion still reaches physics', async t => {
+  const delivered = [];
+  const ch = await channel(t, ({ op, seq, args }) => {
+    if (op === 'advance') delivered.push([args[0], args[1].host.value.steer]);
+    return { seq, result: op === 'read' ? { tactical: false } : true };
+  });
+  await ch.race.start();
+  const send = (op, data, id) => ch.race.engine.request(message(op, data, id), ch.options.signal);
+  const authority = { seatId: 'host', generation: 1 };
+  await send('membership', { change: 'claim', memberId: 'driver', authority }, 'claim');
+  const issued = Date.now() + 1;
+  const motion = { ...authority, epoch: 1, frame: 0, sampleTick: 1, expiresAtMs: issued + 100, value: { steer: -0.5 } };
+  for (const tick of [1, 2, 3, 4]) {
+    await send('advance', { tick, serverTimeMs: issued + tick, frames: tick === 2 || tick === 3 ? [motion] : [] }, `race-${tick}`);
+  }
+  assert.deepEqual(delivered, [[2, -0.5], [3, -0.5]]);
+  assert.equal((await send('checkpoint', { tick: 4 }, 'cut')).result.tick, 4);
+});
 test('a pending native enqueue cannot be overtaken by lookup or replayed after authority loss', async t => {
   const enqueued = Promise.withResolvers();
   const ch = await channel(t, async ({ seq, op, args }, signal) => {

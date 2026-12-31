@@ -3,6 +3,7 @@ extends RefCounted
 ## Trusted game authority only; this object never receives participant messages.
 
 const INPUT_WINDOW_MS := 100
+const PAIRED_LIMIT := 90
 
 var _race
 var _clock_bounds: Callable
@@ -13,6 +14,7 @@ var _item_seats_by_kart: Dictionary = {}
 var _bindings: Dictionary = {}
 var _motion: Dictionary = {}
 var _motion_in_flight := false
+var _motion_dispatched_us := 0
 var _pickups: Dictionary = {}
 var _queued_items: Dictionary = {}
 var _outcomes: Dictionary = {}
@@ -20,13 +22,35 @@ var _tick := -1
 var _interrupted := false
 var _input_ages: Array[int] = []
 var _drivers: Dictionary = {}
+var _physics_timing := {"count": 0, "totalUs": 0, "maxUs": 0}
+var _paired: Dictionary = {}
+# References to the paired rows still counting their first lease.
+var _original_holds: Dictionary = {}
 
 func _init() -> void:
 	_input_ages.resize(INPUT_WINDOW_MS)
 	_input_ages.fill(0)
 
-func metrics() -> Dictionary:
-	return {"ages": _input_ages.duplicate(), "drivers": _drivers.duplicate(true)}
+static func record_timing(bucket: Dictionary, elapsed_us: int) -> void:
+	bucket.count += 1
+	bucket.totalUs += elapsed_us
+	bucket.maxUs = maxi(bucket.maxUs, elapsed_us)
+
+static func _new_paired_row() -> Dictionary:
+	return {
+		"eligible": 0, "delivered": 0, "applied": 0, "early": 0, "expired": 0,
+		"noClock": 0, "fenced": 0, "missing": 0,
+		"gate": {"count": 0, "totalUs": 0, "maxUs": 0},
+	}
+
+func metrics(mailbox: Dictionary) -> Dictionary:
+	var paired: Dictionary = {}
+	for seat in _slots:
+		paired[seat] = _paired[seat].duplicate(true) if _paired.has(seat) else _new_paired_row()
+	return {
+		"ages": _input_ages.duplicate(), "drivers": _drivers.duplicate(true),
+		"timing": {"mailbox": mailbox.duplicate(), "physics": _physics_timing.duplicate(), "paired": paired},
+	}
 
 ## Bind one configured Quick Race before its physics steps. Indices are original grid slots.
 ## clock_bounds returns [earliest, latest] as PackedInt64Array in Room server ms, or empty if unknown.
@@ -89,6 +113,12 @@ func binding(member_id: String, seat: String, generation: int, active: bool) -> 
 	_bindings[seat] = {"member": member_id if active else null, "generation": generation, "epoch": 0}
 	_motion.erase(seat)
 	_reject_queued(seat)
+	if active and _slots.has(seat) and not _paired.has(seat):
+		var row := _new_paired_row()
+		_paired[seat] = row
+		_original_holds[seat] = row
+	elif not active:
+		_original_holds.erase(seat)
 	return true
 
 func read(seat: Variant) -> Dictionary:
@@ -128,6 +158,8 @@ func advance(tick: int, frames: Dictionary) -> bool:
 	_tick = tick
 	if _race.state == "done":
 		return true
+	if not frames.is_empty() and not _original_holds.is_empty():
+		_motion_dispatched_us = Time.get_ticks_usec()
 	for seat in frames:
 		if not _slots.has(seat):
 			continue
@@ -145,7 +177,9 @@ func advance(tick: int, frames: Dictionary) -> bool:
 	_motion_in_flight = true
 	# SceneTree emits physics_frame after the driver's _physics_process, so the
 	# next physics step has taken or dropped this batch before it is retired.
+	var wait_started_us := Time.get_ticks_usec()
 	await _race.get_tree().physics_frame
+	record_timing(_physics_timing, Time.get_ticks_usec() - wait_started_us)
 	_motion.clear()
 	_motion_in_flight = false
 	return _attached() and not _interrupted
@@ -180,17 +214,35 @@ func drive_input(kart, frames: Variant) -> Dictionary:
 	# A held seat without a fresh sample is neutral, not AI.
 	var seat = _seats_by_kart[kart]
 	var sample: Dictionary = _drivers[seat]
-	if _interrupted or frames == null or not frames.has(seat):
+	var missing := _interrupted or frames == null or not frames.has(seat)
+	var row = _original_holds.get(seat)
+	if row != null:
+		if _race.state == "racing":
+			if not missing:
+				record_timing(row.gate, Time.get_ticks_usec() - _motion_dispatched_us)
+				row.delivered += 1
+			row.eligible += 1
+			if row.eligible == PAIRED_LIMIT:
+				_original_holds.erase(seat)
+		else:
+			row = null
+	if missing:
 		sample.missing += 1
+		if row != null:
+			row.missing += 1
 		return {}
 	var motion: Dictionary = frames[seat]
 	var holder = _bindings.get(seat)
 	if holder == null or holder.get("member") == null or motion["generation"] != holder["generation"] or motion["epoch"] != holder["epoch"]:
 		sample.fenced += 1
+		if row != null:
+			row.fenced += 1
 		return {}
 	var bounds := _trusted_bounds()
 	if bounds.is_empty():
 		sample.noClock += 1
+		if row != null:
+			row.noClock += 1
 		return {}
 	var age: int = bounds[1] - motion["issuedAtMs"]
 	if sample.minAgeMs == null or age < sample.minAgeMs:
@@ -199,11 +251,17 @@ func drive_input(kart, frames: Variant) -> Dictionary:
 		sample.maxAgeMs = age
 	if motion["issuedAtMs"] > bounds[0]:
 		sample.early += 1
+		if row != null:
+			row.early += 1
 		return {}
 	if bounds[1] >= motion["expiresAtMs"] or age >= INPUT_WINDOW_MS:
 		sample.expired += 1
+		if row != null:
+			row.expired += 1
 		return {}
 	sample.applied += 1
+	if row != null:
+		row.applied += 1
 	_input_ages[age] += 1
 	return motion["value"]
 

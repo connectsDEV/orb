@@ -16,7 +16,9 @@ var _reader: Thread = Thread.new()
 var _mailbox_lock: Mutex = Mutex.new()
 var _read_next: Semaphore = Semaphore.new()
 var _line: String = ""
+var _line_received_us := 0
 var _line_ready: bool = false
+var _mailbox_timing := {"count": 0, "totalUs": 0, "maxUs": 0}
 var _reader_stopping: bool = false
 var _handling_line: bool = false
 var _stopping: bool = false
@@ -46,8 +48,10 @@ func _initialize() -> void:
 func _read_stdin() -> void:
 	while true:
 		var line: String = OS.read_string_from_stdin(MAX_LINE_BYTES + 1)
+		var received_us := Time.get_ticks_usec()
 		_mailbox_lock.lock()
 		_line = line
+		_line_received_us = received_us
 		_line_ready = true
 		_mailbox_lock.unlock()
 		# One slot. Do not start another blocking read until the main thread has
@@ -65,10 +69,12 @@ func _process(_delta: float) -> bool:
 	_mailbox_lock.lock()
 	var ready: bool = _line_ready
 	var line: String = _line
+	var received_us := _line_received_us
 	_line_ready = false
 	_line = ""
 	_mailbox_lock.unlock()
 	if ready:
+		RoomInput.record_timing(_mailbox_timing, Time.get_ticks_usec() - received_us)
 		_handling_line = true
 		_accept_line(line)
 	return false
@@ -228,7 +234,7 @@ func _dispatch(op: String, args: Array) -> Variant:
 		"metrics":
 			if not args.is_empty():
 				return null
-			return _port.metrics()
+			return _port.metrics(_mailbox_timing)
 	return null
 
 func _normalize_frames(frames: Dictionary) -> bool:
