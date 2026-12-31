@@ -105,4 +105,4 @@ The controller checks the total reviewed server bytes against its local work bud
 
 ## Offline checks
 
-Use the private controller's locked parsers (`npm ci --offline --prefix platform/releases --ignore-scripts --no-audit --no-fund` in an approved disposable checkout). From the repository root run `node --test platform/releases/releases.test.mjs platform/releases/trusted-preview.test.mjs`. The preview tests open disposable loopback listeners without a browser. They do not run the separate standalone trial.
+From the root of a verified platform source unpack, install only the controller's locked parsers from an approved cache: `npm ci --offline --prefix platform/releases --ignore-scripts --no-audit --no-fund`. Run `node --test platform/releases/releases.test.mjs platform/releases/trusted-preview.test.mjs`. The preview tests open disposable loopback listeners without a browser. They do not run the separate standalone trial.

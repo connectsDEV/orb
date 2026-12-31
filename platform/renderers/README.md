@@ -4,14 +4,14 @@
 
 ## Start locally
 
-Windows x64, Node 26.13.1 and its npm. In a disposable Orbit checkout, from `platform/renderers`:
+Use a disposable verified platform source unpack on Windows x64 with Node 26.13.1 and its npm. Keep `platform/room` and `platform/lobby` alongside `platform/renderers`. For the optional live renderer checks, review the pinned dependencies in `platform/renderers/package-lock.json` and authorize their download before running these commands from `platform/renderers`:
 
 ```sh
 node install.mjs
 node host.mjs
 ```
 
-The first command is the complete clean install. It uses `npm ci` with a temporary cache and configs, public npm integrity pins, no lifecycle scripts, optional downloads, audit or funding. The two first-party packages are relative source links. Only the Windows esbuild executable is needed; there is no postinstall bootstrap, CDN, browser download or global install. Obtain separate approval for any package download. The host bundles the trusted examples in memory and prints one live lobby and four separate, single-use loopback checks. Stop it with Ctrl+C after the checks finish. Discard the private checkout and browser sessions. Do not publish bundles or retain admission codes, session storage or raw private responses.
+The first command uses `npm ci` with a temporary cache and configs, public npm integrity pins and no lifecycle scripts, optional downloads, audit or funding. The two first-party packages are relative source links. Only the Windows esbuild executable is needed; there is no postinstall bootstrap, CDN, browser download or global install. The host bundles the trusted examples in memory and prints one live lobby and four separate, single-use loopback checks. Stop it with Ctrl+C after the checks finish. Discard the unpack and browser sessions. Do not publish bundles or retain admission codes, session storage or raw private responses.
 
 ### Play with two renderers
 

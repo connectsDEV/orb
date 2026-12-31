@@ -47,7 +47,7 @@ Give an auditor read access to the journal and a separately obtained controlled 
 
 ```sh
 bagle-treasury-reconcile ./reserve-test.db OPERATION forward independent-evidence.json
-# From a checkout: node platform/treasury/reconcile.mjs ./reserve-test.db OPERATION forward independent-evidence.json
+# From a verified source unpack: node platform/treasury/reconcile.mjs ./reserve-test.db OPERATION forward independent-evidence.json
 ```
 
 The CLI opens SQLite **read-only** and checks effects rather than reporting operator status. It emits a JSON report on valid evidence: exit `0` for credited or definitively not applied (check `status`), `2` for held, and `1` for invalid or missing evidence. It never releases exposure. To attach the result in the operator interface, the independent observer publishes the evidence using `recordSettlement(observer, operation, direction, evidence)`. This returns an observation ID but does not change exposure. The auditor can read and independently check it with `audit(auditor, operation, direction, observationId)`; only the operator can apply it via `reconcile(operator, operation, direction, observationId)`, including after Stop. Timeout, a quote, attestation alone, or an unrelated deposit do not clear unknown exposure. Source-final but uncredited funds stay held; the only other debit supported is an independently approved reverse of reconciled funds. No top-up, re-attestation, retransmission or live return is provided here.

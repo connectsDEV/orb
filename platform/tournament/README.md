@@ -4,7 +4,7 @@ This tournament is a local-only exercise. No external entrants, live service, ma
 
 ## Fresh offline run
 
-Use Node 26.13.1 in the trusted private checkout with the existing locked kit dependencies. From its root in PowerShell, unpack the six reviewed archives into a new consumer. No links, registry lookup, install scripts or credentials. The operator explicitly supplies the existing private kit player bridge controls to the practice exercise. Neither controller receives those controls. The player bridge uses a disposable loopback pairing; the sponsor path is not selected.
+Use a disposable verified platform source unpack with Node 26.13.1 and npm 12.2.3. From its root, provision the exact `kit/package-lock.json` dependencies with `npm ci --prefix kit --offline --ignore-scripts --no-audit --no-fund` using a reviewed cache. Stop if any dependency is unavailable. From the same root in PowerShell, unpack the six reviewed archives into a new consumer. No links, registry lookup, install scripts or credentials. The operator supplies Kit player bridge controls to the practice exercise. Neither controller receives those controls. The player bridge uses a disposable loopback pairing; the sponsor path is not selected.
 
 ```powershell
 $trial = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString()))
