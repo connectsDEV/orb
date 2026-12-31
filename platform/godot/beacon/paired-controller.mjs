@@ -85,7 +85,9 @@ export async function runPairedBeacon(pin, room, ports, { signal } = {}) {
   const clients = streams();
   const wire = streams();
   const observations = streams();
-  const peers = new Map(names.map(name => [name, { offers: new Map(), keys: new Map(), member: null, attached: false }]));
+  const peers = new Map(names.map(name => [name, {
+    offers: new Map(), keys: new Map(), member: null, authority: null, attached: false,
+  }]));
   const bindings = new Map();
   const revisions = new Map();
   const attempts = new Map();
@@ -131,6 +133,22 @@ export async function runPairedBeacon(pin, room, ports, { signal } = {}) {
     messageIds.add(envelope.messageId);
     const frame = { at: time, kind, source: sources[name], envelope };
     const projection = checkPayload(frame);
+    // Only a successful claim or an operator revocation changes the lease.
+    // A projection (including an unsampled push) cannot grant itself a seat.
+    if (primary && kind === 'claim') peer.authority = { ...envelope.result };
+    if (projection !== undefined) {
+      assert(authorityEqual(peer.authority, projection.authority), 'projection does not belong to this recipient');
+      if (peer.authority) {
+        const { seatId, generation } = peer.authority;
+        assert(projection.public[seatId] === `${name}:${generation}`, 'projection attributes the seat to another holder');
+        const intent = projection.private.intent;
+        if (intent) {
+          const attempt = bySubmission.get(intent.submissionId);
+          assert(attempt?.binding === `${name}:${generation}` && attempt.seatId === seatId &&
+            attempt.turn === projection.public.turn && attempt.choice === intent.choice, 'foreign private intent');
+        }
+      }
+    }
     if (isEvent(kind)) {
       if (kind === 'offer') peer.offers.set(envelope.result.value.offerId, envelope.result.value);
       else if (directedEvent(kind)) {
@@ -318,7 +336,8 @@ export async function runPairedBeacon(pin, room, ports, { signal } = {}) {
     if (prior) assert.equal(value.submissionId, prior.id, 'action replay changed submission');
     else {
       assert(!bySubmission.has(value.submissionId), 'unrelated actions reused a submission');
-      const attempt = { id: value.submissionId, key: fixtureKey, name, binding, seatId: authority.seatId, turn: board.turn, revision, wireKey };
+      const attempt = { id: value.submissionId, key: fixtureKey, name, binding, seatId: authority.seatId,
+        turn: board.turn, revision, wireKey, choice };
       attempts.set(fixtureKey, attempt);
       bySubmission.set(attempt.id, attempt);
     }
@@ -386,6 +405,9 @@ export async function runPairedBeacon(pin, room, ports, { signal } = {}) {
       case 'revoke': {
         const binding = bindings.get(a);
         const { result: { status } } = await checked(() => room.revoke(binding));
+        const peer = peers.get(principal(a));
+        assert(authorityEqual(peer.authority, binding), 'operator revoked a different binding');
+        peer.authority = null;
         board = { ...board, [binding.seatId]: status };
         observed = [a, status];
         break;

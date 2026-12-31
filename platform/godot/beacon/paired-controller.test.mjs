@@ -172,6 +172,27 @@ for (const [label, change, expected] of [
   });
 }
 
+test('a seated projection cannot replace an intermediate spectator observation', { timeout: 5000 }, async t => {
+  const room = await openPairedRoom({ directory: await journal(t), profile: 'controlled' });
+  try {
+    const ports = Object.fromEntries(names.map(name => [name, referencePort(room, name)]));
+    const { exchange } = ports.Dee;
+    ports.Dee.exchange = async step => {
+      const capture = await exchange(step);
+      if (step.op === 'observe') {
+        const observe = capture.frames.find(frame => frame.kind === 'observe');
+        observe.envelope.result = {
+          public: { turn: 1, resolvedTurn: 0, position: 4, L: 'Ada:1', R: 'Bo:1', winner: null },
+          authority: { seatId: 'L', generation: 1 }, private: { distanceToHome: 4, intent: null },
+          choices: ['push', 'hold'], revision: 1, deadlineMs: room.startMs + 3000,
+        };
+      }
+      return capture;
+    };
+    await assert.rejects(runPairedBeacon(await readPin(), room, ports), /projection does not belong to this recipient/);
+  } finally { await room.stop(); }
+});
+
 for (const leaked of [{ revision: 1 }, { deadlineMs: 1_700_000_003_000 }]) {
   test(`spectator wire rejects a seat-only ${Object.keys(leaked)[0]}`, { timeout: 5000 }, async t => {
     const room = await openPairedRoom({ directory: await journal(t), profile: 'controlled' });
