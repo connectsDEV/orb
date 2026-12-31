@@ -56,14 +56,10 @@ export async function openSidecarBeacon(options, gameFactory = originalGame, tra
     }
     return closing;
   }
-  function acceptGame(socket) {
-    if (active && active !== retiring) active.authority.accept(socket);
+  const route = accept => socket => {
+    if (active && active !== retiring) accept(active, socket);
     else socket.close(1008, 'unavailable');
-  }
-  function acceptPlayer(socket) {
-    if (active && active !== retiring) active.acceptPlayer(socket);
-    else socket.close(1008, 'unavailable');
-  }
+  };
   const local = await openLocalBeacon({ ...options, async gameFactory(context) {
     const scope = context.scope;
     const gateways = new Set();
@@ -151,7 +147,9 @@ export async function openSidecarBeacon(options, gameFactory = originalGame, tra
       engine = { request: pipe.request, close() { engineLifetime.abort(); pipe.close(); } };
       if (transport && !listener) listener = await listenBeaconWss({
         key: transport.key, cert: transport.cert, WebSocketServer: transport.WebSocketServer,
-        acceptGame, acceptPlayer, pairedPlayer: transport.pairedPlayer,
+        acceptGame: route((current, socket) => current.authority.accept(socket)),
+        acceptPlayer: route((current, socket) => current.acceptPlayer(socket)),
+        pairedPlayer: transport.pairedPlayer,
       });
       remote = connectSidecar({ url: transport ? listener.gameUrl : 'wss://authority.invalid/game', assignment, engine,
         WebSocket: transport ? transport.WebSocket : memoryWebSocket(authority.accept) });

@@ -108,6 +108,8 @@ public sealed class BeaconPanel
             label.StartsWith("Admission is required ", StringComparison.Ordinal) ||
             label.Contains(" not sent. ", StringComparison.Ordinal) ||
             label.StartsWith("Choice delivery may be unknown.", StringComparison.Ordinal) ||
+            label.StartsWith("authenticate: ", StringComparison.Ordinal) || label.StartsWith("poll: ", StringComparison.Ordinal) ||
+            label.StartsWith("observe: ", StringComparison.Ordinal) || label.StartsWith("snapshot: ", StringComparison.Ordinal) ||
             label.StartsWith("join: ", StringComparison.Ordinal) || label.StartsWith("resume: ", StringComparison.Ordinal) ||
             label.StartsWith("action: ", StringComparison.Ordinal) || label.StartsWith("claim: ", StringComparison.Ordinal) ||
             label.StartsWith("revoke: ", StringComparison.Ordinal) ||

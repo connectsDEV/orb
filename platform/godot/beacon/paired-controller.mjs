@@ -1,17 +1,55 @@
 import assert from 'node:assert/strict';
-import { authorityValid, authorityEqual, fields, id, int, replyValid, requestValid, scopeEqual } from '../../room/protocol.mjs';
-import { beacon } from '../../room/beacon/definition.mjs';
+import { authorityValid, authorityEqual, fields, id, int, outcomeValid, replyValid, requestValid, schemaCheck, scopeEqual, statusValid } from '../../room/protocol.mjs';
+import { beacon, beaconDefinition } from '../../room/beacon/definition.mjs';
 import { directedEvent } from './paired-evidence.mjs';
 
 const principal = holder => holder.split(':')[0];
 const result = reply => reply.error ?? reply.result;
 const actionFields = ['seatId', 'generation', 'revision', 'choice'];
 const isEvent = kind => kind === 'projection' || kind === 'offer' || directedEvent(kind);
-const projectionOf = ({ kind, envelope }) => {
+export const projectionOf = ({ kind, envelope }) => {
+  if (envelope.error) return;
   if (kind === 'projection') return envelope.result.value;
   if (kind === 'join' || kind === 'resume') return envelope.result.projection;
   if (kind === 'snapshot' || kind === 'observe') return envelope.result;
 };
+
+const { schemas } = beaconDefinition();
+const publicBoard = schemaCheck(schemas.public);
+const privateBoard = schemaCheck(schemas.private);
+const choice = schemaCheck(schemas.choice);
+const recorded = schemaCheck(schemas.events.intentRecorded);
+const offerValid = offer => fields(offer, ['offerId', 'seatId', 'expiresAtMs']) && id(offer.offerId) &&
+  ['L', 'R'].includes(offer.seatId) && int(offer.expiresAtMs);
+const outcome = (value, valid) => fields(value, ['submissionId', 'status']) && id(value.submissionId) && valid(value.status);
+
+function checkPayload(frame) {
+  const { kind, envelope } = frame;
+  if (envelope.error) {
+    assert(kind === 'action', 'unexpected refused response');
+    return;
+  }
+  const value = envelope.result;
+  if (isEvent(kind)) {
+    assert(fields(value, ['name', 'value']) && value.name === kind, 'invalid captured event kind');
+    if (kind === 'offer') assert(offerValid(value.value), 'invalid captured offer');
+    if (kind === 'outcome') assert(outcome(value.value, outcomeValid), 'invalid captured outcome');
+    if (kind === 'intentRecorded') assert(recorded(value.value), 'invalid captured intent');
+  } else if (kind === 'join' || kind === 'resume') {
+    assert(fields(value, ['gameId', 'definitionVersion', 'memberId', 'projection', 'offers']) &&
+      Array.isArray(value.offers) && value.offers.every(offerValid), 'invalid membership response');
+  } else if (kind === 'action') assert(outcome(value, statusValid), 'invalid captured action');
+  else if (kind === 'claim') assert(authorityValid(value), 'invalid captured claim');
+  if (['projection', 'observe', 'snapshot', 'join', 'resume'].includes(kind)) {
+    const view = projectionOf(frame);
+    assert(fields(view, ['public', 'private', 'choices', 'revision', 'deadlineMs', 'authority']) &&
+      publicBoard(view.public) && privateBoard(view.private) && Array.isArray(view.choices) &&
+      view.choices.every(choice) && int(view.revision) && (view.deadlineMs === null || int(view.deadlineMs)) &&
+      (view.authority === null ? view.private === null && !view.choices.length : authorityValid(view.authority)),
+    'invalid participant projection');
+  }
+}
+
 async function operator(work) {
   try { return result(await work()); }
   catch (error) { if (error.reply) return result(error.reply); throw error; }
@@ -61,10 +99,10 @@ export async function runPairedBeacon(pin, room, ports, { signal } = {}) {
     return value;
   }
 
-  function directed(name, kind, value) {
+  function directed(name, kind, value, time) {
     const attempt = bySubmission.get(value.submissionId);
     assert(attempt?.name === name, 'misdirected Beacon event');
-    assert.equal(attempt.applied, true, 'event before an applied outcome');
+    assert(attempt.applied && time >= attempt.appliedAt, 'event before an applied outcome');
     const events = delivered.get(value.submissionId) ?? new Set();
     assert(!events.has(kind), 'duplicate directed event');
     events.add(kind);
@@ -89,11 +127,11 @@ export async function runPairedBeacon(pin, room, ports, { signal } = {}) {
     assert(!messageIds.has(envelope.messageId), 'reused participant envelope');
     messageIds.add(envelope.messageId);
     const frame = { at: time, kind, source: sources[name], envelope };
+    checkPayload(frame);
     if (isEvent(kind)) {
-      assert(envelope.result?.name === kind, 'invalid captured event kind');
       if (kind === 'offer') peer.offers.set(envelope.result.value.offerId, envelope.result.value);
       else if (directedEvent(kind)) {
-        directed(name, kind, envelope.result.value);
+        directed(name, kind, envelope.result.value, time);
         clients[name].push(frame);
       }
     } else {
@@ -231,8 +269,6 @@ export async function runPairedBeacon(pin, room, ports, { signal } = {}) {
       surface = sample;
     }
     const view = projectionOf(frame);
-    assert(fields(view, ['public', 'private', 'choices', 'revision', 'deadlineMs', 'authority']) &&
-      (view.authority === null || authorityValid(view.authority)), 'invalid participant projection');
     if (surface) {
       const { resolvedTurn, ...board } = view.public;
       assert.deepEqual(surface.board, board, 'visible board differs from public projection');
@@ -321,6 +357,7 @@ export async function runPairedBeacon(pin, room, ports, { signal } = {}) {
         assert.equal(receipt.submissionId, attempt.id);
         assert.equal(receipt.status, committed);
         attempt.applied = receipt.status === 'applied';
+        if (attempt.applied) attempt.appliedAt ??= at;
         if (receipt.status === 'rejected' && board[attempt.seatId] === 'draining') {
           board = { ...board, [attempt.seatId]: 'vacant' };
         }

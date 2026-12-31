@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { beacon } from '../../room/beacon/definition.mjs';
 import { ROOM_VERSION } from '../../room/protocol.mjs';
-import { runPairedBeacon } from './paired-controller.mjs';
+import { projectionOf, runPairedBeacon } from './paired-controller.mjs';
 import { openPairedRoom } from './paired-room.mjs';
 
 async function journal(t) {
@@ -24,10 +24,8 @@ function referencePort(room, name, sample, surfaceSample) {
   const capture = (kind, envelope) => {
     frames.push({ kind, envelope });
     if (kind === 'join') joined = envelope.messageId;
-    if (kind === 'projection' || kind === 'observe' || kind === 'join' || kind === 'resume' || kind === 'snapshot') {
-      projection = { messageId: envelope.messageId, view: kind === 'projection' ? envelope.result.value :
-        (kind === 'join' || kind === 'resume' ? envelope.result.projection : envelope.result) };
-    }
+    const view = projectionOf({ kind, envelope });
+    if (view) projection = { messageId: envelope.messageId, view };
   };
   return {
     target: 'reference', source: `node-${name}`,
@@ -153,6 +151,26 @@ test('a malformed public action capture cannot become trace evidence', { timeout
     assert.equal(await room.committedCount(), 0);
   } finally { await room.stop(); }
 });
+
+for (const [label, change, expected] of [
+  ['private field in a terminal outcome', frame => { frame.result.value.private = true; }, /invalid captured outcome/],
+  ['an outcome stamped before acknowledgement', frame => { frame.serverTimeMs -= 10; }, /event before an applied outcome|invalid participant clock sample/],
+]) {
+  test(`paired evidence refuses ${label}`, { timeout: 5000 }, async t => {
+    const room = await openPairedRoom({ directory: await journal(t), profile: 'controlled' });
+    try {
+      const ports = Object.fromEntries(names.map(name => [name, referencePort(room, name)]));
+      const { exchange } = ports.Ada;
+      ports.Ada.exchange = async step => {
+        const batch = await exchange(step);
+        const receipt = batch.frames?.find(frame => frame.kind === 'outcome');
+        if (receipt) change(receipt.envelope);
+        return batch;
+      };
+      await assert.rejects(runPairedBeacon(await readPin(), room, ports), expected);
+    } finally { await room.stop(); }
+  });
+}
 
 test('the default profile commits without operator acknowledgement', { timeout: 5000 }, async t => {
   const room = await openPairedRoom({ directory: await journal(t) });
