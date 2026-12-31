@@ -4,6 +4,31 @@ Use `createBoundPartyRooms` from `./worker.mjs` with a trusted game factory, a s
 
 A participant uses its own private short-lived token, not the host or game token. Join once with a fresh admission. On physical loss, keep the last contiguous cursor, dispose the old carrier, reconnect with a valid session and explicitly `resume`. Re-read current authority and deadline. Do not resend inputs or interpret a WebSocket upgrade as a successful action. Resolve uncertain submissions before transferring an occupied seat. A reconnect is not evidence of durable event replay.
 
+## Recover the Bellwake B game locally
+
+The room journal holds admissions and receipts, not the game's board. For the
+reviewed Bellwake B server only, `openRecoverableGame` in `recoverable-game.mjs`
+adapts its synchronous in-memory exchange to `DurableRoom.openGame`. Pass the
+unchanged definition, exact room scope, reviewed artifact stamp and a separate
+SQLite store per room. Use the same store for the room and its game log.
+The stamp must cover the executable game bytes, not just the public schema.
+
+The adapter logs commands before applying them. On restart it rebuilds the
+board from the ordered local log, not by resending a player's action. A failed
+write or ambiguous acknowledgment fences the handle. Reopen the same database
+and reconcile the existing submission; a room reservation without a committed
+game command must stay unresolved. Do not use this replay model for external
+calls, payments, wall-clock decisions or games with nondeterministic effects.
+The whole log is retained for this short match, with no compaction.
+
+After separate approval, point `BAGLE_BELLWAKE_B_DIR` at a trusted immutable
+local directory containing the reviewed `server.mjs` and `rules.mjs`. From
+`platform/rooms`, run `node --test recoverable-game.test.mjs`. The test checks
+both file digests before loading the game and uses fresh local Node processes.
+Without the directory the game cases are skipped. Neither the game files nor
+a distributed runtime are supplied. This is not proof of leader election,
+bucket durability, encrypted transport, or a hosted failover time.
+
 ## Reproducible local comparison
 
 This exercise requires a supported, isolated host with permission to install and run the toolchains. Do not run a migration or start Cloudflare services from the evidence checkout. Use Node 26.13.1, npm 12.2.3 and separate locked dependencies in this directory and `../cf`. The control lock keeps its historical metadata name; this directory contains the maintained transport, not the archived prototype. `cf` 1.4.0 is primary. Its local delegate needs a declared Wrangler installation. The staging command links the reviewed installations into a fresh local project, without changing either lock. Do not copy that project as a release. Wrangler 4.177.0 and its `wrangler.jsonc` remain an independent control. The two use different configuration formats. Never apply either fixture configuration to a managed account.

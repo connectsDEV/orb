@@ -1,0 +1,293 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { gameDefinition } from '../room/definition.mjs';
+import { ROOM_VERSION } from '../room/protocol.mjs';
+import { carrier, DurableRoom } from './durable-room.mjs';
+import { openRecoverableGame } from './recoverable-game.mjs';
+
+// Raw git show bytes at a14caed0036ccab4b1c30dba3a113e847153fd9d:.agents/context/bellwake/build-b/.
+const hashes = {
+  'server.mjs': 'b6c7fa9906821fe6945a12e5327072b4828983c766a6320ee8555ec84dabc497',
+  'rules.mjs': '1471cb13ddd9a37ce45072b6acc8c1da4134be23ef3e51ff0154424fc5f1c79e',
+};
+const archive = process.env.BAGLE_BELLWAKE_B_DIR;
+const optIn = { skip: !archive && 'Set BAGLE_BELLWAKE_B_DIR to the approved byte-identical Build B archive directory' };
+const scope = { projectId: 'bellwake', buildId: 'bellwake-2', roomId: 'recovery' };
+const selection = { gameId: 'bellwake', definitionVersion: '2' };
+const startMs = 1_700_000_000_000;
+const grant = principal => ({ role: 'participant', principal, expiresAtMs: Number.MAX_SAFE_INTEGER });
+const host = { context: { ...grant('operator'), role: 'host' } };
+const peer = principal => carrier({ grant: grant(principal), memberId: null, epoch: 0, authority: null, lastFrame: -1 }, scope);
+const wire = (op, data = {}) => ({ scope, op, data });
+const request = (op, messageId, data, at = scope) => ({ version: ROOM_VERSION, scope: at, op, messageId, data });
+
+async function archivedDefinition() {
+  // Only copy verified buffers into a fresh, private temporary directory. Neither
+  // module can be replaced between verification and import using the supplied path.
+  assert.ok(archive, 'BAGLE_BELLWAKE_B_DIR is required');
+  const verified = Object.entries(hashes).map(([file, digest]) => {
+    const bytes = readFileSync(join(archive, file));
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), digest, `${file} is not the pinned git blob`);
+    return [file, bytes];
+  });
+  const directory = mkdtempSync(join(tmpdir(), 'orbit-verified-bellwake-'));
+  try {
+    for (const [file, bytes] of verified) writeFileSync(join(directory, file), bytes, { flag: 'wx' });
+    const { definition } = await import(pathToFileURL(join(directory, 'server.mjs')).href);
+    return definition;
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}
+
+// The transport-test storage shape, on a real SQLite file. This is not workerd.
+function localStorage(db, fault = () => {}) {
+  let stage;
+  return {
+    sql: { exec(statement, ...parameters) {
+      if (!parameters.length && /CREATE TABLE IF NOT EXISTS/.test(statement)) return db.exec(statement);
+      if (statement.startsWith('INSERT INTO recoverable_game_log')) stage = 'game-append';
+      if (statement.startsWith('UPDATE recoverable_game_log SET reply')) stage = 'game-reply';
+      const query = db.prepare(statement);
+      if (!query.columns().length) return query.run(...parameters);
+      const rows = query.iterate(...parameters);
+      rows.toArray = () => [...rows];
+      return rows;
+    } },
+    transactionSync(work) {
+      stage = undefined;
+      db.exec('BEGIN IMMEDIATE');
+      let result;
+      try {
+        result = work();
+        fault(stage, 'commit');
+        db.exec('COMMIT');
+      } catch (error) { db.exec('ROLLBACK'); throw error; }
+      fault(stage, 'acknowledgment');
+      return result;
+    },
+    async getAlarm() { return db.prepare('SELECT deadline FROM local_alarm').get()?.deadline ?? null; },
+    async setAlarm(deadline) { db.prepare('INSERT OR REPLACE INTO local_alarm VALUES (1, ?)').run(deadline); },
+    async deleteAlarm() { db.exec('DELETE FROM local_alarm'); },
+  };
+}
+
+function instrument(definition, calls) {
+  return { ...definition, exchange(context) {
+    const dispatch = definition.exchange(context);
+    return request => {
+      calls.push(request);
+      return dispatch(request);
+    };
+  } };
+}
+
+const artifactStamp = definition => JSON.stringify([gameDefinition(definition).stamp, ...Object.values(hashes)]);
+const submits = calls => calls.filter(({ op }) => op === 'submit').map(({ data }) => data.submissionId);
+
+function harness(db, definition, calls, fault) {
+  db.exec('CREATE TABLE IF NOT EXISTS local_alarm (id INTEGER PRIMARY KEY, deadline INTEGER NOT NULL) STRICT;');
+  const storage = localStorage(db, fault);
+  return new DurableRoom({ scope, storage, sockets: new Map(), graceMs: 15_000, idleMs: 60_000,
+    exchangeTimeoutMs: 1000, maxQueue: 1,
+    openGame() {
+      return { ...openRecoverableGame({ definition: instrument(definition, calls), scope,
+        stamp: artifactStamp(definition), storage }), clock: () => startMs,
+        control: (_, room) => room.checkpoint() };
+    },
+  });
+}
+
+async function command(room, link, op, data) {
+  const response = (await room.command(link, wire(op, data))).at(-1);
+  assert.ifError(response.error);
+  return response;
+}
+
+async function claim(room, principal, seatId) {
+  const link = peer(principal);
+  const admission = await room.admit({ principal, expiresAtMs: startMs + 2500 });
+  const { result: { memberId } } = await command(room, link, 'join', { ...selection, admission });
+  const { result: { offerId } } = await command(room, host, 'offer', { memberId, seatId, expiresAtMs: startMs + 2500 });
+  const { result: lease } = await command(room, link, 'claim', { offerId });
+  return { link, lease };
+}
+
+async function nextAction(room, { link, lease }, key) {
+  const { result: projection } = await command(room, link, 'observe');
+  assert.ok(projection.choices.length);
+  return { ...lease, revision: projection.revision, choice: projection.choices[0], key };
+}
+
+async function resume(room, saved) {
+  const link = peer(saved.grant.principal);
+  const deliveries = await room.command(link, wire('resume', { ...selection, memberId: saved.memberId, after: null }));
+  const response = deliveries.at(-1);
+  assert.ifError(response.error);
+  assert.ok(response.epoch > saved.epoch);
+  assert.deepEqual(response.result.projection.authority, saved.authority);
+  const outcomes = deliveries.map(({ result }) => result).filter(result => result.name === 'outcome').map(({ value }) => value);
+  return { link, outcomes, board: response.result.projection.public };
+}
+
+async function recover({ path, peers, actions, submissionIds, before, acknowledgedBoard, checkpoint, committed }) {
+  const definition = await archivedDefinition();
+  const db = new DatabaseSync(path);
+  try {
+    const calls = [];
+    const room = harness(db, definition, calls);
+    await room.start();
+    assert.deepEqual(calls.find(({ op }) => op === 'restore').data, checkpoint);
+    // Only committed local commands are materialized by replay, in journal order.
+    const replayed = committed ? submissionIds : submissionIds.slice(0, 1);
+    assert.deepEqual(submits(calls), replayed);
+    let recoveredBoard;
+    for (const [index, saved] of peers.entries()) {
+      const old = carrier(saved, scope);
+      assert.equal((await room.command(old, wire('snapshot'))).at(-1).error, 'forbidden');
+      const { link, outcomes, board } = await resume(room, saved);
+      const outcome = { submissionId: submissionIds[index], status: replayed.includes(submissionIds[index]) ? 'applied' : 'proposed' };
+      if (recoveredBoard) assert.deepEqual(board, recoveredBoard);
+      if (!committed) assert.deepEqual(board, before);
+      else {
+        const destination = actions[1].choice.destination;
+        assert.equal(board.turns, before.turns + 1);
+        assert.deepEqual(board.ships, [before.ships[0], destination]);
+        assert.equal(board.chart[destination], before.chart[before.ships[1]]);
+        if (acknowledgedBoard) assert.deepEqual(board, acknowledgedBoard);
+      }
+      recoveredBoard = board;
+      assert.deepEqual(outcomes, outcome.status === 'applied' ? [outcome] : []);
+      for (let repetition = 0; repetition < 2; repetition++) {
+        assert.deepEqual((await command(room, link, 'action', actions[index])).result, outcome);
+        assert.deepEqual((await command(room, link, 'snapshot')).result.public, board);
+      }
+      assert.ok((await room.poll(link)).every(({ result }) => result.name !== 'outcome'));
+      if (outcome.status === 'proposed') {
+        assert.equal((await room.command(link, wire('action', { ...actions[index], key: 'different-key' }))).at(-1).error,
+          'pending_effect');
+      }
+      await command(room, host, 'revoke', saved.authority);
+      assert.equal((await room.command(link, wire('action', actions[index]))).at(-1).error, 'revoked');
+    }
+    assert.deepEqual(submits(calls), replayed);
+    assert.equal(db.prepare('SELECT count(*) AS total FROM submissions').get().total, 2);
+  } finally { db.close(); }
+}
+
+if (process.argv[2] === '--recover-bellwake') {
+  await recover(JSON.parse(process.argv[3]));
+} else {
+  test('a stale or mismatched handle cannot extend or reinterpret a Bellwake log', optIn, async () => {
+    const definition = await archivedDefinition();
+    const db = new DatabaseSync(':memory:');
+    try {
+      const options = { definition, scope, stamp: artifactStamp(definition), storage: localStorage(db) };
+      const calls = [];
+      const open = (overrides = {}) => openRecoverableGame({ ...options, ...overrides });
+      const game = open({ definition: instrument(definition, calls) }).definition.exchange({ scope });
+      const memberId = 'amber-member';
+      const join = request('membership', 'join', { memberId, change: 'join', authority: null });
+      const claim = request('membership', 'early-claim', { memberId, change: 'claim', authority: { seatId: 'amber', generation: 1 } });
+      assert.deepEqual(game(claim).result, { accepted: false });
+      assert.deepEqual(game(join).result, { accepted: true });
+      assert.deepEqual(game(claim).result, { accepted: false });
+      assert.throws(() => game({ ...join, data: { ...join.data, memberId: 'other-member' } }), { code: 'conflict' });
+      assert.throws(() => game({ ...join, scope: { ...scope, roomId: 'different-room' } }), { code: 'forbidden' });
+      assert.throws(() => open({ scope: { ...scope, roomId: 'different-room' } }), { code: 'unsupported_game' });
+      assert.throws(() => open({ stamp: 'different-artifact' }), { code: 'unsupported_game' });
+      assert.equal(calls.length, 2);
+
+      const staleCalls = [];
+      const stale = open({ definition: instrument(definition, staleCalls) }).definition.exchange({ scope });
+      const cut = game(request('checkpoint', 'cut', { tick: 7 })).result;
+      assert.throws(() => stale({ ...claim, messageId: 'late-claim' }), { code: 'unavailable' });
+      assert.throws(() => stale(claim), { code: 'unavailable' });
+      assert.deepEqual(staleCalls.map(({ messageId }) => messageId), [claim.messageId, join.messageId]);
+
+      const fresh = open().definition.exchange({ scope });
+      assert.deepEqual(fresh(claim).result, { accepted: false });
+      assert.deepEqual(fresh(request('restore', 'restore', cut)).result, { restored: true });
+      assert.deepEqual(fresh(request('restore', 'wrong-cut', { ...cut, tick: 8 })).result, { restored: false });
+      const denied = request('submit', 'denied', { memberId, seatId: 'amber', generation: 1, submissionId: 'attempt',
+        revision: 1, decisionId: 'turn:0', deadlineMs: null, choice: { kind: 'pass' } });
+      assert.deepEqual(fresh(denied).result, { status: 'rejected' });
+      assert.deepEqual(fresh({ ...denied, messageId: 'same-attempt' }).result, { status: 'rejected' });
+      assert.throws(() => fresh({ ...denied, messageId: 'different-attempt', data: { ...denied.data, generation: 2 } }),
+        { code: 'conflict' });
+      const reopened = open().definition.exchange({ scope });
+      assert.deepEqual(reopened(request('lookup', 'lookup', { submissionId: 'attempt' })).result, { status: 'rejected' });
+      db.prepare("UPDATE recoverable_game_log SET reply = replace(reply, 'false', 'true') WHERE message_id = ?").run(claim.messageId);
+      assert.throws(() => open(), { code: 'unavailable' });
+    } finally { db.close(); }
+  });
+
+  for (const faultAt of [null, ['game-append', 'commit'], ['game-append', 'acknowledgment'], ['game-reply', 'acknowledgment']]) {
+    test(`Bellwake SQLite restart: ${faultAt?.join(' ') ?? 'acknowledged commands'}`, optIn, async t => {
+      const definition = await archivedDefinition();
+      const directory = mkdtempSync(join(tmpdir(), 'orbit-bellwake-room-'));
+      t.after(() => rmSync(directory, { recursive: true, force: true }));
+      const path = join(directory, 'room.sqlite');
+      const db = new DatabaseSync(path);
+      let state;
+      try {
+        let armed = false;
+        const calls = [];
+        const room = harness(db, definition, calls, (stage, phase) => {
+          if (armed && stage === faultAt?.[0] && phase === faultAt[1]) {
+            armed = false;
+            throw new Error(`Injected SQLite ${stage} ${phase} failure`);
+          }
+        });
+        await room.create(selection);
+        const amber = await claim(room, 'Ada', 'amber');
+        const teal = await claim(room, 'Bert', 'teal');
+        const left = await nextAction(room, amber, 'first-sail');
+        assert.equal(left.choice.kind, 'sail');
+        const { result: first } = await command(room, amber.link, 'action', left);
+        assert.equal(first.status, 'proposed');
+        await room.alarm();
+        const checkpoint = await room.fixture(null);
+        assert.ok(checkpoint.tick > 0);
+        const right = await nextAction(room, teal, 'second-sail');
+        assert.equal(right.choice.kind, 'sail');
+        const { result: { public: before } } = await command(room, teal.link, 'snapshot');
+        assert.equal(before.turns, 1);
+        assert.equal(before.ships[0], left.choice.destination);
+        const peers = [room.attachment(amber.link), room.attachment(teal.link)];
+        let acknowledgedBoard;
+        armed = faultAt !== null;
+        if (armed) {
+          await assert.rejects(() => room.command(teal.link, wire('action', right)), { code: 'unavailable' });
+          assert.equal(armed, false);
+          await assert.rejects(() => room.command(teal.link, wire('snapshot')), { code: 'unavailable' });
+        } else {
+          assert.equal((await command(room, teal.link, 'action', right)).result.status, 'proposed');
+          acknowledgedBoard = (await command(room, teal.link, 'snapshot')).result.public;
+        }
+        const row = db.prepare('SELECT submission_id, status FROM submissions WHERE action_key = ?').get(right.key);
+        assert.equal(row.status, 'proposed');
+        const submissionIds = [first.submissionId, row.submission_id];
+        const committed = faultAt?.[1] !== 'commit';
+        assert.deepEqual(submits(calls), faultAt?.[0] === 'game-append' ? [first.submissionId] : submissionIds);
+        const log = db.prepare("SELECT request, reply FROM recoverable_game_log ORDER BY sequence DESC LIMIT 1").get();
+        assert.equal(JSON.parse(log.request).op, committed ? 'submit' : 'checkpoint');
+        if (faultAt?.[0] === 'game-append' && committed) assert.equal(log.reply, null);
+        state = { path, peers, actions: [left, right], submissionIds, before, acknowledgedBoard, checkpoint, committed };
+      } finally { db.close(); }
+      // A new Node process must reopen the exact same file, not a game closure or a
+      // fresh in-memory database. The subprocess imports the pinned archive itself.
+      const env = { ...process.env };
+      delete env.NODE_TEST_CONTEXT;
+      const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--recover-bellwake', JSON.stringify(state)],
+        { env, encoding: 'utf8', timeout: 10_000 });
+      assert.ifError(child.error);
+      assert.equal(child.status, 0, child.stderr || child.stdout);
+    });
+  }
+}

@@ -41,6 +41,7 @@ platform/room/input-consumer.mts platform/room/input.d.mts platform/room/input.m
 platform/room/motion-consumer.mts platform/room/motion.d.mts platform/room/motion.mjs platform/room/motion.test.mjs
 platform/rooms/README.md platform/rooms/address.mjs platform/rooms/beacon-worker.mjs platform/rooms/build.mjs platform/rooms/client-entry.mjs platform/rooms/client.d.mts platform/rooms/client.mjs
 platform/rooms/conformance.mjs platform/rooms/durable-room.mjs platform/rooms/local-control.mjs platform/rooms/package-lock.json platform/rooms/package.json platform/rooms/physical.mjs
+platform/rooms/recoverable-game.mjs platform/rooms/recoverable-game.test.mjs
 platform/rooms/report.mjs platform/rooms/sqlite.mjs platform/rooms/transport.test.mjs platform/rooms/worker.d.mts platform/rooms/worker.mjs platform/rooms/wrangler.jsonc
 platform/spending/preflight/bindings.mjs platform/spending/preflight/cli.mjs platform/spending/preflight/index.mjs platform/spending/preflight/package.json platform/spending/preflight/preflight.test.mjs platform/spending/preflight/spec.mjs
 platform/sponsor/README.md

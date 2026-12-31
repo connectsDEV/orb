@@ -12,7 +12,7 @@
   "scripts": {
     "build": "node build.mjs",
     "conformance": "node conformance.mjs",
-    "test": "node --test transport.test.mjs"
+    "test": "node --test transport.test.mjs recoverable-game.test.mjs"
   },
   "dependencies": {
     "partyserver": "0.5.10",
