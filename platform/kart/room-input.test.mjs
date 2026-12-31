@@ -10,7 +10,7 @@ const wing = 'wing';
 const drive = { steer: -0.75, throttle: 0.8, brake: 0, drift: true };
 const countersteer = { ...drive, steer: 1, drift: false };
 
-async function fixture(t) {
+async function fixture(t, exchangeTimeoutMs) {
   const time = 1000;
   const state = { motion: {}, effects: [], attempts: [], fences: [], charge: '1', decision: '1', holders: new Map() };
   const results = new Map();
@@ -42,6 +42,11 @@ async function fixture(t) {
   const race = {
     binding(memberId, seat, generation, active) {
       if (seat !== seatId && seat !== wing) return !active;
+      if (!active && state.holdFence) {
+        const held = state.holdFence;
+        state.holdFence = null;
+        return held;
+      }
       if (!active && state.failFence) {
         state.failFence = false;
         throw new Error('fence reply lost before native delivery');
@@ -92,7 +97,7 @@ async function fixture(t) {
       return receive(request, signal);
     };
   };
-  const host = createRoomHost({ clock: () => time, games: [game] });
+  const host = createRoomHost({ clock: () => time, games: [game], exchangeTimeoutMs });
   t.after(() => host.shutdown());
   const creator = connectLocal(host, { ...project, role: 'host', principal: 'race-owner' });
   const { scope } = await creator.request('create', selection);
@@ -304,6 +309,29 @@ test('an unavailable native fence retries the same Room message and clears the o
   assert.equal(f.state.holders.has(seatId), false);
   assert.equal(motion(f), undefined);
   assert.equal((await f.claim(next)).generation, lease.generation + 1);
+});
+
+test('a timed-out revoke retries its fence and a late reply cannot remove the new driver', async t => {
+  const f = await fixture(t, 100);
+  const old = await f.join('driver');
+  const next = await f.join('replacement');
+  const lease = await f.claim(old);
+  const lost = Promise.withResolvers();
+  f.state.holdFence = lost.promise;
+  try {
+    assert.deepEqual((await f.creator.request('revoke', lease)).result, { status: 'draining' });
+    await f.advance();
+    assert.equal(f.state.fences.length, 2);
+    assert.equal(f.state.fences[1], f.state.fences[0]);
+    const replacement = await f.claim(next);
+    assert.equal(replacement.generation, lease.generation + 1);
+    lost.resolve(true);
+    await next.request('input', sample(await snapshot(next), replacement, 0, drive));
+    await f.advance();
+    assert.deepEqual(motion(f), drive);
+  } finally {
+    lost.resolve(true);
+  }
 });
 
 test('a hung item reply neither commits while paused nor stalls motion, lookup or a native fence', async t => {

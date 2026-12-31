@@ -88,9 +88,8 @@ func advance(tick: int, frames: Dictionary) -> bool:
 func interrupt() -> void:
 	_interrupted = true
 	_motion.clear()
-	for order in _queued_items.values():
-		_outcomes[order["submissionId"]] = "rejected"
-	_queued_items.clear()
+	for seat in _queued_items.keys():
+		_reject_queued(seat)
 
 ## Called only by the existing native race step. No second clock or physics loop.
 func take_motion() -> Variant:

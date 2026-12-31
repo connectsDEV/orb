@@ -1,6 +1,18 @@
 import { ROOM_VERSION, RoomError } from '@bagle/room';
 
 const maxInputAgeMs = 100;
+
+// Room can abandon a call without native ever settling it. Stop waiting at
+// the port boundary, before a late reply can change local lease state.
+async function nativeReply(result, signal) {
+  if (typeof result?.then !== 'function') return result;
+  const cancelled = Promise.withResolvers();
+  const abort = () => cancelled.reject(new RoomError('unavailable'));
+  signal.addEventListener('abort', abort, { once: true });
+  if (signal.aborted) abort();
+  try { return await Promise.race([cancelled.promise, result]); }
+  finally { signal.removeEventListener('abort', abort); }
+}
 const object = properties => ({ type: 'object', properties, required: Object.keys(properties), additionalProperties: false });
 const choice = object({ useItem: { type: 'string', minLength: 1, maxLength: 64 } });
 const schemas = {
@@ -37,16 +49,16 @@ export function bindKartRoom({ projectId, buildId, openRace }) {
         const lease = leases.get(seatId);
         return lease?.active === true && lease.memberId === memberId && lease.generation === generation;
       };
-      async function fence(memberId, seatId, generation) {
+      async function fence(memberId, seatId, generation, signal) {
         const lease = leases.get(seatId);
         const matches = lease?.memberId === memberId && lease.generation === generation;
         if (matches) lease.active = false;
-        const accepted = await race.binding(memberId, seatId, generation, false);
+        const accepted = await nativeReply(race.binding(memberId, seatId, generation, false), signal);
         if (matches && accepted) leases.delete(seatId);
         return accepted;
       }
 
-      async function dispatch(op, data) {
+      async function dispatch(op, data, signal) {
         switch (op) {
           case 'membership': {
             const { memberId, change, authority } = data;
@@ -54,15 +66,15 @@ export function bindKartRoom({ projectId, buildId, openRace }) {
               const { seatId, generation } = authority;
               if (change === 'claim') {
                 if (leases.has(seatId)) return { accepted: false };
-                const accepted = await race.binding(memberId, seatId, generation, true);
+                const accepted = await nativeReply(race.binding(memberId, seatId, generation, true), signal);
                 if (accepted) leases.set(seatId, { memberId, generation, active: true, epoch: 0, frame: -1 });
                 return { accepted };
               }
-              return { accepted: await fence(memberId, seatId, generation) };
+              return { accepted: await fence(memberId, seatId, generation, signal) };
             }
             if (change === 'leave') {
               for (const [seatId, lease] of leases) if (lease.memberId === memberId) {
-                if (!await fence(memberId, seatId, lease.generation)) return { accepted: false };
+                if (!await fence(memberId, seatId, lease.generation, signal)) return { accepted: false };
               }
             }
             return { accepted: true };
@@ -70,7 +82,7 @@ export function bindKartRoom({ projectId, buildId, openRace }) {
           case 'project': {
             const { memberId, authority } = data;
             const seatId = authority && owner(memberId, authority.seatId, authority.generation) ? authority.seatId : null;
-            const { phase, chargeId, decisionId } = await race.read(seatId);
+            const { phase, chargeId, decisionId } = await nativeReply(race.read(seatId), signal);
             return { public: { phase }, private: null, choices: chargeId === null || seatId === null ? [] : [{ useItem: chargeId }],
               deadlineMs: null, decisionId: seatId === null ? null : decisionId };
           }
@@ -112,7 +124,7 @@ export function bindKartRoom({ projectId, buildId, openRace }) {
             try {
               // A reply retires all these samples, whether consumed by physics or dropped.
               // Never let a successful resume cross an ambiguous native motion delivery.
-              retired = await race.advance(data.tick, frames);
+              retired = await nativeReply(race.advance(data.tick, frames), signal);
             } catch (error) {
               motionUncertain = true;
               throw error;
@@ -122,7 +134,7 @@ export function bindKartRoom({ projectId, buildId, openRace }) {
             return { events: [] };
           }
           case 'lookup':
-            return { status: submissions.has(data.submissionId) ? await race.lookup(data.submissionId) : 'unknown' };
+            return { status: submissions.has(data.submissionId) ? await nativeReply(race.lookup(data.submissionId), signal) : 'unknown' };
           case 'checkpoint':
             if (data.tick !== tick) throw new RoomError('unavailable');
             return { checkpointId: `live-kart:${tick}`, tick };
@@ -147,7 +159,7 @@ export function bindKartRoom({ projectId, buildId, openRace }) {
         const retryFence = op === 'membership' && (data.change === 'revoke' || data.change === 'leave');
         const reply = tail.then(async () => {
           if (signal.aborted || (motionUncertain && !retryFence && op !== 'lookup')) throw new RoomError('unavailable');
-          return { version, scope, messageId, result: await dispatch(op, data) };
+          return { version, scope, messageId, result: await dispatch(op, data, signal) };
         });
         entry.reply = reply;
         messages.set(messageId, entry);
