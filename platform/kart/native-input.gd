@@ -214,7 +214,7 @@ func drive_input(kart, frames: Variant) -> Dictionary:
 	# A held seat without a fresh sample is neutral, not AI.
 	var seat = _seats_by_kart[kart]
 	var sample: Dictionary = _drivers[seat]
-	var missing := _interrupted or frames == null or not frames.has(seat)
+	var missing: bool = _interrupted or frames == null or not frames.has(seat)
 	var row = _original_holds.get(seat)
 	if row != null:
 		if _race.state == "racing":
