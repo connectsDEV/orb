@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -84,10 +84,12 @@ async function participant(defer, Ws, url, principal) {
   // Unexpected errors still surface through the close/reply observations.
   ws.on('error', () => {});
   const closed = new Promise(resolve => ws.once('close', resolve));
-  defer(async () => { ws.terminate(); await closed; });
+  const disconnect = async () => { ws.terminate(); await closed; };
+  defer(disconnect);
   await once(ws, 'open');
   return {
     closed,
+    disconnect,
     state: () => ws.readyState,
     send(op, data) {
       const reply = new Promise((resolve, reject) => {
@@ -176,27 +178,41 @@ async function restoreSignal(db, rooms) {
     { submissionId: proposal.submissionId, status: 'applied' });
 }
 
-async function checkCleanExit() {
+async function ownedScope() {
   const directory = await mkdtemp(join(tmpdir(), 'orbit-room-process-cut-'));
-  const resources = [];
+  const resources = new AsyncDisposableStack();
+  // Last in, first out. Disposal still reaches the scratch directory after
+  // an abnormal exit or a failed socket teardown, then propagates the error.
+  resources.defer(() => rm(directory, { recursive: true, force: true }));
+  return { directory, defer: cleanup => resources.defer(cleanup), close: () => resources.disposeAsync() };
+}
+
+async function checkCleanExit() {
+  const { directory, defer, close } = await ownedScope();
   try {
-    const child = childProcess(cleanup => resources.push(cleanup), directory, 'initial');
+    const child = childProcess(defer, directory, 'initial');
     const { url } = await child.ready;
-    const peer = await participant(cleanup => resources.push(cleanup), await pinnedWebSocket(), url, 'keeper');
+    const peer = await participant(defer, await pinnedWebSocket(), url, 'keeper');
     const { admission } = await child.control('admit');
     assert.ok(successful(await peer.send('join', { ...selection, admission })).result.memberId);
-    await resources.pop()();
+    await peer.disconnect();
     assert.deepEqual(await child.stop(), { code: 0, signal: null });
-  } finally {
-    for (const cleanup of resources.reverse()) await cleanup();
-    await rm(directory, { recursive: true, force: true });
-  }
+  } finally { await close(); }
 }
 
 const normalExitControl = process.argv.length === 3 && process.argv[2] === '--owned-normal-exit' &&
   process.env.BAGLE_CONDITIONAL_PROCESS_CUT === cutOptIn;
 
 if (!authorized) {
+  test('a failed child teardown cannot prevent outstanding cleanup or leave its scratch directory', async () => {
+    const { directory, defer, close } = await ownedScope();
+    const order = [];
+    defer(() => { order.push('last'); });
+    defer(async () => { order.push('first'); throw new Error('abnormal child exit'); });
+    await assert.rejects(close(), /abnormal child exit/);
+    assert.deepEqual(order, ['first', 'last']);
+    await assert.rejects(stat(directory), { code: 'ENOENT' });
+  });
   test('replayed signal checkpoint identifies the cut without erasing later committed moves', checkCheckpoint);
   test('a fresh Signal Stack room restores a leased seat, its pending wake and exact outcome', checkJournal);
   if (normalExitControl) test('owned child exits normally after a connected participant disconnects',
@@ -211,15 +227,8 @@ test('conditional room owned process cut after action commit', {
   await checkJournal();
   await checkCleanExit();
   const Ws = await pinnedWebSocket();
-  const directory = await mkdtemp(join(tmpdir(), 'orbit-room-process-cut-'));
-  const resources = [];
-  // Node runs after hooks in registration order. Register cleanup as one stack
-  // so every owned socket and child is closed before deleting the scratch files.
-  t.after(async () => {
-    for (const cleanup of resources.reverse()) await cleanup();
-    await rm(directory, { recursive: true, force: true });
-  });
-  const defer = cleanup => resources.push(cleanup);
+  const { directory, defer, close } = await ownedScope();
+  t.after(close);
   const initial = childProcess(defer, directory, 'initial');
   const first = await initial.ready;
   const player = await participant(defer, Ws, first.url, 'keeper');
