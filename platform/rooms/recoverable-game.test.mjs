@@ -357,7 +357,14 @@ async function conditionalRoomAction(connection, authority) {
 if (process.argv[2] === '--recover-bellwake') {
   await recover(JSON.parse(process.argv[3]));
 } else {
-  test('a delayed acquisition does not spend the live predecessor’s resume grace', optIn, async t => {
+  async function resumeLiveSeat(successor, memberId, lease) {
+    assert.equal(await successor.nextWake(), startMs + 31_000);
+    const { reply } = await resumeParticipant(successor, 'Amber', memberId, lease);
+    assert.deepEqual(reply.result.projection.authority, lease.result);
+    return reply;
+  }
+
+  test('conditional room preserves live seat grace during delayed acquisition', optIn, async t => {
     const local = await conditionalRooms(t);
     const first = await local.open();
     await first.create(selection);
@@ -370,10 +377,7 @@ if (process.argv[2] === '--recover-bellwake') {
       local.advance(16_000);
       await first.pulse();
     } finally { gate.release(); }
-    const successor = await acquiring;
-    assert.equal(await successor.nextWake(), startMs + 31_000);
-    const { reply } = await resumeParticipant(successor, 'Amber', memberId, lease);
-    assert.deepEqual(reply.result.projection.authority, lease.result);
+    await resumeLiveSeat(await acquiring, memberId, lease);
     await assert.rejects(first.pulse(), { code: 'unavailable' });
   });
 
@@ -386,10 +390,7 @@ if (process.argv[2] === '--recover-bellwake') {
     local.advance(16_000);
     await first.pulse();
     assert.equal(local.writes(), before);
-    const successor = await local.open();
-    assert.equal(await successor.nextWake(), startMs + 31_000);
-    const { reply } = await resumeParticipant(successor, 'Amber', memberId, lease);
-    assert.deepEqual(reply.result.projection.authority, lease.result);
+    const reply = await resumeLiveSeat(await local.open(), memberId, lease);
     // The successful resume has a new grant; its later recovery must not use
     // the first grant's expiry or the first takeover's disconnect timestamp.
     local.advance(17_000);
