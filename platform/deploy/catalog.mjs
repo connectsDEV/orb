@@ -6,14 +6,22 @@ const allow = condition => requireThat(condition, 'forbidden');
 const label = text => typeof text === 'string' && /^[A-Za-z0-9][A-Za-z0-9 _-]{0,47}$/.test(text) && text === text.trim();
 const credit = ({ id, title, author, license }) => ({ id, title, author, license });
 
+function *ancestry(entry) {
+  for (let item = entry; item; item = item.parent) yield item;
+}
+
+function listing(entry) {
+  return { ...credit(entry), lineage: Array.from(ancestry(entry.parent), credit).reverse() };
+}
+
 // One private rehearsal. Only the host enrolls profiles and registers independently
 // reviewed builds. Members receive neither the deployment nor the source bundle.
 export function openCatalog() {
-  const names = new Set(), members = new Map(), entries = new Map(), artifacts = new Set();
+  const names = new Set(), members = new WeakMap(), entries = new Map(), artifacts = new Set();
   const drafts = new WeakMap(), reports = new Map();
 
   function visible(member, entry) {
-    for (let item = entry; item; item = item.parent) {
+    for (const item of ancestry(entry)) {
       if (!item.shared || item.owner.blocked.has(member.name) || member.blocked.has(item.author) ||
           item.deployment.status().active !== item.artifact) return false;
     }
@@ -28,7 +36,7 @@ export function openCatalog() {
     // Descendants cannot be republished without the licensed ancestor. Keep
     // only the artifact tombstone so the same build cannot be relisted.
     for (const item of entries.values()) {
-      if (item === entry || item.lineage.some(source => source.id === entry.id)) {
+      if (ancestry(item).some(source => source === entry)) {
         item.shared = false;
         entries.delete(item.id);
         reports.delete(item.id);
@@ -56,7 +64,7 @@ export function openCatalog() {
     try {
       const files = Object.create(null);
       for (const path of entry.publicPaths) files[path] = session.read(path);
-      const draft = Object.freeze({ files, source: credit(entry) });
+      const draft = Object.freeze({ files, source: listing(entry) });
       drafts.set(draft, { member, id });
       return draft;
     } finally { session.end(); }
@@ -76,7 +84,7 @@ export function openCatalog() {
       discover() {
         const result = [];
         for (const entry of entries.values()) {
-          if (visible(member, entry)) result.push({ ...credit(entry), lineage: entry.lineage.map(credit) });
+          if (visible(member, entry)) result.push(listing(entry));
         }
         return result;
       },
@@ -111,7 +119,7 @@ export function openCatalog() {
     const publicPaths = manifest.files.filter(file => file.visibility === 'public').map(file => file.path);
     const id = randomUUID();
     entries.set(id, { id, owner, title, author: owner.name, license, deployment, artifact, publicPaths,
-      shared: false, parent, lineage: parent ? [...parent.lineage, credit(parent)] : [] });
+      shared: false, parent });
     artifacts.add(artifact);
     drafts.delete(from);
     return id;

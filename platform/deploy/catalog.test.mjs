@@ -7,6 +7,9 @@ import { captureBundle, openDeployment } from './index.mjs';
 import { openCatalog } from './catalog.mjs';
 
 const denied = action => assert.throws(action, { code: 'forbidden' });
+const privateRecords = {
+  log: 'fixture-log-row', asset: 'fixture-map-bytes', player: 'fixture-player-name', credential: 'fixture-only-grant',
+};
 
 async function fixture(t, tenantId, page) {
   const root = await mkdtemp(join(tmpdir(), 'catalog-'));
@@ -14,7 +17,7 @@ async function fixture(t, tenantId, page) {
   await writeFile(join(root, 'bagle.json'), JSON.stringify({ protocol: 'bagle/room/v2', scope: { tenantId, gameId: 'lane' },
     entry: 'private.mjs', preview: 'index.html', base: null,
     files: [{ path: 'index.html', visibility: 'public' }, { path: 'private.mjs', visibility: 'server' }] }));
-  await writeFile(join(root, 'private.mjs'), 'export const state = "private game data";');
+  await writeFile(join(root, 'private.mjs'), `export const state = ${JSON.stringify(privateRecords)};`);
   let deployment, bundle;
   async function publish(bytes) {
     await writeFile(join(root, 'index.html'), bytes);
@@ -44,16 +47,26 @@ test('private by default; a licensed fork inherits immutable credit, not project
   session.end();
   const draft = guest.remix(id);
   assert.deepEqual(Object.keys(draft.files), ['index.html']);
+  for (const value of Object.values(privateRecords)) {
+    assert.equal(JSON.stringify([guest.discover(), session, draft]).includes(value), false);
+  }
   assert.equal(Buffer.from(draft.files['index.html']).toString(), '<p>Original</p>');
   const fork = await fixture(t, 'another-studio', '<p>Original</p><p>Remix</p>');
   denied(() => catalog.register(reader, fork, { title: 'Copy', from: draft }));
   denied(() => catalog.register(guest, fork, { title: 'Copy', from: { ...draft } }));
-  const copy = catalog.register(guest, fork, { title: 'Remix', from: draft });
+  const copy = catalog.register(guest, fork, { title: 'Remix', from: draft, license: 'CC-BY-4.0' });
   assert.deepEqual(reader.discover(), [listing]);
   guest.share(copy);
-  assert.deepEqual(reader.discover()[1], { id: copy, title: 'Remix', author: 'Lin', license: null,
-    lineage: [{ id, title: 'Lane', author: 'Ada', license: 'CC-BY-4.0' }] });
-  denied(() => reader.remix(copy));
+  const origin = { id, title: 'Lane', author: 'Ada', license: 'CC-BY-4.0' };
+  const remix = { id: copy, title: 'Remix', author: 'Lin', license: 'CC-BY-4.0' };
+  const secondDraft = reader.remix(copy);
+  assert.deepEqual(secondDraft.source, { ...remix, lineage: [origin] });
+  secondDraft.source.lineage[0].author = 'Replaced';
+  const sequel = await fixture(t, 'third-studio', '<p>Remix of remix</p>');
+  const second = catalog.register(reader, sequel, { title: 'Sequel', from: secondDraft });
+  reader.share(second);
+  assert.deepEqual(author.discover()[2].lineage, [origin, remix]);
+  denied(() => author.remix(second));
   reader.report(id);
   assert.deepEqual(catalog.reports(), [{ id, reporter: 'Mo' }]);
   const active = reader.join(copy);
@@ -62,6 +75,7 @@ test('private by default; a licensed fork inherits immutable credit, not project
   denied(() => active.read('index.html'));
   active.end();
   denied(() => reader.join(copy));
+  denied(() => author.join(second));
   denied(() => author.share(id));
   denied(() => catalog.register(author, source, { title: 'Again' }));
 });
