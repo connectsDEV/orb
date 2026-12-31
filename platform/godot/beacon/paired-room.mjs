@@ -20,9 +20,35 @@ async function peerAssets() {
   return assets;
 }
 
+/** A lost or malformed authoritative response holds this participant until teardown. */
+export function pairedAdmissions(admit) {
+  const members = new Map();
+  const admissions = new Map();
+  return {
+    member: name => members.get(name),
+    invitation(name) {
+      if (members.has(name)) {
+        const memberId = members.get(name);
+        requireThat(memberId, 'unavailable');
+        return { memberId, admission: null };
+      }
+      if (!admissions.has(name)) admissions.set(name, admit(name));
+      return { admission: admissions.get(name) };
+    },
+    beginJoin(name) {
+      requireThat(!members.has(name) && admissions.delete(name), 'unavailable');
+      members.set(name, null);
+      return memberId => {
+        requireThat(members.get(name) === null, 'unavailable');
+        members.set(name, memberId);
+      };
+    },
+    clear() { members.clear(); admissions.clear(); },
+  };
+}
+
 /** Trusted harness only. No participant route advances the clock or offers authority. */
 export async function openPairedRoom({ directory, transport, gameFactory, desktop = false, webAssets = {} }) {
-  const members = new Map();
   const invitations = new Map();
   const assets = await peerAssets();
   for (const [path, asset] of Object.entries(webAssets)) {
@@ -32,29 +58,32 @@ export async function openPairedRoom({ directory, transport, gameFactory, deskto
   const startMs = 1_700_000_000_000;
   let elapsed = 0;
   const clock = () => startMs + elapsed;
+  let scope;
+  const seats = pairedAdmissions(name => local.admit(scope, name, startMs + 45_000));
   const local = await openSidecarBeacon({ directory, startMs, clock, idleMs: 51_000 }, gameFactory, {
     ...transport,
-    pairedPlayer: { assets, desktop, joined(name, memberId) { members.set(name, memberId); } },
+    pairedPlayer: { assets, desktop, beginJoin: seats.beginJoin },
   });
   try {
-    const { scope } = await local.create();
+    scope = (await local.create()).scope;
     return Object.freeze({
       async invite(name, target = 'browser') {
         requireThat(['Ada', 'Bo', 'Cy', 'Dee'].includes(name) && elapsed < 45_000);
+        const access = seats.invitation(name);
         invitations.get(name)?.();
         const { handle, release, origin, socketUrl } = local.pair(name, target);
         invitations.set(name, release);
-        const admission = members.has(name) ? null : await local.admit(scope, name, startMs + 45_000);
         if (target === 'browser') {
           requireThat(new URL(socketUrl).pathname === BROWSER_PLAYER_PATH);
-          return { page: `${origin}/browser`, invitation: JSON.stringify({ handle, scope, admission, memberId: members.get(name) }) };
+          return { page: `${origin}/browser`, invitation: JSON.stringify({ handle, scope, ...access }) };
         }
         // Transfer only to the authorized UI controller over a private channel.
-        return { endpoint: socketUrl, handle, scope, admission };
+        return { endpoint: socketUrl, handle, scope, admission: access.admission };
       },
       async offer(name, seatId) {
-        requireThat(members.has(name) && ['L', 'R'].includes(seatId));
-        await local.operator.request('offer', { memberId: members.get(name), seatId, expiresAtMs: clock() + 2500 }, scope);
+        const memberId = seats.member(name);
+        requireThat(memberId && ['L', 'R'].includes(seatId));
+        await local.operator.request('offer', { memberId, seatId, expiresAtMs: clock() + 2500 }, scope);
       },
       async advanceTo(at) {
         requireThat(Number.isSafeInteger(at) && at >= elapsed && at <= 45_000);
@@ -65,7 +94,7 @@ export async function openPairedRoom({ directory, transport, gameFactory, deskto
       async stop() {
         for (const release of invitations.values()) release();
         invitations.clear();
-        members.clear();
+        seats.clear();
         await local.stop();
       },
     });

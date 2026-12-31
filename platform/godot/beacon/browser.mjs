@@ -69,8 +69,8 @@ async function perform(peer, work) {
     if (session !== peer) return;
     await peer.client.poll();
     if (session !== peer) return;
-    const view = await peer.client.request('snapshot', {});
-    if (session === peer && focused()) render(peer, view);
+    const snapshot = await peer.client.request('snapshot', {});
+    if (session === peer && focused()) render(peer, snapshot);
   } catch {
     if (session === peer) suspend('Connection or request refused. Check the room before reconnecting. No choice will be resent.');
   } finally {

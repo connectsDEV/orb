@@ -75,13 +75,14 @@ export async function openSidecarBeacon(options, gameFactory = originalGame, tra
           if (entry.principal) invitations.set(connection, entry.principal);
           return entry.token;
         },
-        joined(connection, memberId) {
+        beginJoin(connection) {
           const principal = invitations.get(connection);
-          invitations.delete(connection);
-          if (principal) {
+          if (!principal) return;
+          const commit = transport.pairedPlayer.beginJoin(principal);
+          return memberId => {
+            commit(memberId);
             local.label(memberId, principal);
-            transport.pairedPlayer.joined(principal, memberId);
-          }
+          };
         },
       });
       const handle = randomBytes(32).toString('base64url');
@@ -182,7 +183,7 @@ export async function openSidecarBeacon(options, gameFactory = originalGame, tra
       return local.connect(principal, onEvent, useSocketPeer ? active.player : factory);
     },
     pair(principal, target) {
-      requireThat(typeof transport?.pairedPlayer?.joined === 'function' && active?.authority.ready &&
+      requireThat(typeof transport?.pairedPlayer?.beginJoin === 'function' && active?.authority.ready &&
         ['browser', 'web', 'desktop'].includes(target), 'unavailable');
       return local.connect(principal, undefined, args => active.paired(args, target, principal));
     },

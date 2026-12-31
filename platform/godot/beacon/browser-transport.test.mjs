@@ -4,6 +4,21 @@ import { pairedPlayerAssets } from '../browser-player.mjs';
 import { beaconUpgradeTarget } from '../loopback-wss.mjs';
 
 import { admissionRequest, seatControls } from './participant.mjs';
+import { pairedAdmissions } from './paired-room.mjs';
+
+test('a replacement cannot create a second membership while the original join reply is in flight', () => {
+  let admissions = 0;
+  const seats = pairedAdmissions(() => `admission-${++admissions}`);
+  const ticket = seats.invitation('Ada');
+  assert.deepEqual(seats.invitation('Ada'), ticket);
+  const committed = seats.beginJoin('Ada');
+  assert.throws(() => seats.invitation('Ada'), { code: 'unavailable' });
+  assert.throws(() => seats.beginJoin('Ada'), { code: 'unavailable' });
+  committed('member');
+  assert.deepEqual(seats.invitation('Ada'), { admission: null, memberId: 'member' });
+  assert.throws(() => committed('replacement'), { code: 'unavailable' });
+  assert.equal(admissions, 1);
+});
 
 test('a join lost after registration resumes with no cursor and cannot switch members', () => {
   const ticket = { scope: { roomId: 'beacon' }, handle: 'one-use', memberId: 'existing' };

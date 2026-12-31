@@ -5,7 +5,7 @@ const headers = credential => ({ Authorization: `Bearer ${credential}`, 'Content
 
 /** Mount on a WebSocket server with enforced WSS, origin policy and connection limits. Only the
  * configured local public Room SDK carrier is used; never use a URL supplied by a peer. */
-export function createPlayerGateway({ url, scope, authorize, joined, available = () => true, timeoutMs = 2000 }) {
+export function createPlayerGateway({ url, scope, authorize, beginJoin, available = () => true, timeoutMs = 2000 }) {
   const local = new URL(url);
   requireThat(local.origin === url && local.protocol === 'http:' && local.hostname === '127.0.0.1' &&
     !!local.port && scopeValid(scope) && typeof authorize === 'function' && typeof available === 'function' &&
@@ -58,8 +58,12 @@ export function createPlayerGateway({ url, scope, authorize, joined, available =
           const poll = fields(message, 'id', 'poll') && message.poll === true;
           requireThat(id(message.id) && (poll || (fields(message, 'id', 'request') && record(message.request) &&
             allowed.has(message.request.op) && scopeValid(message.request.scope) && same(message.request.scope, scope))), 'forbidden');
+          // A committed admission belongs to the participant, not the socket.
+          // Let its bounded response finish even if the page disappears.
+          const commitJoin = !poll && message.request.op === 'join' && beginJoin?.(abort.signal);
           const response = await call(poll ? '/events' : '/command', credential, {
-            method: poll ? 'GET' : 'POST', body: poll ? undefined : encode(message.request), signal: signal(),
+            method: poll ? 'GET' : 'POST', body: poll ? undefined : encode(message.request),
+            signal: commitJoin ? AbortSignal.timeout(timeoutMs) : signal(),
           });
           requireThat(response.headers.get('Content-Type')?.startsWith('application/x-ndjson'), 'unavailable');
           const text = await response.text();
@@ -67,11 +71,11 @@ export function createPlayerGateway({ url, scope, authorize, joined, available =
           const messages = text === '' ? [] : text.slice(0, -1).split('\n').map(decode);
           if (!available()) { close(4000, 'authority interrupted'); return; }
           if (poll && !response.ok) { close(1008, 'session unavailable'); return; }
-          if (!poll && message.request.op === 'join' && response.ok && !closed) {
+          if (commitJoin && response.ok) {
             const memberId = messages.at(-1)?.result?.memberId;
-            if (id(memberId)) joined?.(abort.signal, memberId);
+            if (id(memberId)) commitJoin(memberId);
           }
-          send({ id: message.id, messages });
+          if (!closed) send({ id: message.id, messages });
         } catch (error) {
           if (!credential) {
             try { send({ op: 'authenticate', error: 'forbidden' }); }
