@@ -17,7 +17,6 @@ const object = properties => ({ type: 'object', properties, required: Object.key
 const integer = { type: 'integer' };
 const nonnegative = { type: 'integer', minimum: 0 };
 const nullable = schema => ({ anyOf: [{ type: 'null' }, schema] });
-const charge = { type: 'string', minLength: 1, maxLength: 64 };
 const schemas = {
   public: object({
     phase: { enum: ['idle', 'countdown', 'racing', 'done'] },
@@ -27,7 +26,7 @@ const schemas = {
     }) },
   }),
   private: object({ tactical: { const: true } }),
-  choice: { anyOf: [object({ useItem: charge }), object({ holdItem: charge })] },
+  choice: { enum: ['use-now', 'hold'] },
   input: object({
     steer: { type: 'number', minimum: -1, maximum: 1 },
     throttle: { type: 'number', minimum: 0, maximum: 1 },
@@ -45,7 +44,7 @@ const canonical = value => JSON.stringify(value, (_, item) => item && typeof ite
  * This source-only harness holds a live cut, not a recoverable checkpoint. See README.md. */
 export function bindKartRoom({ projectId, buildId, openRace }) {
   return {
-    projectId, buildId, gameId: 'turbo-tots-kart', definitionVersion: 'kart-input/2', maxInputAgeMs, schemas,
+    projectId, buildId, gameId: 'turbo-tots-kart', definitionVersion: 'kart-input/3', maxInputAgeMs, schemas,
     async exchange({ scope, clock, signal }) {
       const race = await openRace(scope, signal);
       const leases = new Map();
@@ -104,12 +103,13 @@ export function bindKartRoom({ projectId, buildId, openRace }) {
             // An inactive charge can retain its native decision and immutable cutoff for receipt replay.
             const cutoff = tactical ? deadlineMs : null;
             const available = lease && !race.halted && chargeId !== null && (!tactical || cutoff !== null);
-            if (lease) {
-              lease.chargeId = available ? chargeId : null;
-              lease.decisionId = decisionId;
-              lease.deadlineMs = cutoff;
+            if (available && (typeof chargeId !== 'string' || !chargeId.length || chargeId.length > 64)) {
+              throw new RoomError('unavailable');
             }
-            const choices = !available ? [] : tactical ? [{ useItem: chargeId }, { holdItem: chargeId }] : [{ useItem: chargeId }];
+            // Only the verb leaves the game. Room binds it to the offered
+            // revision; native validates the corresponding pickup on use.
+            if (lease) lease.offer = available ? { chargeId, decisionId, deadlineMs: cutoff } : null;
+            const choices = !available ? [] : tactical ? ['use-now', 'hold'] : ['use-now'];
             return { public: { phase, standings }, private: tactical ? { tactical: true } : null, choices,
               deadlineMs: cutoff, decisionId: lease && (!tactical || cutoff !== null) ? decisionId : null };
           }
@@ -122,17 +122,16 @@ export function bindKartRoom({ projectId, buildId, openRace }) {
               return { status: 'proposed' };
             }
             const lease = ownedLease(memberId, seatId, generation);
-            const hold = Object.hasOwn(choice, 'holdItem');
-            const chargeId = hold ? choice.holdItem : choice.useItem;
-            if (race.halted || !lease || lease.chargeId == null || (hold && !lease.tactical) || lease.chargeId !== chargeId ||
-                lease.decisionId !== decisionId || lease.deadlineMs !== deadlineMs ||
+            const offer = lease?.offer;
+            if (race.halted || !offer || (choice !== 'use-now' && !(lease.tactical && choice === 'hold')) ||
+                offer.decisionId !== decisionId || offer.deadlineMs !== deadlineMs ||
                 (deadlineMs !== null && clock() >= deadlineMs)) return { status: 'rejected' };
             // Record possible dispatch before calling native. Even if the reply never arrives, only lookup may follow.
             submissions.set(submissionId, fingerprint);
             // An enqueue reply (including a rejection or a hung delivery) is not an outcome.
             // Native orders enqueue, physics commits, and fences; only lookup can resolve this ID.
             void Promise.resolve().then(() => race.enqueueItem({
-              submissionId, memberId, seatId, generation, chargeId, deadlineMs, decision: hold ? 'hold' : 'use-now',
+              submissionId, memberId, seatId, generation, chargeId: offer.chargeId, deadlineMs, decision: choice,
             }))
               .catch(() => {});
             return { status: 'proposed' };

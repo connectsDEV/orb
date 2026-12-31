@@ -4,7 +4,7 @@ import { connectLocal, createRoomHost } from '@bagle/room/node';
 import { bindKartRoom } from './room-input.mjs';
 
 const project = { projectId: 'kart-fixture', buildId: 'source-only' };
-const selection = { gameId: 'turbo-tots-kart', definitionVersion: 'kart-input/2' };
+const selection = { gameId: 'turbo-tots-kart', definitionVersion: 'kart-input/3' };
 const seatId = 'rival';
 const wing = 'wing';
 const tacticalSeat = 'box-7';
@@ -156,9 +156,9 @@ test('a participant steers a leased rival; motion is latest-wins, drops at trans
   const spectator = await f.join('spectator');
   const lease = await f.claim(driver);
   const view = await snapshot(driver);
-  assert.deepEqual(view.result.choices, [{ useItem: '1' }]);
+  assert.deepEqual(view.result.choices, ['use-now']);
   await assert.rejects(driver.request('action', { ...lease, revision: view.result.revision, key: 'hold',
-    choice: { holdItem: '1' } }), { code: 'illegal_choice' });
+    choice: 'hold' }), { code: 'illegal_choice' });
   assert.deepEqual((await snapshot(spectator)).result, {
     public: { phase: 'racing', standings: liveStandings }, private: null, choices: [], revision: 0, deadlineMs: null, authority: null,
   });
@@ -240,7 +240,7 @@ test('a lost native reply drains a revoked seat until the original item effect i
   assert.deepEqual(f.state.effects, []);
   await f.advance();
   assert.deepEqual((await driver.request('action', press)).result, proposal);
-  await assert.rejects(driver.request('action', { ...press, choice: { useItem: 'changed' } }), { code: 'conflict' });
+  await assert.rejects(driver.request('action', { ...press, choice: 'hold' }), { code: 'conflict' });
   await assert.rejects(driver.request('action', { ...press, key: 'second' }), { code: 'pending_effect' });
   assert.deepEqual(await f.host.reconcile(f.scope, proposal.submissionId), proposal);
   assert.deepEqual((await f.creator.request('revoke', lease)).result, { status: 'draining' });
@@ -274,7 +274,8 @@ test('a changed pickup is rejected by native at commit; a fresh pickup uses a fr
   f.state.beforeCommit = null;
   await assert.rejects(driver.request('action', { ...press, key: 'stale pickup' }), { code: 'stale' });
   const freshPress = { ...await item(driver, lease), key: 'new pickup' };
-  assert.deepEqual(freshPress.choice, { useItem: '2' });
+  assert.equal(freshPress.choice, 'use-now');
+  assert.notEqual(freshPress.revision, press.revision);
   const fresh = (await driver.request('action', freshPress)).result;
   await f.advance();
   assert.deepEqual(await f.host.reconcile(f.scope, fresh.submissionId), { ...fresh, status: 'applied' });
@@ -301,13 +302,14 @@ test('an assisted kart separates steering, tactical hold and confirmed use acros
   assert.notEqual(revision, 0);
   assert.equal(deadlineMs, 1100);
   assert.deepEqual(view.result, { ...driverView.result, private: { tactical: true },
-    choices: [{ useItem: '1' }, { holdItem: '1' }], revision, deadlineMs, authority: tactical });
+    choices: ['use-now', 'hold'], revision, deadlineMs, authority: tactical });
   assert.deepEqual((await snapshot(driver)).result, driverView.result);
   assert.deepEqual((await snapshot(spectator)).result, { ...driverView.result, authority: null });
 
-  const hold = { ...tactical, revision, key: 'hold', choice: { holdItem: '1' } };
+  const hold = { ...tactical, revision, key: 'hold', choice: 'hold' };
   await assert.rejects(driver.request('action', hold), { code: 'revoked' });
-  await assert.rejects(driver.request('action', { ...hold, ...steering, choice: { useItem: '1' } }), { code: 'stale' });
+  await assert.rejects(driver.request('action', { ...hold, ...steering, choice: 'use-now' }), { code: 'stale' });
+  await assert.rejects(tactician.request('action', { ...hold, choice: { useItem: '1' } }), { code: 'illegal_choice' });
   await assert.rejects(tactician.request('action', { ...hold, choice: { useItem: '1', holdItem: '1' } }), { code: 'illegal_choice' });
   await tactician.request('input', sample(view, tactical, 0, countersteer));
   await driver.request('input', sample(driverView, steering, 0, drive));
@@ -335,15 +337,16 @@ test('an assisted kart separates steering, tactical hold and confirmed use acros
   assert.deepEqual(handedView, { ...view.result, authority: handoff, choices: [] });
   await assert.rejects(tactician.request('action', hold), { code: 'revoked' });
   await assert.rejects(successor.request('action', hold), { code: 'revoked' });
-  await assert.rejects(successor.request('action', { ...hold, ...handoff, choice: { useItem: '1' } }), { code: 'already_acted' });
+  await assert.rejects(successor.request('action', { ...hold, ...handoff, choice: 'use-now' }), { code: 'already_acted' });
 
   f.state.charge = '2';
   f.state.decision = 'pickup-2';
   f.state.deadlineMs = 1200;
   const fresh = (await snapshot(successor)).result;
-  assert.deepEqual(fresh.choices, [{ useItem: '2' }, { holdItem: '2' }]);
+  assert.deepEqual(fresh.choices, ['use-now', 'hold']);
+  assert.notEqual(fresh.revision, revision);
   await assert.rejects(successor.request('action', { ...hold, ...handoff }), { code: 'stale' });
-  const use = { ...handoff, revision: fresh.revision, key: 'use', choice: { useItem: '2' } };
+  const use = { ...handoff, revision: fresh.revision, key: 'use', choice: 'use-now' };
   const { result: using } = await successor.request('action', use);
   assert.equal(using.status, 'proposed');
   assert.deepEqual(f.state.effects, []);
@@ -362,7 +365,7 @@ test('tactical handoff does not renew the pickup cutoff, and enqueue cannot prov
   const next = await f.join('next');
   const lease = await f.claim(original, tacticalSeat);
   const before = (await snapshot(original)).result;
-  const stale = { ...lease, revision: before.revision, key: 'stale-lease', choice: { useItem: '1' } };
+  const stale = { ...lease, revision: before.revision, key: 'stale-lease', choice: 'use-now' };
   assert.deepEqual((await f.creator.request('revoke', lease)).result, { status: 'vacant' });
   f.state.now = before.deadlineMs - 1;
   const renewed = await f.claim(next, tacticalSeat);
@@ -392,7 +395,7 @@ test('tactical handoff does not renew the pickup cutoff, and enqueue cannot prov
   f.state.blockUse = true;
   const fresh = (await snapshot(next)).result;
   const { result: attempted } = await next.request('action', { ...renewed, revision: fresh.revision,
-    key: 'native-refused-use', choice: { useItem: '2' } });
+    key: 'native-refused-use', choice: 'use-now' });
   assert.equal(attempted.status, 'proposed');
   await f.advance();
   assert.deepEqual(await f.host.reconcile(f.scope, attempted.submissionId), { ...attempted, status: 'rejected' });

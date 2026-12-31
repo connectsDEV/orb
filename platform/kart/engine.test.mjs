@@ -7,7 +7,7 @@ import { connectSidecar } from '../godot/sidecar.mjs';
 import { memoryWebSocket } from '../godot/test-carriers.mjs';
 
 const scope = { projectId: 'project', buildId: 'private', roomId: 'race' };
-const profile = { gameId: 'turbo-tots-kart', definitionVersion: 'kart-input/2' };
+const profile = { gameId: 'turbo-tots-kart', definitionVersion: 'kart-input/3' };
 const unavailable = { code: 'unavailable' };
 
 // Test endpoint at the private pipe boundary, not an engine or a simulation.
@@ -180,7 +180,7 @@ test('a read straddling halt keeps the decision and receipt, but cannot offer a 
   const project = id => send('project', { memberId, authority, tick: 0, serverTimeMs: Date.now() }, id);
   await send('membership', { change: 'claim', memberId, authority }, 'claim');
   const before = (await project('before')).result;
-  assert.deepEqual(before.choices, [{ useItem: 'single' }, { holdItem: 'single' }]);
+  assert.deepEqual(before.choices, ['use-now', 'hold']);
   const action = { memberId, ...authority, revision: 1, decisionId: 'pickup', deadlineMs,
     submissionId: 'original', choice: before.choices[1] };
   assert.equal((await send('submit', action, 'accepted')).result.status, 'proposed');
@@ -214,7 +214,7 @@ async function pendingItem(t, reconcile) {
   await send('membership', { change: 'claim', memberId: 'driver', authority });
   await send('project', { memberId: 'driver', authority, tick: 0, serverTimeMs: Date.now() });
   await send('submit', { ...authority, memberId: 'driver', submissionId: 'missing', revision: 1,
-    decisionId: 'item', deadlineMs: null, choice: { useItem: 'item' } });
+    decisionId: 'item', deadlineMs: null, choice: 'use-now' });
   return { ch, send };
 }
 
@@ -298,7 +298,7 @@ test('two proposed items are reconciled after the next empty motion cut, not on 
     await send('membership', { change: 'claim', memberId, authority }, seatId);
     await send('project', { memberId, authority, tick: 0, serverTimeMs: Date.now() }, seatId);
     await send('submit', { ...authority, memberId, submissionId: seatId, revision: 1,
-      decisionId: 'pickup', deadlineMs: null, choice: { useItem: 'pickup' } }, seatId);
+      decisionId: 'pickup', deadlineMs: null, choice: 'use-now' }, seatId);
   }
   const advance = tick => send('advance', { tick, serverTimeMs: Date.now(), frames: [] }, tick);
   const first = advance(1);
@@ -352,7 +352,7 @@ test('a pending native enqueue cannot be overtaken by lookup or replayed after a
   await send('membership', { change: 'claim', memberId, authority });
   await send('project', { memberId, authority, tick: 1, serverTimeMs: Date.now() });
   const submit = { ...authority, memberId, submissionId: 'once', revision: 1, decisionId: 'pickup',
-    deadlineMs: null, choice: { useItem: 'pickup' } };
+    deadlineMs: null, choice: 'use-now' };
   assert.equal((await send('submit', submit)).result.status, 'proposed');
   assert.equal((await enqueued.promise).decision, 'use-now');
   const lookup = send('lookup', { submissionId: 'once' });

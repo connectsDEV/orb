@@ -4,7 +4,7 @@ import { connectLocal, createRoomHost } from '@bagle/room/node';
 import { bindKartRoom } from './room-input.mjs';
 
 const project = { projectId: 'kart-handoff', buildId: 'fixture-only' };
-const selection = { gameId: 'turbo-tots-kart', definitionVersion: 'kart-input/2' };
+const selection = { gameId: 'turbo-tots-kart', definitionVersion: 'kart-input/3' };
 const standings = [
   { slot: 0, lap: 1, x: 300, y: -200, z: 900, place: 2, finishMs: null, dnf: false },
   { slot: 1, lap: 1, x: -140, y: 0, z: 360, place: 3, finishMs: null, dnf: false },
@@ -116,9 +116,9 @@ test('two kart seats share one Room through an item commit, takeover and handbac
   const wingLease = await claim(wing, 'wing');
   await original.request('observe', {});
   const { result: { revision, choices } } = await snapshot(original);
-  assert.deepEqual(choices, [{ useItem: 'rival-pickup' }]);
+  assert.deepEqual(choices, ['use-now']);
   const { result: { revision: wingRevision } } = await snapshot(wing);
-  const wingView = projection(wingLease, wingRevision, [{ useItem: 'wing-pickup' }]);
+  const wingView = projection(wingLease, wingRevision, ['use-now']);
   const unrelated = new Map([[wing, wingView], [spectator, projection(null)], [next, projection(null)]]);
   for (const [client, expected] of unrelated) {
     assert.deepEqual((await client.request('observe', {})).result, expected);
