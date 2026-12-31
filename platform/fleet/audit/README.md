@@ -1,6 +1,6 @@
 # Offline fleet audit (#142)
 
-Run the existing [#121 fleet exercise](../README.md) to capture observations from its real Protocol 30 Soroban host. This is unaudited local evidence, not testnet evidence. The reader never submits, signs, calls an endpoint, reads credentials or opens the operation gate. It does not accept a testnet source, establish the origin of an arbitrary JSON file, or issue an independent on-chain verdict.
+Run the existing [#121 fleet exercise](../README.md) to capture observations from its real Protocol 30 Soroban host. This is unaudited local evidence, not Testnet evidence. The local `verify.mjs` reader never submits, signs, calls an endpoint, reads credentials or opens the operation gate. It does not accept a Testnet source, establish the origin of an arbitrary JSON file, or issue an independent on-chain verdict. The separate Testnet state reader is described below.
 
 ## Rehearse dispatch without sending
 
@@ -45,3 +45,39 @@ Use a new **absolute** output path for each run; the host will not overwrite a p
 The report compares snapshots before and after the ineligible principal's attempt, after the release and new awards, and immediately after rollback, before the separate re-equip probes can change any selection. It records both existing opt-ins, the late opt-in before its first award, and the pinned issuer; each observation includes its raw executable, resolved hash, presentation and inventory. The controls include the sealed match and pinned verifier configuration digests, accepted outcome and changed-outcome refusal, and the same balances before/during/after the fleet changes. The original match's local control settlement follows rollback; its split is checked separately. No proof, witness, key material or synthetic transaction receipt is emitted.
 
 Testnet remains held. A separately reviewed exact owner decision, authorized operating interface with durable reservation and limits, redacted testnet observations, and independent corroboration of the release and rollback are still required. Re-running or relabeling this capture cannot satisfy those requirements.
+
+## Inspect serialized Testnet state offline
+
+The private `testnet.mjs` operator reads saved files only. It uses the existing [Kit SDK lock](../../../kit/package-lock.json) (`@stellar/stellar-sdk` 17.4.0, base/XDR entrypoint), the [locked fleet contract](../../../contracts/fleet/Cargo.lock) (Soroban SDK 30.1.0, host 30.0.1, Stellar XDR 30.0.0), and the storage types in [factory.rs](../../../contracts/fleet/src/factory.rs) and [badge.rs](../../../contracts/fleet/src/badge.rs). The [reviewed #121 executable hashes](https://github.com/brianzilla/orbit/issues/121#issuecomment-8179215895) identify local comparators, not deployed instances or owner approval.
+
+```sh
+node platform/fleet/audit/testnet.mjs keys plan.json
+node platform/fleet/audit/testnet.mjs cut pins.json reviewed reviewed.json
+node platform/fleet/audit/testnet.mjs compare pins.json reviewed.json activated.json rolled-back.json
+node --test platform/fleet/audit/testnet.test.mjs
+```
+
+Prepare the pins separately from the capture files. The JSON plan uses the following fields:
+
+| Field | Expected value |
+| --- | --- |
+| `format` | `bagle/fleet-testnet-pins/v1` |
+| `factory` | `{id, wasmHash}`: factory contract StrKey and expected executable SHA-256 |
+| `baselineHash`, `candidateHash` | Distinct lowercase Wasm SHA-256 hex digests for Classic version 1 and Foil version 2 |
+| `releaseId`, `baseEpoch` | Reviewed proposal ID and starting epoch from the separate candidate record |
+| `review` | `{expiresAt, probe}`: proposal expiration ledger sequence and reviewed probe contract StrKey |
+| `issuers` | `{a, b, pinned, late}`: each `{id, project, creator}` with contract StrKey, 32-byte lowercase project hex and account or contract StrKey. A and B are distinct enrolled projects; pinned belongs to A and late belongs to B. |
+| `inventory` | `{player, prior, next, other}`: player StrKey and three distinct symbols. A, B and pinned initially own and select `prior`; only B also owns `other`. At the activated and rolled-back cuts A, B and late own and select `next`, while prior ownership, B's other badge and the pinned issuer's selection are preserved. |
+| `cuts` | Omit for `keys` planning. For intake, add independently corroborated `{sequence, hash}` pins for `reviewed`, then `activated`, then `rolledBack` as available. An individual `cut` requires pins only up through that cut. `compare` requires all three, in strictly increasing ledgers. Use cuts from the same Testnet reset period. |
+
+Each capture file is an object with these exact fields, using the serialized Base64 variant of the [RPC ledger entry format](https://developers.stellar.org/docs/data/apis/rpc/api-reference/methods/getLedgerEntries):
+
+- `format`: `bagle/fleet-testnet-state/v1`
+- `network`: `{passphrase}` from `getNetwork`
+- `ledger`: `{id, sequence, headerXdr}` from `getLatestLedger` at the same cut. Keep the raw `LedgerHeader` XDR, not decoded JSON or any transaction metadata.
+- `request`: `{keys}` from the archived `getLedgerEntries` request. `keys` above outputs this object. Keep the whole requested set even when some keys did not return entries.
+- `snapshot`: `{latestLedger, entries}` from a single response to that request. Keep each row's `key`, `xdr` (`LedgerEntryData`), `lastModifiedLedgerSeq` and `liveUntilLedgerSeq`. Do not combine responses from different ledger cuts; omit neither coordinates nor returned rows.
+
+The reviewed cut is the still-open proposal before activation; the activated cut includes the late instance and its new award; the rollback cut is the state before any re-equip probe. The intake compares the header hash and Protocol 30 with the independent cut, checks the pinned factory and actual Wasm bytes, decodes each issuer's raw executable, and resolves the enrolled instances through the factory's persistent `SCV_EXECUTABLE_TAG` entry. It checks the reviewed candidate, active epochs, matching rollback record and its disappearance, two project enrollments, the late issuer and the direct-Wasm outsider. It checks only the named inventory in the requested state; an omitted RPC result is not proof of absence. Missing, stale, malformed and mismatched inputs fail closed. The Node API exposes `fleetTestnetKeys`, `observeFleetTestnetCut` and `verifyFleetTestnetState`; the latter two take serialized JSON strings or bytes for captures.
+
+A matched state intake does **not** authenticate the input source, prove the state belongs to the header, establish transaction inclusion or authorization, or show what happened between cuts. In particular, it does not prove a denied transaction, exact late enrollment-to-award ordering, behavior under the Wasms, or unchanged game rules, payment or verifier behavior. These need separate corroboration. The result always reports `testnet: not-verified`, `inclusion: not-verified` and `operation: held`. There is no connection to the local synthetic reservation book, dispatch, signing, an external endpoint or a release gate.
