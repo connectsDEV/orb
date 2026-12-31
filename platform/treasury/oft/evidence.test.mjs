@@ -58,8 +58,9 @@ function capture(selection, { nonce = 1n << 63n, guid = h('ab'), serial = 0 } = 
     fees: { [`${source}-messaging`]: '111', [`${source}-execution`]: '123' },
   }, destination: {
     ...anchor(target, d, sender, serial + 32, 200),
-    packetDelivered: { emitter: d.endpoint, index: 8, origin: { srcEid: s.eid, sender, nonce: nonce.toString() }, receiver: d.oft },
-    oftReceived: { emitter: d.oft, index: 7, guid, srcEid: s.eid, to: d.account, receivedLd: credit },
+    packetDelivered: { emitter: d.endpoint, index: target === 'stellar' ? 7 : 8,
+      origin: { srcEid: s.eid, sender, nonce: nonce.toString() }, receiver: d.oft },
+    oftReceived: { emitter: d.oft, index: target === 'stellar' ? 8 : 7, guid, srcEid: s.eid, to: d.account, receivedLd: credit },
     token: balances(d.account, d.asset, state.targetAvailable, delta(state.targetAvailable, credit)),
     native: balances(channel.destinationFeePayer, target === 'stellar' ? 'XLM' : 'ETH', '1000', '959'),
     fees: { [`${target}-execution`]: '41' },
@@ -112,6 +113,10 @@ function inspect(selections, records) {
   return inspectOftCut(review, encoded);
 }
 
+function swapDestinationEventIndices({ destination: { packetDelivered, oftReceived } }) {
+  [packetDelivered.index, oftReceived.index] = [oftReceived.index, packetDelivered.index];
+}
+
 function replacePacketField(packet, position, value) {
   packet.bytes = packet.bytes.slice(0, position * 2) + value + packet.bytes.slice(position * 2 + value.length);
 }
@@ -152,6 +157,9 @@ test('the same published scope supports a separately linked reverse encoding, no
   assert.equal(result.transfers[1].usableCredit, '10000000');
   assert.equal(result.transfers[1].operation, result.transfers[0].operation);
   assert.throws(() => inspect([returned], [reverse]), /earlier linked original credit/);
+  const wrongStellarOrder = structuredClone(reverse);
+  swapDestinationEventIndices(wrongStellarOrder);
+  assert.throws(() => inspect([original, returned], [forward, wrongStellarOrder]), /event order/);
   forward.destination = null;
   assert.throws(() => inspect([original, returned], [forward, reverse]), /earlier linked original credit/);
 });
@@ -219,6 +227,7 @@ for (const [name, mutate, reason] of [
   ['wrong source event GUID', r => { r.source.oftSent.guid = h('ff'); }, /OFTSent GUID/],
   ['wrong destination event GUID', r => { r.destination.oftReceived.guid = h('ff'); }, /OFTReceived GUID/],
   ['wrong destination origin nonce', r => { r.destination.packetDelivered.origin.nonce = '1'; }, /PacketDelivered origin/],
+  ['reversed Sepolia delivery indices', swapDestinationEventIndices, /event order/],
   ['evidence for another epoch', r => { r.destination.epoch = 'older-testnet'; }, /pinned path/],
   ['an unfinalized receipt', r => { r.destination.final = false; }, /pinned path/],
   ['same transaction event position', r => { r.source.oftSent.index = r.source.packetSent.index; }, /Repeated OFT coordinate/],

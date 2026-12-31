@@ -127,7 +127,7 @@ function position({ network, height, blockHash, txIndex, txHash, at }, eventInde
   return { network, height, blockHash, txIndex, txHash, at, eventIndex, oftEventIndex };
 }
 
-function inspectCapture(record, selection, source, target, channel, cut) {
+function inspectCapture(record, selection, { source, target, channel }, cut) {
   const { proposal: plan, snapshot, selectedAt } = selection;
   insist(keys(record, ['operation', 'planId', 'direction', 'source', 'destination']) &&
     record.operation === plan.operation && record.direction === plan.direction,
@@ -184,6 +184,9 @@ function inspectCapture(record, selection, source, target, channel, cut) {
     } else {
       const received = rx.oftReceived;
       event(received, ['guid', 'srcEid', 'to', 'receivedLd'], target.oft, destScope, cut.seen);
+      // Stellar clears at the endpoint before the OFT credit; EVM EndpointV2 emits delivery after the OFT callback.
+      insist(target.network === 'stellar' ? delivery.index < received.index : received.index < delivery.index,
+        'OFTReceived and PacketDelivered event order does not match the destination network.');
       insist(received.guid === packet.guid && received.srcEid === packet.srcEid && received.to === target.account &&
         amount(received.receivedLd) === credit, 'OFTReceived GUID, sender endpoint, recipient or amount does not match.');
       insist(targetBalance.delta === credit && targetBalance.usableDelta >= 0n && targetBalance.usableDelta <= credit,
@@ -235,14 +238,15 @@ export function inspectOftCut(review, captureBytes) {
     directions.add(plan.direction);
   }
   insist(keys(review.channels, [...directions]), 'Exact directional channel pins required for the selected legs.');
+  const paths = new Map();
   for (const direction of directions) {
-    const source = direction === 'forward' ? stellar : sepolia;
-    const target = direction === 'forward' ? sepolia : stellar;
+    const [source, target] = direction === 'forward' ? [stellar, sepolia] : [sepolia, stellar];
     const channel = review.channels[direction];
     insist(keys(channel, ['sendLibrary', 'options', 'sourceFeePayer', 'destinationFeePayer']) &&
       contract(source.network, channel.sendLibrary) && holder(source.network, channel.sourceFeePayer) &&
       holder(target.network, channel.destinationFeePayer) && typeof channel.options === 'string' &&
       /^0003(?:[0-9a-f]{2})*$/.test(channel.options), 'Exact OFT directional channel pins required.');
+    paths.set(direction, { source, target, channel });
   }
   const forwards = new Map();
   const transfers = capture.records.map(record => {
@@ -251,13 +255,11 @@ export function inspectOftCut(review, captureBytes) {
     selections.delete(record.planId);
     const { direction, operation } = selection.proposal;
     const forward = direction === 'forward';
-    const [source, target] = forward ? [stellar, sepolia] : [sepolia, stellar];
-    const channel = review.channels[direction];
     if (!forward) {
       insist(forwards.has(operation) && forwards.get(operation) <= selection.selectedAt,
         'OFT return lacks an earlier linked original credit for this operation.');
     }
-    const transfer = inspectCapture(record, selection, source, target, channel, cut);
+    const transfer = inspectCapture(record, selection, paths.get(direction), cut);
     if (forward && transfer.status === 'linked') forwards.set(operation, transfer.destination.at);
     return transfer;
   });
