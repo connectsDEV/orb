@@ -115,6 +115,34 @@ test('driver epoch change, expiry and handback retire inputs and neutralize held
   assert.equal(run.controls, null);
 });
 
+test('idle expiry clears both leases without applying queued inputs', () => {
+  const run = trip({ departureWindow: 'boarding:1' });
+  const driver = grant('driver-1'), conductor = grant('conductor-1', 1, 1, 21);
+  const { host, crew } = run;
+  assert.equal(host.bind('driver', driver), true);
+  assert.equal(host.bind('conductor', conductor), true);
+  assert.equal(host.submit('driver', ticket(driver), control()), true);
+  crew.step();
+
+  assert.equal(host.submit('driver', ticket(driver, 1), { ...control(), brake: false }), true);
+  assert.equal(host.submit('conductor', ticket(conductor), departure()), true);
+  run.advance(19);
+  assert.equal(crew.expire(), false);
+  assert.equal(run.controls.brake, true);
+  assert.deepEqual(run.bells, []);
+
+  run.advance(20);
+  assert.equal(crew.expire(), false);
+  assert.equal(run.controls, null);
+  assert.deepEqual(run.bells, []);
+  run.advance(21);
+  assert.equal(crew.expire(), true);
+  assert.equal(crew.step(), false);
+  assert.deepEqual(run.bells, []);
+  assert.equal(host.bind('driver', grant('driver-1', 1, 2, 40)), false);
+  assert.equal(host.bind('conductor', grant('conductor-1', 1, 2, 40)), false);
+});
+
 test('queued controls cannot cross a paused or restarted input epoch', () => {
   const run = trip({ departureWindow: 'boarding:1' });
   const driver = grant('driver-1'), conductor = grant('conductor-1');

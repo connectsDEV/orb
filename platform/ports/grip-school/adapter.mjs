@@ -6,8 +6,6 @@ const exact = (input, fields) => input && typeof input === 'object' && !Array.is
   && Object.keys(input).length === fields.length && fields.every(field => Object.hasOwn(input, field));
 
 export function createGripCrew({ clock, state, controls, signal }) {
-  let driverMember;
-  let conductorMember;
   let hasDriverInput = false;
   let lastStop;
   let lastDeparture;
@@ -20,10 +18,7 @@ export function createGripCrew({ clock, state, controls, signal }) {
       hasDriverInput = true;
       controls(frame);
     },
-    neutral() {
-      hasDriverInput = false;
-      controls(null);
-    },
+    neutral: clearInput,
   });
   const conductor = controlPort({
     seatId: 'conductor',
@@ -44,46 +39,53 @@ export function createGripCrew({ clock, state, controls, signal }) {
       : window === current.departureWindow && window !== lastDeparture;
   }
 
+  function driverInput(input) {
+    if (!exact(input, driverFields)) return;
+    const { epoch, grip, brake, gong, sand } = input;
+    if (!Number.isSafeInteger(epoch) || epoch !== state()?.inputEpoch
+      || (grip !== 'open' && grip !== 'hold' && grip !== 'close')
+      || typeof brake !== 'boolean' || typeof gong !== 'boolean' || typeof sand !== 'boolean') return;
+    return { epoch, grip, brake, gong, sand };
+  }
+
+  function conductorInput(input) {
+    if (!exact(input, signalFields)) return;
+    const { kind, window, epoch } = input;
+    if ((kind !== 'stop' && kind !== 'departure')
+      || typeof window !== 'string' || !Number.isSafeInteger(epoch)) return;
+    const command = { kind, window, epoch };
+    if (eligible(command)) return command;
+  }
+
+  function clearInput() {
+    if (!hasDriverInput) return;
+    hasDriverInput = false;
+    controls(null);
+  }
+
+  const roles = new Map([
+    ['driver', { port: driver, capture: driverInput }],
+    ['conductor', { port: conductor, capture: conductorInput }],
+  ]);
   const host = {
     read: state,
     bind(role, grant) {
-      if (role === 'driver') {
-        if (grant.memberId === conductorMember && !conductor.expire()) return false;
-        if (!driver.bind(grant)) return false;
-        driverMember = grant.memberId;
-        return true;
+      const seat = roles.get(role);
+      if (!seat || !grant) return false;
+      for (const other of roles.values()) {
+        if (other !== seat && other.member === grant.memberId && !other.port.expire()) return false;
       }
-      if (role === 'conductor') {
-        if (grant.memberId === driverMember && !driver.expire()) return false;
-        if (!conductor.bind(grant)) return false;
-        conductorMember = grant.memberId;
-        return true;
-      }
-      return false;
+      if (!seat.port.bind(grant)) return false;
+      seat.member = grant.memberId;
+      return true;
     },
     revoke(role, grant) {
-      if (role === 'driver') return driver.revoke(grant);
-      if (role === 'conductor') return conductor.revoke(grant);
-      return false;
+      return roles.get(role)?.port.revoke(grant) ?? false;
     },
     submit(role, ticket, input) {
-      if (role === 'driver') {
-        if (!exact(input, driverFields)) return false;
-        const { epoch, grip, brake, gong, sand } = input;
-        if (!Number.isSafeInteger(epoch) || epoch !== state()?.inputEpoch
-          || (grip !== 'open' && grip !== 'hold' && grip !== 'close')
-          || typeof brake !== 'boolean' || typeof gong !== 'boolean' || typeof sand !== 'boolean') return false;
-        return driver.submit(ticket, { epoch, grip, brake, gong, sand });
-      }
-      if (role === 'conductor') {
-        if (!exact(input, signalFields)) return false;
-        const { kind, window, epoch } = input;
-        if ((kind !== 'stop' && kind !== 'departure')
-          || typeof window !== 'string' || !Number.isSafeInteger(epoch)) return false;
-        const command = { kind, window, epoch };
-        return eligible(command) && conductor.submit(ticket, command);
-      }
-      return false;
+      const seat = roles.get(role);
+      const payload = seat?.capture(input);
+      return payload !== undefined && seat.port.submit(ticket, payload);
     },
   };
 
@@ -94,10 +96,11 @@ export function createGripCrew({ clock, state, controls, signal }) {
       conductor.step();
       return hasDriverInput;
     },
-    clearInput() {
-      if (!hasDriverInput) return;
-      hasDriverInput = false;
-      controls(null);
+    expire() {
+      const driverIdle = driver.expire();
+      const conductorIdle = conductor.expire();
+      return driverIdle && conductorIdle;
     },
+    clearInput,
   };
 }
