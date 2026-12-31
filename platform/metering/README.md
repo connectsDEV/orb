@@ -4,6 +4,8 @@
 
 ## Inspect the integrated run package without dispatch
 
+For an owner-supplied, immutable local directory containing `qwen2.5-0.5b-instruct-q5_k_m.gguf`, run `node platform/metering/preflight/index.mjs check-model <directory>` from the root. Other files in that folder are not scanned. No compiler archive, download or worker launch is needed. The check hashes the whole file before parsing its GGUF v3 metadata within the first 16 MiB. It reports counts and the template digest, never vocabulary entries, a template or prompts. It cannot establish the ten-input-ID requirement, authorize inference or grant payment.
+
 `inspect` and `check` include a separate `cpuStaging` proposal. Neither command downloads, builds or runs a model. **Only after separate staging approval**, put the four original files named in `cpu.json` and `llama.cpp-7b923e60.tar` in one immutable, egress-denied local directory.
 
 The fifth file is the uncompressed, prefix-free [reviewed local Git archive](https://github.com/brianzilla/orbit/issues/162#issuecomment-8241415207), not a publisher download. The recorded recipe used Git 2.56.1.windows.2 in the verified bare source repository: `git -c core.attributesFile=/dev/null archive --format=tar --output=llama.cpp-7b923e60.tar 7b923e60af99239b876f33c192b736623ab573cf`. A matching tree alone does not imply identical archive bytes.

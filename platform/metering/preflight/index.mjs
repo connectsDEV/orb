@@ -12,7 +12,7 @@ const cpuPlanSha256 = '560e9900d59de9b1dbda408433323630049d630feb0208eff314f5865
 const adapterFiles = ['platform/metering/preflight/worker-protocol.mjs', 'platform/metering/preflight/worker-wire.mjs'];
 const executableFiles = [entry, 'platform/metering/preflight/routes.mjs', 'platform/metering/preflight/service.mjs',
   ...adapterFiles, 'platform/metering/preflight/worker-child.mjs', 'platform/metering/preflight/compiled.mjs',
-  'platform/local-artifacts.mjs', 'platform/metering/preflight/staging.mjs',
+  'platform/local-artifacts.mjs', 'platform/metering/preflight/staging.mjs', 'platform/metering/preflight/model.mjs',
   'platform/offline-dispatch.mjs', 'platform/routes/audit.mjs', 'platform/routes/dispatch.mjs', 'platform/routes/index.mjs',
   'platform/metering/core.mjs', 'platform/metering/index.mjs', 'platform/metering/pricing.mjs', 'platform/metering/registry.mjs',
   'platform/service-evidence/exercise.mjs', 'platform/service-evidence/index.mjs', 'platform/service-evidence/projection.mjs',
@@ -107,6 +107,19 @@ if (import.meta.main) {
       console.error('CPU staging refused. Check the local directory, exact inventory, file sizes and SHA-256 pins.');
       process.exitCode = 1;
     }
+  } else if (command === 'check-model' && extra.length === 1) {
+    try {
+      const { inspectModel } = await import('./model.mjs');
+      const { manifest, fileSha256 } = inspectPackage().cpuStaging;
+      const model = manifest.inputs.find(input => input.file.endsWith('.gguf'));
+      const metadata = await inspectModel(extra[0], model);
+      console.log(JSON.stringify({ status: 'model-metadata-checked', manifestSha256: fileSha256,
+        modelSha256: model.sha256, bytes: model.bytes, metadata, tenInputIds: 'not-established',
+        mayAcquire: false, mayRun: false, mayDispatch: false }));
+    } catch {
+      console.error('Model inspection refused. Check the local model name, length, SHA-256 and GGUF metadata.');
+      process.exitCode = 1;
+    }
   } else if (command === 'check-compiled' && extra.length === 1) {
     try {
       const { inspectCompiled } = await import('./compiled.mjs');
@@ -116,7 +129,7 @@ if (import.meta.main) {
       process.exitCode = 1;
     }
   } else if (extra.length || !['inspect', 'check'].includes(command)) {
-    console.error('Usage: node platform/metering/preflight/index.mjs [inspect|check|check-inputs <trusted-directory>|check-compiled <trusted-directory>]');
+    console.error('Usage: node platform/metering/preflight/index.mjs [inspect|check|check-inputs <trusted-directory>|check-model <trusted-directory>|check-compiled <trusted-directory>]');
     process.exitCode = 2;
   } else {
     try {
