@@ -56,6 +56,8 @@ platform/spending/preflight/bindings.mjs platform/spending/preflight/cli.mjs pla
 platform/sponsor/README.md
 platform/tenants/README.md platform/tenants/index.mjs platform/tenants/tenants.test.mjs
 platform/treasury/award/preflight.test.mjs platform/treasury/cctp/preflight.test.mjs platform/treasury/its/its.test.mjs platform/treasury/oft/preflight.test.mjs
+platform/treasury/its/preflight.mjs platform/treasury/its/preflight.test.mjs
+platform/treasury/oft/evidence.mjs platform/treasury/oft/evidence.test.mjs
 platform/wallet/browser.mjs platform/wallet/capture.mjs platform/wallet/check-artifacts.mjs platform/wallet/client.mjs platform/wallet/index.html platform/wallet/snapshot-events.mjs platform/wallet/wallet.test.mjs
 platform/unity/Protocol.Tests/Program.cs platform/unity/Protocol.Tests/Protocol.Tests.csproj
 platform/unity/com.bagle.room/README.md platform/unity/com.bagle.room/README.md.meta platform/unity/com.bagle.room/package.json platform/unity/com.bagle.room/package.json.meta
@@ -121,6 +123,9 @@ const approvedUrls = new Map([
   ['platform/rooms/transport.test.mjs', [https + 'play.example.evil', http + '0.0.0.0:8000/',
     http + '127.0.0.1:8000/parties/room/${roomName(a', https + 'rooms.example/parties/room/${roomName(a']],
   ['platform/sponsor/README.md', [https + 'docs.otari.ai/reference/api-reference/usage', https + 'docs.otari.ai/guides/organize/billing']],
+  ['platform/treasury/its/preflight.test.mjs', [https + 'stellar.example/rpc', https + 'sepolia.example/rpc']],
+  ['platform/treasury/oft/evidence.mjs', ['stellar-testnet', 'sepolia'].map(chain =>
+    https + 'docs.layerzero.network/v2/deployments/chains/' + chain)],
   ['platform/web.test.mjs', [http + '127.0.0.1:${preview.address(']],
 ]);
 

@@ -1,0 +1,271 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { ARTIFACT, EXERCISE, PROJECT } from '../index.mjs';
+import { DAY } from '../policy.mjs';
+import { consentRoles, journalFixture, oftQuote, receipts, snapshot } from '../rehearsal-fixtures.mjs';
+import { inspectOftCut } from './evidence.mjs';
+import { controlledOftPair, observeOftPreflight } from './preflight.mjs';
+
+const { Asset, Networks, StrKey } = createRequire(new URL('../../../kit/package.json', import.meta.url))('@stellar/stellar-sdk/base');
+const h = value => value.repeat(32);
+const evm = value => `0x${value.repeat(20)}`;
+const padded = value => `${'00'.repeat(12)}${value.repeat(20)}`;
+const contract = value => StrKey.encodeContract(Buffer.from(h(value), 'hex'));
+const account = value => StrKey.encodeEd25519PublicKey(Buffer.from(h(value), 'hex'));
+const networks = {
+  stellar: { eid: 40600, endpoint: 'CALTBA5S6GRJEHAXFP45LGGLKWWAF7HTZCPNUBUJF2HWWRRLQNV35AIV',
+    epoch: 'synthetic-stellar-cut', oft: contract('51'), asset: new Asset('OFTLOCAL', account('53')).contractId(Networks.TESTNET),
+    issuer: account('53'), assetCode: 'OFTLOCAL', account: account('60'), decimals: 7 },
+  sepolia: { eid: 40161, endpoint: '0x6edce65403992e310a62460808c4b910d972f10f', epoch: 'synthetic-sepolia-cut',
+    oft: evm('54'), asset: evm('55'), issuer: null, assetCode: null, account: evm('61'), decimals: 18 },
+};
+const wireIds = { stellar: { oft: h('51'), account: h('60') }, sepolia: { oft: padded('54'), account: padded('61') } };
+const channels = {
+  forward: { sendLibrary: contract('56'), options: '0003', sourceFeePayer: account('57'), destinationFeePayer: evm('58') },
+  reverse: { sendLibrary: evm('59'), options: '0003', sourceFeePayer: evm('61'), destinationFeePayer: account('5a') },
+};
+const delta = (left, change) => (BigInt(left) + BigInt(change)).toString();
+const int = (value, bytes) => BigInt(value).toString(16).padStart(bytes * 2, '0');
+
+function capture(selection, { nonce = 1n << 63n, guid = h('ab'), serial = 0 } = {}) {
+  const { proposal: plan, snapshot: state, selectedAt } = selection;
+  const { direction, planId, operation, debit, credit } = plan;
+  const source = plan.source.network;
+  const target = plan.target.network;
+  const s = networks[source];
+  const d = networks[target];
+  const channel = channels[direction];
+  const { sender, receiver, recipient } = { sender: wireIds[source].oft, receiver: wireIds[target].oft,
+    recipient: wireIds[target].account };
+  const balances = (account, asset, before, after) => ({ account, asset, before, after, usableBefore: before, usableAfter: after });
+  const anchor = (network, pin, peer, serial, offset) => ({ network, epoch: pin.epoch, height: 123456 + serial,
+    blockHash: h(int(1 + serial, 1)), txIndex: 1, txHash: h(int(16 + serial, 1)), at: selectedAt + offset,
+    success: true, final: true, peer });
+  // Synthetic fixtures construct the standard encoded fields in wire order, not decoded provider summaries.
+  const packet = ['01', int(nonce, 8), int(s.eid, 4), sender, int(d.eid, 4), receiver, guid, recipient, '00000000000f4240'].join('');
+  return { operation, planId, direction, source: {
+    ...anchor(source, s, receiver, serial, 100),
+    packetSent: { emitter: s.endpoint, index: 1, bytes: packet, sendLibrary: channel.sendLibrary, options: channel.options },
+    oftSent: { emitter: s.oft, index: 2, guid, dstEid: d.eid, from: s.account, sentLd: debit, receivedLd: debit },
+    send: { amountLd: delta(debit, 3), minAmountLd: debit, lzTokenFee: '0' },
+    token: balances(s.account, s.asset, state.sourceAvailable, delta(state.sourceAvailable, -BigInt(debit))),
+    native: balances(channel.sourceFeePayer, source === 'stellar' ? 'XLM' : 'ETH', '10000', '9766'),
+    fees: { [`${source}-messaging`]: '111', [`${source}-execution`]: '123' },
+  }, destination: {
+    ...anchor(target, d, sender, serial + 32, 200),
+    packetDelivered: { emitter: d.endpoint, index: 8, origin: { srcEid: s.eid, sender, nonce: nonce.toString() }, receiver: d.oft },
+    oftReceived: { emitter: d.oft, index: 7, guid, srcEid: s.eid, to: d.account, receivedLd: credit },
+    token: balances(d.account, d.asset, state.targetAvailable, delta(state.targetAvailable, credit)),
+    native: balances(channel.destinationFeePayer, target === 'stellar' ? 'XLM' : 'ETH', '1000', '959'),
+    fees: { [`${target}-execution`]: '41' },
+  } };
+}
+
+function journal(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'bagle-oft-cut-'));
+  const f = journalFixture(join(dir, 'book.db'));
+  t.after(() => {
+    f.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return f;
+}
+
+function publish(f, obligation, direction = 'forward') {
+  const { host, roles, now } = f;
+  const state = snapshot('oft', obligation, now, { direction });
+  assert.equal(observeOftPreflight(host, roles.observer, state, oftQuote(state, controlledOftPair)).ready, true);
+  const proposal = host.propose(roles.proposer, { obligation, lane: 'oft', direction });
+  assert.equal(proposal.status, 'proposed');
+  return { snapshot: state, selectedAt: now, proposal };
+}
+
+function settleSynthetic(f, { proposal }) {
+  const { host, roles, now } = f;
+  const id = 'synthetic-approval';
+  host.grant(roles.owner, { id, planId: proposal.planId, project: PROJECT, exercise: EXERCISE, artifact: ARTIFACT,
+    issuedAt: now, expiresAt: now + 60_000, fixtureEndsAt: now + 300_000 });
+  for (const role of consentRoles(proposal)) host.consent(roles[role], id, proposal.planId);
+  host.reserve(roles.operator, proposal.planId, id);
+  const envelope = host.dispatch(roles.operator, proposal.planId, id);
+  const result = receipts(proposal, envelope, now, 'delivered');
+  const observation = host.recordSettlement(roles.observer, proposal.operation, proposal.direction, result);
+  host.reconcile(roles.operator, proposal.operation, proposal.direction, observation);
+  f.now += 1000;
+}
+
+function reviewed(selections, records = selections.map(selection => capture(selection))) {
+  const encoded = Buffer.from(JSON.stringify({ format: 'oft-evidence/v1', provenance: 'synthetic', records }));
+  return { encoded, review: { provenance: 'synthetic', captureSha256: createHash('sha256').update(encoded).digest('hex'),
+    networks: structuredClone(networks),
+    channels: Object.fromEntries(selections.map(({ proposal: { direction } }) => [direction, structuredClone(channels[direction])])),
+    selections } };
+}
+
+function inspect(selections, records) {
+  const { review, encoded } = reviewed(selections, records);
+  return inspectOftCut(review, encoded);
+}
+
+function replacePacketField(packet, position, value) {
+  packet.bytes = packet.bytes.slice(0, position * 2) + value + packet.bytes.slice(position * 2 + value.length);
+}
+
+test('published reserve selection joins a pinned standard packet without conferring transfer status', t => {
+  const selected = publish(journal(t), 'shortfall');
+  const result = inspect([selected]);
+  const [transfer] = result.transfers;
+  assert.equal(result.provenance, 'synthetic');
+  assert.equal(result.externallyVerified, false);
+  assert.equal(result.transferPass, false);
+  assert.equal(transfer.operation, selected.proposal.operation);
+  assert.equal(transfer.status, 'linked');
+  assert.equal(transfer.nonce, '9223372036854775808');
+  assert.equal(transfer.sourceDebit, '10000000');
+  assert.equal(transfer.dust, '3');
+  assert.equal(transfer.usableCredit, '1000000000000000000');
+  assert.equal(transfer.destination.eventIndex, 8);
+  assert.equal(transfer.fees['stellar-messaging'], '111');
+});
+
+test('the same published scope supports a separately linked reverse encoding, not a retry', t => {
+  const f = journal(t);
+  const original = publish(f, 'shortfall');
+  settleSynthetic(f, original);
+  const early = snapshot('oft', 'shortfall', f.now, { direction: 'reverse' });
+  observeOftPreflight(f.host, f.roles.observer, early, oftQuote(early, controlledOftPair));
+  assert.equal(f.host.propose(f.roles.proposer, {
+    obligation: 'shortfall', lane: 'oft', direction: 'reverse',
+  }).reason, 'rolling-debit-limit');
+  f.now = original.selectedAt + DAY + 1;
+  const returned = publish(f, 'shortfall', 'reverse');
+  const forward = capture(original);
+  const reverse = capture(returned, { guid: h('cd'), serial: 64 });
+  const result = inspect([original, returned], [forward, reverse]);
+  assert.equal(result.transfers[1].status, 'linked');
+  assert.equal(result.transfers[1].sourceDebit, '1000000000000000000');
+  assert.equal(result.transfers[1].usableCredit, '10000000');
+  assert.equal(result.transfers[1].operation, result.transfers[0].operation);
+  assert.throws(() => inspect([returned], [reverse]), /earlier linked original credit/);
+  forward.destination = null;
+  assert.throws(() => inspect([original, returned], [forward, reverse]), /earlier linked original credit/);
+});
+
+test('export pin covers original bytes and synthetic provenance cannot be relabeled', t => {
+  const { review, encoded } = reviewed([publish(journal(t), 'shortfall')]);
+  assert.throws(() => inspectOftCut(review, Buffer.concat([encoded, Buffer.from('\n')])), /independently pinned/);
+  assert.throws(() => inspectOftCut({ ...review, provenance: 'external-assertions' }, encoded), /exact published OFT selections/);
+});
+
+test('classic asset identity cannot be substituted independently of the captured SAC', t => {
+  const { review, encoded } = reviewed([publish(journal(t), 'shortfall')]);
+  review.networks.stellar.issuer = account('50');
+  assert.throws(() => inspectOftCut(review, encoded), /classic asset, issuer and testnet SAC/);
+});
+
+test('external assertions remain unauthenticated despite internally consistent linkage', t => {
+  const { review, encoded } = reviewed([publish(journal(t), 'shortfall')]);
+  // This scenario exercises the external-assertion schema with synthetic data, not actual network evidence.
+  const asserted = Buffer.from(encoded.toString().replace('"provenance":"synthetic"', '"provenance":"external-assertions"'));
+  const checked = inspectOftCut({ ...review, provenance: 'external-assertions',
+    captureSha256: createHash('sha256').update(asserted).digest('hex') }, asserted);
+  assert.equal(checked.transfers[0].status, 'linked');
+  assert.equal(checked.externallyVerified, false);
+  assert.equal(checked.transferPass, false);
+});
+
+test('a covered reserve can publish only abstention, not accept a substitute capture', t => {
+  const f = journal(t);
+  const selected = publish(f, 'shortfall');
+  const captured = capture(selected);
+  f.now += 1000;
+  const covered = snapshot('oft', 'shortfall', f.now, { targetAvailable: '2000000000000000000' });
+  observeOftPreflight(f.host, f.roles.observer, covered, oftQuote(covered, controlledOftPair));
+  assert.deepEqual(f.host.propose(f.roles.proposer, { obligation: 'shortfall', lane: 'oft', direction: 'forward' }),
+    { status: 'abstain', reason: 'reserve-covered' });
+  assert.throws(() => inspect([{ ...selected, snapshot: covered, selectedAt: f.now }], [captured]), /selected treasury rules/);
+});
+
+test('valid delivery without a corroborated usable credit holds', t => {
+  const selected = publish(journal(t), 'shortfall');
+  const record = capture(selected);
+  assert.equal(inspect([selected], [{ ...record, destination: null }]).transfers[0].reason, 'no-destination-evidence');
+  const noCredit = structuredClone(record);
+  const token = noCredit.destination.token;
+  token.after = token.before;
+  token.usableAfter = token.usableBefore;
+  noCredit.destination.oftReceived = null;
+  assert.equal(inspect([selected], [noCredit]).transfers[0].reason, 'delivered-without-oft-credit');
+  record.destination.token.usableAfter = record.destination.token.usableBefore;
+  assert.equal(inspect([selected], [record]).transfers[0].reason, 'destination-credit-not-fully-usable');
+});
+
+for (const [name, mutate, reason] of [
+  ['unapproved EID', r => replacePacketField(r.source.packetSent, 9, '00009919'), /Packet EIDs/],
+  ['wrong sender peer bytes', r => replacePacketField(r.source.packetSent, 13, h('61')), /Packet EIDs/],
+  ['wrong receiver peer bytes', r => replacePacketField(r.source.packetSent, 49, padded('55')), /Packet EIDs/],
+  ['wrong configured peer', r => { r.destination.peer = h('52'); }, /configured peer/],
+  ['dirty EVM recipient padding', r => replacePacketField(r.source.packetSent, 113, `01${padded('61').slice(2)}`), /recipient/],
+  ['wrong OFT amount', r => replacePacketField(r.source.packetSent, 145, '00000000000f4241'), /Post-dust/],
+  ['requested amount outside the OFT shared-unit limit', r => { r.source.send.amountLd = '184467440737095516160'; }, /Post-dust/],
+  ['unexpected compose bytes', r => { r.source.packetSent.bytes += h('ef'); }, /no compose/],
+  ['wrong packet version', r => replacePacketField(r.source.packetSent, 0, '02'), /PacketV1/],
+  ['wrong source emitter', r => { r.source.packetSent.emitter = networks.stellar.oft; }, /pinned emitter/],
+  ['wrong source event GUID', r => { r.source.oftSent.guid = h('ff'); }, /OFTSent GUID/],
+  ['wrong destination event GUID', r => { r.destination.oftReceived.guid = h('ff'); }, /OFTReceived GUID/],
+  ['wrong destination origin nonce', r => { r.destination.packetDelivered.origin.nonce = '1'; }, /PacketDelivered origin/],
+  ['evidence for another epoch', r => { r.destination.epoch = 'older-testnet'; }, /pinned path/],
+  ['an unfinalized receipt', r => { r.destination.final = false; }, /pinned path/],
+  ['same transaction event position', r => { r.source.oftSent.index = r.source.packetSent.index; }, /Repeated OFT coordinate/],
+  ['received-in-source-unit mismatch', r => { r.source.oftSent.receivedLd = r.destination.oftReceived.receivedLd; }, /Post-dust/],
+  ['unremoved dust in debit', r => { r.source.token.after = delta(r.source.token.after, -3); }, /Usable OFT|OFT debit/],
+  ['over-limit messaging fee', r => { r.source.fees['stellar-messaging'] = '1000001'; }, /selected bound/],
+  ['native charges without balance movement', r => { r.destination.native.after = r.destination.native.before; }, /payer balances/],
+  ['recipient balance attributed to another asset', r => { r.destination.token.asset = networks.sepolia.oft; }, /pinned asset/],
+]) {
+  test(`rejects a repinned capture with ${name}`, t => {
+    const selected = publish(journal(t), 'shortfall');
+    const record = capture(selected);
+    mutate(record);
+    assert.throws(() => inspect([selected], [record]), reason);
+  });
+}
+
+for (const [name, modify, reason] of [
+  ['GUID across distinct transactions', (a, b) => {
+    const guid = a.source.oftSent.guid;
+    replacePacketField(b.source.packetSent, 81, guid);
+    b.source.oftSent.guid = guid;
+    b.destination.oftReceived.guid = guid;
+  }, /Repeated OFT coordinate.*guid/],
+  ['path nonce with a different GUID', (a, b) => {
+    const nonce = a.destination.packetDelivered.origin.nonce;
+    replacePacketField(b.source.packetSent, 1, int(nonce, 8));
+    b.destination.packetDelivered.origin.nonce = nonce;
+  }, /Repeated OFT coordinate.*nonce/],
+  ['delivery position with a different transaction hash', (a, b) => {
+    const { height, blockHash, txIndex } = a.destination;
+    Object.assign(b.destination, { height, blockHash, txIndex });
+  }, /Repeated OFT coordinate.*slot/],
+  ['block-global EVM delivery log at a different transaction index', (a, b) => {
+    const { height, blockHash, txIndex } = a.destination;
+    Object.assign(b.destination, { height, blockHash, txIndex: txIndex + 1 });
+  }, /Repeated OFT coordinate.*event/],
+  ['source transaction at a different slot', (a, b) => { b.source.txHash = a.source.txHash; }, /Repeated OFT coordinate.*tx/],
+]) {
+  test(`refuses a repeated ${name} across the whole cut`, t => {
+    const f = journal(t);
+    const first = publish(f, 'first-shortfall');
+    f.now += 1000;
+    const second = publish(f, 'second-shortfall');
+    const a = capture(first);
+    const b = capture(second, { nonce: (1n << 63n) + 1n, guid: h('cd'), serial: 64 });
+    modify(a, b);
+    assert.throws(() => inspect([first, second], [a, b]), reason);
+  });
+}
