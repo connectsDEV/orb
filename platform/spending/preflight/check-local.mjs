@@ -17,7 +17,8 @@ const digestFile = path => createHash('sha256').update(readFileSync(path)).diges
 
 function run(command, args, { cwd, env, label, capture = false }) {
   const child = spawnSync(command, args, { cwd, env, shell: false, windowsHide: true,
-    encoding: 'utf8', stdio: ['ignore', capture ? 'pipe' : 'inherit', 'pipe'] });
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  if (!capture && child.stdout) process.stdout.write(child.stdout);
   if (child.stderr) process.stderr.write(child.stderr);
   if (child.error) throw new Error(`${label} could not start.`, { cause: child.error });
   if (child.status !== 0) throw new Error(`${label} failed (${child.signal ?? child.status}).`);
