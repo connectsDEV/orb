@@ -9,32 +9,53 @@ import { ROUTE_AUDIT_VERSION } from '@bagle/sponsor-routes/audit';
 import { routeFixture } from '../../tools/stellar/routes-v2-fixture.mjs';
 import { auditRouteRpcExport, ROUTE_RPC_AUDIT_VERSION } from './rpc-audit.mjs';
 
-const { xdr } = createRequire(new URL('../../tools/stellar/package.json', import.meta.url))('@stellar/stellar-sdk');
-const time = '1798329600';
-const closedAt = '2026-12-27T00:00:00Z';
+const { hash, xdr } = createRequire(new URL('../../tools/stellar/package.json', import.meta.url))('@stellar/stellar-sdk');
+const time = 1798329600;
+const closeTime = ledger => time + Math.min(ledger, 99);
+const closedAt = ledger => new Date(closeTime(ledger) * 1000).toISOString().replace('.000Z', 'Z');
+const zeroHash = Buffer.alloc(32);
+
+function ledgerAnchor(sequence, seconds = closeTime(sequence)) {
+  const header = new xdr.LedgerHeader({ ledgerVersion: 30, ledgerSeq: sequence, previousLedgerHash: zeroHash,
+    txSetResultHash: zeroHash, bucketListHash: zeroHash,
+    scpValue: new xdr.StellarValue({ txSetHash: zeroHash, closeTime: BigInt(seconds), upgrades: [],
+      ext: xdr.StellarValueExt.stellarValueBasic() }),
+    totalCoins: 0n, feePool: 0n, inflationSeq: 0, idPool: 0n, baseFee: 100, baseReserve: 5000000, maxTxSetSize: 1000,
+    skipList: Array(4).fill(zeroHash), ext: xdr.LedgerHeaderExt.v0() });
+  const digest = Buffer.from(hash(header.toXDR()));
+  const history = new xdr.LedgerHeaderHistoryEntry({ hash: digest, header, ext: xdr.LedgerHeaderHistoryEntryExt.v0() });
+  return { sequence, hash: digest.toString('hex'), ledgerCloseTime: String(seconds), headerXdr: history.toXDR('base64') };
+}
 
 function fixture(t) {
   const f = routeFixture();
-  const release = f.release(99);
+  const startLedger = Number(f.pins.resetAnchor.ledger);
+  const anchors = new Map([startLedger, 90, 92, 95, 99, 100].map(ledger => [ledger, ledgerAnchor(ledger)]));
+  const resetAnchor = { ledger: String(startLedger), ledgerHash: anchors.get(startLedger).hash };
+  const pins = { ...f.pins, resetAnchor };
+  function bound(capture) {
+    return { ...capture, chain: { ...capture.chain, resetAnchor,
+      evidenceLedgerHash: anchors.get(Number(capture.chain.evidenceLedger)).hash } };
+  }
+  const release = bound(f.release(99));
   const receiverEntries = release.entries.slice(0, 2);
   const sources = [f.sourceA, f.sourceB, f.sourceA];
   const deposits = [f.deposit(90, sources[0], f.w('0'), 1000), f.deposit(90, sources[1], f.w('1'), 1000, { position: 2n }),
-    f.deposit(92, sources[2], f.w('2'), 250)].map(capture => ({ ...capture, entries: receiverEntries }));
+    f.deposit(92, sources[2], f.w('2'), 250)].map(capture => bound({ ...capture, entries: receiverEntries }));
   const routes = sources.map((source, i) => ({ routeId: String(i), sponsorId: i === 1 ? 'B' : 'A',
     gameId: 'game', campaignId: i === 2 ? 'second' : 'first', roomId: ['north', 'south', 'west'][i], source,
     treasury: i === 2 ? f.otherTreasury : f.treasury, treasuryRouteId: i === 2 ? f.otherTreasuryRouteId : f.treasuryRouteId,
     limitStroops: '1500' }));
   const captures = [...deposits, release];
-  const startLedger = Number(f.pins.resetAnchor.ledger);
-  const opening = f.balances(startLedger, 25, 3000, 4500);
-  const closing = f.balances(100, 2500, 3100, 4500);
-  const late = f.deposit(95, f.sourceB, f.w('1'), 325);
+  const opening = bound(f.balances(startLedger, 25, 3000, 4500));
+  const closing = bound(f.balances(100, 2500, 3100, 4500));
+  const late = bound(f.deposit(95, f.sourceB, f.w('1'), 325));
   const confirmed = { routeId: '0', releaseId: f.releaseId, amountStroops: '100' };
   const reserved = { routeId: '1', releaseId: 'ab'.repeat(16), amountStroops: '50' };
   const approval = { version: ROUTE_VERSION, source: 'synthetic-offline', projectId: 'project', expiresAt: Number.MAX_SAFE_INTEGER,
-    pins: f.pins, routes, opening: routeDigest(opening), captures: [...captures, late].map(routeDigest), releases: [confirmed, reserved] };
+    pins, routes, opening: routeDigest(opening), captures: [...captures, late].map(routeDigest), releases: [confirmed, reserved] };
   const manifest = { version: ROUTE_AUDIT_VERSION, routeVersion: ROUTE_VERSION, source: 'synthetic-offline', projectId: 'project',
-    pins: f.pins, openingDigest: routeDigest(opening), closingDigest: routeDigest(closing),
+    pins, openingDigest: routeDigest(opening), closingDigest: routeDigest(closing),
     routes: routes.map(({ limitStroops, ...route }, i) => ({ ...route, retired: i === 1 })),
     deposits: deposits.map((capture, i) => ({ routeId: String(i), amountStroops: i === 2 ? '250' : '1000', digest: routeDigest(capture) })),
     releases: [{ ...confirmed, digest: routeDigest(release) }, { ...reserved, digest: null }] };
@@ -58,7 +79,9 @@ function fixture(t) {
   const allocations = book.auditCut(operator);
 
   const wire = result => ({ jsonrpc: '2.0', id: 1, result });
-  const window = { oldestLedger: startLedger, latestLedger: 100 };
+  const window = { oldestLedger: startLedger, latestLedger: 100, oldestLedgerCloseTime: closeTime(startLedger), latestLedgerCloseTime: closeTime(100) };
+  const stringWindow = { ...window, oldestLedgerCloseTime: String(window.oldestLedgerCloseTime),
+    latestLedgerCloseTime: String(window.latestLedgerCloseTime) };
   function state({ chain, entries }) {
     return wire({ latestLedger: Number(chain.evidenceLedger), entries: entries.map(({ keyXdr, entryXdr, lastModifiedLedger }) =>
       ({ key: keyXdr, xdr: entryXdr, lastModifiedLedgerSeq: Number(lastModifiedLedger) })) });
@@ -68,11 +91,11 @@ function fixture(t) {
     const ledger = Number(tx.ledger);
     const meta = xdr.TransactionMeta.fromXDR(tx.metaXdr, 'base64').value;
     const transferEvent = meta.operations[0].events[coordinates[0].eventIndex].body.v0;
-    return { transaction: wire({ ...window, status: 'SUCCESS', feeBump: false, txHash: tx.hash, ledger, applicationOrder, createdAt: time,
-      envelopeXdr: tx.envelopeXdr, resultXdr: tx.resultXdr, resultMetaXdr: tx.metaXdr }),
-    events: wire({ ...window, cursor: `${String((BigInt(ledger + 1) << 32n) - 1n).padStart(19, '0')}-4294967295`,
+    return { transaction: wire({ ...stringWindow, status: 'SUCCESS', feeBump: false, txHash: tx.hash, ledger, applicationOrder,
+      createdAt: String(closeTime(ledger)), envelopeXdr: tx.envelopeXdr, resultXdr: tx.resultXdr, resultMetaXdr: tx.metaXdr }),
+    events: wire({ ...stringWindow, cursor: `${String((BigInt(ledger + 1) << 32n) - 1n).padStart(19, '0')}-4294967295`,
       events: [{ id: coordinates[0].eventId, type: 'contract', contractId: chain.xlmSac, txHash: tx.hash, ledger,
-        transactionIndex: applicationOrder, operationIndex: 0, ledgerClosedAt: closedAt,
+        transactionIndex: applicationOrder, operationIndex: 0, ledgerClosedAt: closedAt(ledger),
         inSuccessfulContractCall: true, topic: transferEvent.topics.map(topic => topic.toXDR('base64')),
         value: transferEvent.data.toXDR('base64') }] }), entries: state(capture) };
   }
@@ -82,9 +105,8 @@ function fixture(t) {
   transfers[0].events.result.events = sameLedger;
   transfers[1].events.result.events = structuredClone(sameLedger);
   const archive = { source: 'local-fixture', network: wire({ passphrase: opening.chain.networkPassphrase }),
-    ledgers: [opening, deposits[0], deposits[2], release, closing].map(({ chain }) => wire({ ...window, ledgers: [
-      { sequence: Number(chain.evidenceLedger), hash: chain.evidenceLedgerHash, ledgerCloseTime: time },
-    ] })), opening: state(opening), closing: state(closing), transfers };
+    ledgers: [startLedger, 90, 92, 99, 100].map(sequence => wire({ ...window, cursor: String(sequence),
+      ledgers: [anchors.get(sequence)] })), opening: state(opening), closing: state(closing), transfers };
   const review = { version: ROUTE_RPC_AUDIT_VERSION, source: archive.source, candidateRevision: '0059f20c593ba5e44053eebe34253a8f193e2093',
     captureRef: 'unsigned route serialization fixture', archiveDigest: routeDigest(archive), auditManifestDigest: routeDigest(manifest),
     transactions: captures.map(({ chain, transaction, coordinates }, i) => ({ captureDigest: routeDigest(captures[i]),
@@ -95,7 +117,12 @@ function fixture(t) {
     const selected = data === archive ? pins : { ...pins, archiveDigest: routeDigest(data) };
     return auditRouteRpcExport({ archive: data, review: selected, reviewDigest: routeDigest(selected), manifest, allocations: cut });
   }
-  return { archive, audit, review, allocations, manifest, f, exported, receiverEntries };
+  function replace(change) {
+    const data = structuredClone(archive);
+    change(data);
+    return () => audit({ data });
+  }
+  return { archive, audit, review, allocations, manifest, f, exported, receiverEntries, replace };
 }
 
 test('raw unsigned Testnet-format XDR joins the actual SDK cut without promoting the local fixture', t => {
@@ -114,25 +141,20 @@ test('raw unsigned Testnet-format XDR joins the actual SDK cut without promoting
 });
 
 test('equal-amount replacement, false transaction position and replay do not satisfy the independently pinned identities', t => {
-  const { archive, audit, f, exported, receiverEntries } = fixture(t);
-  const replace = change => {
-    const data = structuredClone(archive);
-    change(data);
-    return () => audit({ data });
-  };
+  const { f, exported, receiverEntries, replace } = fixture(t);
   const later = f.deposit(90, f.sourceA, f.w('0'), 1000, { position: 3n, shiftEvent: true });
   assert.throws(replace(data => { data.transfers[0] = exported({ ...later, entries: receiverEntries }, 3); }), /event identit/i);
   assert.throws(replace(data => { data.transfers[0] = data.transfers[1]; }), /replay/i);
   assert.throws(replace(data => { data.transfers[3] = exported(f.release(99, { id: 'ab'.repeat(16) })); }), /reviewed transaction/i);
   assert.throws(replace(data => { data.transfers[0].transaction.result.applicationOrder = 2; }), /event/i);
   assert.throws(replace(data => { data.transfers[0].events.result.events[0].transactionIndex = 2; }), /event/i);
-  assert.throws(replace(data => { data.transfers[0].events.result.events[0].ledgerClosedAt = '2026-12-27T00:00:00.001Z'; }), /event/i);
+  assert.throws(replace(data => { data.transfers[0].events.result.events[0].ledgerClosedAt = closedAt(90).replace('Z', '.001Z'); }), /event/i);
   assert.throws(replace(data => { data.transfers[0].events.result.events[0].ledgerClosedAt = '2026-12-27'; }), /event/i);
   assert.throws(replace(data => { data.transfers[0].events.result.events[0].value = data.transfers[2].events.result.events[0].value; }), /event/i);
 });
 
 test('missing, failed, stale or inconsistent exported replies and ledger state are rejected', t => {
-  const { archive, audit } = fixture(t);
+  const { replace } = fixture(t);
   for (const [change, error] of [
     [a => a.transfers.pop(), /incomplete/i],
     [a => { a.transfers[0].events.result.events = []; }, /missing.*event/i],
@@ -154,16 +176,62 @@ test('missing, failed, stale or inconsistent exported replies and ledger state a
       code.xdr = xdr.LedgerEntryData.contractCode(new xdr.ContractCodeEntry({ ...value, code: Buffer.alloc(8) })).toXDR('base64');
     }, /contract code bytes/i],
     [a => { a.transfers[3].entries.result.entries.pop(); }, /snapshot/i],
-    [a => { a.ledgers[0].result.ledgers[0].hash = '00'.repeat(32); }, /reset/i],
-    [a => { a.ledgers[1].result.ledgers[0].hash = '00'.repeat(32); }, /reviewed ledger/i],
+    [a => { a.ledgers[0].result.ledgers[0].hash = '00'.repeat(32); }, /ledger header/i],
+    [a => { a.ledgers[1].result.ledgers[0] = ledgerAnchor(90, closeTime(90) + 1); }, /reviewed ledger/i],
     [a => { a.network.result.passphrase = 'public'; }, /network/i],
     [a => { a.source = 'exported-testnet-rpc'; }, /source/i],
     [a => { a.closing = { jsonrpc: '2.0', id: 1, error: { code: -32603 } }; }, /getLedgerEntries/i],
   ]) {
-    const data = structuredClone(archive);
-    change(data);
-    assert.throws(() => audit({ data }), error);
+    assert.throws(replace(change), error);
   }
+});
+
+test('method-specific history times agree with canonical ledger header bytes and sequence order', t => {
+  const { replace } = fixture(t);
+  assert.throws(replace(a => { delete a.transfers[0].transaction.result.oldestLedgerCloseTime; }), /transaction.*history timestamp/i);
+  assert.throws(replace(a => { a.transfers[0].transaction.result.latestLedgerCloseTime = closeTime(100); }), /transaction.*history timestamp/i);
+  assert.throws(replace(a => { a.transfers[0].events.result.oldestLedgerCloseTime = '01798329600'; }), /events.*history timestamp/i);
+  assert.throws(replace(a => { a.transfers[0].events.result.latestLedgerCloseTime = String(closeTime(100) - 1); }), /events.*history timestamp.*contradict/i);
+  assert.throws(replace(a => {
+    a.transfers[0].transaction.result.latestLedger = 101;
+    a.transfers[0].transaction.result.latestLedgerCloseTime = String(closeTime(90) - 1);
+  }), /close times move backwards/i);
+  assert.throws(replace(a => { a.ledgers[0].result.oldestLedgerCloseTime = String(a.ledgers[0].result.oldestLedgerCloseTime); }),
+    /ledgers.*history timestamp/i);
+  assert.throws(replace(a => { a.ledgers[1].result.ledgers[0].ledgerCloseTime = String(closeTime(90) + 1); }), /ledger header/i);
+  assert.throws(replace(a => {
+    a.ledgers.at(-1).result.ledgers[0] = ledgerAnchor(100, closeTime(92));
+    for (const { result } of a.ledgers) result.latestLedgerCloseTime = closeTime(92);
+    for (const { transaction, events } of a.transfers) {
+      transaction.result.latestLedgerCloseTime = String(closeTime(92));
+      events.result.latestLedgerCloseTime = String(closeTime(92));
+    }
+  }), /close times move backwards/i);
+});
+
+test('complete pages agree on each position and cannot assign two hashes to one transaction slot', t => {
+  const { replace } = fixture(t);
+  assert.throws(replace(a => {
+    for (const { events } of a.transfers.slice(0, 2)) {
+      const first = events.result.events[0];
+      events.result.events.splice(1, 0, { ...first, id: first.id.replace(/\d{10}$/, '0000000001'),
+        txHash: '45'.repeat(32) });
+    }
+  }), /event transaction slot/i);
+  assert.throws(replace(a => {
+    const event = a.transfers[1].events.result.events[0];
+    event.value = a.transfers[2].events.result.events[0].value;
+  }), /conflicting complete event pages/i);
+  assert.throws(replace(a => {
+    const event = a.transfers[1].events.result.events[0];
+    event.value += '\n';
+  }), /noncanonical event value/i);
+  const compare = replace(a => {
+    const [event] = a.transfers[1].events.result.events;
+    const { id, ledgerClosedAt, ...fields } = event;
+    a.transfers[1].events.result.events[0] = { id, ...fields, ledgerClosedAt: ledgerClosedAt.replace('Z', '.000Z') };
+  });
+  assert.equal(compare().matches, true);
 });
 
 test('a changed independent pin or same-value swapped book identity cannot pass the operator audit', t => {

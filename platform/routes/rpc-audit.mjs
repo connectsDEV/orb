@@ -1,7 +1,10 @@
+import { createRequire } from 'node:module';
 import { auditSponsorRoutes, ROUTE_AUDIT_VERSION } from './audit.mjs';
 import { routeDigest, ROUTE_VERSION } from './index.mjs';
 import { TESTNET, XLM_SAC, isAccount, isContract, isHash, ledgerNumber } from '../../tools/stellar/routes-v2.mjs';
 import { captureKeys, captureTransaction, validateObservation } from '../../tools/stellar/xdr.mjs';
+
+const { hash, xdr } = createRequire(new URL('../../tools/stellar/package.json', import.meta.url))('@stellar/stellar-sdk');
 
 export const ROUTE_RPC_AUDIT_VERSION = 'bagle/sponsor-routes/rpc-audit/v1';
 const eventId = /^(\d{19})-(\d{10})$/;
@@ -20,49 +23,96 @@ function result(reply, method) {
   return reply.result;
 }
 
-function checkHistory(reply, ledger, method) {
-  requireEvidence(isLedger(reply.oldestLedger) && isLedger(reply.latestLedger) &&
-    reply.oldestLedger <= ledger && ledger <= reply.latestLedger, `${method} history does not cover the ledger`);
+function canonicalXdr(type, encoded, label) {
+  requireEvidence(typeof encoded === 'string' && encoded.length > 0 && !/\s/.test(encoded), `noncanonical ${label} XDR`);
+  const decoded = type.fromXDR(encoded, 'base64');
+  requireEvidence(decoded.toXDR('base64') === encoded, `noncanonical ${label} XDR`);
+  return decoded;
 }
 
-function readLedgers(replies) {
+function rpcSeconds(value, type, reason) {
+  requireEvidence(typeof value === type && (type === 'number' || /^[1-9]\d{0,11}$/.test(value)), reason);
+  const seconds = Number(value);
+  // Event close times use the four-digit year supported by Go's RFC3339 encoding.
+  requireEvidence(Number.isSafeInteger(seconds) && seconds > 0 && seconds <= 253402300799, reason);
+  return seconds;
+}
+
+function noteTime(times, sequence, seconds, label) {
+  const previous = times.get(sequence);
+  requireEvidence(previous === undefined || previous === seconds, `${label} contradicts the recorded time for its ledger`);
+  times.set(sequence, seconds);
+}
+
+function checkHistory(reply, ledger, method, times) {
+  const { oldestLedger, latestLedger, oldestLedgerCloseTime, latestLedgerCloseTime } = reply;
+  requireEvidence(isLedger(oldestLedger) && isLedger(latestLedger) && oldestLedger <= ledger && ledger <= latestLedger,
+    `${method} history does not cover the ledger`);
+  // Pinned Go RPC types use integers for getLedgers but decimal strings for getEvents/getTransaction.
+  const wireType = method === 'getLedgers' ? 'number' : 'string';
+  const label = `${method} history timestamp`;
+  noteTime(times, oldestLedger, rpcSeconds(oldestLedgerCloseTime, wireType, `invalid ${label}`), label);
+  noteTime(times, latestLedger, rpcSeconds(latestLedgerCloseTime, wireType, `invalid ${label}`), label);
+}
+
+function readLedgers(replies, times) {
   requireEvidence(Array.isArray(replies), 'missing getLedgers replies');
   const ledgers = new Map();
   for (const reply of replies) {
     const page = result(reply, 'getLedgers');
     const row = page.ledgers?.[0];
     requireEvidence(Array.isArray(page.ledgers) && page.ledgers.length === 1 && isLedger(row?.sequence) &&
-      isHash(row.hash) && typeof row.ledgerCloseTime === 'string' && /^[1-9]\d{0,11}$/.test(row.ledgerCloseTime) &&
-      !ledgers.has(row.sequence), 'missing, invalid or repeated ledger anchor');
-    checkHistory(page, row.sequence, 'getLedgers');
-    ledgers.set(row.sequence, row);
+      page.cursor === String(row.sequence) && isHash(row.hash) && !ledgers.has(row.sequence), 'missing, invalid or repeated ledger anchor');
+    const history = canonicalXdr(xdr.LedgerHeaderHistoryEntry, row.headerXdr, 'ledger header');
+    const header = history.header;
+    const closeTime = rpcSeconds(row.ledgerCloseTime, 'string', 'invalid ledger header close time');
+    requireEvidence(header.ledgerSeq === row.sequence && header.scpValue.closeTime === BigInt(closeTime) &&
+      Buffer.from(history.hash.value).toString('hex') === row.hash && Buffer.from(hash(header.toXDR())).toString('hex') === row.hash,
+    'getLedgers fields do not match the ledger header XDR');
+    noteTime(times, row.sequence, closeTime, 'ledger header close time');
+    checkHistory(page, row.sequence, 'getLedgers', times);
+    ledgers.set(row.sequence, { hash: row.hash, closeTime });
   }
   return ledgers;
 }
 
-function readEvents(reply, { ledger, createdAt }) {
+function readEvents(reply, ledger, closeTime, times) {
   const page = result(reply, 'getEvents');
-  checkHistory(page, ledger, 'getEvents');
+  checkHistory(page, ledger, 'getEvents', times);
   // Stellar RPC v26 emits the maximum cursor for endLedger - 1 when it exhausts the page's range.
   const terminalToid = ((BigInt(ledger) + 1n) << 32n) - 1n;
   requireEvidence(Array.isArray(page.events) && page.events.length < 10_000 &&
     page.cursor === `${String(terminalToid).padStart(19, '0')}-4294967295`, 'expected a complete single-ledger getEvents page');
   let prior = '';
-  const ledgerClosedAt = new Date(Number(createdAt) * 1000).toISOString();
-  for (const event of page.events) {
+  const ledgerClosedAt = new Date(closeTime * 1000).toISOString();
+  const rpcClosedAt = ledgerClosedAt.replace('.000Z', 'Z');
+  const slots = new Map(), hashes = new Map();
+  return page.events.map(event => {
     const position = typeof event?.id === 'string' && eventId.exec(event.id);
     requireEvidence(position && event.id > prior && event.id < page.cursor && event.ledger === ledger &&
-      (event.ledgerClosedAt === ledgerClosedAt || event.ledgerClosedAt === ledgerClosedAt.replace('.000Z', 'Z')) &&
-      event.contractId === XLM_SAC && event.type === 'contract' &&
-      isHash(event.txHash) && Array.isArray(event.topic) && typeof event.value === 'string' &&
+      (event.ledgerClosedAt === rpcClosedAt || event.ledgerClosedAt === ledgerClosedAt) &&
+      event.contractId === XLM_SAC && event.type === 'contract' && isHash(event.txHash) &&
+      (event.topic === undefined || Array.isArray(event.topic)) &&
       (!Object.hasOwn(event, 'inSuccessfulContractCall') || typeof event.inSuccessfulContractCall === 'boolean'),
     'invalid or repeated event in the native SAC page');
     const toid = BigInt(position[1]);
-    requireEvidence((toid >> 32n) === BigInt(ledger) && Number((toid >> 12n) & 0xfffffn) === event.transactionIndex &&
-      Number(toid & 0xfffn) === event.operationIndex && Number(position[2]) <= 0xffff_ffff, 'event position differs from its cursor');
+    const transactionIndex = Number((toid >> 12n) & 0xfffffn);
+    const operationIndex = Number(toid & 0xfffn);
+    requireEvidence((toid >> 32n) === BigInt(ledger) && transactionIndex > 0 && transactionIndex === event.transactionIndex &&
+      operationIndex === event.operationIndex && Number(position[2]) <= 0xffff_ffff, 'event position differs from its cursor');
+    const txHash = event.txHash;
+    const priorHash = slots.get(transactionIndex), priorSlot = hashes.get(txHash);
+    requireEvidence((priorHash === undefined || priorHash === txHash) && (priorSlot === undefined || priorSlot === transactionIndex),
+      'conflicting hash or position at an event transaction slot');
+    slots.set(transactionIndex, txHash);
+    hashes.set(txHash, transactionIndex);
+    const topic = event.topic ?? [];
+    for (const value of topic) canonicalXdr(xdr.ScVal, value, 'event topic');
+    canonicalXdr(xdr.ScVal, event.value, 'event value');
     prior = event.id;
-  }
-  return page.events;
+    return { id: event.id, ledger, type: 'contract', contractId: XLM_SAC, txHash, transactionIndex, operationIndex,
+      inSuccessfulContractCall: event.inSuccessfulContractCall, topic, value: event.value };
+  });
 }
 
 /** Compare an immutable raw JSON-RPC export with a separately pinned review and the existing allocation audit. */
@@ -86,7 +136,8 @@ export function auditRouteRpcExport({ archive, review, reviewDigest, manifest, a
   'invalid allocation evidence manifest');
   requireEvidence(result(archive.network, 'getNetwork').passphrase === TESTNET, 'export is not from the pinned test network');
 
-  const ledgers = readLedgers(archive.ledgers);
+  const times = new Map();
+  const ledgers = readLedgers(archive.ledgers, times);
   const usedLedgers = new Set();
   function ledgerAt(sequence) {
     const entry = ledgers.get(sequence);
@@ -147,9 +198,9 @@ export function auditRouteRpcExport({ archive, review, reviewDigest, manifest, a
     seen.add(rpcTx.txHash);
     const ledger = ledgerAt(pin.ledger);
     requireEvidence(rpcTx.ledger === pin.ledger && pin.ledger > reset && pin.ledger <= closingLedger &&
-      ledger.hash === pin.ledgerHash && rpcTx.createdAt === ledger.ledgerCloseTime, 'transaction reply differs from its reviewed ledger');
-    checkHistory(rpcTx, pin.ledger, 'getTransaction');
-    const events = readEvents(record.events, rpcTx);
+      ledger.hash === pin.ledgerHash && rpcTx.createdAt === String(ledger.closeTime), 'transaction reply differs from its reviewed ledger');
+    checkHistory(rpcTx, pin.ledger, 'getTransaction', times);
+    const events = readEvents(record.events, pin.ledger, ledger.closeTime, times);
     const { version, chain, entries } = readSnapshot(record.entries);
     const snapshotLedger = Number(chain.evidenceLedger);
     requireEvidence(snapshotLedger >= pin.ledger && snapshotLedger <= closingLedger, 'receiver snapshot is outside the transaction ledger cut');
@@ -179,6 +230,12 @@ export function auditRouteRpcExport({ archive, review, reviewDigest, manifest, a
     return capture;
   });
   requireEvidence(usedLedgers.size === ledgers.size, 'unexpected ledger anchors outside the reviewed evidence');
+  let previous = 0;
+  for (const sequence of [...times.keys()].sort((a, b) => a - b)) {
+    const seconds = times.get(sequence);
+    requireEvidence(seconds >= previous, 'ledger close times move backwards in sequence order');
+    previous = seconds;
+  }
   const report = auditSponsorRoutes({ manifest, approvedDigest: review.auditManifestDigest, opening, closing, captures, allocations });
   return { ...report, evidence: report.evidence.map(row => ({ ...row, ...observed.get(row.transactionHash) })),
     provenance: { source: review.source, status: review.source === 'local-fixture' ? 'local-fixture-only' : 'unverified-rpc-export',
