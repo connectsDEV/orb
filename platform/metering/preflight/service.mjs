@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { exercise, first, interrupted, next, second } from '../../service-evidence/exercise.mjs';
 import { fingerprint, reconcile } from '../../service-evidence/reconcile.mjs';
 import { checkRoutes } from './routes.mjs';
+import { fundReleasedAllocation } from './funding.mjs';
 import { openFixtureWorker } from './worker-protocol.mjs';
 
 /** Compare fixture payer movements, not a provider invoice or a Testnet credit. */
@@ -41,13 +42,17 @@ export async function checkService(lifetime, pins, cpu) {
   assert.equal(confirmed.amountStroops, payer.releasedStroops);
   assert.equal(payer.releasedStroops, payer.fundedStroops);
   assert.equal(payer.fundedStroops, charges.capStroops);
-  // The fixture's `funder` is the logical alias of the routed treasury. This
-  // join describes the test handoff; it does not prove any transfer happened.
-  const funding = { projectId: offer.projectId, buildId: offer.buildId, roomId: offer.roomId,
-    routeId: confirmed.routeId, releaseId: confirmed.releaseId,
-    releaseEvidenceSha256: route.audit.evidence.find(row => row.releaseId === confirmed.releaseId).digest,
-    fixtureTreasury: confirmed.treasury, allocationId, fundingId, approvalDigest, fundedStroops: payer.fundedStroops };
-  f.meter.fund(sponsor);
+  // The independent route audit must precede the durable handoff. No live
+  // funding capability or raw approval is returned in the fixture report.
+  const release = { book: route.book, routeId: confirmed.routeId, releaseId: confirmed.releaseId,
+    releaseEvidenceSha256: route.audit.evidence.find(row => row.releaseId === confirmed.releaseId).digest };
+  const funding = fundReleasedAllocation(release, f);
+  assert.deepEqual(funding, { projectId: offer.projectId, buildId: offer.buildId, roomId: offer.roomId,
+    routeId: confirmed.routeId, releaseId: confirmed.releaseId, releaseEvidenceSha256: release.releaseEvidenceSha256,
+    fixtureTreasury: confirmed.treasury, allocationId, fundingId, approvalDigest, fundedStroops: payer.fundedStroops });
+  await f.restart();
+  assert.deepEqual(fundReleasedAllocation(release, f), funding);
+  route.stop();
   assert.equal(f.service.read(operator).charges.fundedStroops, payer.fundedStroops);
   assert.throws(() => f.service.exportEvidence(sponsor), /role/);
   assert.throws(() => f.service.read(player), /role/);
@@ -131,7 +136,7 @@ export async function checkService(lifetime, pins, cpu) {
   assert.equal(closed.charges.returnedStroops, payer.returnedStroops);
   assert.equal(closed.attempts[1].costs.providerReportedUsd, null);
   assert.ok(closed.attempts.every(attempt => attempt.costs.collectibleUsd === null));
-  return { funding, routing: { approvalSha256: route.approvalSha256, ...route.audit }, payer, offer: beforeService,
+  return { funding, routing: { approvalSha256: route.approvalSha256, rpc: route.rpc, ...route.audit }, payer, offer: beforeService,
     report: closed, observations, observationsSha256, game, independentProof, workerEvidence,
     refusals: [...route.refusals, 'missing-player-consent', 'wrong-generation', 'duplicate-concurrent-chunk', 'untrusted-meter',
       'final-only-usage', 'wrong-model', 'unknown-authorization-no-retry', 'unknown-effect-no-retry', 'stale-result', 'late-after-stop',

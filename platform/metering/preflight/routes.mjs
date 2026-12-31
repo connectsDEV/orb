@@ -6,6 +6,8 @@ import { routeFixture } from '../../../tools/stellar/routes-v2-fixture.mjs';
 import { auditSponsorRoutes, ROUTE_AUDIT_VERSION } from '../../routes/audit.mjs';
 import { openSponsorRouteDispatch, ROUTE_DISPATCH_VERSION } from '../../routes/dispatch.mjs';
 import { openSponsorRoutes, routeDigest, ROUTE_VERSION } from '../../routes/index.mjs';
+import { auditRouteRpcExport } from '../../routes/rpc-audit.mjs';
+import { closeTime, ledgerAnchor, makeRouteRpcFixture, reviewRouteRpcFixture } from '../../routes/rpc-fixture.mjs';
 
 const source = 'synthetic-offline';
 const sponsorA = 'fixture:sponsor-a', sponsorB = 'fixture:sponsor-b';
@@ -94,17 +96,24 @@ export function checkRoutes({ after }, { projectId, roomId }, plan, auditPins, r
       treasury: xdr.otherTreasury, treasuryRouteId: xdr.otherTreasuryRouteId, limitStroops: comparisonDepositStroops },
   ];
   const request = { routeId: serviceRouteId, releaseId: xdr.releaseId, amountStroops: releaseStroops };
-  const first = xdr.deposit(90, xdr.sourceA, xdr.w(serviceRouteId), serviceDepositStroops);
-  const second = xdr.deposit(91, xdr.sourceB, xdr.w(comparisonRouteId), comparisonDepositStroops);
-  const release = xdr.release(99, { units: releaseStroops });
-  const opening = xdr.balances(Number(xdr.pins.resetAnchor.ledger), openingPoolStroops, payerCut.treasuryBeforeRelease, comparisonTreasuryStroops);
+  const resetLedger = Number(xdr.pins.resetAnchor.ledger);
+  const closingLedger = 100;
+  const { resetAnchor, bind, exportArchive } = makeRouteRpcFixture(resetLedger, closingLedger);
+  const pins = { ...xdr.pins, resetAnchor };
+  const release = bind(xdr.release(99, { units: releaseStroops }));
+  const receiverEntries = release.entries.slice(0, 2);
+  const first = bind({ ...xdr.deposit(90, xdr.sourceA, xdr.w(serviceRouteId), serviceDepositStroops), entries: receiverEntries });
+  const second = bind({ ...xdr.deposit(91, xdr.sourceB, xdr.w(comparisonRouteId), comparisonDepositStroops), entries: receiverEntries });
+  const opening = bind(xdr.balances(resetLedger, openingPoolStroops, payerCut.treasuryBeforeRelease, comparisonTreasuryStroops));
   const poolAfterRelease = BigInt(openingPoolStroops) + BigInt(serviceDepositStroops) + BigInt(comparisonDepositStroops) - BigInt(releaseStroops);
-  const closing = xdr.balances(100, poolAfterRelease, payerCut.treasuryAfterRelease, comparisonTreasuryStroops);
+  const closing = bind(xdr.balances(closingLedger, poolAfterRelease, payerCut.treasuryAfterRelease, comparisonTreasuryStroops));
   const captures = [first, second, release];
-  const approval = { version: ROUTE_VERSION, source, projectId, expiresAt: Number.MAX_SAFE_INTEGER, pins: xdr.pins,
+  const approval = { version: ROUTE_VERSION, source, projectId, expiresAt: Number.MAX_SAFE_INTEGER, pins,
     routes, releases: [request], captures: [...captures, closing].map(routeDigest), opening: routeDigest(opening) };
   const approvedDigest = routeDigest(approval);
-  using book = openSponsorRoutes({ path, approval, approvedDigest }, { creator, operator, sponsors });
+  const config = { path, approval, approvedDigest };
+  const reopen = () => openSponsorRoutes(config, { creator, operator, sponsors });
+  using book = reopen();
   const scope = route => ({ projectId, gameId, campaignId: route.campaignId, roomId: route.roomId });
   assert.throws(() => book.issue(creator, serviceRouteId), /Sponsor consent/);
   for (const { routeId, sponsorId } of routes) book.issue(sponsors.get(sponsorId), routeId);
@@ -119,19 +128,55 @@ export function checkRoutes({ after }, { projectId, roomId }, plan, auditPins, r
   const confirmed = book.confirmRelease(operator, request.releaseId, release);
   assert.equal(confirmed.state, 'released');
   assert.throws(() => book.confirmRelease(operator, request.releaseId, release), /already confirmed/);
-  book.stop(creator);
-  const manifest = { version: ROUTE_AUDIT_VERSION, routeVersion: ROUTE_VERSION, source, projectId, pins: xdr.pins,
+  const manifest = { version: ROUTE_AUDIT_VERSION, routeVersion: ROUTE_VERSION, source, projectId, pins,
     openingDigest: approval.opening, closingDigest: routeDigest(closing),
     routes: routes.map(({ limitStroops: _, ...route }) => ({ ...route, retired: false })),
     deposits: [{ routeId: serviceRouteId, amountStroops: serviceDepositStroops, digest: routeDigest(first) },
       { routeId: comparisonRouteId, amountStroops: comparisonDepositStroops, digest: routeDigest(second) }],
     releases: [{ ...request, digest: routeDigest(release) }] };
-  const audit = auditSponsorRoutes({ manifest, approvedDigest: routeDigest(manifest), opening, closing, captures,
-    allocations: book.auditCut(operator) });
+  const allocations = book.auditCut(operator);
+  const audit = auditSponsorRoutes({ manifest, approvedDigest: routeDigest(manifest), opening, closing, captures, allocations });
   assert.ok(audit.matches && audit.pool.unattributedStroops === '0', 'The independent fixture route cut did not reconcile.');
   const [treasury] = audit.recipients;
   assert.equal(treasury.treasury, confirmed.treasury);
   assert.equal(treasury.observedStroops, payerCut.treasuryAfterRelease);
-  return { confirmed, approvalSha256: approvedDigest, audit, refusals: [...refusals, 'wrong-room', 'wrong-campaign', 'wrong-sponsor',
-    'replayed-deposit', 'changed-release-amount', 'replayed-release'] };
+
+  const archive = exportArchive(opening, closing, captures);
+  const review = reviewRouteRpcFixture(archive, manifest, captures, auditPins.revision);
+  const raw = auditRouteRpcExport({ archive, review, reviewDigest: routeDigest(review), manifest, allocations });
+  assert.ok(raw.matches && raw.pool.unattributedStroops === '0', 'The raw fixture route cut did not reconcile.');
+  assert.equal(raw.provenance.status, 'local-fixture-only');
+  assert.equal(raw.provenance.ledgerInclusion, 'not-established');
+  const deposits = raw.evidence.filter(row => row.kind === 'deposit').length;
+  const confirmedReleases = raw.evidence.filter(row => row.kind === 'release').length;
+  assert.equal(deposits, 2);
+  assert.equal(confirmedReleases, 1);
+
+  function rejectRaw(change, reason) {
+    const altered = structuredClone(archive);
+    change(altered);
+    // Re-pin only the archive bytes, not the reviewed ledger, transfer or allocation identities.
+    const alteredReview = { ...review, archiveDigest: routeDigest(altered) };
+    assert.throws(() => auditRouteRpcExport({ archive: altered, review: alteredReview,
+      reviewDigest: routeDigest(alteredReview), manifest, allocations }), reason);
+  }
+  rejectRaw(altered => {
+    const { ledger } = altered.transfers[0].transaction.result;
+    const reply = altered.ledgers.find(({ result }) => result.ledgers[0].sequence === ledger);
+    reply.result.ledgers[0] = ledgerAnchor(ledger, closeTime(ledger), 101);
+  }, /reviewed ledger/);
+  rejectRaw(altered => {
+    altered.transfers[0].events.result.events[0].value = altered.transfers[1].events.result.events[0].value;
+  }, /event/);
+
+  const { status, ledgerInclusion, candidateRevision: preparationRevision, reviewDigest, archiveDigest } = raw.provenance;
+  function stop() {
+    using reopened = reopen();
+    reopened.stop(creator);
+  }
+  return { confirmed, approvalSha256: approvedDigest, audit, rpc: { status, ledgerInclusion, preparationRevision,
+    reviewSha256: reviewDigest, archiveSha256: archiveDigest, deposits, confirmedReleases },
+    book: { ...config, operator, sponsorFor: sponsorId => sponsors.get(sponsorId) }, stop,
+    refusals: [...refusals, 'wrong-room', 'wrong-campaign', 'wrong-sponsor', 'replayed-deposit', 'changed-release-amount',
+      'replayed-release', 'wrong-rpc-ledger', 'mutated-rpc-transfer'] };
 }

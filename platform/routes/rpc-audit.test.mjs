@@ -7,45 +7,16 @@ import { test } from 'node:test';
 import { openSponsorRoutes, routeDigest, ROUTE_VERSION } from '@bagle/sponsor-routes';
 import { ROUTE_AUDIT_VERSION } from '@bagle/sponsor-routes/audit';
 import { routeFixture } from '../../tools/stellar/routes-v2-fixture.mjs';
-import { auditRouteRpcExport, ROUTE_RPC_AUDIT_VERSION } from './rpc-audit.mjs';
+import { auditRouteRpcExport } from './rpc-audit.mjs';
+import { closedAt, closeTime, ledgerAnchor, makeRouteRpcFixture, reviewRouteRpcFixture } from './rpc-fixture.mjs';
 
-const { Address, hash, nativeToScVal, xdr } = createRequire(new URL('../../tools/stellar/package.json', import.meta.url))('@stellar/stellar-sdk');
-const time = 1798329600;
-const closeTime = ledger => time + Math.min(ledger, 99);
-const closedAt = seconds => new Date(Number(seconds) * 1000).toISOString().replace('.000Z', 'Z');
-const zeroHash = Buffer.alloc(32);
-
-function ledgerAnchor(sequence, seconds = closeTime(sequence), fraction = sequence === 100 ? 200 : 100, protocol = 30) {
-  // The fixture supplies only the XDR shape, not consensus signatures. A null fraction selects the legacy arm.
-  const lcValueSignature = new xdr.LedgerCloseValueSignature({
-    nodeId: xdr.PublicKey.publicKeyTypeEd25519(zeroHash), signature: Buffer.alloc(0),
-  });
-  const ext = fraction === null ? xdr.StellarValueExt.stellarValueSigned(lcValueSignature) :
-    xdr.StellarValueExt.stellarValueSignedMs(new xdr.StellarValueSignedMsValue({
-      closeTimeMs: BigInt(seconds) * 1000n + BigInt(fraction), lcValueSignature,
-    }));
-  const header = new xdr.LedgerHeader({ ledgerVersion: protocol, ledgerSeq: sequence, previousLedgerHash: zeroHash,
-    txSetResultHash: zeroHash, bucketListHash: zeroHash,
-    scpValue: new xdr.StellarValue({ txSetHash: zeroHash, closeTime: BigInt(seconds), upgrades: [], ext }),
-    totalCoins: 0n, feePool: 0n, inflationSeq: 0, idPool: 0n, baseFee: 100, baseReserve: 5000000, maxTxSetSize: 1000,
-    skipList: Array(4).fill(zeroHash), ext: xdr.LedgerHeaderExt.v0() });
-  const digest = Buffer.from(hash(header.toXDR()));
-  const history = new xdr.LedgerHeaderHistoryEntry({ hash: digest, header, ext: xdr.LedgerHeaderHistoryEntryExt.v0() });
-  return { sequence, hash: digest.toString('hex'), ledgerCloseTime: String(seconds), headerXdr: history.toXDR('base64') };
-}
+const { Address, nativeToScVal, xdr } = createRequire(new URL('../../tools/stellar/package.json', import.meta.url))('@stellar/stellar-sdk');
 
 function fixture(t, { resetLedger, thirdLedger = 92, makeAnchor = ledgerAnchor } = {}) {
   const f = routeFixture();
   const startLedger = resetLedger ?? Number(f.pins.resetAnchor.ledger);
-  const sequences = [startLedger, 90, thirdLedger, 99, 100];
-  const anchors = new Map([...sequences, 95].map(ledger => [ledger, makeAnchor(ledger)]));
-  const anchorSeconds = ledger => anchors.get(ledger).ledgerCloseTime;
-  const resetAnchor = { ledger: String(startLedger), ledgerHash: anchors.get(startLedger).hash };
+  const { resetAnchor, bind: bound, exported, exportArchive } = makeRouteRpcFixture(startLedger, 100, makeAnchor);
   const pins = { ...f.pins, resetAnchor };
-  function bound(capture) {
-    return { ...capture, chain: { ...capture.chain, resetAnchor,
-      evidenceLedgerHash: anchors.get(Number(capture.chain.evidenceLedger)).hash } };
-  }
   const release = bound(f.release(99));
   const receiverEntries = release.entries.slice(0, 2);
   const sources = [f.sourceA, f.sourceB, f.sourceA];
@@ -87,41 +58,8 @@ function fixture(t, { resetLedger, thirdLedger = 92, makeAnchor = ledgerAnchor }
   book.confirmRelease(operator, confirmed.releaseId, release);
   const allocations = book.auditCut(operator);
 
-  const wire = result => ({ jsonrpc: '2.0', id: 1, result });
-  const window = { oldestLedger: startLedger, latestLedger: 100,
-    oldestLedgerCloseTime: Number(anchorSeconds(startLedger)), latestLedgerCloseTime: Number(anchorSeconds(100)) };
-  const stringWindow = { ...window, oldestLedgerCloseTime: String(window.oldestLedgerCloseTime),
-    latestLedgerCloseTime: String(window.latestLedgerCloseTime) };
-  function state({ chain, entries }) {
-    return wire({ latestLedger: Number(chain.evidenceLedger), entries: entries.map(({ keyXdr, entryXdr, lastModifiedLedger }) =>
-      ({ key: keyXdr, xdr: entryXdr, lastModifiedLedgerSeq: Number(lastModifiedLedger) })) });
-  }
-  function exported(capture, applicationOrder = 1) {
-    const { transaction: tx, coordinates, chain } = capture;
-    const ledger = Number(tx.ledger);
-    const meta = xdr.TransactionMeta.fromXDR(tx.metaXdr, 'base64').value;
-    const transferEvent = meta.operations[0].events[coordinates[0].eventIndex].body.v0;
-    return { transaction: wire({ ...stringWindow, status: 'SUCCESS', feeBump: false, txHash: tx.hash, ledger, applicationOrder,
-      createdAt: anchorSeconds(ledger), envelopeXdr: tx.envelopeXdr, resultXdr: tx.resultXdr, resultMetaXdr: tx.metaXdr }),
-    events: wire({ ...stringWindow, cursor: `${String((BigInt(ledger + 1) << 32n) - 1n).padStart(19, '0')}-4294967295`,
-      events: [{ id: coordinates[0].eventId, type: 'contract', contractId: chain.xlmSac, txHash: tx.hash, ledger,
-        transactionIndex: applicationOrder, operationIndex: 0, ledgerClosedAt: closedAt(anchorSeconds(ledger)),
-        inSuccessfulContractCall: true, topic: transferEvent.topics.map(topic => topic.toXDR('base64')),
-        value: transferEvent.data.toXDR('base64') }] }), entries: state(capture) };
-  }
-  const transfers = captures.map((capture, i) => exported(capture, i === 1 ? 2 : 1));
-  const sameLedger = [transfers[0].events.result.events[0], transfers[1].events.result.events[0]];
-  // Both pages cover the whole ledger, not only the transaction they are paired with.
-  transfers[0].events.result.events = sameLedger;
-  transfers[1].events.result.events = structuredClone(sameLedger);
-  const archive = { source: 'local-fixture', network: wire({ passphrase: opening.chain.networkPassphrase }),
-    ledgers: sequences.map(sequence => wire({ ...window, cursor: String(sequence),
-      ledgers: [anchors.get(sequence)] })), opening: state(opening), closing: state(closing), transfers };
-  const review = { version: ROUTE_RPC_AUDIT_VERSION, source: archive.source, candidateRevision: '0059f20c593ba5e44053eebe34253a8f193e2093',
-    captureRef: 'unsigned route serialization fixture', archiveDigest: routeDigest(archive), auditManifestDigest: routeDigest(manifest),
-    transactions: captures.map(({ chain, transaction, coordinates }, i) => ({ captureDigest: routeDigest(captures[i]),
-      transactionHash: transaction.hash, ledger: Number(transaction.ledger), ledgerHash: chain.evidenceLedgerHash,
-      eventId: coordinates[0].eventId })) };
+  const archive = exportArchive(opening, closing, captures);
+  const review = reviewRouteRpcFixture(archive, manifest, captures, '0059f20c593ba5e44053eebe34253a8f193e2093');
   function audit({ data = archive, pins = review, cut = allocations } = {}) {
     // Re-pin changed raw bytes in negative tests so they exercise evidence validation, not the archive digest check.
     const selected = data === archive ? pins : { ...pins, archiveDigest: routeDigest(data) };

@@ -122,6 +122,13 @@ test('the joined fixture releases only its room’s route, reconciles pay and re
   assert.deepEqual(routing.allocations.map(({ observed }) => [observed.creditedStroops, observed.availableStroops, observed.releasedStroops]),
     [['150', '50', '100'], ['80', '80', '0']]);
   assert.equal(funding.releaseId, routing.evidence.find(row => row.kind === 'release').releaseId);
+  assert.equal(funding.releaseEvidenceSha256, routing.evidence.find(row => row.kind === 'release').digest);
+  assert.equal(routing.rpc.status, 'local-fixture-only');
+  assert.equal(routing.rpc.ledgerInclusion, 'not-established');
+  assert.equal(routing.rpc.preparationRevision, run.local.revision);
+  assert.equal(routing.rpc.deposits, 2);
+  assert.equal(routing.rpc.confirmedReleases, 1);
+  assert(!JSON.stringify(run.fixture).includes('.sqlite'));
   assert.equal(funding.approvalDigest, report.approvalDigest);
   assert.deepEqual([payer.fundedStroops, payer.paidStroops, payer.returnedStroops], ['100', '41', '59']);
   const verified = reconcile(report, observations, observationsSha256);

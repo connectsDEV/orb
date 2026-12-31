@@ -14,6 +14,7 @@ const executableFiles = [entry, 'platform/metering/preflight/routes.mjs', 'platf
   ...adapterFiles, 'platform/metering/preflight/worker-child.mjs', 'platform/metering/preflight/compiled.mjs',
   'platform/local-artifacts.mjs', 'platform/metering/preflight/staging.mjs', 'platform/metering/preflight/model.mjs',
   'platform/offline-dispatch.mjs', 'platform/routes/audit.mjs', 'platform/routes/dispatch.mjs', 'platform/routes/index.mjs',
+  'platform/routes/rpc-audit.mjs', 'platform/routes/rpc-fixture.mjs', 'platform/metering/preflight/funding.mjs',
   'platform/metering/core.mjs', 'platform/metering/index.mjs', 'platform/metering/pricing.mjs', 'platform/metering/registry.mjs',
   'platform/service-evidence/exercise.mjs', 'platform/service-evidence/index.mjs', 'platform/service-evidence/projection.mjs',
   'platform/service-evidence/reconcile.mjs', 'platform/sponsor/accounting.mjs', 'platform/sponsor/reconcile.mjs',
@@ -63,7 +64,7 @@ export function inspectPackage() {
     local: { source: 'synthetic-offline', revision, revisionKind: 'preparation-base-not-candidate', executableHash, sources,
       executable: { entry, sha256: sources[entry], nodeVersion: process.version }, dependencyLocks, configuration,
       parameters: reviewedPlan(parameters), parameterHash: sha256(parameters),
-      endpoints: [], protocol: 'fixture XDR, synthetic-not-mpp room metering and compiled-worker wire against the inert child' },
+      endpoints: [], protocol: 'unsigned RPC/XDR fixture, durable route funding, synthetic-not-mpp Room metering and inert worker pipe' },
     exposure: { externalAssets: '0', fees: '0', usd: '0' },
     live: { ready: false, mayDispatch: false, supportedEndpoints: [], blockers: [
       { id: 'candidate', missing: 'Reviewed integrated live source revision, dependency closure, executable, configuration and immutable parameter hashes; existing offline binaries and locks are not a candidate.' },

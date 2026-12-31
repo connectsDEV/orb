@@ -22,7 +22,7 @@ platform/external-consent/README.md platform/fleet/README.md
 platform/external-consent/evm/index.mjs platform/external-consent/evm/consent.test.mjs
 platform/external-consent/evm/contract/Cargo.lock platform/external-consent/evm/contract/Cargo.toml
 platform/external-consent/evm/contract/rust-toolchain.toml platform/external-consent/evm/contract/src/lib.rs platform/external-consent/evm/contract/src/test.rs
-platform/routes/rpc-audit.mjs platform/routes/rpc-audit.test.mjs
+platform/routes/rpc-audit.mjs platform/routes/rpc-audit.test.mjs platform/routes/rpc-fixture.mjs
 platform/fleet/audit/testnet.mjs platform/fleet/audit/testnet.test.mjs
 platform/spending/preflight/prepare-testnet.mjs platform/spending/preflight/check-local.mjs platform/spending/preflight/testnet_constructor.rs
 platform/spending/preflight/testnet.mjs platform/spending/preflight/testnet.test.mjs
@@ -43,6 +43,7 @@ platform/lap-rule/circuit.go platform/lap-rule/consumer.test.mjs platform/lap-ru
 platform/metering/preflight/cpu.json platform/metering/preflight/index.mjs platform/metering/preflight/plan.json platform/metering/preflight/preflight.test.mjs platform/metering/preflight/routes.mjs platform/metering/preflight/service.mjs
 platform/local-artifacts.mjs platform/metering/preflight/staging.mjs platform/metering/preflight/compiled.mjs
 platform/metering/preflight/model.mjs platform/metering/preflight/model.test.mjs
+platform/metering/preflight/funding.mjs platform/metering/preflight/funding.test.mjs
 platform/metering/native/CMakeLists.txt platform/metering/native/README.md platform/metering/native/gate.h platform/metering/native/gate_test.cpp
 platform/metering/native/wire.cpp platform/metering/native/wire.h platform/metering/native/worker.cpp
 platform/metering/preflight/worker-child.mjs platform/metering/preflight/worker-protocol.mjs platform/metering/preflight/worker-protocol.test.mjs platform/metering/preflight/worker-wire.mjs
