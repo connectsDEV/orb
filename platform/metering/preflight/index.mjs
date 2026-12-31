@@ -7,6 +7,7 @@ const entry = 'platform/metering/preflight/index.mjs';
 const parameterFile = 'platform/metering/preflight/plan.json';
 const cpuFile = 'platform/metering/preflight/cpu.json';
 const executableFiles = [entry, 'platform/metering/preflight/routes.mjs', 'platform/metering/preflight/service.mjs',
+  'platform/metering/preflight/worker-protocol.mjs', 'platform/metering/preflight/worker-child.mjs', 'platform/metering/preflight/worker-wire.mjs',
   'platform/local-artifacts.mjs', 'platform/metering/preflight/staging.mjs',
   'platform/offline-dispatch.mjs', 'platform/routes/audit.mjs', 'platform/routes/dispatch.mjs', 'platform/routes/index.mjs',
   'platform/metering/core.mjs', 'platform/metering/index.mjs', 'platform/metering/pricing.mjs', 'platform/metering/registry.mjs',
@@ -53,7 +54,7 @@ export function inspectPackage() {
     local: { source: 'synthetic-offline', revision, revisionKind: 'preparation-base-not-candidate', executableHash, sources,
       executable: { entry, sha256: sources[entry], nodeVersion: process.version }, dependencyLocks, configuration,
       parameters: reviewedPlan(parameters), parameterHash: sha256(parameters),
-      endpoints: [], protocol: 'fixture XDR and synthetic-not-mpp in-process room metering' },
+      endpoints: [], protocol: 'fixture XDR, synthetic-not-mpp room metering and inert child IPC' },
     exposure: { externalAssets: '0', fees: '0', usd: '0' },
     live: { ready: false, mayDispatch: false, supportedEndpoints: [], blockers: [
       { id: 'candidate', missing: 'Reviewed integrated live source revision, dependency closure, executable, configuration and immutable parameter hashes; existing offline binaries and locks are not a candidate.' },
@@ -75,7 +76,7 @@ export async function checkPackage() {
   const { checkService } = await import('./service.mjs');
   const cleanup = [];
   try {
-    const fixture = await checkService({ after: dispose => cleanup.push(dispose) }, inventory.local.parameters, inventory.local);
+    const fixture = await checkService({ after: dispose => cleanup.push(dispose) }, inventory.local, inventory.cpuStaging.manifest);
     return { ...inventory, status: 'offline-fixture-checked-live-blocked', fixture };
   } finally {
     await Promise.all(cleanup.map(async dispose => dispose()));

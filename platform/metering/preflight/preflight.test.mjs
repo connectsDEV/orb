@@ -95,6 +95,9 @@ test('the joined fixture releases only its room’s route, reconciles pay and re
   assert.equal(funding.approvalDigest, report.approvalDigest);
   assert.deepEqual([payer.fundedStroops, payer.paidStroops, payer.returnedStroops], ['100', '41', '59']);
   const verified = reconcile(report, observations, observationsSha256);
+  assert.deepEqual(run.fixture.workerEvidence.steps.map(step => [
+    step.promptIds, step.outputIds, step.decodeEntries, step.sampleEntries, step.requiredCumulativeStroops,
+  ]), [[10, 2, 2, 2, 20], [0, 3, 3, 3, 35]]);
   assert.deepEqual([verified.charges.authorizedStroops, verified.charges.signedStroops, verified.charges.paidStroops, verified.charges.returnedStroops,
     verified.charges.heldStroops], ['41', null, '41', '59', '0']);
   assert.deepEqual(verified.attempts.map(({ increments, effect }) => [increments.map(row => row.cumulativeStroops), effect.status, effect.late]),

@@ -8,14 +8,16 @@
 
 After separate staging approval, run `node platform/metering/preflight/index.mjs check-inputs <trusted-directory>` against an immutable, egress-denied local directory containing only the four original files named in the manifest. The checker refuses redirects, hard links, missing or extra names, size differences and digest mismatches. It streams bytes without extracting archives or loading weights into a model. Even a match leaves the separate source tree, build, runtime and dispatch unverified and unauthorized.
 
-The proposed worker must stay in one context: ten prompt IDs and two outputs, pause before decoding the second output, then three more outputs only after durable authorization of 20 simulated stroops. Accept the final cumulative 35 before releasing a proposal. Withheld authorization must produce no new decode or sample calls. Padding to 256 positions does not raise the 128-position logical limit. The Windows experiment cannot establish an operator invoice or a game effect. The existing synthetic fixture below does not exercise this worker.
+`check` runs a fixed, inert Node child over inherited IPC for the first decision. Two callers compete for one obligation. The winner pauses after ten simulated prompt IDs and two outputs while the operator reopens its book. Only the confirmed 20 test stroops permit three more outputs in that child; only the cumulative 35 permit release to the game. `fixture.workerEvidence` reports synthetic counts, not measured inference. Stop or uncertain authorization must not start another increment or a replacement worker.
+
+The proposed native worker still needs to demonstrate that same pause before decoding the second output, with no new decode or sample calls while authorization is withheld. Padding to 256 positions does not raise the 128-position logical limit. The Windows experiment cannot establish an operator invoice or a game effect.
 
 [Issue #162](https://github.com/brianzilla/orbit/issues/162) separates preparation from permission. From the private checkout, with the existing Node 26.13.1 runtime:
 
 ```sh
 node platform/metering/preflight/index.mjs inspect
 node platform/metering/preflight/index.mjs check
-node --test platform/metering/preflight/preflight.test.mjs
+node --test platform/metering/preflight/preflight.test.mjs platform/metering/preflight/worker-protocol.test.mjs
 ```
 
 `inspect` needs no installed SDK. It inventories the preparation base and hashes the current local entry point, first-party fixture source, dependency locks, configuration and exact fixture parameters. These are observations of the checkout, not provenance for an installed dependency tree or a pin for a live executable. `check` and its test also need the previously reviewed `tools/stellar` lock and its existing SDK 17.4.0 dependency closure; there is no acquisition fallback. They do not use the separate local MPP SDK, Wasm, a provider, an RPC endpoint, a signer or network access. A successful command means only that its **offline** work finished; `live.mayDispatch` remains false.

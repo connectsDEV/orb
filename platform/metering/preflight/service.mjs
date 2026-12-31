@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { delta, exercise, first, interrupted, next, second } from '../../service-evidence/exercise.mjs';
+import { exercise, first, interrupted, next, second } from '../../service-evidence/exercise.mjs';
 import { fingerprint, reconcile } from '../../service-evidence/reconcile.mjs';
 import { checkRoutes } from './routes.mjs';
+import { openFixtureWorker } from './worker-protocol.mjs';
 
 /** Compare fixture payer movements, not a provider invoice or a Testnet credit. */
 function readPayerCut(cut) {
@@ -18,7 +19,8 @@ function readPayerCut(cut) {
     returnedStroops: difference('treasuryAfterFunding', 'treasuryAfterReturn') };
 }
 
-export async function checkService(lifetime, plan, pins) {
+export async function checkService(lifetime, pins, cpu) {
+  const plan = pins.parameters;
   const f = await exercise(lifetime, undefined, { fund: false });
   const { player, sponsor, operator, provider, signer, observer } = f.roles;
   const offer = f.service.offer(player, first.grantId);
@@ -57,12 +59,13 @@ export async function checkService(lifetime, plan, pins) {
   assert.equal(beforeService.funded, true);
   assert.equal(beforeService.stopped, false);
   await assert.rejects(f.service.issue(operator, { ...first, generation: 'another-generation' }), /Substituted/);
-  const racing = await Promise.allSettled([f.service.issue(operator, first), f.service.issue(operator, first)]);
-  const winner = racing.find(result => result.status === 'fulfilled');
+  const workers = [openFixtureWorker(lifetime, f, cpu), openFixtureWorker(lifetime, f, cpu)];
+  const racing = await Promise.allSettled(workers.map(worker => worker.first()));
   assert.equal(racing.filter(result => result.status === 'fulfilled').length, 1);
   assert.match(racing.find(result => result.status === 'rejected').reason.message, /obligation already claimed/);
-  const one = winner.value;
-  const report = delta(one);
+  const winner = racing.findIndex(result => result.status === 'fulfilled');
+  const worker = workers[winner];
+  const { step: one, report } = racing[winner].value;
   assert.throws(() => f.service.observe(player, one, report), /role/);
   assert.throws(() => f.service.observe(provider, one, { ...report, mode: 'final-total' }), /incremental/);
   assert.throws(() => f.service.observe(provider, one, { ...report, servedModel: 'substituted-model' }), /binding/);
@@ -79,12 +82,13 @@ export async function checkService(lifetime, plan, pins) {
   assert.throws(() => f.meter.reconcileAuthorization(operator, pending, original), /independent observation/);
   f.meter.recordAuthorization(observer, pending, original);
   f.meter.reconcileAuthorization(operator, pending, original);
-  const two = await f.measure(next(one));
+  const two = await worker.continue();
   f.confirm(two);
-  assert.equal(await f.service.deliver(operator, two, 'push'), 'unknown');
+  const { choice, evidence: workerEvidence } = await worker.release(two);
+  assert.equal(await f.service.deliver(operator, two, choice), 'unknown');
   const pendingEffect = f.service.read(operator).attempts[0].effect;
   await f.restart();
-  await assert.rejects(f.service.deliver(operator, two, 'push'), /already claimed/);
+  await assert.rejects(f.service.deliver(operator, two, choice), /already claimed/);
   assert.equal(await f.service.reconcileEffect(operator, two), 'unknown');
   f.room.report(pendingEffect.submissionId);
   assert.equal(await f.service.reconcileEffect(operator, two), 'accepted');
@@ -128,7 +132,7 @@ export async function checkService(lifetime, plan, pins) {
   assert.equal(closed.attempts[1].costs.providerReportedUsd, null);
   assert.ok(closed.attempts.every(attempt => attempt.costs.collectibleUsd === null));
   return { funding, routing: { approvalSha256: route.approvalSha256, ...route.audit }, payer, offer: beforeService,
-    report: closed, observations, observationsSha256, game, independentProof,
+    report: closed, observations, observationsSha256, game, independentProof, workerEvidence,
     refusals: [...route.refusals, 'missing-player-consent', 'wrong-generation', 'duplicate-concurrent-chunk', 'untrusted-meter',
       'final-only-usage', 'wrong-model', 'unknown-authorization-no-retry', 'unknown-effect-no-retry', 'stale-result', 'late-after-stop',
       'unpriced-not-collectible', 'return-before-close'] };
