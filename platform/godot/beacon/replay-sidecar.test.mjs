@@ -8,19 +8,72 @@ import { test } from 'node:test';
 import { beacon } from '../../room/beacon/local.mjs';
 import { createPlayerGateway } from '../player-gateway.mjs';
 import { memoryWebSocket } from '../test-carriers.mjs';
-import { openSidecarBeacon, replaySidecarBeacon } from './replay-sidecar.mjs';
+import { openSidecarBeacon } from './replay-sidecar.mjs';
+import { checkBeaconPair } from './paired-evidence.mjs';
+import { replayOfflineBeaconEvidence } from './replay-evidence.mjs';
 
 const transcript = new URL('../../../docs/beacon-v2.json', import.meta.url);
 
-test('public SDK peers and an outbound authority agree on every unedited Beacon row, recovery and committed effect', async () => {
+test('offline Beacon replay feeds real public replies and effects into the paired evidence checker', async t => {
   const bytes = await readFile(transcript);
   assert.equal(createHash('sha256').update(bytes).digest('hex'), '66167819ac454f87768b5f7dc69027fb058b3e41d38606affb77d8608874ffc8');
   const pin = JSON.parse(bytes);
-  const observed = await replaySidecarBeacon(pin);
-  assert.deepEqual(observed.steps, pin.steps);
-  assert.deepEqual(observed.effects, pin.effects);
-  assert.deepEqual(observed.variants, pin.variants);
-  assert.deepEqual(observed.deliveries.main.Dee, { rpc: 0, outcomes: 0 });
+  const { expected, evidence } = await replayOfflineBeaconEvidence(pin);
+  assert.deepEqual(evidence.report.deliveries.main.Dee, { rpc: 0, outcomes: 0 });
+  assert.deepEqual(checkBeaconPair(pin, expected, evidence), { kind: 'offline', target: null });
+
+  const adaSnapshot = evidence.clients.Ada.find(({ kind, at }) => kind === 'snapshot' && at === 3000);
+  const cases = [
+    ['wrong room', copy => { copy.run.scope.roomId = 'different-room'; }, /run identity/],
+    ['wrong client', copy => { copy.clients.Ada.find(frame => frame.kind === 'snapshot').source = expected.sources.Cy; }, /client source/],
+    ['foreign envelope', copy => { copy.clients.Ada.find(frame => frame.kind === 'snapshot').envelope.scope.roomId = 'different-room'; }, /envelope scope/],
+    ['stale observation', copy => {
+      const frames = copy.clients.Ada;
+      frames[frames.findIndex(frame => frame.kind === 'snapshot' && frame.at === 6000)].envelope = adaSnapshot.envelope;
+    }, /envelope time/],
+    ['missing observation', copy => {
+      copy.clients.Cy = copy.clients.Cy.filter(frame => frame.kind !== 'snapshot' || frame.at !== 6000);
+    }, /missing snapshot/],
+    ['stale seat result', copy => {
+      copy.clients.Bo.find(frame => frame.kind === 'action' && frame.at === 3140).envelope.error = 'expired';
+    }, /action result/],
+    ['old carrier after resume', copy => {
+      copy.clients.Cy.find(frame => frame.kind === 'resume' && frame.at === 6300).envelope.epoch =
+        copy.clients.Cy.find(frame => frame.kind === 'resume' && frame.at === 3220).envelope.epoch;
+    }, /stale Beacon cursor/],
+    ['swapped effect', copy => { copy.committed[0][0] = copy.committed[1][0]; }, /committed effects/],
+    ['missing receipt', copy => {
+      copy.clients.Ada = copy.clients.Ada.filter(frame => frame.kind !== 'outcome');
+    }, /applied receipts/],
+  ];
+  for (const [name, alter, error] of cases) await t.test(name, () => {
+    const copy = structuredClone(evidence);
+    alter(copy);
+    assert.throws(() => checkBeaconPair(pin, expected, copy), error);
+  });
+
+  await t.test('offline wire data cannot stand in for visible packaged clients', () => {
+    const copy = structuredClone(evidence);
+    const sha256 = 'a'.repeat(64);
+    const proposedRun = {
+      ...expected, kind: 'paired', revision: 'b'.repeat(40), target: 'windows-x64',
+      godot: { principal: 'Cy', editorVersion: '4.8', editorSha256: sha256, addonSha256: sha256, exportSha256: sha256 },
+      browser: { principal: 'Ada', runtimeSha256: sha256, artifactSha256: sha256 },
+      authority: { engineSha256: sha256, artifactSha256: sha256 },
+    };
+    copy.run = proposedRun;
+    assert.throws(() => checkBeaconPair(pin, proposedRun, copy), /visible sample is missing or hidden/);
+    const first = copy.clients.Ada.find(frame => frame.kind === 'snapshot');
+    first.surface = { visibility: 'hidden', board: pin.initial, authority: first.envelope.result.authority };
+    assert.throws(() => checkBeaconPair(pin, proposedRun, copy), /visible sample is missing or hidden/);
+    first.surface.visibility = 'foreground';
+    first.surface.board = { ...pin.initial, position: 5 };
+    assert.throws(() => checkBeaconPair(pin, proposedRun, copy), /visible sample differs/);
+    copy.run = { ...proposedRun, target: 'web' };
+    assert.throws(() => checkBeaconPair(pin, proposedRun, copy), /run identity/);
+    copy.run = { ...proposedRun, godot: { ...proposedRun.godot, exportSha256: 'c'.repeat(64) } };
+    assert.throws(() => checkBeaconPair(pin, proposedRun, copy), /run identity/);
+  });
 });
 
 async function createdRoom(t, withholdOutcomeResponses) {

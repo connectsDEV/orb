@@ -19,6 +19,7 @@ platform/deploy/managed.mjs platform/deploy/managed.test.mjs
 platform/external-consent/README.md platform/fleet/README.md
 platform/godot/README.md platform/godot/addons/bagle_room/room_client.gd platform/godot/addons/bagle_room/strict_json.gd
 platform/godot/authority.mjs platform/godot/authority.test.mjs platform/godot/beacon/authority.gd platform/godot/beacon/native.mjs platform/godot/beacon/native.test.mjs
+platform/godot/beacon/paired-evidence.mjs platform/godot/beacon/replay-evidence.mjs
 platform/godot/beacon/player.gd platform/godot/beacon/player.tscn platform/godot/beacon/replay-sidecar.mjs platform/godot/beacon/replay-sidecar.test.mjs
 platform/godot/beacon/strict_json_test.gd platform/godot/beacon/wss.test.mjs platform/godot/export_presets.cfg platform/godot/json-lines.mjs platform/godot/loopback-wss.mjs
 platform/godot/package.json platform/godot/player-gateway.mjs platform/godot/project.godot platform/godot/sidecar.mjs platform/godot/test-carriers.mjs platform/godot/wire.mjs
