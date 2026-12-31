@@ -1,0 +1,43 @@
+--- a/scripts/race.gd
++++ b/scripts/race.gd
+@@ -38,2 +38,3 @@
+ var _world: Node3D
++var room_input = null # Opt-in, configured only by the trusted game authority.
+ var fov_bonus := 0.0
+@@ -48,2 +49,3 @@
+ func clear() -> void:
++	room_input = null
+ 	if _world:
+@@ -135,2 +137,3 @@
+ 		return
++	var remote = room_input.drive_inputs() if room_input != null else null
+ 	t_total += dt
+@@ -154,3 +157,3 @@
+ 				k.lap_start = 0.0
+-				if k != player and rng.randf() < 0.5:
++				if k != player and (remote == null or not remote.has(k)) and rng.randf() < 0.5:
+ 					k.add_boost(rng.randf_range(0.3, 0.9))
+@@ -165,7 +168,12 @@
+ 		var controlled: bool = k == player and not k.finished
++		var room_held: bool = remote != null and remote.has(k)
+ 		if controlled and k.magnet_t <= 0.0:
+ 			inp = pin
++		elif room_held and not k.finished and k.magnet_t <= 0.0:
++			inp = remote[k]
+ 		else:
+ 			inp = _ai_input(k, k.magnet_t > 0.0 or k.finished)
+-		if k != player:
++		if room_held:
++			k.speed_mult = 0.8 if k.finished else 1.0
++		elif k != player:
+ 			k.speed_mult = _rubber(k)
+@@ -190,2 +198,4 @@
+ 				k.item_count = 1
++				if room_input != null:
++					room_input.pickup(k)
+ 				k.ai_item_t = rng.randf_range(0.6, 3.0)
+@@ -196,3 +206,3 @@
+ 				_use_item(k)
+-		elif k != player and not k.finished:
++		elif k != player and not k.finished and not room_held:
+ 			_ai_items(k, dt)
