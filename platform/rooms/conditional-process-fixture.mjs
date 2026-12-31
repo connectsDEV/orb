@@ -12,6 +12,7 @@ import { openLocalConditionalStorage } from './sqlite.mjs';
 
 export const processCutEntry = new URL(import.meta.url);
 export const cutOptIn = 'after-action-commit';
+export const cutKey = 'light-once';
 export const startMs = 1_700_000_000_000;
 export const scope = { projectId: 'signal-stack', buildId: 'signal-stack-1', roomId: 'process-cut' };
 const kit = new URL('../../kit/', import.meta.url);
@@ -36,7 +37,8 @@ export const definition = {
     choice: object({ light: { enum: [1, 2] } }), input: { type: 'null' }, events: {},
   },
   exchange() {
-    let lamps = 0, keeper;
+    let lamps = 0, keeper, checkpoint;
+    const legal = light => (light === 1 || light === 2) && lamps + light <= 6;
     const outcomes = new Map();
     const decision = () => `signal:${lamps}`;
     const controls = (memberId, authority) => keeper?.memberId === memberId && authority?.seatId === 'signal' &&
@@ -51,13 +53,12 @@ export const definition = {
         return { accepted: true };
       },
       project({ memberId, authority }) {
-        const choices = controls(memberId, authority) && lamps < 6 ? [{ light: 1 }] : [];
-        if (choices.length && lamps < 5) choices.push({ light: 2 });
+        const choices = controls(memberId, authority) ? [1, 2].filter(legal).map(light => ({ light })) : [];
         return { public: { lamps }, private: null, choices, deadlineMs: null, decisionId: choices.length ? decision() : null };
       },
       submit(data) {
         const { memberId, decisionId, submissionId, choice: { light } } = data;
-        if (!controls(memberId, data) || decisionId !== decision() || ![1, 2].includes(light) || lamps + light > 6) {
+        if (!controls(memberId, data) || decisionId !== decision() || !legal(light)) {
           outcomes.set(submissionId, 'rejected');
           return { status: 'rejected' };
         }
@@ -67,8 +68,15 @@ export const definition = {
       },
       lookup: ({ submissionId }) => ({ status: outcomes.get(submissionId) ?? 'unknown' }),
       advance: () => ({ events: [] }),
-      checkpoint: ({ tick }) => ({ checkpointId: `signal:${tick}:${lamps}`, tick }),
-      restore: () => ({ restored: false }),
+      checkpoint({ tick }) {
+        checkpoint = { checkpointId: `signal:${tick}:${lamps}`, tick };
+        return checkpoint;
+      },
+      restore({ checkpointId, tick }) {
+        // The journal has replayed everything after this cut, including moves
+        // whose acknowledgement never reached the original carrier.
+        return { restored: checkpoint?.checkpointId === checkpointId && checkpoint.tick === tick };
+      },
     };
     return ({ version, scope, messageId, op, data }) => ({ version, scope, messageId, result: rules[op](data) });
   },
@@ -151,7 +159,7 @@ async function serve(directory, mode) {
           const message = JSON.parse(text);
           if (message.op === 'poll') return await peer.poll();
           const cutAction = mode === 'initial' && req.url === keeperPath && message.op === 'action' &&
-            message.data?.key === 'light-once';
+            message.data?.key === cutKey;
           if (cutAction) armed = true;
           try { return await peer.command(message); }
           finally { if (cutAction) armed = false; }

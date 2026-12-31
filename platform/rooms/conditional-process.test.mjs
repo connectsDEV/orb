@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { ROOM_VERSION } from '../room/protocol.mjs';
-import { cutOptIn, definition, pinnedWebSocket, processCutEntry, scope, startMs } from './conditional-process-fixture.mjs';
+import { cutKey, cutOptIn, definition, pinnedWebSocket, processCutEntry, scope, startMs } from './conditional-process-fixture.mjs';
 
 const selection = { gameId: definition.gameId, definitionVersion: definition.definitionVersion };
 const request = (op, data = {}) => ({ version: ROOM_VERSION, scope, op, data });
@@ -99,6 +99,22 @@ function successful(messages) {
   return reply;
 }
 
+test('replayed signal checkpoint identifies the cut without erasing later committed moves', () => {
+  const exchange = definition.exchange();
+  const call = (op, data) => exchange(request(op, data)).result;
+  const seat = { seatId: 'signal', generation: 1 };
+  const keeper = { memberId: 'listener', authority: seat };
+  assert.deepEqual(call('membership', { change: 'claim', ...keeper }), { accepted: true });
+  const cut = call('checkpoint', { tick: 4 });
+  const { decisionId } = call('project', keeper);
+  call('submit', { ...seat, memberId: keeper.memberId, decisionId, submissionId: 'lamp', choice: { light: 1 } });
+  assert.deepEqual(call('restore', { ...cut, tick: 3 }), { restored: false });
+  assert.deepEqual(call('restore', { ...cut, checkpointId: 'foreign' }), { restored: false });
+  assert.deepEqual(call('restore', cut), { restored: true });
+  assert.deepEqual(call('project', keeper).public, { lamps: 1 });
+  assert.deepEqual(call('lookup', { submissionId: 'lamp' }), { status: 'applied' });
+});
+
 test('conditional room owned process cut after action commit', {
   skip: !authorized && 'Requires the separately approved owned-process cut command', timeout: 12_000,
 }, async t => {
@@ -123,7 +139,7 @@ test('conditional room owned process cut after action commit', {
   const observed = successful(await player.send('observe'));
   assert.deepEqual(observed.result.public, { lamps: 0 });
   assert.deepEqual(observed.result.choices, [{ light: 1 }, { light: 2 }]);
-  const action = { ...lease.result, revision: observed.result.revision, key: 'light-once', choice: { light: 1 } };
+  const action = { ...lease.result, revision: observed.result.revision, key: cutKey, choice: { light: 1 } };
 
   const before = await initial.control('status');
   assert.ok(before.wake > startMs + 1);
@@ -141,6 +157,7 @@ test('conditional room owned process cut after action commit', {
   const successor = childProcess(defer, directory, 'recover');
   const recovered = await successor.ready;
   assert.notEqual(first.pid, recovered.pid);
+  assert.notEqual(new URL(first.url).port, new URL(recovered.url).port);
   assert.ok(recovered.version > barrier.version, 'fresh process acquired the committed cut');
   assert.equal(recovered.wake, startMs + 1, 'pending wake survived in the cut');
   const stranger = await participant(defer, Ws, recovered.url, 'stranger');
