@@ -88,6 +88,7 @@ platform/unreal/BeaconSample/Source/BeaconSample.Target.cs platform/unreal/Beaco
 platform/unreal/BeaconSample/Source/BeaconSample/BeaconSample.Build.cs platform/unreal/BeaconSample/Source/BeaconSample/BeaconSampleGameMode.cpp
 platform/unreal/BeaconSample/Source/BeaconSample/BeaconSampleGameMode.h platform/unreal/BeaconSample/Source/BeaconSample/BeaconSampleHUD.cpp platform/unreal/BeaconSample/Source/BeaconSample/BeaconSampleHUD.h
 platform/web.test.mjs
+platform/releases/README.md platform/renderers/README.md platform/tournament/README.md platform/treasury/README.md
 `.trim().split(/\s+/u);
 
 // Game-specific private overlays and internal research are never kit distribution inputs.
@@ -98,8 +99,8 @@ platform/kart/authority.gd platform/kart/engine.mjs platform/kart/engine.test.mj
 platform/kart/handoff.test.mjs platform/kart/room-input.mjs platform/kart/room-input.test.mjs platform/kart/verify-source.py
 platform/ports/README.md platform/ports/lease.mjs platform/ports/lease.test.mjs platform/ports/overlay.mjs platform/ports/overlay.test.mjs
 platform/rooms/conditional-process.test.mjs platform/rooms/conditional-process-fixture.mjs platform/rooms/conditional-process.md
-platform/releases/README.md platform/renderers/README.md platform/routes/README.md platform/spending/README.md
-platform/spending/preflight/README.md platform/tournament/README.md platform/treasury/README.md platform/wallet/README.md
+platform/routes/README.md platform/spending/README.md
+platform/spending/preflight/README.md platform/wallet/README.md
 platform/wallet/check-artifacts.test.mjs
 `.trim().split(/\s+/u));
 
@@ -131,6 +132,9 @@ const approvedUrls = new Map([
   ['platform/godot/beacon/browser.mjs', [wss + '${location.host']],
   ['platform/godot/beacon/browser-transport.test.mjs', [https + '${host', wss + '${host',
     wss + 'user:synthetic@${host', https + 'test@${host']],
+  ['platform/releases/README.md', [...controlOrigins('studio.test'), https + 'developers.cloudflare.com/dynamic-workers/usage/limits/']],
+  ['platform/treasury/README.md', [https + 'developers.circle.com/api-reference/cctp/all/get-burn-usdc-fees',
+    https + 'developers.stellar.org/docs/data/apis/horizon/api-reference/resources/accounts/object']],
   ['platform/releases/beacon-trial.test.mjs', controlOrigins('bagle.test')],
   ['platform/renderers/install.mjs', [registry]],
   ['platform/room/beacon/README.md', [http + '127.0.0.1:…/']],

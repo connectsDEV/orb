@@ -11,7 +11,7 @@ node install.mjs
 node host.mjs
 ```
 
-The first command is the complete clean install. It uses `npm ci` with a temporary cache and configs, public npm integrity pins, no lifecycle scripts, optional downloads, audit or funding. The two first-party packages are relative source links. Only the Windows esbuild executable is needed; there is no postinstall bootstrap, CDN, browser download or global install. Use the [scoped package decision](https://github.com/brianzilla/orbit/issues/50#issuecomment-8201311587) only in its approved context. The host bundles the trusted examples in memory and prints one live lobby and four separate, single-use loopback checks. Stop it with Ctrl+C after the checks finish. Discard the private checkout and browser sessions. Do not publish bundles or retain admission codes, session storage or raw private responses.
+The first command is the complete clean install. It uses `npm ci` with a temporary cache and configs, public npm integrity pins, no lifecycle scripts, optional downloads, audit or funding. The two first-party packages are relative source links. Only the Windows esbuild executable is needed; there is no postinstall bootstrap, CDN, browser download or global install. Obtain separate approval for any package download. The host bundles the trusted examples in memory and prints one live lobby and four separate, single-use loopback checks. Stop it with Ctrl+C after the checks finish. Discard the private checkout and browser sessions. Do not publish bundles or retain admission codes, session storage or raw private responses.
 
 ### Play with two renderers
 
@@ -30,7 +30,7 @@ Expected per URL: `Matched 45 steps, 6 applied effects and 7 variants.` Check th
 node --test receipt.test.mjs ../lobby/lobby.test.mjs ../room/beacon/replay.test.mjs
 ```
 
-The HTTP checks cover concurrent duplicate requests, disconnect and recovery, hidden opposing state, expiry and replacement. A notification with the wrong seat, submission, turn or terminal status must not certify an intent. They do not exercise pixels or touch. The browser checks are local synthetic evidence only, not native, hosted, physical-device, independent creator or human acceptance. Record actual results and limitations separately on [the renderer ticket](https://github.com/brianzilla/orbit/issues/88).
+The HTTP checks cover concurrent duplicate requests, disconnect and recovery, hidden opposing state, expiry and replacement. A notification with the wrong seat, submission, turn or terminal status must not certify an intent. They do not exercise pixels or touch. The browser checks are local synthetic evidence only, not native, hosted, physical-device, independent creator or human acceptance. Record the browser, package versions and limitations with each result.
 
 ## Copy the integration
 
