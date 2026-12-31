@@ -71,7 +71,14 @@ test('a recommendation cannot survive a change of native mark before display or 
   assert.equal(host.recommend(ticket(1), proposal(next.id)), true);
   position({ leg: 3, mark: 'Turn for the City' });
   assert.equal(watch.step(), undefined);
+  const latest = host.observe();
+  assert.equal(host.recommend(ticket(2), proposal(latest.id, 80)), true);
+  watch.step();
+  assert.equal(watch.accept(id), false);
   assert.equal(watch.accept(next.id), false);
+  assert.deepEqual(views.at(-1), { observationId: latest.id, mark: 'Turn for the City', heading: 80, accepted: false });
+  assert.equal(watch.accept(latest.id), true);
+  assert.equal(views.at(-1).accepted, true);
 });
 
 test('a heading snapshot wraps north, but cannot authorize after drift or age', () => {
