@@ -51,7 +51,7 @@ const txHash = n => n.toString(16).padStart(64, '0');
 const toid = (ledger, transaction, operation) => (BigInt(ledger) << 32n) | (BigInt(transaction) << 12n) | BigInt(operation);
 const cursor = (position, suffix) => `${String(position).padStart(19, '0')}-${String(suffix).padStart(10, '0')}`;
 function event(ledger, transactionIndex, transaction, name, accounts, value, clock) {
-  const operationIndex = 1;
+  const operationIndex = 0;
   return { id: cursor(toid(ledger, transactionIndex, operationIndex), 0), type: 'contract', contractId: token,
     txHash: txHash(transaction), ledger, transactionIndex, operationIndex, ledgerClosedAt: closedAt(clock(ledger)),
     inSuccessfulContractCall: true, topic: [symbol(name), ...accounts.map(address)].map(b64), value };
@@ -179,15 +179,15 @@ for (const [reason, mutate] of [
     archive.ledgerPages.at(-1).result.ledgers[0] = ledgerAnchor(throughLedger);
   }],
   ['a registered transaction slot that differs from its cursor', ({ archive }) => { registerA(archive).transactionIndex++; }],
-  ['an operation other than one even with a matching cursor', ({ archive }) => {
+  ['the synthetic lab operation index even with a matching cursor', ({ archive }) => {
     const row = registerA(archive);
-    row.operationIndex = 2;
-    row.id = cursor(toid(40, 1, 2), 0);
+    row.operationIndex = 1;
+    row.id = cursor(toid(40, 1, 1), 0);
   }],
   ['a zero transaction position even with a matching cursor', ({ archive }) => {
     const row = registerA(archive);
     row.transactionIndex = 0;
-    row.id = cursor(toid(40, 0, 1), 0);
+    row.id = cursor(toid(40, 0, 0), 0);
   }],
   ['a malformed event hash', ({ archive }) => { transfer(archive).txHash = 'x'.repeat(64); }],
   ['one transaction hash used for two events in different ledgers', ({ archive }) => {

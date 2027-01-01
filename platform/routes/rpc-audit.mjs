@@ -304,7 +304,9 @@ export function readContractInterval({ network, ledgerPages, eventPages }, { tok
       'disconnected or reordered ledger headers');
     const rows = readEvents(eventPages[sequence - fromLedger], sequence, anchor.closeTime, times, token);
     for (const { transactionIndex, operationIndex, inSuccessfulContractCall, ...event } of rows) {
-      requireEvidence(operationIndex === 1 && inSuccessfulContractCall !== false && !seen.has(event.txHash) &&
+      // Unlike the local lab's synthetic coordinates, the sole Soroban
+      // operation has index zero in RPC's operation event array.
+      requireEvidence(operationIndex === 0 && inSuccessfulContractCall !== false && !seen.has(event.txHash) &&
         !/^0+$/.test(event.txHash), 'expected distinct successful single-operation transaction identities');
       seen.add(event.txHash);
       events.push(event);
