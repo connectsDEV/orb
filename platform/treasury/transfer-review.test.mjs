@@ -31,7 +31,7 @@ function prepare(f, lane, key = lane) {
     issuedAt: now, expiresAt: now + 60_000, fixtureEndsAt: now + 300_000 });
   for (const role of consentRoles(plan)) host.consent(roles[role], grantId, planId);
   host.reserve(roles.operator, planId, grantId);
-  const identity = { operation, planId, direction, sourceEpoch: 'epoch-a', destinationEpoch: 'epoch-b' };
+  const identity = { operation, planId, direction, sourceEpoch: plan.source.epoch, destinationEpoch: plan.target.epoch };
   const provenance = 'synthetic';
   const sourceTx = digest('public-source', key);
   const terms = { ...identity, grantId, lane, provenance, artifactDigest: digest('artifact'), laneDigest: digest(lane),
@@ -138,7 +138,22 @@ test('an unspent cancellation cannot reassign an envelope, source or approval to
     const changed = { ...b.terms, [field]: a.terms[field] };
     assert.throws(() => f.review.bind(f.roles.owner, changed, digest(changed)), /another operation/);
   }
+  for (const field of ['sourceEpoch', 'destinationEpoch']) {
+    const relabeled = { ...b.terms, sourceTx: a.terms.sourceTx, [field]: 'other-epoch' };
+    assert.throws(() => f.review.bind(f.roles.owner, relabeled, digest(relabeled)), /fixture epoch/);
+  }
   assert.equal(b.bind().state, 'bound');
+});
+
+test('an expired binding or rejected receipt cannot be retried with a rewound journal clock', t => {
+  const f = fixture(t);
+  const cut = prepare(f, 'its');
+  f.now += 60_000;
+  assert.throws(() => cut.bind(), /reservation/);
+  f.reopen();
+  f.now--;
+  assert.throws(() => cut.bind(), /backwards/);
+  assert.throws(cut.dispatch, /backwards/);
 });
 
 for (const [reason, change] of [

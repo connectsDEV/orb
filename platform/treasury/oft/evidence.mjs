@@ -48,7 +48,7 @@ const fixtureChannels = {
 };
 
 /** Require the controlled synthetic corridor before attaching a capture to the treasury journal. */
-export function assertFixtureOftPath(review) {
+function assertFixtureOftPath(review) {
   const refusal = 'Unreviewed OFT path: expected the controlled synthetic corridor.';
   insist(review?.provenance === 'synthetic' && same(review.networks, fixtureNetworks) &&
     Array.isArray(review.selections) && review.selections.length > 0, refusal);
@@ -316,10 +316,21 @@ export function inspectOftCut(review, captureBytes) {
 
 /**
  * Project a checked cut onto an independently supplied journal publication ({ proposal, selectedAt }).
- * If supplied for a return, `original` pins the credited forward selection, path and receipt.
+ * Standalone diagnostics may report dust; the controlled journal requires exact sends.
  */
-export function readOftObservation(review, captureBytes, selection, original) {
-  const { records, inspection } = checkOftCut(review, captureBytes, original);
+export function readOftObservation(review, captureBytes, selection) {
+  return projectObservation(review, checkOftCut(review, captureBytes), selection);
+}
+
+export function readFixtureOftObservation(review, captureBytes, selection, original) {
+  assertFixtureOftPath(review);
+  insist(selection.proposal.direction === 'forward' || original, 'Original OFT publication required.');
+  const cut = checkOftCut(review, captureBytes, original);
+  insist(cut.inspection.transfers.every(transfer => transfer.dust === '0'), 'OFT preflight requires a dust-free send.');
+  return projectObservation(review, cut, selection);
+}
+
+function projectObservation(review, { records, inspection }, selection) {
   const { provenance, captureSha256: evidenceDigest, externallyVerified, transferPass, transfers } = inspection;
   const { proposal, selectedAt } = review.selections.at(-1);
   const { operation, direction, planId, guid: packetId, source, destination, status } = transfers.at(-1);

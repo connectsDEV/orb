@@ -68,6 +68,12 @@ function capture(selection, { nonce = 1n << 63n, guid = h('ab'), serial = 0 } = 
   } };
 }
 
+function exactSend(selection, options) {
+  const record = capture(selection, options);
+  record.source.send.amountLd = selection.proposal.debit;
+  return record;
+}
+
 function journal(t) {
   const dir = mkdtempSync(join(tmpdir(), 'bagle-oft-cut-'));
   const f = journalFixture(join(dir, 'book.db'));
@@ -126,7 +132,7 @@ test('journal OFT evidence must preserve the published selection, dispatch chron
   const f = journal(t);
   const { roles, host } = f;
   const selected = publish(f, 'evidence-attachment');
-  const record = capture(selected);
+  const record = exactSend(selected);
   const completed = reviewed([selected], [record]);
   const book = openTransferReview({ path: f.path, principals: roles, clock: () => f.now });
   try {
@@ -144,6 +150,7 @@ test('journal OFT evidence must preserve the published selection, dispatch chron
     substituted.selections[0].snapshot.sourceAvailable = '90000000';
     assert.throws(() => attach({ ...completed, review: substituted }), /Changed OFT snapshot/);
 
+    assert.throws(() => attach(reviewed([selected])), /dust-free/);
     const beforeDispatch = { ...record, source: { ...record.source, at: selected.selectedAt + 49 } };
     assert.equal(observe(selected, [selected], [beforeDispatch]).status, 'observed');
     assert.throws(() => attach(reviewed([selected], [beforeDispatch])));
@@ -152,7 +159,7 @@ test('journal OFT evidence must preserve the published selection, dispatch chron
     assert.equal(pending.destinationTx, null);
 
     const future = { ...record, destination: { ...record.destination, at: f.now + 2 } };
-    const changed = capture(selected, { nonce: (1n << 63n) + 1n });
+    const changed = exactSend(selected, { nonce: (1n << 63n) + 1n });
     f.now += 1;
     for (const invalid of [future, changed]) {
       assert.equal(observe(selected, [selected], [invalid]).status, 'observed');
@@ -175,7 +182,7 @@ test('journal OFT rejects an owner-pinned capture for a substituted destination 
   const f = journal(t);
   const { host, roles } = f;
   const selected = publish(f, 'evidence-substituted-recipient');
-  const record = capture(selected);
+  const record = exactSend(selected);
   const replacement = evm('64');
   replacePacketField(record.source.packetSent, 113, padded('64'));
   record.destination.oftReceived.to = replacement;
@@ -303,7 +310,7 @@ test('journal reverse OFT evidence requires the observed and credited original p
   const f = journal(t);
   const { host, roles } = f;
   const original = publish(f, 'evidence-return');
-  const forward = capture(original);
+  const forward = exactSend(original);
   const forwardCut = reviewed([original], [forward]);
   const book = openTransferReview({ path: f.path, principals: roles, clock: () => f.now });
   try {
@@ -316,7 +323,7 @@ test('journal reverse OFT evidence requires the observed and credited original p
 
     f.now = original.selectedAt + DAY + 1;
     const returned = publish(f, 'evidence-return', 'reverse');
-    const reverse = capture(returned, { guid: h('cd'), serial: 64 });
+    const reverse = exactSend(returned, { guid: h('cd'), serial: 64 });
     const reverseCut = reviewed([original, returned], [forward, reverse]);
     const { planId, grantId, pin } = bindOft(f, book, returned, reverseCut.review, reverse);
     host.dispatch(roles.operator, planId, grantId);

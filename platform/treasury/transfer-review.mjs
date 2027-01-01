@@ -2,7 +2,7 @@ import { isDeepStrictEqual as same } from 'node:util';
 import { openJournal } from './store.mjs';
 import { treasuryRoles } from './index.mjs';
 import { amount, digest, id, insist, keys, proposalFor, time } from './policy.mjs';
-import { assertFixtureOftPath, readOftObservation } from './oft/evidence.mjs';
+import { readFixtureOftObservation } from './oft/evidence.mjs';
 
 const hash = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value) && !/^0+$/.test(value);
 const identityFields = ['operation', 'direction', 'planId', 'sourceEpoch', 'destinationEpoch'];
@@ -80,11 +80,25 @@ export function openTransferReview({ path, principals, clock }) {
     insist(row && !['proposed','cancelled'].includes(row.status), 'Original treasury reservation required.');
     return row;
   }
-  function evidenceClock(row) {
-    const now = clock();
-    insist(time(now) && now >= row.at && now >= (row.last_seen ?? 0), 'Review clock has moved backwards.');
-    db.prepare('UPDATE treasury SET at = ? WHERE singleton = 1').run(now);
-    return now;
+  // As in the operator, roll back the instruction, never the trusted clock.
+  function instruction(planId, action) {
+    const result = transact(() => {
+      const row = load(planId);
+      const now = clock();
+      insist(time(now) && now >= row.at, 'Review clock has moved backwards.');
+      db.prepare('UPDATE treasury SET at = ? WHERE singleton = 1').run(now);
+      db.exec('SAVEPOINT review_action');
+      try {
+        return { value: action(row, now) };
+      } catch (error) {
+        db.exec('ROLLBACK TO review_action');
+        return { error };
+      } finally {
+        db.exec('RELEASE review_action');
+      }
+    });
+    if (result.error) throw result.error;
+    return result.value;
   }
 
   // The owner authenticates the review bytes independently. Hashes identify
@@ -99,9 +113,7 @@ export function openTransferReview({ path, principals, clock }) {
       [pinned.artifactDigest, pinned.laneDigest, pinned.envelopeDigest, pinned.sourceTx].every(hash) && time(pinned.selectedAt),
     'Exact approved transfer identity required.');
     const { planId } = pinned;
-    return transact(() => {
-      const row = load(planId);
-      const now = evidenceClock(row);
+    return instruction(planId, (row, now) => {
       insist(row.root === pinned.operation && row.leg === pinned.direction && row.grant_id === pinned.grantId &&
         row.lane === pinned.lane && row.status === 'reserved' && !row.stopped && !row.terms && now < row.expires &&
         row.selection === row.evidence && row.observed_at <= pinned.selectedAt && pinned.selectedAt <= row.reserved_at &&
@@ -109,6 +121,9 @@ export function openTransferReview({ path, principals, clock }) {
       const roles = new Set(consent.all(row.grant_id).map(record => record.role));
       insist(JSON.parse(row.roles).every(name => roles.has(name)), 'Missing or withdrawn treasury consent.');
       const plan = JSON.parse(row.plan);
+      const epoch = endpoint => row.lane === 'oft' ? `synthetic-${endpoint.network}-cut` : endpoint.epoch;
+      insist(pinned.sourceEpoch === epoch(plan.source) && pinned.destinationEpoch === epoch(plan.target),
+        'Unexpected fixture epoch.');
       const available = proposalFor(JSON.parse(row.evidence), now);
       insist(same(plan, { ...available, artifact: plan.artifact, exercise: plan.exercise,
         project: plan.project, operation: row.root }) && digest(journal.id, plan) === planId,
@@ -129,10 +144,9 @@ export function openTransferReview({ path, principals, clock }) {
   function observe(actor, planId, reviewDigest, observation) {
     insist(actor === observer, 'Independent observer required.');
     const incoming = structuredClone(observation);
-    return transact(() => {
-      const row = load(planId);
+    return instruction(planId, (row, now) => {
       insist(row.envelope && row.terms && row.review_digest === reviewDigest, 'No matching dispatched review.');
-      const now = evidenceClock(row), terms = JSON.parse(row.terms), plan = JSON.parse(row.plan);
+      const terms = JSON.parse(row.terms), plan = JSON.parse(row.plan);
       const envelope = JSON.parse(row.envelope);
       const prior = row.observation && JSON.parse(row.observation);
       insist(keys(incoming, [...identityFields, 'sourceTx', 'packetId', 'destinationTx', 'status', 'evidenceDigest',
@@ -174,7 +188,6 @@ export function openTransferReview({ path, principals, clock }) {
     insist(row.terms && row.lane === 'oft' && row.review_digest === reviewDigest, 'No matching OFT reservation.');
     const terms = JSON.parse(row.terms);
     insist(digest(review.networks, review.channels) === terms.laneDigest, 'Unreviewed OFT path.');
-    assertFixtureOftPath(review);
     const selection = { proposal: { ...JSON.parse(row.plan), planId }, selectedAt: terms.selectedAt };
     const publication = review.selections?.at(-1);
     insist(publication && same(publication.snapshot, JSON.parse(row.selection)), 'Changed OFT snapshot.');
@@ -189,7 +202,7 @@ export function openTransferReview({ path, principals, clock }) {
       original = { laneDigest, receiptDigest: receipt.receiptDigest, selection: {
         snapshot: JSON.parse(prior.selection), selectedAt, proposal: { ...JSON.parse(prior.plan), planId: forward.plan_id } } };
     }
-    return observe(actor, planId, reviewDigest, readOftObservation(review, bytes, selection, original));
+    return observe(actor, planId, reviewDigest, readFixtureOftObservation(review, bytes, selection, original));
   }
 
   function inspect(actor, planId, reviewDigest) {
