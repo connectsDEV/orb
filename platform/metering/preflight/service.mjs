@@ -9,7 +9,7 @@ import { openFixtureWorker, openTrialWorker } from './worker-protocol.mjs';
 
 export async function checkService(lifetime, pins, cpu, trialKey) {
   const plan = pins.parameters;
-  const f = await exercise(lifetime, undefined, { fund: false });
+  const f = await exercise(lifetime, undefined, { fund: false, retainIn: lifetime.retainIn });
   const { player, sponsor, operator, provider, signer, observer } = f.roles;
   const offer = f.service.offer(player, first.grantId);
   assert.equal(offer.funded, false);
@@ -74,7 +74,7 @@ export async function checkService(lifetime, pins, cpu, trialKey) {
   f.meter.checkAuthorization(signer, pending);
   await f.restart();
   const held = f.service.read(operator).charges;
-  assert.equal(held.heldStroops, '20');
+  assert.equal(held.heldStroops, native ? '35' : '20');
   assert.equal(held.authorizedStroops, '0');
   assert.throws(() => f.meter.checkAuthorization(signer, pending), /already used/);
   await assert.rejects(f.service.issue(operator, next(one)), /continuation/);

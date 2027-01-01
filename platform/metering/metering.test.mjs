@@ -67,6 +67,151 @@ test('increments unlock bounded steps of the same generation and a second decisi
   assert.equal(meter.snapshot(auditor).authorizedStroops, '41');
 });
 
+test('a reopened continuation hold transfers to the next step without adding liability or bypassing its grant', t => {
+  const f = fixture(t, {
+    capStroops: '35',
+    decisions: [
+      { decisionId: first.decisionId, generation: first.generation, chunks: [
+        { chunkId: first.chunkId, maximumPromptTokens: '10', maximumOutputTokens: '2' },
+        { chunkId: next(null).chunkId, maximumPromptTokens: '0', maximumOutputTokens: '3' },
+      ] },
+      { decisionId: competing.decisionId, generation: competing.generation, chunks: [
+        { chunkId: competing.chunkId, maximumPromptTokens: '10', maximumOutputTokens: '2' },
+      ] },
+    ],
+    grants: [first, { ...first, grantId: 'alternate' }, competing].map(({ grantId, decisionId }) => ({ grantId, decisionId, expiresAt: 90 })),
+  });
+  const { meter, sponsor, operator, auditor, provider } = f;
+  meter.fund(sponsor);
+  f.consent(meter, 'grant', 'alternate', 'competing');
+  const reserved = meter.reserve(operator, first);
+  assert.throws(() => meter.holdContinuation(operator, reserved), /issued/);
+  const initialStep = meter.dispatchStep(operator, reserved);
+  assert.throws(() => meter.holdContinuation(sponsor, initialStep), /role/);
+  assert.throws(() => meter.holdContinuation(operator, { ...initialStep, grantId: 'alternate' }), /binding/);
+  assert.equal(meter.holdContinuation(operator, initialStep), '15');
+  f.initial.close();
+  const reopened = f.connect(f.registry());
+  const view = () => reopened.snapshot(auditor);
+  assert.equal(view().heldStroops, '35');
+  assert.deepEqual(view().steps.map(({ stepId, phase }) => [stepId, phase]), [[initialStep.stepId, 'issued']]);
+  assert.throws(() => reopened.holdContinuation(operator, initialStep), /already held/);
+  assert.throws(() => reopened.reserve(operator, next(initialStep.stepId)), /preceding authorization/);
+  reopened.observe(provider, initialStep, report(initialStep, tokenUsage('10', '2')));
+  assert.throws(() => reopened.holdContinuation(operator, initialStep), /issued/);
+  const one = authorize({ ...f, meter: reopened }, initialStep);
+  assert.deepEqual([view().authorizedStroops, view().heldStroops], ['20', '15']);
+  assert.throws(() => reopened.reserve(operator, { ...next(one.authorizationId), grantId: 'alternate' }), /same decision, generation and grant/);
+  assert.throws(() => reopened.reserve(operator, competing), /cap/);
+
+  const continued = reopened.reserve(operator, next(one.authorizationId));
+  assert.equal(view().heldStroops, '15');
+  const issued = reopened.dispatchStep(operator, continued);
+  assert.throws(() => reopened.holdContinuation(operator, issued), /initial step/);
+  reopened.observe(provider, issued, report(issued, tokenUsage('0', '3')));
+  const two = authorize({ ...f, meter: reopened }, issued);
+  assert.deepEqual([two.previousCumulativeStroops, two.incrementStroops, two.cumulativeStroops], ['20', '15', '35']);
+  assert.deepEqual([view().heldStroops, view().authorizedStroops, view().measuredStroops], ['0', '35', '35']);
+});
+
+test('a continuation hold that exceeds remaining allocation credit leaves the issued step unchanged', t => {
+  const f = fixture(t, { capStroops: '45' });
+  const { meter, sponsor, operator, auditor, provider } = f;
+  meter.fund(sponsor);
+  f.consent(meter, 'grant', 'second');
+  const issued = meter.dispatchStep(operator, meter.reserve(operator, first));
+  meter.reserve(operator, second);
+  assert.throws(() => meter.holdContinuation(operator, issued), /cap/);
+  assert.equal(meter.snapshot(auditor).heldStroops, '31');
+
+  meter.observe(provider, issued, report(issued, tokenUsage('10', '2')));
+  const one = authorize(f, issued);
+  assert.throws(() => meter.reserve(operator, next(one.authorizationId)), /cap/);
+  assert.equal(meter.snapshot(auditor).heldStroops, '11');
+});
+
+test('Stop releases the full continuation before it is used, but keeps the issued chunk fenced', t => {
+  const f = fixture(t, { capStroops: '40' });
+  const { meter, sponsor, operator, auditor, provider } = f;
+  meter.fund(sponsor);
+  f.consent(meter, 'grant');
+  const initialStep = meter.dispatchStep(operator, meter.reserve(operator, first));
+  meter.holdContinuation(operator, initialStep);
+  meter.stop(f.player);
+  assert.equal(meter.snapshot(auditor).heldStroops, '20');
+  assert.throws(() => meter.observe(provider, initialStep, report(initialStep, tokenUsage('10', '2'))), /stopped/);
+  assert.throws(() => meter.reserve(operator, next(initialStep.stepId)), /stopped/);
+});
+
+test('Stop releases a held tail after the next chunk takes its share', t => {
+  const f = fixture(t, { capStroops: '40' });
+  const { meter, sponsor, operator, auditor, provider } = f;
+  meter.fund(sponsor);
+  f.consent(meter, 'grant');
+  const initialStep = meter.dispatchStep(operator, meter.reserve(operator, first));
+  assert.equal(meter.holdContinuation(operator, initialStep), '20');
+  meter.observe(provider, initialStep, report(initialStep, tokenUsage('10', '2')));
+  const one = authorize(f, initialStep);
+  const continued = meter.dispatchStep(operator, meter.reserve(operator, next(one.authorizationId)));
+  assert.equal(meter.snapshot(auditor).heldStroops, '20');
+  meter.stop(f.player);
+  assert.equal(meter.snapshot(auditor).heldStroops, '15');
+  assert.throws(() => meter.observe(provider, continued, report(continued, tokenUsage('0', '3'))), /stopped/);
+  meter.recordDiscard(f.observer, continued, 'stopped-continuation');
+  meter.discardStep(operator, continued, 'stopped-continuation');
+  assert.deepEqual([meter.snapshot(auditor).heldStroops, meter.snapshot(auditor).authorizedStroops], ['0', '20']);
+});
+
+test('a continuation hold expires with its original grant, even if another grant remains active', t => {
+  const f = fixture(t, {
+    capStroops: '40',
+    grants: [first, { ...first, grantId: 'alternate' }, competing].map(({ grantId, decisionId }) =>
+      ({ grantId, decisionId, expiresAt: grantId === first.grantId ? 10 : 90 })),
+  });
+  const { meter, sponsor, operator, auditor, provider } = f;
+  meter.fund(sponsor);
+  f.consent(meter, 'grant', 'alternate', 'competing');
+  const initialStep = meter.dispatchStep(operator, meter.reserve(operator, first));
+  meter.holdContinuation(operator, initialStep);
+  meter.observe(provider, initialStep, report(initialStep, tokenUsage('10', '2')));
+  const one = authorize(f, initialStep);
+  f.setTime(10);
+  assert.equal(meter.snapshot(auditor).heldStroops, '0');
+  assert.throws(() => meter.reserve(operator, next(one.authorizationId)), /expired/);
+  assert.throws(() => meter.reserve(operator, { ...next(one.authorizationId), grantId: 'alternate' }), /same decision, generation and grant/);
+  meter.reserve(operator, competing);
+  assert.equal(meter.snapshot(auditor).heldStroops, '20');
+});
+
+for (const denial of ['discard', 'absent']) {
+  test(`an independent ${denial} observation releases future holds without releasing the unresolved step`, t => {
+    const f = fixture(t, { capStroops: '40' });
+    const { meter, sponsor, operator, auditor, provider, signer, observer } = f;
+    meter.fund(sponsor);
+    f.consent(meter, 'grant', 'competing');
+    const step = meter.dispatchStep(operator, meter.reserve(operator, first));
+    meter.holdContinuation(operator, step);
+    assert.throws(() => meter.reserve(operator, competing), /cap/);
+
+    if (denial === 'discard') {
+      meter.recordDiscard(observer, step, 'fenced-continuation');
+      assert.throws(() => meter.holdContinuation(operator, step), /fenced/);
+      assert.equal(meter.snapshot(auditor).heldStroops, '20');
+      meter.discardStep(operator, step, 'fenced-continuation');
+    } else {
+      meter.observe(provider, step, report(step, tokenUsage('10', '2')));
+      const intent = meter.beginAuthorization(signer, step);
+      const result = outcome(intent, 'absent');
+      meter.recordAuthorization(observer, intent, result);
+      assert.equal(meter.snapshot(auditor).heldStroops, '20');
+      meter.reconcileAuthorization(operator, intent, result);
+      assert.throws(() => meter.reserve(operator, next(intent.authorizationId)), /preceding authorization/);
+    }
+    meter.reserve(operator, competing);
+    assert.deepEqual([meter.snapshot(auditor).heldStroops, meter.snapshot(auditor).authorizedStroops], ['20', '0']);
+  });
+}
+
 test('provider identity, incremental mode, cost integrity and token partitions are enforced', t => {
   const f = fixture(t);
   const { meter, operator, sponsor, provider, player, signer, coder, playerAgent, auditor } = f;

@@ -13,6 +13,12 @@ export function takeNativeTrial(key) {
   return trial;
 }
 
+// On Windows libuv will copy required parent variables into an otherwise
+// empty child block. The dedicated preconfined parent must itself be empty.
+export function requireCleanParent() {
+  if (Object.keys(process.env).length !== 0) throw new Error('An empty CPU trial parent environment is required.');
+}
+
 function session({ review, reserve, signal, active }, journal) {
   const { compiledDirectory, trialDirectory, expiresAt, receiptSha256, approvalSha256 } = review;
   const executable = join(compiledDirectory, 'orbit_cpu_meter_worker.exe');
@@ -20,7 +26,9 @@ function session({ review, reserve, signal, active }, journal) {
   return {
     signal, expiresAt, active,
     start(scope, stepId) {
+      requireCleanParent();
       attempt = reserve(journal, executable, scope, stepId);
+      requireCleanParent();
       // Confinement is inherited from the supervisor BEFORE process creation.
       return spawn(executable, [], { cwd: trialDirectory, shell: false, env: {},
         stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
@@ -39,6 +47,7 @@ export async function runNativeTrial(input, capabilities) {
     if (process.platform !== 'win32' || process.arch !== 'x64' || process.env.NODE_V8_COVERAGE) {
       throw new Error('Unexpected CPU trial runtime.');
     }
+    requireCleanParent();
     const journal = await openTrialJournal(review);
     cleanup.push(() => journal.close());
     authority.active();
@@ -53,7 +62,8 @@ export async function runNativeTrial(input, capabilities) {
     const key = {};
     pending.set(key, session(authority, journal));
     const { local, cpuStaging } = inventory;
-    const fixture = await checkService({ after: dispose => cleanup.push(dispose) }, local, cpuStaging.manifest, key);
+    const fixture = await checkService({ retainIn: review.journalDirectory, after: dispose => cleanup.push(dispose) },
+      local, cpuStaging.manifest, key);
     const replaySha256 = fingerprint({ local, fixture });
     authority.active();
     journal.complete(replaySha256);

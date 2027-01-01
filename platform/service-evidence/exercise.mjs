@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { meteringApprovalDigest } from '../metering/index.mjs';
@@ -31,9 +31,13 @@ export function delta({ stepId, chunkId, maximumPromptTokens: promptTokens, maxi
     reportedChargesUsd, gatewayEstimateUsd: start ? '0.19' : null, choice: start ? null : 'push' };
 }
 
-export async function exercise(t, sdk, { fund = true, projectId = beaconBuild.projectId } = {}) {
+export async function exercise(t, sdk, { fund = true, projectId = beaconBuild.projectId, retainIn } = {}) {
   const build = { ...beaconBuild, projectId };
-  const directory = mkdtempSync(join(tmpdir(), 'bagle-service-'));
+  // A retained operator cut has a single owner. Never reuse an abandoned
+  // directory: it may already contain a dispatched step or signed intent.
+  const retained = retainIn !== undefined;
+  const directory = retained ? join(retainIn, 'service') : mkdtempSync(join(tmpdir(), 'bagle-service-'));
+  if (retained) mkdirSync(directory, { mode: 0o700 });
   const f = { roles: Object.fromEntries(['owner', 'creator', 'sponsor', 'player', 'operator', 'provider', 'signer', 'observer', 'auditor']
     .map(role => [role, Object.freeze({})])) };
   const { sponsor, player, operator, provider, signer, observer } = f.roles;
@@ -45,7 +49,7 @@ export async function exercise(t, sdk, { fund = true, projectId = beaconBuild.pr
   }
   t.after(async () => {
     try { await shutdown(); }
-    finally { rmSync(directory, { recursive: true, force: true }); }
+    finally { if (!retained) rmSync(directory, { recursive: true, force: true }); }
   });
   const filename = join(directory, 'room.sqlite');
   // This disposable exercise restarts the room in-process. Node's permission

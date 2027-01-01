@@ -6,6 +6,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fingerprint } from '../../service-evidence/reconcile.mjs';
 import { runNativeTrial } from './native-trial.mjs';
+import { spawnSync } from 'node:child_process';
+import { checkService } from './service.mjs';
+import { inspectPackage } from './index.mjs';
 import { openTrialJournal, trialAuthority } from './trial-journal.mjs';
 import { openTrialWorker } from './worker-protocol.mjs';
 
@@ -20,8 +23,8 @@ function setup(t) {
     compiledDirectory, trialDirectory, journalDirectory, expiresAt: Date.now() + 60_000 };
   const path = join(journalDirectory, 'cpu-trial.sqlite');
   const db = new DatabaseSync(path);
-  db.exec('CREATE TABLE trial(review TEXT PRIMARY KEY, state TEXT, reserved INTEGER, obligation TEXT, evidence TEXT) STRICT');
-  db.prepare("INSERT INTO trial VALUES(?, 'ready', 0, NULL, NULL)").run(fingerprint(review));
+  db.exec('CREATE TABLE trial (review TEXT PRIMARY KEY, state TEXT, obligation TEXT, evidence TEXT) STRICT;');
+  db.prepare("INSERT INTO trial VALUES (?, 'ready', NULL, NULL)").run(fingerprint(review));
   db.close();
   const controller = new AbortController();
   const acknowledge = role => request => {
@@ -76,8 +79,8 @@ test('two pre-opened hosts cannot replace an unknown launch with a new allocatio
     if (request.phase === 'start') {
       const reader = new DatabaseSync(path, { readOnly: true });
       try {
-        const row = reader.prepare('SELECT state,reserved,obligation FROM trial').get();
-        assert.deepEqual({ ...row }, { state: 'unknown', reserved: 35, obligation: fingerprint({ scope, stepId }) });
+        const row = reader.prepare('SELECT state,obligation FROM trial').get();
+        assert.deepEqual({ ...row }, { state: 'unknown', obligation: fingerprint({ scope, stepId }) });
       } finally { reader.close(); }
       throw new Error('start denied');
     }
@@ -88,6 +91,48 @@ test('two pre-opened hosts cannot replace an unknown launch with a new allocatio
     assert.throws(() => two.claim({ ...scope, allocationId: 'replacement' }, '2'.repeat(32)), /unavailable/);
     assert.throws(() => one.claim(scope, stepId), /unavailable/);
   } finally { one.close(); two.close(); }
+  await assert.rejects(openTrialJournal(review), /consumed/);
+});
+
+test('an inherited parent environment is refused before the worker can start', () => {
+  const module = new URL('./native-trial.mjs', import.meta.url).href;
+  const p = spawnSync(process.execPath, ['--input-type=module', '-e',
+    `import {requireCleanParent} from ${JSON.stringify(module)}; try { requireCleanParent(); } catch { process.exitCode=17; }`],
+  { env: { PARENT_ONLY: 'private-marker' } });
+  assert.equal(p.status, 17);
+  assert.equal(p.stderr.length, 0);
+});
+
+test('interrupted operator preparation keeps both original books and cannot replace a funded allocation', async t => {
+  const { review } = setup(t);
+  const { local, cpuStaging } = inspectPackage();
+  const after = [];
+  const lifetime = { retainIn: review.journalDirectory, after: task => after.push(task) };
+  try {
+    await assert.rejects(checkService(lifetime, local, cpuStaging.manifest, {}), /Missing CPU trial authority/);
+  } finally {
+    for (const task of after.reverse()) await task();
+  }
+  const dir = review.journalDirectory;
+  const meter = new DatabaseSync(join(dir, 'service', 'meter.sqlite'), { readOnly: true });
+  const routes = new DatabaseSync(join(dir, 'routes', 'routes.sqlite'), { readOnly: true });
+  try {
+    const row = meter.prepare('SELECT funded, authorized FROM meter_allocation_v1').get();
+    assert.equal(row.funded, 1);
+    assert.equal(row.authorized, '0');
+    assert.equal(routes.prepare('SELECT COUNT(*) AS entries FROM preflight_funding_v1').get().entries, 1);
+    await assert.rejects(checkService(lifetime, local, cpuStaging.manifest, {}), { code: 'EEXIST' });
+  } finally { routes.close(); meter.close(); }
+});
+
+test('the process guard can close only the original attempt once', async t => {
+  const { review } = setup(t);
+  const journal = await openTrialJournal(review);
+  try {
+    journal.claim(scope, stepId);
+    journal.complete('a'.repeat(64));
+    assert.throws(() => journal.complete('b'.repeat(64)), /unavailable/);
+  } finally { journal.close(); }
   await assert.rejects(openTrialJournal(review), /consumed/);
 });
 

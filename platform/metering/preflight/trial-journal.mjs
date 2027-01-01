@@ -55,7 +55,7 @@ export function trialAuthority(input, { operator, supervisor, observer, signal }
   return { review, signal, reserve, active };
 }
 
-// Provisioned once by the trusted operator, outside the disposable service books.
+// One-use process guard only. All financial holds belong to the retained meter.
 // There is no create/reset path here. One slot for the entire reviewed operation,
 // not one per freshly generated service approval, room, generation or attempt.
 export async function openTrialJournal(review) {
@@ -82,19 +82,19 @@ export async function openTrialJournal(review) {
     claim(scope, stepId) {
       const binding = fingerprint({ scope, stepId });
       // Autocommit must complete BEFORE spawn, even if process creation then fails.
-      update(`UPDATE trial SET state='unknown', reserved=35, obligation=?
-        WHERE review=? AND state='ready' AND obligation IS NULL AND reserved=0 AND evidence IS NULL`, binding, pin);
+      update(`UPDATE trial SET state='unknown', obligation=?
+        WHERE review=? AND state='ready' AND obligation IS NULL AND evidence IS NULL`, binding, pin);
       obligation = binding;
       return binding;
     },
     requireClaim() {
-      const row = db.prepare(`SELECT 1 FROM trial WHERE review=? AND state='unknown' AND reserved=35
+      const row = db.prepare(`SELECT 1 FROM trial WHERE review=? AND state='unknown'
         AND obligation=? AND evidence IS NULL`).get(pin, obligation);
       if (!row) throw new Error('CPU trial reservation lost.');
     },
     complete(evidence) {
       update(`UPDATE trial SET state='closed', evidence=?
-        WHERE review=? AND state='unknown' AND reserved=35 AND obligation=? AND evidence IS NULL`, evidence, pin, obligation);
+        WHERE review=? AND state='unknown' AND obligation=? AND evidence IS NULL`, evidence, pin, obligation);
     },
     close() { db.close(); },
   };

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { routeFixture } from '../../../tools/stellar/routes-v2-fixture.mjs';
@@ -113,9 +113,10 @@ export function unsignedRouteInputs({ projectId, roomId }, plan) {
   return { approval, manifest, opening, closing, captures, archive: exportArchive(opening, closing, captures) };
 }
 
-export function checkRoutes({ after }, { projectId, roomId }, plan, auditPins, roles) {
-  const directory = mkdtempSync(join(tmpdir(), 'bagle-metering-routes-'));
-  after(() => rmSync(directory, { recursive: true, force: true }));
+export function checkRoutes({ after, retainIn }, { projectId, roomId }, plan, auditPins, roles) {
+  const directory = retainIn ? join(retainIn, 'routes') : mkdtempSync(join(tmpdir(), 'bagle-metering-routes-'));
+  if (retainIn) mkdirSync(directory, { mode: 0o700 });
+  else after(() => rmSync(directory, { recursive: true, force: true }));
   const path = join(directory, 'routes.sqlite');
   const { routed: { serviceRouteId, comparisonRouteId, comparisonRoomId, comparisonCampaignId, releaseStroops }, payerCut } = plan;
   const { creator, operator, sponsor, owner, signer, auditor } = roles;

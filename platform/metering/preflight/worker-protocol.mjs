@@ -264,6 +264,12 @@ function openWorkerHost(lifetime, f, cpu, native) {
       const book = gate();
       boundStep(book, one, 'issued');
       requireWorker(book.authorizedStroops === '0' && book.lastAuthorizationId === null, 'nonempty starting authorization');
+      if (native) {
+        requireWorker(f.meter.holdContinuation(operator, one) === '15', 'missing continuation hold');
+        const reserved = gate();
+        boundStep(reserved, one, 'issued');
+        requireWorker(reserved.heldStroops === '35', 'incomplete generation reserve');
+      }
       // The durable service claim must precede the only spawn for this obligation.
       requireWorker(state === 'issuing', 'pipe closed');
       openPipe();

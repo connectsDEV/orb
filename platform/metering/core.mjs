@@ -88,17 +88,23 @@ function openAllocation({ id, sql, exec, transact }, { approval: terms, approved
     insist(roles.some(role => actors[role] === actor), 'Metering role required.');
   }
 
+  function advanceClock(status) {
+    const now = clock();
+    insist(time(now) && now >= status.at, 'Metering clock reset or invalid time.');
+    if (now !== status.at) {
+      sql('UPDATE meter_allocation_v1 SET at = ? WHERE id = ?').run(now, allocationId);
+      sql(`UPDATE meter_step_v1 SET phase = 'void' WHERE allocation = ? AND expires_at <= ? AND phase IN ('reserved', 'measured')`)
+        .run(allocationId, now);
+      sql('DELETE FROM meter_continuation_v1 WHERE allocation = ? AND expires_at <= ?').run(allocationId, now);
+    }
+    return now;
+  }
+
   function current(run) {
     let denial;
     const result = transact(() => {
-      const now = clock();
       const status = state();
-      insist(time(now) && now >= status.at, 'Metering clock reset or invalid time.');
-      if (now !== status.at) {
-        sql('UPDATE meter_allocation_v1 SET at = ? WHERE id = ?').run(now, allocationId);
-        sql(`UPDATE meter_step_v1 SET phase = 'void' WHERE allocation = ? AND expires_at <= ? AND phase IN ('reserved', 'measured')`)
-          .run(allocationId, now);
-      }
+      const now = advanceClock(status);
       // A refused action must not erase the observed expiry or allow a later clock rewind.
       exec('SAVEPOINT meter_action');
       try {
@@ -120,11 +126,15 @@ function openAllocation({ id, sql, exec, transact }, { approval: terms, approved
   };
   const unresolved = () => sql(`SELECT phase FROM meter_step_v1 WHERE allocation = ? AND
     phase IN ('issued', 'measured', 'authorization-unknown') LIMIT 1`).get(allocationId)?.phase;
-  const outstanding = () => sql(`SELECT amount FROM meter_step_v1 WHERE allocation = ? AND
-    phase IN ('reserved', 'issued', 'measured', 'authorization-unknown')`).iterate(allocationId);
+  const releaseContinuation = decision => sql('DELETE FROM meter_continuation_v1 WHERE allocation = ? AND decision = ?')
+    .run(allocationId, decision);
   const held = () => {
     let sum = 0n;
-    for (const row of outstanding()) sum += BigInt(row.amount);
+    for (const row of sql(`SELECT amount FROM meter_step_v1 WHERE allocation = ? AND
+      phase IN ('reserved', 'issued', 'measured', 'authorization-unknown')
+      UNION ALL SELECT amount FROM meter_continuation_v1 WHERE allocation = ?`).iterate(allocationId, allocationId)) {
+      sum += BigInt(row.amount);
+    }
     return sum;
   };
   const stepBySequence = (decision, sequence) => sql(`SELECT * FROM meter_step_v1 WHERE allocation = ? AND decision = ? AND sequence = ?`)
@@ -210,7 +220,17 @@ function openAllocation({ id, sql, exec, transact }, { approval: terms, approved
       insist(!sql('SELECT 1 FROM meter_step_v1 WHERE claim = ?').get(claim), 'Chunk obligation already claimed.');
       if (service) insist(!unresolved(), 'An unresolved step or authorization fences service dispatch.');
       const reservation = tariff(chunk.maximumPromptTokens, chunk.maximumOutputTokens);
-      insist(BigInt(status.authorized) + held() + reservation <= cap, 'Chunk reservation exceeds the allocation cap.');
+      const continuation = sequence > 1 && sql(`SELECT amount FROM meter_continuation_v1 WHERE allocation = ? AND decision = ? AND grant_id = ?`)
+        .get(allocationId, decisionId, grantId);
+      if (continuation) {
+        // Transfer only this chunk's bound. Any later chunks stay held until their own reserve.
+        const remainder = BigInt(continuation.amount) - reservation;
+        if (remainder === 0n) releaseContinuation(decisionId);
+        else sql('UPDATE meter_continuation_v1 SET amount = ? WHERE allocation = ? AND decision = ?')
+          .run(String(remainder), allocationId, decisionId);
+      } else {
+        insist(BigInt(status.authorized) + held() + reservation <= cap, 'Chunk reservation exceeds the allocation cap.');
+      }
       const step = { approvalDigest: approvedDigest, allocationId, stepId: randomUUID().replaceAll('-', ''), grantId, decisionId,
         generation, chunkId, sequence, previousAuthorizationId, maximumPromptTokens: chunk.maximumPromptTokens,
         maximumOutputTokens: chunk.maximumOutputTokens };
@@ -234,6 +254,28 @@ function openAllocation({ id, sql, exec, transact }, { approval: terms, approved
     });
   }
 
+  function holdContinuation(actor, issuedInitialStep) {
+    allowed(actor, 'operator');
+    return current((status, now) => {
+      const row = boundStep(issuedInitialStep);
+      checkActive(status, now, row.expires_at);
+      insist(row.sequence === 1 && row.phase === 'issued', 'A still-issued initial step is required to hold continuation.');
+      insist(!recorded('discard', row.step_id), 'The independent discard observation already fenced this issued step.');
+      const { chunks } = decisions.get(row.decision);
+      let remaining = 0n;
+      for (let index = 1; index < chunks.length; index++) {
+        const { maximumPromptTokens, maximumOutputTokens } = chunks[index];
+        remaining += tariff(maximumPromptTokens, maximumOutputTokens);
+      }
+      const amount = String(remaining);
+      insist(sql(`INSERT OR IGNORE INTO meter_continuation_v1 (allocation, decision, grant_id, expires_at, amount)
+        VALUES (?, ?, ?, ?, ?)`).run(allocationId, row.decision, row.grant_id, row.expires_at, amount).changes === 1,
+      'Continuation is already held.');
+      insist(BigInt(status.authorized) + held() <= cap, 'Continuation reservation exceeds the allocation cap.');
+      return amount;
+    });
+  }
+
   function observe(actor, step, report, result, actionKey) {
     allowed(actor, 'provider');
     return current((status, now) => {
@@ -253,18 +295,22 @@ function openAllocation({ id, sql, exec, transact }, { approval: terms, approved
   function issuedStep(step) {
     const row = boundStep(step);
     insist(row.phase === 'issued', 'Only an unresolved issued step can be discarded independently.');
-    return row.step_id;
+    return row;
   }
 
   function recordDiscard(actor, step, evidenceId) {
     allowed(actor, 'observer');
-    transact(() => record(evidenceId, 'discard', issuedStep(step), 'fenced'));
+    transact(() => {
+      const { step_id: stepId, decision } = issuedStep(step);
+      record(evidenceId, 'discard', stepId, 'fenced');
+      releaseContinuation(decision);
+    });
   }
 
   function discardStep(actor, step, evidenceId) {
     allowed(actor, 'operator');
     transact(() => {
-      const stepId = issuedStep(step);
+      const { step_id: stepId } = issuedStep(step);
       consume(evidenceId, 'discard', stepId, 'fenced');
       sql("UPDATE meter_step_v1 SET phase = 'discarded', discard_evidence = ? WHERE step_id = ?").run(evidenceId, stepId);
     });
@@ -322,7 +368,11 @@ function openAllocation({ id, sql, exec, transact }, { approval: terms, approved
 
   function recordAuthorization(actor, intent, result) {
     allowed(actor, 'observer');
-    transact(() => record(result?.evidenceId, 'authorization', pendingAuthorization(intent, result).authorizationId, result.result));
+    transact(() => {
+      const pending = pendingAuthorization(intent, result);
+      record(result.evidenceId, 'authorization', pending.authorizationId, result.result);
+      if (result.result === 'absent') releaseContinuation(pending.decisionId);
+    });
   }
 
   function reconcileAuthorization(actor, intent, result) {
@@ -345,6 +395,7 @@ function openAllocation({ id, sql, exec, transact }, { approval: terms, approved
     transact(() => {
       sql('UPDATE meter_allocation_v1 SET stopped = 1 WHERE id = ?').run(allocationId);
       sql("UPDATE meter_step_v1 SET phase = 'void' WHERE allocation = ? AND phase IN ('reserved', 'measured')").run(allocationId);
+      sql('DELETE FROM meter_continuation_v1 WHERE allocation = ?').run(allocationId);
     });
   }
 
@@ -401,6 +452,7 @@ function openAllocation({ id, sql, exec, transact }, { approval: terms, approved
     allowed(actor, 'operator', 'owner', 'creator', 'sponsor', 'auditor');
     return transact(() => {
       const status = state();
+      if (sql('SELECT 1 FROM meter_continuation_v1 WHERE allocation = ?').get(allocationId)) advanceClock(status);
       let measured = 0n;
       const steps = [];
       for (const row of sql(`SELECT step, phase, measurement, intent, authorization_evidence, discard_evidence
@@ -426,7 +478,8 @@ function openAllocation({ id, sql, exec, transact }, { approval: terms, approved
     allowed(auditor, 'auditor');
   }
 
-  const meter = Object.freeze({ checkChannelRoles, fund, consent, reserve, dispatchStep, observe, beginAuthorization, checkAuthorization, recordDiscard, discardStep,
+  const meter = Object.freeze({ checkChannelRoles, fund, consent, reserve, dispatchStep, holdContinuation, observe, beginAuthorization, checkAuthorization,
+    recordDiscard, discardStep,
     recordAuthorization, reconcileAuthorization, recordClose, reconcileClose, recordReturn, reconcileReturn, stop,
     snapshot: actor => snapshot(actor) });
   return service ? service.bind({ meter, approval, actors, allowed, sql, current, transact, snapshot, boundStep, decisions, grants, ports }) : meter;
