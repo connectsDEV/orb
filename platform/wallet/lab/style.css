@@ -10,5 +10,7 @@ output { display: block; font-size: 1.22rem; font-weight: 650; font-variant-nume
 button { width: 100%; padding: .82rem; font: inherit; font-weight: 700; background: #88e6ce; color: #11322e; border: 0; border-radius: .55rem; cursor: pointer; }
 button:disabled { background: #354c58; color: #d6e6ed; cursor: default; }
 button:focus-visible { outline: 3px solid white; outline-offset: 3px; }
+output ol { padding-inline-start: 1.4rem; font-size: 1rem; font-weight: 450; }
+output div { margin-block: .3rem; font-size: 1rem; color: #98ebd6; }
 blockquote { border-left: 3px solid #d8ac66; margin: 1.5em 0; padding: .25rem 1rem; font-size: .9rem; }
 [data-phase=refused] [role=status] { color: #ffa99f; }

@@ -27,7 +27,7 @@ async function read(root, name, pin) {
 function shell(role) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Bagle · Private wallet</title>
     <meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/wallet/lab/style.css"></head>
-    <body data-role="${role}" data-phase="opening"><main><header>Bagle Game Kit <span>Local experiment</span></header>
+    <body data-role="${role}" data-phase="opening"><main><header>Bagle Game Kit <span>Unaudited · Local experiment</span></header>
     <h1>Wallet</h1><p>One test token · Two holders · One read-only auditor</p>
     <section><output>Waiting for approved wallet history</output><p role="status">Opening isolated profile…</p>
     <button disabled>Waiting for the operator</button></section>

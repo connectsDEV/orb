@@ -25,7 +25,7 @@ function eventAt({ topic, value }, ledger) {
 }
 
 /** Fixed private trial. Each named profile must be an independently provisioned
- * interactive browser capability. `host` is the original Wasm test's private pipe.
+ * interactive browser capability. Start the original Wasm test only after consent.
  * A failed call ends this instance: do not resume from a partial host or retry. */
 export async function exerciseWallet({ profiles, startHost, review, expiresAt, clock = Date.now }) {
   check(typeof startHost === 'function' && typeof review === 'string' && hashPattern.test(review) &&
@@ -35,19 +35,20 @@ export async function exerciseWallet({ profiles, startHost, review, expiresAt, c
   check(Number.isSafeInteger(start) && expiresAt > start && expiresAt - start <= 900_000);
   const controller = new AbortController();
   const { promise, reject } = Promise.withResolvers();
-  const timer = setTimeout(() => {
-    reject(new Error('Wallet rehearsal expired.'));
+  const stop = (message = 'Wallet host stopped unexpectedly.') => {
+    reject(new Error(message));
     controller.abort();
-  }, expiresAt - start);
+  };
+  const timer = setTimeout(() => stop('Wallet rehearsal expired.'), expiresAt - start);
   try {
-    return await Promise.race([promise, run(profiles, startHost, review, expiresAt, clock, start, controller.signal)]);
+    return await Promise.race([promise, run(profiles, startHost, review, expiresAt, clock, start, controller.signal, stop)]);
   } finally {
     clearTimeout(timer);
     controller.abort();
   }
 }
 
-async function run(profiles, startHost, review, expiresAt, clock, start, signal) {
+async function run(profiles, startHost, review, expiresAt, clock, start, signal, stop) {
   let lastTime = start;
   const current = () => {
     signal.throwIfAborted();
@@ -70,7 +71,7 @@ async function run(profiles, startHost, review, expiresAt, clock, start, signal)
   const publicKey = await act('auditor', 'publicKey');
   check(typeof publicKey === 'string' && /^[a-f0-9]{128}$/.test(publicKey) && !/^0+$/.test(publicKey));
   const auditor = { registry, id: auditorId, publicKey };
-  const host = startHost(signal);
+  const host = startHost(signal, stop);
   let accounts = [];
   const events = [];
   async function invoke(step, data) {

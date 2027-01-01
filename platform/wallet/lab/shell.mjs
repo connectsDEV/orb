@@ -1,5 +1,5 @@
 import { NON_ZK_WARNING } from '../policy.mjs';
-import { allowed, amounts } from './identity.mjs';
+import { allowed, amounts, holders } from './identity.mjs';
 
 const role = document.body.dataset.role;
 const names = { a: 'Holder A', b: 'Holder B', auditor: 'Read-only auditor', control: 'Separate audit control' };
@@ -36,6 +36,23 @@ function reload() {
   });
 }
 
+function showAudit({ balances, activity }) {
+  const label = address => address === holders[0] ? 'Holder A' : address === holders[1] ? 'Holder B' : 'Unknown';
+  const list = document.createElement('ol');
+  for (const row of activity) {
+    const item = document.createElement('li');
+    const parties = row.account ? label(row.account) : `${label(row.from)} → ${label(row.to)}`;
+    item.textContent = `${row.type} · ${parties}${row.amount === undefined ? '' : ` · ${row.amount} units`}`;
+    list.append(item);
+  }
+  result.replaceChildren('Verified activity', list);
+  for (const account of balances) {
+    const line = document.createElement('div');
+    line.textContent = `${label(account.address)} · Receiving ${account.receiving} · Spendable ${account.spendable}`;
+    result.append(line);
+  }
+}
+
 async function act(event) {
   if (!event.isTrusted || !command || active) return;
   active = true;
@@ -57,9 +74,8 @@ async function act(event) {
     }
     check(reply !== undefined && !client.denied());
     if (operation === 'restore' || operation === 'save') {
-      result.textContent = role === 'auditor'
-        ? `Verified ${reply.activity.length} events · ${reply.balances.length} holders`
-        : `Receiving ${reply.receiving} · Spendable ${reply.spendable}`;
+      if (role === 'auditor') showAudit(reply);
+      else result.textContent = `Receiving ${reply.receiving} · Spendable ${reply.spendable}`;
     }
     if (operation === 'forget') {
       credential = undefined;
@@ -69,6 +85,8 @@ async function act(event) {
     phase('complete', 'Local step complete');
   } catch {
     credential = reply = undefined;
+    result.replaceChildren();
+    frame.remove();
     phase('refused', 'Stopped. Do not repeat this operation.');
   } finally {
     active = false;

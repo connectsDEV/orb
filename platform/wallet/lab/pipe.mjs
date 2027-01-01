@@ -7,23 +7,33 @@ const check = ok => { if (!ok) throw new Error('Private wallet host refused the 
 
 /** The trusted operator starts one identity-checked lifecycle.rs process with
  * exclusive pipes. Never put those pipes behind a network listener. */
-export function connectWalletHost(child, signal) {
+export function connectWalletHost(child, signal, stop) {
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   const replies = lines[Symbol.asyncIterator]();
   const closed = once(child, 'close');
-  let cursor = 0, busy = false, failed = false;
+  let cursor = 0, busy = false, failed = false, finishing = false;
   const cancel = () => {
     failed = true;
     lines.close();
     child.stdin.destroy();
     if (child.exitCode === null && child.signalCode === null && !child.killed) child.kill();
   };
-  const fail = () => { if (!failed) cancel(); };
+  const fail = () => {
+    if (failed) return;
+    cancel();
+    stop();
+  };
+  child.once('exit', (code, termination) => {
+    if (!finishing || code !== 0 || termination !== null) fail();
+  });
   child.stdin.on('error', fail);
   child.stdout.on('error', fail);
   if (signal.aborted) cancel();
   else signal.addEventListener('abort', cancel, { once: true });
-  closed.then(() => signal.removeEventListener('abort', cancel), fail);
+  closed.then(([code, termination]) => {
+    if (!finishing || code !== 0 || termination !== null) fail();
+    signal.removeEventListener('abort', cancel);
+  }, fail);
   async function readReply() {
     for (;;) {
       const { value, done } = await replies.next();
@@ -42,7 +52,8 @@ export function connectWalletHost(child, signal) {
       else if (encoded.has(step)) check(typeof data === 'string' && data.length <= 65_536 && /^(?:[a-f0-9]{2})+$/.test(data));
       else check(data === undefined);
       const command = data === undefined ? `${step}\n` : `${step} ${data}\n`;
-      if (step === 'finish') child.stdin.end(command);
+      finishing = step === 'finish';
+      if (finishing) child.stdin.end(command);
       else child.stdin.write(command);
       const result = await readReply();
       check(!failed && result?.step === step);
