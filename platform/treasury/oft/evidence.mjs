@@ -202,17 +202,7 @@ function inspectCapture(record, selection, { source, target, channel }, cut) {
     fees: { ...tx.fees, ...rx?.fees }, source: position(tx, tx.packetSent.index, tx.oftSent.index), destination };
 }
 
-/**
- * Check a reviewed OFT cut. `review` is trusted operator input, separately obtained from the exact UTF-8
- * `captureBytes` JSON export (one normalized record per published selection). A pin binds bytes
- * relative to the review, not chain inclusion, canonical finality, balance attribution or spendability.
- * The reviewer supplies transaction-isolated balance observations, deployment/readback validity and
- * the selection's publication. The check is limited to the treasury's 7/18 local and 6 shared decimals,
- * standard lossless token accounting, native fees, no compose and the selected testnet direction(s).
- * Catalog endpoints and library support do not identify an active test asset or security configuration.
- * No network, dispatch, reconciliation or writes.
- */
-export function inspectOftCut(review, captureBytes) {
+function checkOftCut(review, captureBytes, original) {
   insist(keys(review, ['provenance', 'captureSha256', 'networks', 'channels', 'selections']) &&
     ['synthetic', 'external-assertions'].includes(review.provenance) && hex32(review.captureSha256) &&
     captureBytes instanceof Uint8Array && captureBytes.buffer instanceof ArrayBuffer &&
@@ -220,13 +210,20 @@ export function inspectOftCut(review, captureBytes) {
     'An independently pinned raw OFT export is required.');
   insist(keys(review.networks, ['stellar', 'sepolia']) &&
     Array.isArray(review.selections) && review.selections.length > 0, 'Exact reviewed OFT pair and published selections required.');
-  const stellar = networkPin('stellar', review.networks.stellar);
-  const sepolia = networkPin('sepolia', review.networks.sepolia);
   const capture = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(captureBytes));
   insist(keys(capture, ['format', 'provenance', 'records']) && capture.format === 'oft-evidence/v1' &&
     capture.provenance === review.provenance && Array.isArray(capture.records) &&
     capture.records.length === review.selections.length,
     'Capture must cover the exact published OFT selections.');
+  if (original !== undefined && review.selections.at(-1)?.proposal?.direction === 'reverse') {
+    const [forward] = capture.records;
+    insist(original && same(review.selections[0], original.selection) &&
+      digest(review.networks, { forward: review.channels?.forward }) === original.laneDigest &&
+      forward?.direction === 'forward' && digest(forward) === original.receiptDigest,
+      'Original OFT selection, path or receipt differs from the credited forward observation.');
+  }
+  const stellar = networkPin('stellar', review.networks.stellar);
+  const sepolia = networkPin('sepolia', review.networks.sepolia);
   const cut = { seen: new Set(), blocks: new Map() };
   const selections = new Map();
   const directions = new Set();
@@ -263,17 +260,31 @@ export function inspectOftCut(review, captureBytes) {
     if (forward && transfer.status === 'linked') forwards.set(operation, transfer.destination.at);
     return transfer;
   });
-  return { provenance: review.provenance, captureSha256: review.captureSha256, externallyVerified: false,
-    transferPass: false, transfers };
+  return { records: capture.records, inspection: { provenance: review.provenance, captureSha256: review.captureSha256,
+    externallyVerified: false, transferPass: false, transfers } };
+}
+
+/**
+ * Check a reviewed OFT cut. `review` is trusted operator input, separately obtained from the exact UTF-8
+ * `captureBytes` JSON export (one normalized record per published selection). A pin binds bytes
+ * relative to the review, not chain inclusion, canonical finality, balance attribution or spendability.
+ * The reviewer supplies transaction-isolated balance observations, deployment/readback validity and
+ * the selection's publication. The check is limited to the treasury's 7/18 local and 6 shared decimals,
+ * standard lossless token accounting, native fees, no compose and the selected testnet direction(s).
+ * Catalog endpoints and library support do not identify an active test asset or security configuration.
+ * No network, dispatch, reconciliation or writes.
+ */
+export function inspectOftCut(review, captureBytes) {
+  return checkOftCut(review, captureBytes).inspection;
 }
 
 /**
  * Project a checked cut onto an independently supplied journal publication ({ proposal, selectedAt }).
- * A return can include its linked original leg, but a later leg cannot stand in for the selected one.
+ * If supplied for a return, `original` pins the credited forward selection, path and receipt.
  */
-export function readOftObservation(review, captureBytes, selection) {
-  const { provenance, captureSha256: evidenceDigest, externallyVerified, transferPass, transfers } =
-    inspectOftCut(review, captureBytes);
+export function readOftObservation(review, captureBytes, selection, original) {
+  const { records, inspection } = checkOftCut(review, captureBytes, original);
+  const { provenance, captureSha256: evidenceDigest, externallyVerified, transferPass, transfers } = inspection;
   const { proposal, selectedAt } = review.selections.at(-1);
   const { operation, direction, planId, guid: packetId, source, destination, status } = transfers.at(-1);
   insist(keys(selection, ['proposal', 'selectedAt']) && same(selection.proposal, proposal) &&
@@ -281,8 +292,10 @@ export function readOftObservation(review, captureBytes, selection) {
     transfers.length === (direction === 'forward' ? 1 : 2),
   'OFT observation requires the exact selected journal publication with no later or replacement leg.');
 
+  const record = records.at(-1);
   return { operation, direction, planId, sourceEpoch: review.networks[proposal.source.network].epoch,
     destinationEpoch: review.networks[proposal.target.network].epoch, sourceTx: source.txHash, packetId,
     destinationTx: destination?.txHash ?? null, status: destination === null ? 'pending' : status === 'linked' ? 'observed' : 'held',
+    sourceDigest: digest(record.source), receiptDigest: digest(record), sourceAt: source.at, destinationAt: destination?.at ?? null,
     evidenceDigest, provenance, externallyVerified, transferPass };
 }

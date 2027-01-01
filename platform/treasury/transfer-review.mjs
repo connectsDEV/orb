@@ -1,6 +1,7 @@
 import { isDeepStrictEqual as same } from 'node:util';
 import { openJournal } from './store.mjs';
-import { digest, id, insist, keys, proposalFor, time } from './policy.mjs';
+import { treasuryRoles } from './index.mjs';
+import { amount, digest, id, insist, keys, proposalFor, time } from './policy.mjs';
 import { readOftObservation } from './oft/evidence.mjs';
 
 const hash = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value) && !/^0+$/.test(value);
@@ -8,13 +9,28 @@ const identityFields = ['operation', 'direction', 'planId', 'sourceEpoch', 'dest
 const identity = terms => Object.fromEntries(identityFields.map(field => [field, terms[field]]));
 const inert = { externallyVerified: false, transferPass: false };
 
+function checkReferenceFees(plan, terms, incoming, prior) {
+  const { fees, destinationTx } = incoming;
+  const expected = plan.fees.filter(fee => fee.max !== '0' && (fee.network === plan.source.network || destinationTx));
+  insist(keys(fees, expected.map(fee => fee.kind)), 'Complete fee references required.');
+  for (const { kind, network, payer, max } of expected) {
+    const source = network === plan.source.network;
+    const transaction = kind.endsWith('-approval') ? terms.approvalTx : source ? terms.sourceTx : destinationTx;
+    const fee = fees[kind];
+    insist(keys(fee, ['network', 'epoch', 'payer', 'transaction', 'amount', 'final']) &&
+      fee.network === network && fee.epoch === (source ? terms.sourceEpoch : terms.destinationEpoch) &&
+      fee.payer === payer && fee.transaction === transaction && fee.final === true && amount(fee.amount) <= amount(max) &&
+      (!source || !prior || same(fee, prior.fees[kind])), 'Changed or invalid fee reference.');
+  }
+}
+
 // This is an evidence attachment to the original private operator journal.
 // No signing, transport, grant creation, simulated transaction or balance writes.
 export function openTransferReview({ path, principals, clock }) {
-  const { owner, observer, auditor } = principals;
-  const actors = [owner, observer, auditor];
-  insist(actors.every(actor => actor && typeof actor === 'object') && new Set(actors).size === actors.length &&
+  insist(keys(principals, treasuryRoles) && treasuryRoles.every(role => principals[role] && typeof principals[role] === 'object') &&
+    new Set(Object.values(principals)).size === treasuryRoles.length &&
     typeof clock === 'function', 'Distinct review roles and trusted clock required.');
+  const { owner, observer, auditor } = principals;
   const journal = openJournal(path);
   const { db, transact } = journal;
   try {
@@ -65,7 +81,7 @@ export function openTransferReview({ path, principals, clock }) {
     const pinned = structuredClone(terms);
     insist(keys(pinned, [...identityFields, 'grantId', 'lane', 'artifactDigest', 'laneDigest', 'selectedAt',
       'envelopeDigest', 'sourceTx', 'approvalTx', 'provenance']) && digest(pinned) === reviewDigest &&
-      ['synthetic', 'external-assertions'].includes(pinned.provenance) &&
+      pinned.provenance === 'synthetic' &&
       [pinned.sourceEpoch, pinned.destinationEpoch].every(id) &&
       [pinned.artifactDigest, pinned.laneDigest, pinned.envelopeDigest, pinned.sourceTx].every(hash) && time(pinned.selectedAt),
     'Exact approved transfer identity required.');
@@ -107,15 +123,23 @@ export function openTransferReview({ path, principals, clock }) {
       const envelope = JSON.parse(row.envelope);
       const prior = row.observation && JSON.parse(row.observation);
       insist(keys(incoming, [...identityFields, 'sourceTx', 'packetId', 'destinationTx', 'status', 'evidenceDigest',
-        'provenance', 'externallyVerified', 'transferPass']) && same(identity(incoming), identity(terms)) &&
+        'provenance', 'externallyVerified', 'transferPass', 'sourceAt', 'destinationAt',
+        ...(row.lane === 'oft' ? ['sourceDigest', 'receiptDigest'] : ['fees'])]) && same(identity(incoming), identity(terms)) &&
         incoming.provenance === terms.provenance && incoming.sourceTx === terms.sourceTx && hash(incoming.packetId) &&
         hash(incoming.evidenceDigest) && incoming.externallyVerified === false && incoming.transferPass === false &&
         ['observed', 'pending', 'held'].includes(incoming.status) &&
         (incoming.status === 'pending' ? incoming.destinationTx === null : hash(incoming.destinationTx)) &&
         incoming.sourceTx !== envelope.sourceTx && incoming.packetId !== envelope.message &&
         incoming.destinationTx !== envelope.destinationTx, 'Substituted or simulated transfer coordinates.');
+      insist(time(incoming.sourceAt) && incoming.sourceAt >= row.dispatch_at && incoming.sourceAt < row.expires &&
+        incoming.sourceAt < plan.dueAt && incoming.sourceAt <= now &&
+        (incoming.destinationTx === null ? incoming.destinationAt === null :
+          time(incoming.destinationAt) && incoming.destinationAt >= incoming.sourceAt && incoming.destinationAt <= now),
+      'Receipt outside dispatch or observation window.');
+      if (row.lane !== 'oft') checkReferenceFees(plan, terms, incoming, prior);
       if (prior && same(prior, incoming)) return prior;
       insist(!prior || (prior.status === 'pending' && incoming.status !== 'pending' && prior.packetId === incoming.packetId &&
+        prior.sourceAt === incoming.sourceAt && prior.sourceDigest === incoming.sourceDigest &&
         prior.evidenceDigest !== incoming.evidenceDigest && now > row.last_seen), 'Changed previously observed evidence.');
       reserveCoordinate(planId, 'packet', row.lane, terms.sourceEpoch, incoming.packetId);
       reserveCoordinate(planId, 'capture', incoming.evidenceDigest);
@@ -135,11 +159,18 @@ export function openTransferReview({ path, principals, clock }) {
     const selection = { proposal: { ...JSON.parse(row.plan), planId }, selectedAt: terms.selectedAt };
     const publication = review.selections?.at(-1);
     insist(publication && same(publication.snapshot, JSON.parse(row.selection)), 'Changed OFT snapshot.');
+    let original;
     if (row.leg === 'reverse') {
-      const original = db.prepare("SELECT plan_id FROM leg WHERE root=? AND leg='forward' AND status='credited'").get(row.root);
-      insist(original && review.selections[0].proposal.planId === original.plan_id, 'Original OFT selection missing.');
+      const forward = db.prepare("SELECT plan_id FROM leg WHERE root=? AND leg='forward' AND status='credited'").get(row.root);
+      insist(forward, 'Original OFT credit missing.');
+      const prior = load(forward.plan_id);
+      const receipt = JSON.parse(prior.observation);
+      insist(receipt?.status === 'observed', 'Original OFT receipt missing.');
+      const { selectedAt, laneDigest } = JSON.parse(prior.terms);
+      original = { laneDigest, receiptDigest: receipt.receiptDigest, selection: {
+        snapshot: JSON.parse(prior.selection), selectedAt, proposal: { ...JSON.parse(prior.plan), planId: forward.plan_id } } };
     }
-    return observe(actor, planId, reviewDigest, readOftObservation(review, bytes, selection));
+    return observe(actor, planId, reviewDigest, readOftObservation(review, bytes, selection, original));
   }
 
   function inspect(actor, planId, reviewDigest) {

@@ -87,18 +87,31 @@ function publish(f, obligation, direction = 'forward') {
   return { snapshot: state, selectedAt: now, proposal };
 }
 
-function settleSynthetic(f, { proposal }) {
-  const { host, roles, now } = f;
-  const id = 'synthetic-approval';
+function reserveSynthetic({ host, roles, now }, { proposal }) {
+  const id = `${proposal.direction}-approval`;
   host.grant(roles.owner, { id, planId: proposal.planId, project: PROJECT, exercise: EXERCISE, artifact: ARTIFACT,
     issuedAt: now, expiresAt: now + 60_000, fixtureEndsAt: now + 300_000 });
   for (const role of consentRoles(proposal)) host.consent(roles[role], id, proposal.planId);
   host.reserve(roles.operator, proposal.planId, id);
-  const envelope = host.dispatch(roles.operator, proposal.planId, id);
+  return id;
+}
+
+function creditSynthetic({ host, roles, now }, { proposal }, envelope) {
   const result = receipts(proposal, envelope, now, 'delivered');
   const observation = host.recordSettlement(roles.observer, proposal.operation, proposal.direction, result);
-  host.reconcile(roles.operator, proposal.operation, proposal.direction, observation);
-  f.now += 1000;
+  assert.equal(host.reconcile(roles.operator, proposal.operation, proposal.direction, observation).status, 'credited');
+}
+
+function bindOft(f, book, selection, review, record) {
+  const { selectedAt, proposal: { planId, operation, direction } } = selection;
+  const grantId = reserveSynthetic(f, selection);
+  const terms = { planId, operation, direction, grantId, lane: 'oft', provenance: 'synthetic',
+    artifactDigest: h('61'), envelopeDigest: direction === 'forward' ? h('62') : h('63'),
+    laneDigest: digest(review.networks, review.channels), sourceTx: record.source.txHash,
+    sourceEpoch: record.source.epoch, destinationEpoch: record.destination.epoch, selectedAt, approvalTx: null };
+  const pin = digest(terms);
+  book.bind(f.roles.owner, terms, pin);
+  return { planId, grantId, pin };
 }
 
 function reviewed(selections, records = selections.map(selection => capture(selection))) {
@@ -109,37 +122,45 @@ function reviewed(selections, records = selections.map(selection => capture(sele
     selections } };
 }
 
-test('only the original published journal selection can link a reviewed OFT capture', t => {
+test('journal OFT evidence must preserve the published selection, dispatch chronology, and pending source', t => {
   const f = journal(t);
-  const { roles, host, now } = f;
+  const { roles, host } = f;
   const selected = publish(f, 'evidence-attachment');
-  const { review, encoded } = reviewed([selected]);
-  const { planId, operation, direction } = selected.proposal;
-  const grantId = 'review-operation';
-  host.grant(roles.owner, { id: grantId, planId, project: PROJECT, exercise: EXERCISE, artifact: ARTIFACT,
-    issuedAt: now, expiresAt: now + 60_000, fixtureEndsAt: now + 300_000 });
-  for (const role of consentRoles(selected.proposal)) host.consent(roles[role], grantId, planId);
-  host.reserve(roles.operator, planId, grantId);
+  const record = capture(selected);
+  const completed = reviewed([selected], [record]);
   const book = openTransferReview({ path: f.path, principals: roles, clock: () => f.now });
   try {
-    const terms = { planId, operation, direction, grantId, lane: 'oft', provenance: 'synthetic',
-      artifactDigest: h('61'), envelopeDigest: h('62'), laneDigest: digest(review.networks, review.channels),
-      sourceTx: h('10'), sourceEpoch: networks.stellar.epoch, destinationEpoch: networks.sepolia.epoch,
-      selectedAt: now, approvalTx: null };
-    const pin = digest(terms);
-    book.bind(roles.owner, terms, pin);
+    const { planId, grantId, pin } = bindOft(f, book, selected, completed.review, record);
+    const attach = ({ review, encoded }) => book.observeOft(roles.observer, planId, pin, review, encoded);
+    f.now += 50;
     host.dispatch(roles.operator, planId, grantId);
     f.now += 1000;
     const later = snapshot('oft', selected.snapshot.obligation, f.now);
     host.observe(roles.observer, later);
-    const attach = current => book.observeOft(roles.observer, planId, pin, current, encoded);
-    const other = structuredClone(review);
+    const other = structuredClone(completed.review);
     other.channels.forward.options = '000301';
-    assert.throws(() => attach(other), /Unreviewed OFT path/);
-    const substituted = structuredClone(review);
+    assert.throws(() => attach({ ...completed, review: other }), /Unreviewed OFT path/);
+    const substituted = structuredClone(completed.review);
     substituted.selections[0].snapshot.sourceAvailable = '90000000';
-    assert.throws(() => attach(substituted), /Changed OFT snapshot/);
-    const observation = attach(review);
+    assert.throws(() => attach({ ...completed, review: substituted }), /Changed OFT snapshot/);
+
+    const beforeDispatch = { ...record, source: { ...record.source, at: selected.selectedAt + 49 } };
+    assert.equal(observe(selected, [selected], [beforeDispatch]).status, 'observed');
+    assert.throws(() => attach(reviewed([selected], [beforeDispatch])));
+    const pending = attach(reviewed([selected], [{ ...record, destination: null }]));
+    assert.equal(pending.status, 'pending');
+    assert.equal(pending.destinationTx, null);
+
+    const future = { ...record, destination: { ...record.destination, at: f.now + 2 } };
+    const changed = capture(selected, { nonce: (1n << 63n) + 1n });
+    f.now += 1;
+    for (const invalid of [future, changed]) {
+      assert.equal(observe(selected, [selected], [invalid]).status, 'observed');
+      assert.throws(() => attach(reviewed([selected], [invalid])));
+    }
+    assert.deepEqual(book.inspect(roles.auditor, planId, pin).evidence, pending);
+    const observation = attach(completed);
+    assert.equal(observation.status, 'observed');
     assert.equal(observation.packetId, h('ab'));
     assert.equal(observation.destinationTx, h('30'));
     assert.throws(() => book.observeReference(roles.observer, planId, pin, observation), /OFT requires/);
@@ -188,11 +209,14 @@ test('published reserve selection joins a pinned standard packet without conferr
 test('observation binds the current journal publication and separates the two network identities', t => {
   const selected = publish(journal(t), 'shortfall');
   const { proposal, selectedAt } = selected;
-  const { review, encoded } = reviewed([structuredClone(selected)]);
+  const rawRecord = capture(selected);
+  const { review, encoded } = reviewed([structuredClone(selected)], [rawRecord]);
   assert.deepEqual(readOftObservation(review, encoded, { proposal, selectedAt }), {
     operation: proposal.operation, direction: 'forward', planId: proposal.planId,
     sourceEpoch: 'synthetic-stellar-cut', destinationEpoch: 'synthetic-sepolia-cut',
     sourceTx: h('10'), packetId: h('ab'), destinationTx: h('30'), status: 'observed',
+    sourceDigest: digest(rawRecord.source), receiptDigest: digest(rawRecord),
+    sourceAt: rawRecord.source.at, destinationAt: rawRecord.destination.at,
     evidenceDigest: review.captureSha256, provenance: 'synthetic', externallyVerified: false, transferPass: false,
   });
   assert.throws(() => readOftObservation(review, encoded, { proposal, selectedAt: selectedAt + 1 }), /journal publication/);
@@ -211,7 +235,10 @@ test('observation rejects a replacement publication for the same operation', t =
 test('the same published scope supports a separately linked reverse encoding, not a retry', t => {
   const f = journal(t);
   const original = publish(f, 'shortfall');
-  settleSynthetic(f, original);
+  const grantId = reserveSynthetic(f, original);
+  const envelope = f.host.dispatch(f.roles.operator, original.proposal.planId, grantId);
+  creditSynthetic(f, original, envelope);
+  f.now += 1000;
   const early = snapshot('oft', 'shortfall', f.now, { direction: 'reverse' });
   observeOftPreflight(f.host, f.roles.observer, early, oftQuote(early, controlledOftPair));
   assert.equal(f.host.propose(f.roles.proposer, {
@@ -243,6 +270,49 @@ test('the same published scope supports a separately linked reverse encoding, no
   assert.throws(() => observe(returned, [original, returned], [forward, wrongStellarOrder]), /event order/);
   forward.destination = null;
   assert.throws(() => observe(returned, [original, returned], [forward, reverse]), /earlier linked original credit/);
+});
+
+test('journal reverse OFT evidence requires the observed and credited original publication and receipt', t => {
+  const f = journal(t);
+  const { host, roles } = f;
+  const original = publish(f, 'evidence-return');
+  const forward = capture(original);
+  const forwardCut = reviewed([original], [forward]);
+  const book = openTransferReview({ path: f.path, principals: roles, clock: () => f.now });
+  try {
+    const bound = bindOft(f, book, original, forwardCut.review, forward);
+    const dispatched = host.dispatch(roles.operator, bound.planId, bound.grantId);
+    f.now += 1000;
+    assert.equal(book.observeOft(roles.observer, bound.planId, bound.pin, forwardCut.review, forwardCut.encoded).status, 'observed');
+    creditSynthetic(f, original, dispatched);
+    assert.equal(book.inspect(roles.auditor, bound.planId, bound.pin).journalStatus, 'credited');
+
+    f.now = original.selectedAt + DAY + 1;
+    const returned = publish(f, 'evidence-return', 'reverse');
+    const reverse = capture(returned, { guid: h('cd'), serial: 64 });
+    const reverseCut = reviewed([original, returned], [forward, reverse]);
+    const { planId, grantId, pin } = bindOft(f, book, returned, reverseCut.review, reverse);
+    host.dispatch(roles.operator, planId, grantId);
+    f.now += 1000;
+    const attach = ({ review, encoded }) => book.observeOft(roles.observer, planId, pin, review, encoded);
+
+    const substituted = structuredClone(original);
+    substituted.snapshot.dueAt += 1000;
+    substituted.proposal.dueAt = substituted.snapshot.dueAt;
+    assert.equal(observe(returned, [substituted, returned], [forward, reverse]).status, 'observed');
+    assert.throws(() => attach(reviewed([substituted, returned], [forward, reverse])));
+
+    const changed = structuredClone(forward);
+    changed.destination.fees['sepolia-execution'] = '42';
+    changed.destination.native.after = changed.destination.native.usableAfter = '958';
+    assert.equal(observe(returned, [original, returned], [changed, reverse]).status, 'observed');
+    assert.throws(() => attach(reviewed([original, returned], [changed, reverse])));
+
+    const observation = attach(reverseCut);
+    assert.equal(observation.status, 'observed');
+    assert.equal(observation.packetId, h('cd'));
+    assert.deepEqual(book.inspect(roles.auditor, planId, pin).evidence, observation);
+  } finally { book.close(); }
 });
 
 test('export pin covers original bytes and synthetic provenance cannot be relabeled', t => {

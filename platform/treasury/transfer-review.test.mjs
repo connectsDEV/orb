@@ -37,9 +37,19 @@ function prepare(f, lane, key = lane) {
   const terms = { ...identity, grantId, lane, provenance, artifactDigest: digest('artifact'), laneDigest: digest(lane),
     sourceTx, approvalTx: lane === 'cctp' ? digest('approval', key) : null, envelopeDigest: digest('input', key), selectedAt: now };
   const reviewDigest = digest(terms);
+  const fees = destinationTx => Object.fromEntries(plan.fees.filter(fee => fee.max !== '0' &&
+    (fee.network === plan.source.network || destinationTx)).map(({ kind, network, payer }) => {
+    const source = network === plan.source.network;
+    return [kind, { network, payer, epoch: source ? identity.sourceEpoch : identity.destinationEpoch,
+      transaction: kind.endsWith('-approval') ? terms.approvalTx : source ? sourceTx : destinationTx,
+      amount: '1', final: true }];
+  }));
   const pending = { ...identity, sourceTx, provenance, evidenceDigest: digest('pending', key), packetId: digest('packet', key),
+    sourceAt: now, destinationAt: null, fees: fees(null),
     status: 'pending', destinationTx: null, externallyVerified: false, transferPass: false };
-  const final = { ...pending, status: 'observed', destinationTx: digest('recipient', key), evidenceDigest: digest('observed', key) };
+  const destinationTx = digest('recipient', key);
+  const final = { ...pending, status: 'observed', destinationTx, destinationAt: now + 1, fees: fees(destinationTx),
+    evidenceDigest: digest('observed', key) };
   return { terms, pending, final,
     bind: () => f.review.bind(roles.owner, terms, reviewDigest),
     dispatch: () => f.host.dispatch(roles.operator, planId, grantId),
@@ -53,6 +63,8 @@ for (const lane of ['cctp', 'its']) {
     const cut = prepare(f, lane);
     assert.throws(() => f.review.bind(f.roles.proposer, cut.terms, digest(cut.terms)), /Owner/);
     assert.throws(() => f.review.bind(f.roles.owner, { ...cut.terms, sourceTx: digest('different') }, digest(cut.terms)), /approved/);
+    const relabeled = { ...cut.terms, provenance: 'external-assertions' };
+    assert.throws(() => f.review.bind(f.roles.owner, relabeled, digest(relabeled)), /approved/);
     cut.bind();
     assert.throws(() => cut.observe(cut.pending), /dispatched/);
     f.reopen();
@@ -61,6 +73,14 @@ for (const lane of ['cctp', 'its']) {
     const simulated = cut.dispatch();
     assert.throws(() => cut.observe({ ...cut.pending, packetId: simulated.message }), /simulated/);
     assert.throws(() => cut.observe({ ...cut.pending, sourceEpoch: 'another' }), /Substituted/);
+    assert.throws(() => cut.observe({ ...cut.pending, sourceAt: f.now - 1 }), /window/);
+    assert.throws(() => cut.observe(cut.final), /window/);
+    assert.throws(() => cut.observe({ ...cut.pending, fees: {} }), /fee/);
+    for (const change of [{ payer: 'other' }, { final: false }, { transaction: digest('other') }, { amount: '999999999999999999' }]) {
+      const bad = structuredClone(cut.pending);
+      Object.assign(Object.values(bad.fees)[0], change);
+      assert.throws(() => cut.observe(bad), /fee/);
+    }
     assert.deepEqual(cut.observe(cut.pending), cut.pending);
     f.host.stop(f.roles.owner);
     f.now += 900_000;
@@ -68,6 +88,10 @@ for (const lane of ['cctp', 'its']) {
     assert.throws(() => cut.observe({ ...cut.final, packetId: digest('changed') }), /Changed/);
     assert.throws(() => cut.observe({ ...cut.final, transferPass: true }), /Substituted/);
     assert.throws(() => cut.observe({ ...cut.final, approval: 'private' }), /Substituted/);
+    const changed = structuredClone(cut.final);
+    changed.fees[Object.keys(cut.pending.fees)[0]].amount = '2';
+    assert.throws(() => cut.observe(changed), /fee/);
+    assert.throws(() => cut.observe({ ...cut.final, fees: cut.pending.fees }), /fee/);
     assert.deepEqual(cut.observe(cut.final), cut.final);
     assert.deepEqual(cut.observe(cut.final), cut.final);
     assert.throws(() => cut.observe({ ...cut.final, destinationTx: digest('different') }), /Changed/);
@@ -79,6 +103,13 @@ for (const lane of ['cctp', 'its']) {
     assert.throws(() => cut.dispatch(), /not dispatchable/);
   });
 }
+
+test('the operator cannot also observe evidence, nor can the proposer approve it', t => {
+  const f = fixture(t);
+  for (const alias of [{ observer: f.roles.operator }, { owner: f.roles.proposer }]) {
+    assert.throws(() => openTransferReview({ path: f.path, principals: { ...f.roles, ...alias }, clock: () => f.now }), /Distinct/);
+  }
+});
 
 test('an unspent cancellation cannot reassign an envelope, source or approval to another proposal', t => {
   const f = fixture(t);
