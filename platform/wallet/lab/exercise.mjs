@@ -1,13 +1,21 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual as same } from 'node:util';
 import { hashPattern, NON_ZK_WARNING, OZ_COMMIT, SDK_COMMIT } from '../policy.mjs';
-import { auditorId, holders, registry, token } from './identity.mjs';
+import { amounts, auditorId, holders, registry, token } from './identity.mjs';
 
 const digest = text => createHash('sha256').update(text).digest('hex');
 const fixture = 'bagle-wallet-local-wasm-v1';
 const roles = ['a', 'b', 'auditor'];
 const contexts = [...roles, 'control'];
-const eventTypes = ['register', 'register', 'deposit', 'merge', 'transfer', 'merge', 'withdraw'];
+const [a, b] = holders;
+const expectedHistory = [
+  { type: 'register', account: a }, { type: 'register', account: b },
+  { type: 'deposit', from: a, to: a, amount: String(amounts.deposit) },
+  { type: 'merge', account: a },
+  { type: 'transfer', from: a, to: b, amount: String(amounts.transfer) },
+  { type: 'merge', account: b },
+  { type: 'withdraw', from: b, to: b, amount: String(amounts.withdraw) },
+];
 const check = ok => { if (!ok) throw new Error('Wallet rehearsal evidence refused.'); };
 
 function scVal(hex) {
@@ -157,17 +165,13 @@ async function run(profiles, startHost, review, expiresAt, clock, start, signal,
     const restored = await inspect(role, terminal, true);
     check(same(saved, restored));
     if (role === 'auditor') {
-      check(same(restored.activity.map(row => row.type), eventTypes) &&
-        same(restored.activity.filter(row => row.amount !== undefined).map(row => row.amount), ['100', '37', '12']));
-      publicActivity = restored.activity.map((row, i) => {
-        const { type, ledger, txHash } = row;
-        check(ledger === events[i].ledger && txHash === events[i].txHash);
-        if (type === 'register' || type === 'merge') {
-          check(row.account === holders[i === 0 || i === 3 ? 0 : 1]);
-          return { type, ledger, txHash, account: row.account };
-        }
-        check(row.from === holders[type === 'withdraw' ? 1 : 0] && row.to === holders[type === 'deposit' ? 0 : 1]);
-        return { type, ledger, txHash, from: row.from, to: row.to, ...(type === 'transfer' ? {} : { amount: row.amount }) };
+      check(Array.isArray(restored.activity) && restored.activity.length === expectedHistory.length);
+      publicActivity = expectedHistory.map((expected, i) => {
+        const { ledger, txHash } = events[i];
+        check(same(restored.activity[i], { ...expected, ledger, txHash }));
+        const entry = { ...expected, ledger, txHash };
+        if (entry.type === 'transfer') delete entry.amount;
+        return entry;
       });
       check(restored.balances.length === 2);
       for (const [i, account] of restored.balances.entries()) {
