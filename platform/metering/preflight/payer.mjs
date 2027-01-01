@@ -68,6 +68,14 @@ export function comparePayer({ report, observations, statement }, { observations
     comparisonUsd, collectibleUsd: null, attempts, live: false, game: service.game, independentProof: service.independentProof };
 }
 
+export function readCheckOutput(path) {
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(path)).replaceAll('\r\n', '\n').trimEnd();
+  const output = JSON.parse(text);
+  // JSON.parse alone would silently discard an earlier conflicting field.
+  requireMatch(text === JSON.stringify(output, null, 2) || text === JSON.stringify(output));
+  return output;
+}
+
 if (import.meta.main) {
   const [path, observationsSha256, statementSha256, ...extra] = process.argv.slice(2);
   if (!path || !observationsSha256 || !statementSha256 || extra.length) {
@@ -75,11 +83,7 @@ if (import.meta.main) {
     process.exitCode = 2;
   } else {
     try {
-      const text = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(path)).replaceAll('\r\n', '\n').trimEnd();
-      const output = JSON.parse(text);
-      // JSON.parse alone would silently discard an earlier conflicting field.
-      requireMatch(text === JSON.stringify(output, null, 2) || text === JSON.stringify(output));
-      const { fixture } = output;
+      const { fixture } = readCheckOutput(path);
       console.log(JSON.stringify(comparePayer(fixture, { observationsSha256, statementSha256 })));
     } catch {
       console.error('Offline payer comparison refused.');

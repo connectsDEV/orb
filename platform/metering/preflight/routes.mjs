@@ -176,6 +176,7 @@ export function checkRoutes({ after }, { projectId, roomId }, plan, auditPins, r
   }
   return { confirmed, approvalSha256: approvedDigest, audit, rpc: { status, ledgerInclusion, preparationRevision,
     reviewSha256: reviewDigest, archiveSha256: archiveDigest, deposits, confirmedReleases },
+    routeCut: { archive, review, manifest, allocations, approval },
     book: { ...config, operator, sponsorFor: sponsorId => sponsors.get(sponsorId) }, stop,
     refusals: [...refusals, 'wrong-room', 'wrong-campaign', 'wrong-sponsor', 'replayed-deposit', 'changed-release-amount',
       'replayed-release', 'wrong-rpc-ledger', 'mutated-rpc-transfer'] };

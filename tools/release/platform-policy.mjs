@@ -46,6 +46,7 @@ platform/local-artifacts.mjs platform/metering/preflight/staging.mjs platform/me
 platform/metering/preflight/model.mjs platform/metering/preflight/model.test.mjs
 platform/metering/preflight/funding.mjs platform/metering/preflight/funding.test.mjs
 platform/metering/preflight/payer.mjs platform/metering/preflight/payer-fixture.mjs platform/metering/preflight/payer.test.mjs
+platform/metering/preflight/route-cut.mjs platform/metering/preflight/replay.mjs platform/metering/preflight/replay.test.mjs
 platform/metering/native/CMakeLists.txt platform/metering/native/README.md platform/metering/native/gate.h platform/metering/native/gate_test.cpp
 platform/metering/native/wire.cpp platform/metering/native/wire.h platform/metering/native/worker.cpp
 platform/metering/preflight/worker-child.mjs platform/metering/preflight/worker-protocol.mjs platform/metering/preflight/worker-protocol.test.mjs platform/metering/preflight/worker-wire.mjs

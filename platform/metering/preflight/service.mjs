@@ -127,7 +127,8 @@ export async function checkService(lifetime, pins, cpu) {
   assert.equal(closed.charges.returnedStroops, payer.returnedStroops);
   assert.equal(closed.attempts[1].costs.providerReportedUsd, null);
   assert.ok(closed.attempts.every(attempt => attempt.costs.collectibleUsd === null));
-  return { funding, routing: { approvalSha256: route.approvalSha256, rpc: route.rpc, ...route.audit }, payer, offer: beforeService,
+  return { funding, routeCut: route.routeCut, routing: { approvalSha256: route.approvalSha256, rpc: route.rpc, ...route.audit },
+    payer, offer: beforeService,
     report: closed, observations, observationsSha256, statement, statementSha256, payerComparison, game, independentProof, workerEvidence,
     refusals: [...route.refusals, 'missing-player-consent', 'wrong-generation', 'duplicate-concurrent-chunk', 'untrusted-meter',
       'final-only-usage', 'wrong-model', 'unknown-authorization-no-retry', 'unknown-effect-no-retry', 'stale-result', 'late-after-stop',

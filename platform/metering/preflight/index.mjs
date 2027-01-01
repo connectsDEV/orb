@@ -12,6 +12,7 @@ const cpuPlanSha256 = '560e9900d59de9b1dbda408433323630049d630feb0208eff314f5865
 const adapterFiles = ['platform/metering/preflight/worker-protocol.mjs', 'platform/metering/preflight/worker-wire.mjs'];
 const executableFiles = [entry, 'platform/metering/preflight/routes.mjs', 'platform/metering/preflight/service.mjs',
   'platform/metering/preflight/payer.mjs', 'platform/metering/preflight/payer-fixture.mjs',
+  'platform/metering/preflight/replay.mjs', 'platform/metering/preflight/route-cut.mjs',
   ...adapterFiles, 'platform/metering/preflight/worker-child.mjs', 'platform/metering/preflight/compiled.mjs',
   'platform/local-artifacts.mjs', 'platform/metering/preflight/staging.mjs', 'platform/metering/preflight/model.mjs',
   'platform/offline-dispatch.mjs', 'platform/routes/audit.mjs', 'platform/routes/dispatch.mjs', 'platform/routes/index.mjs',
@@ -88,7 +89,8 @@ export async function checkPackage() {
   const cleanup = [];
   try {
     const fixture = await checkService({ after: dispose => cleanup.push(dispose) }, inventory.local, inventory.cpuStaging.manifest);
-    return { ...inventory, status: 'offline-fixture-checked-live-blocked', fixture };
+    const replaySha256 = sha256(JSON.stringify({ local: inventory.local, fixture }));
+    return { ...inventory, status: 'offline-fixture-checked-live-blocked', fixture, replaySha256 };
   } finally {
     await Promise.all(cleanup.map(async dispose => dispose()));
   }
