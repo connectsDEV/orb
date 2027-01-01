@@ -184,7 +184,7 @@ function registerTests() {
       await f.restart();
       const expected = { projectId, buildId, roomId, routeId: release.routeId, releaseId: release.releaseId,
         releaseEvidenceSha256: release.releaseEvidenceSha256, fixtureTreasury: release.book.approval.routes[0].treasury,
-        allocationId, fundingId, approvalDigest, fundedStroops: '100' };
+        allocationEpoch: 'controlled', allocationId, fundingId, approvalDigest, fundedStroops: '100' };
       assert.deepEqual(fundReleasedAllocation(release, f), expected);
       assert.deepEqual(fundReleasedAllocation(release, f), expected);
       assert.equal(funded(f), '100');

@@ -36,7 +36,7 @@ export async function checkService(lifetime, pins, cpu) {
   const funding = fundReleasedAllocation(release, f);
   assert.deepEqual(funding, { projectId: offer.projectId, buildId: offer.buildId, roomId: offer.roomId,
     routeId: confirmed.routeId, releaseId: confirmed.releaseId, releaseEvidenceSha256: release.releaseEvidenceSha256,
-    fixtureTreasury: confirmed.treasury, allocationId, fundingId, approvalDigest, fundedStroops: payer.fundedStroops });
+    fixtureTreasury: confirmed.treasury, allocationEpoch: 'controlled', allocationId, fundingId, approvalDigest, fundedStroops: payer.fundedStroops });
   await f.restart();
   assert.deepEqual(fundReleasedAllocation(release, f), funding);
   route.stop();

@@ -1,9 +1,9 @@
 import { isDeepStrictEqual as same } from 'node:util';
-import { routeFixture } from '../../../tools/stellar/routes-v2-fixture.mjs';
-import { beacon, beaconBuild } from '../../room/beacon/definition.mjs';
-import { routeDigest, ROUTE_VERSION } from '../../routes/index.mjs';
+import { beaconBuild } from '../../room/beacon/definition.mjs';
+import { routeDigest } from '../../routes/index.mjs';
 import { auditRouteRpcExport } from '../../routes/rpc-audit.mjs';
-import { ledgerAnchor } from '../../routes/rpc-fixture.mjs';
+import { reviewRouteRpcFixture } from '../../routes/rpc-fixture.mjs';
+import { unsignedRouteInputs } from './routes.mjs';
 import { readPayerCut } from './payer.mjs';
 
 function check(value) {
@@ -14,6 +14,12 @@ function check(value) {
 export function verifyFundingCut(fixture, local) {
   const { routeCut: { archive, review, manifest, allocations, approval }, routing, statement, report, funding } = fixture;
   const { approvalSha256, rpc, ...cachedAudit } = routing;
+  // Transaction body hashes alone exclude envelope signatures. Require the
+  // entire original unsigned wire image before auditing the supplied evidence.
+  const expected = unsignedRouteInputs(report, local.parameters);
+  check(same(archive, expected.archive) && same(approval, expected.approval) && same(manifest, expected.manifest) &&
+    routeDigest(approval) === approvalSha256 &&
+    same(review, reviewRouteRpcFixture(expected.archive, expected.manifest, expected.captures, local.revision)));
   const { provenance, evidence: rpcEvidence, ...audit } = auditRouteRpcExport({ archive, review, manifest, allocations,
     reviewDigest: rpc.reviewSha256 });
   const { status, ledgerInclusion, candidateRevision: preparationRevision, reviewDigest, archiveDigest } = provenance;
@@ -27,43 +33,22 @@ export function verifyFundingCut(fixture, local) {
   check(same(rpc, { status, ledgerInclusion, preparationRevision, reviewSha256: reviewDigest, archiveSha256: archiveDigest,
     deposits, confirmedReleases: 1 }));
 
-  const { source, routed } = local.parameters;
-  const { campaignId, comparisonCampaignId, comparisonRoomId, serviceRouteId, comparisonRouteId,
-    serviceDepositStroops, comparisonDepositStroops, releaseStroops, openingPoolStroops, comparisonTreasuryStroops } = routed;
-  const { projectId, buildId, roomId, allocationId, fundingId, approvalDigest, charges } = report;
+  const { comparisonRoomId, openingPoolStroops, comparisonTreasuryStroops } = local.parameters.routed;
+  const { projectId, buildId, roomId, allocationId, fundingId, approvalDigest, charges, epoch } = report;
   check(projectId === beaconBuild.projectId && buildId === beaconBuild.buildId && roomId !== comparisonRoomId &&
-    manifest.projectId === projectId && audit.pool.openingStroops === openingPoolStroops);
-  const xdr = routeFixture();
-  const { gameId } = beacon;
-  const routes = [
-    { routeId: serviceRouteId, sponsorId: 'fixture:sponsor-a', source: xdr.sourceA, gameId, campaignId, roomId,
-      treasury: xdr.treasury, treasuryRouteId: xdr.treasuryRouteId, limitStroops: serviceDepositStroops },
-    { routeId: comparisonRouteId, sponsorId: 'fixture:sponsor-b', source: xdr.sourceB, gameId, campaignId: comparisonCampaignId,
-      roomId: comparisonRoomId, treasury: xdr.otherTreasury, treasuryRouteId: xdr.otherTreasuryRouteId, limitStroops: comparisonDepositStroops },
-  ];
-  const request = { routeId: serviceRouteId, releaseId: xdr.releaseId, amountStroops: releaseStroops };
-  const { ledger } = xdr.pins.resetAnchor;
-  const pins = { ...xdr.pins, resetAnchor: { ledger, ledgerHash: ledgerAnchor(Number(ledger)).hash } };
-  check(same(manifest.pins, pins) && same(manifest.routes, routes.map(({ limitStroops, ...route }) => ({ ...route, retired: false }))) &&
-    same(manifest.deposits, [
-      { routeId: serviceRouteId, amountStroops: serviceDepositStroops, digest: first.digest },
-      { routeId: comparisonRouteId, amountStroops: comparisonDepositStroops, digest: second.digest },
-    ]) && same(manifest.releases, [{ ...request, digest: release.digest }]));
-  check(routeDigest(approval) === approvalSha256 && same(approval, { version: ROUTE_VERSION, source, projectId,
-    expiresAt: Number.MAX_SAFE_INTEGER, pins, routes, releases: [request],
-    captures: [first.digest, second.digest, release.digest, manifest.closingDigest], opening: manifest.openingDigest }));
-
+    epoch === 'controlled' && audit.pool.openingStroops === openingPoolStroops);
+  const [{ treasury }, { treasury: otherTreasury }] = approval.routes;
   const { balanceCut } = statement;
   const { releasedStroops, fundedStroops } = readPayerCut(balanceCut);
   check(release.amountStroops === releasedStroops && releasedStroops === fundedStroops &&
     fundedStroops === charges.capStroops && fundedStroops === charges.fundedStroops);
   check(same(audit.recipients, [
-    { treasury: xdr.treasury, openingStroops: balanceCut.treasuryBeforeRelease, observedStroops: balanceCut.treasuryAfterRelease,
+    { treasury, openingStroops: balanceCut.treasuryBeforeRelease, observedStroops: balanceCut.treasuryAfterRelease,
       releasedStroops, matches: true },
-    { treasury: xdr.otherTreasury, openingStroops: comparisonTreasuryStroops, observedStroops: comparisonTreasuryStroops,
+    { treasury: otherTreasury, openingStroops: comparisonTreasuryStroops, observedStroops: comparisonTreasuryStroops,
       releasedStroops: '0', matches: true },
   ]));
   check(same(funding, { projectId, buildId, roomId, routeId: release.routeId, releaseId: release.releaseId,
-    releaseEvidenceSha256: release.digest, fixtureTreasury: xdr.treasury, allocationId, fundingId, approvalDigest, fundedStroops }));
+    releaseEvidenceSha256: release.digest, fixtureTreasury: treasury, allocationEpoch: epoch, allocationId, fundingId, approvalDigest, fundedStroops }));
   return { deposits, releasedStroops, fundedStroops, ledgerInclusion };
 }

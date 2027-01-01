@@ -80,7 +80,7 @@ export function fundReleasedAllocation({ book, routeId, releaseId, releaseEviden
       fixtureTreasury: route.treasury, allocationId, fundingId, approvalDigest, fundedStroops: amount };
     const binding = JSON.stringify({ epoch, approvedDigest, eventId: event.event_id, transactionHash: event.tx_hash,
       route, allocationEpoch: report.epoch, funding });
-    return { binding, funding, funded, transactionHash: event.tx_hash };
+    return { binding, funding: { ...funding, allocationEpoch: report.epoch }, funded, transactionHash: event.tx_hash };
   }
 
   const original = atomic(db, () => {

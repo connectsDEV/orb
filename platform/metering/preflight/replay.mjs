@@ -12,6 +12,12 @@ function check(value) {
 export function replay({ local, fixture }, trustedSha256) {
   check(fingerprint({ local, fixture }) === trustedSha256 && isDeepStrictEqual(local, inspectPackage().local));
   const { observationsSha256, statementSha256, payer, statement, payerComparison, game, independentProof } = fixture;
+  const { terms, roles } = fixture.observations;
+  const plan = local.parameters.service;
+  const role = id => fingerprint([fixture.report.approvalDigest, id]);
+  check(roles.recipientId === role(plan.recipientId) && roles.returnRecipientId === role(plan.returnRecipientId) &&
+    roles.sponsorId === role('sponsor') && terms.providerId === plan.providerId && terms.service.servedModel === plan.modelId &&
+    terms.service.mode === plan.mode && fixture.report.tariff === plan.tariff);
   const { game: actualGame, independentProof: proof, ...comparison } = comparePayer(fixture, { observationsSha256, statementSha256 });
   check(isDeepStrictEqual(game, actualGame) && isDeepStrictEqual(independentProof, proof) &&
     isDeepStrictEqual(payerComparison, comparison) && isDeepStrictEqual(statement.balanceCut, local.parameters.payerCut) &&

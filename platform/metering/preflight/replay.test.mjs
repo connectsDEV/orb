@@ -60,6 +60,21 @@ test('offline replay verifies the route, funding, and payer cut without establis
   });
 
   for (const [description, change] of [
+    ['swapped recipient and return references in both observations and report', changed => {
+      const { recipientId, returnRecipientId } = changed.observations.roles;
+      for (const roles of [changed.observations.roles, changed.report.roles]) Object.assign(roles, { recipientId: returnRecipientId, returnRecipientId: recipientId });
+      changed.observationsSha256 = fingerprint(changed.observations);
+    }],
+    ['a replacement epoch in both service records', changed => {
+      changed.observations.terms.epoch = changed.report.epoch = 'replacement';
+      changed.observationsSha256 = fingerprint(changed.observations);
+    }],
+    ['a replacement epoch in the funding receipt', ({ funding }) => { funding.allocationEpoch = 'replacement'; }],
+    ['non-fixture envelope bytes with the same transaction body hash', changed => {
+      const tx = changed.routeCut.archive.transfers[0].transaction.result;
+      tx.envelopeXdr += 'AAAA';
+      pinRouteReview(changed);
+    }],
     ['funding attached to the comparison room', ({ funding, routeCut }) => {
       funding.roomId = routeCut.manifest.routes[1].roomId;
     }],

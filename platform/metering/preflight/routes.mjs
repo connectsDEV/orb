@@ -76,18 +76,12 @@ function checkRouteRefusals(path, actors, pins, routeId) {
     'aggregate-asset-fee-and-usd', 'fee-payer-stop', 'unknown-release-no-retry', 'unattested-release', 'duplicate-release-reconciliation'];
 }
 
-export function checkRoutes({ after }, { projectId, roomId }, plan, auditPins, roles) {
-  const directory = mkdtempSync(join(tmpdir(), 'bagle-metering-routes-'));
-  after(() => rmSync(directory, { recursive: true, force: true }));
-  const path = join(directory, 'routes.sqlite');
+export function unsignedRouteInputs({ projectId, roomId }, plan) {
   const { routed, payerCut } = plan;
   const xdr = routeFixture();
   const { campaignId, comparisonRoomId, serviceRouteId, comparisonRouteId, serviceDepositStroops, comparisonDepositStroops,
     releaseStroops, openingPoolStroops, comparisonTreasuryStroops } = routed;
   assert.notEqual(comparisonRoomId, roomId);
-  const { creator, operator, sponsor, owner, signer, auditor } = roles;
-  const sponsors = new Map([[sponsorA, sponsor], [sponsorB, Object.freeze({})]]);
-  const refusals = checkRouteRefusals(path, { owner, creator, operator, signer, auditor, feePayer: Object.freeze({}), sponsors }, auditPins, serviceRouteId);
   const gameId = 'beacon';
   const routes = [
     { routeId: serviceRouteId, sponsorId: sponsorA, source: xdr.sourceA, gameId, campaignId, roomId,
@@ -110,6 +104,27 @@ export function checkRoutes({ after }, { projectId, roomId }, plan, auditPins, r
   const captures = [first, second, release];
   const approval = { version: ROUTE_VERSION, source, projectId, expiresAt: Number.MAX_SAFE_INTEGER, pins,
     routes, releases: [request], captures: [...captures, closing].map(routeDigest), opening: routeDigest(opening) };
+  const manifest = { version: ROUTE_AUDIT_VERSION, routeVersion: ROUTE_VERSION, source, projectId, pins,
+    openingDigest: approval.opening, closingDigest: routeDigest(closing),
+    routes: routes.map(({ limitStroops: _, ...route }) => ({ ...route, retired: false })),
+    deposits: [{ routeId: serviceRouteId, amountStroops: serviceDepositStroops, digest: routeDigest(first) },
+      { routeId: comparisonRouteId, amountStroops: comparisonDepositStroops, digest: routeDigest(second) }],
+    releases: [{ ...request, digest: routeDigest(release) }] };
+  return { approval, manifest, opening, closing, captures, archive: exportArchive(opening, closing, captures) };
+}
+
+export function checkRoutes({ after }, { projectId, roomId }, plan, auditPins, roles) {
+  const directory = mkdtempSync(join(tmpdir(), 'bagle-metering-routes-'));
+  after(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, 'routes.sqlite');
+  const { routed: { serviceRouteId, comparisonRouteId, comparisonRoomId, comparisonCampaignId, releaseStroops }, payerCut } = plan;
+  const { creator, operator, sponsor, owner, signer, auditor } = roles;
+  const sponsors = new Map([[sponsorA, sponsor], [sponsorB, Object.freeze({})]]);
+  const refusals = checkRouteRefusals(path, { owner, creator, operator, signer, auditor, feePayer: Object.freeze({}), sponsors }, auditPins, serviceRouteId);
+  const { approval, manifest, opening, closing, captures, archive } = unsignedRouteInputs({ projectId, roomId }, plan);
+  const { routes, releases: [request] } = approval;
+  const [first, second, release] = captures;
+  const gameId = routes[0].gameId;
   const approvedDigest = routeDigest(approval);
   const config = { path, approval, approvedDigest };
   const reopen = () => openSponsorRoutes(config, { creator, operator, sponsors });
@@ -119,7 +134,7 @@ export function checkRoutes({ after }, { projectId, roomId }, plan, auditPins, r
   for (const { routeId, sponsorId } of routes) book.issue(sponsors.get(sponsorId), routeId);
   assert.throws(() => book.read(sponsor, comparisonRouteId), /authority/);
   assert.throws(() => book.credit(operator, { ...scope(routes[0]), roomId: comparisonRoomId }, first), /scope/);
-  assert.throws(() => book.credit(operator, { ...scope(routes[0]), campaignId: routed.comparisonCampaignId }, first), /scope/);
+  assert.throws(() => book.credit(operator, { ...scope(routes[0]), campaignId: comparisonCampaignId }, first), /scope/);
   book.credit(operator, scope(routes[0]), first);
   book.credit(operator, scope(routes[1]), second);
   assert.throws(() => book.credit(operator, scope(routes[0]), first), /Replayed/);
@@ -128,12 +143,6 @@ export function checkRoutes({ after }, { projectId, roomId }, plan, auditPins, r
   const confirmed = book.confirmRelease(operator, request.releaseId, release);
   assert.equal(confirmed.state, 'released');
   assert.throws(() => book.confirmRelease(operator, request.releaseId, release), /already confirmed/);
-  const manifest = { version: ROUTE_AUDIT_VERSION, routeVersion: ROUTE_VERSION, source, projectId, pins,
-    openingDigest: approval.opening, closingDigest: routeDigest(closing),
-    routes: routes.map(({ limitStroops: _, ...route }) => ({ ...route, retired: false })),
-    deposits: [{ routeId: serviceRouteId, amountStroops: serviceDepositStroops, digest: routeDigest(first) },
-      { routeId: comparisonRouteId, amountStroops: comparisonDepositStroops, digest: routeDigest(second) }],
-    releases: [{ ...request, digest: routeDigest(release) }] };
   const allocations = book.auditCut(operator);
   const audit = auditSponsorRoutes({ manifest, approvedDigest: routeDigest(manifest), opening, closing, captures, allocations });
   assert.ok(audit.matches && audit.pool.unattributedStroops === '0', 'The independent fixture route cut did not reconcile.');
@@ -141,7 +150,6 @@ export function checkRoutes({ after }, { projectId, roomId }, plan, auditPins, r
   assert.equal(treasury.treasury, confirmed.treasury);
   assert.equal(treasury.observedStroops, payerCut.treasuryAfterRelease);
 
-  const archive = exportArchive(opening, closing, captures);
   const review = reviewRouteRpcFixture(archive, manifest, captures, auditPins.revision);
   const raw = auditRouteRpcExport({ archive, review, reviewDigest: routeDigest(review), manifest, allocations });
   assert.ok(raw.matches && raw.pool.unattributedStroops === '0', 'The raw fixture route cut did not reconcile.');
