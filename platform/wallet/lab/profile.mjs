@@ -17,6 +17,39 @@ async function requireRefusal(operation, expected) {
   throw new Error('The original reader did not refuse the negative case for the expected reason.');
 }
 
+// A separate, disposable reader control. Use the public deposit prefix only:
+// these registration and deposit events contain no encrypted transfer data.
+// Prove this cut is readable by its own independent key before trying the
+// designated auditor. No extra credential is stored or passed to the operator.
+async function checkUnrelatedAudit(sdk, stellar, credential, deposit) {
+  const other = sdk.randomScalar();
+  const publicKey = sdk.pointToBytes(sdk.auditorPublicKey(other)).toHex();
+  const manifest = JSON.parse(deposit.scope);
+  const capture = JSON.parse(deposit.capture);
+  if (manifest.role !== 'auditor' || capture.events.length !== 3 || publicKey === manifest.auditor.publicKey) {
+    throw new Error('Expected a distinct deposit-only audit control.');
+  }
+  manifest.fixture = capture.fixture = 'unrelated-audit-control';
+  manifest.auditor.publicKey = capture.auditorPublicKey = publicKey;
+  const captureBytes = encoder.encode(JSON.stringify(capture));
+  manifest.captureSha256 = await digest(captureBytes);
+  const scopeBytes = encoder.encode(JSON.stringify(manifest));
+  const scratch = new Map();
+  const storage = { setItem: (key, value) => scratch.set(key, value), getItem: key => scratch.get(key) ?? null,
+    removeItem: key => scratch.delete(key) };
+  const wallet = await openWalletInspection({ sdk, stellar, storage, scopeBytes, approvedScopeDigest: await digest(scopeBytes) });
+  try {
+    await wallet.saveCapture(captureBytes);
+    const view = await wallet.inspect(other);
+    if (view.activity.map(event => event.type).join() !== 'register,register,deposit' || view.activity[2].amount !== '100') {
+      throw new Error('The unrelated audit control did not reconcile.');
+    }
+    await requireRefusal(() => wallet.inspect(credential), 'Auditor view credential does not match the approved registry key.');
+  } finally {
+    wallet.forgetCapture();
+  }
+}
+
 export async function openProfile({ sdk, stellar, role, credential, storage, prove }) {
   requirePinnedSdk(sdk);
   if (role !== 'a' && role !== 'b' && role !== 'auditor') throw new Error('Unknown lifecycle profile.');
@@ -69,7 +102,7 @@ export async function openProfile({ sdk, stellar, role, credential, storage, pro
       forgetLocalCapture({ storage, approvedScopeDigest: current.approvedScopeDigest });
       current = undefined;
     },
-    async refusals() {
+    async refusals(deposit) {
       const input = requireCurrent();
       const wallet = await openWalletInspection({ ...reader, ...input });
       await requireRefusal(() => wallet.inspect(), 'A valid credential for this approved wallet profile is required.');
@@ -121,6 +154,7 @@ export async function openProfile({ sdk, stellar, role, credential, storage, pro
       const readOnly = ['register', 'transfer', 'withdraw'].every((name) => !(name in profile));
       if (readOnly !== (role === 'auditor')) throw new Error('The lifecycle role has unexpected spend capabilities.');
       if (readOnly) {
+        await checkUnrelatedAudit(sdk, stellar, credential, deposit);
         await requireRefusal(() => spend({ kind: 'withdraw', amount: 1n }),
           'This capture cannot authorize the requested operation.');
       }

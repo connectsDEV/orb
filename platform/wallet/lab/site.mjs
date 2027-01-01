@@ -38,7 +38,8 @@ function shell(role) {
 
 // No server-side wallet state and no operation endpoints. The operator supplies
 // an independently reviewed bundle, not a URL or an installed browser extension.
-export async function openLabSite({ directory, reviewSha256, circuits, role, sourceSha256 }) {
+export async function openLabSite({ directory, reviewSha256, circuits, role, sourceSha256, admit, stop }) {
+  check(typeof admit === 'function' && typeof stop === 'function');
   check(['a','b','auditor'].includes(role));
   const root = await artifactRoot(directory);
   const metadata = JSON.parse(await read(root, 'review.json', reviewSha256));
@@ -85,8 +86,9 @@ export async function openLabSite({ directory, reviewSha256, circuits, role, sou
     const path = req.url;
     if (req.socket.remoteAddress !== '127.0.0.1' || req.headers.host !== hostname || req.method !== 'GET' ||
         (req.headers.origin && req.headers.origin !== origin()) || req.headers.cookie || req.headers.authorization ||
-        req.headers['proxy-authorization'] || (!assets.has(path) && path !== '/favicon.ico')) {
+        req.headers['proxy-authorization'] || refused || (!assets.has(path) && path !== '/favicon.ico') || !admit(path)) {
       refused = true;
+      stop();
       res.writeHead(403, common).end();
       return;
     }

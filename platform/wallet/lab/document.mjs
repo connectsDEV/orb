@@ -31,7 +31,8 @@ async function perform(operation, input, credential) {
       const options = { scopeBytes: encode(input.scope), approvedScopeDigest: input.approvedScopeDigest };
       return operation === 'save' ? profile.save({ ...options, captureBytes: encode(input.capture) }) : profile.restore(options);
     }
-    case 'publicKey': case 'register': case 'transfer': case 'withdraw': case 'refusals': return profile[operation]();
+    case 'refusals': return profile.refusals(input);
+    case 'publicKey': case 'register': case 'transfer': case 'withdraw': return profile[operation]();
     default: throw new Error('Unknown wallet step.');
   }
 }

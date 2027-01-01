@@ -81,6 +81,7 @@ globalThis.walletLab = Object.freeze({
     check(document.body.dataset.phase === 'ready' && Object.hasOwn(labels, operation) && !active && !command);
     check((operation === 'consent') === !credential);
     if (role === 'auditor') check(['consent','publicKey','save','restore','refusals','forget'].includes(operation));
+    if (role !== 'auditor') check(operation !== 'publicKey');
     if (role !== 'a') check(!['deposit','transfer'].includes(operation));
     if (role !== 'b') check(operation !== 'withdraw');
     command = { operation, input };

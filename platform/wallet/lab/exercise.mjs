@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual as same } from 'node:util';
-import { NON_ZK_WARNING, OZ_COMMIT, SDK_COMMIT } from '../policy.mjs';
+import { hashPattern, NON_ZK_WARNING, OZ_COMMIT, SDK_COMMIT } from '../policy.mjs';
 import { auditorId, holders, registry, token } from './identity.mjs';
 
 const digest = text => createHash('sha256').update(text).digest('hex');
@@ -27,7 +27,7 @@ function eventAt({ topic, value }, ledger) {
  * interactive browser capability. `host` is the original Wasm test's private pipe.
  * A failed call ends this instance: do not resume from a partial host or retry. */
 export async function exerciseWallet({ profiles, host, review, expiresAt, clock = Date.now }) {
-  check(typeof host === 'function' && typeof review === 'string' && /^[a-f0-9]{64}$/.test(review) &&
+  check(typeof host === 'function' && typeof review === 'string' && hashPattern.test(review) &&
     Number.isSafeInteger(expiresAt) && new Set(roles.map(role => profiles[role])).size === 3 &&
     roles.every(role => typeof profiles[role] === 'function'));
   const start = clock();
@@ -112,7 +112,8 @@ async function run(profiles, host, review, expiresAt, clock, start, signal) {
   for (const role of ['a', 'b']) await invoke(`register-${role}`, await act(role, 'register'));
   check(await act('a', 'deposit') === true);
   await invoke('deposit');
-  balances(await inspect('a', cut()), 100, 0);
+  const deposit = cut();
+  balances(await inspect('a', deposit), 100, 0);
   check(await act('a', 'merge') === true);
   await invoke('merge-a');
   balances(await inspect('a', cut()), 0, 100);
@@ -141,7 +142,8 @@ async function run(profiles, host, review, expiresAt, clock, start, signal) {
         balances(account, 0, i === 0 ? 63 : 25);
       }
     } else balances(restored, 0, role === 'a' ? 63 : 25);
-    check(same(await act(role, 'refusals'), { missing: true, wrong: true, unrelated: true, tamper: true,
+    const refusals = await act(role, 'refusals', role === 'auditor' ? deposit(role) : undefined);
+    check(same(refusals, { missing: true, wrong: true, unrelated: true, tamper: true,
       missingRole: true, changedRole: true, readOnly: role === 'auditor' }));
     check(await act(role, 'forget') === true);
   }

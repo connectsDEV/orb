@@ -11,11 +11,17 @@ export function connectWalletHost(child) {
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   const replies = lines[Symbol.asyncIterator]();
   const closed = once(child, 'close');
-  let cursor = 0, busy = false, failed = false;
-  const fail = () => { failed = true; lines.close(); };
+  let cursor = 0, busy = false, failed = false, session;
+  const cancel = () => {
+    failed = true;
+    lines.close();
+    child.stdin.destroy();
+    if (child.exitCode === null && child.signalCode === null && !child.killed) child.kill();
+  };
+  const fail = () => { if (!failed) cancel(); };
   child.stdin.on('error', fail);
   child.stdout.on('error', fail);
-  closed.catch(fail);
+  closed.then(() => session?.removeEventListener('abort', cancel), fail);
   async function readReply() {
     for (;;) {
       const { value, done } = await replies.next();
@@ -27,12 +33,11 @@ export function connectWalletHost(child) {
   return async function invoke(step, data, signal) {
     check(!failed && !busy && cursor < sequence.length && step === sequence[cursor]);
     signal.throwIfAborted();
-    const cancel = () => {
-      fail();
-      child.stdin.destroy();
-      if (child.exitCode === null && child.signalCode === null) child.kill();
-    };
-    signal.addEventListener('abort', cancel, { once: true });
+    if (!session) {
+      session = signal;
+      session.addEventListener('abort', cancel, { once: true });
+    }
+    check(session === signal && child.exitCode === null && child.signalCode === null);
     busy = true;
     try {
       if (step === 'auditor') check(typeof data === 'string' && /^[a-f0-9]{128}$/.test(data));
@@ -54,7 +59,6 @@ export function connectWalletHost(child) {
       fail();
       throw new Error(`Wallet host failed at ${step}.`);
     } finally {
-      signal.removeEventListener('abort', cancel);
       busy = false;
     }
   };
