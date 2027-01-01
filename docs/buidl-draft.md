@@ -6,9 +6,9 @@ Copy only the section below after owner approval. This draft is not an entry or 
 
 ### Bagle Game Kit — replace one bot without handing over the game
 
-Start with `detention.patch` in the submitted source: the author’s exact integration diff against the 34-file baseline below. `git apply --reverse --check detention.patch` verifies the delta without editing files. A guest in the live game replaced one bot vote, the host and guest matched the same commitment, and a separate buyer authorized a proof-gated split. Check the signed receipt with the command below.
+Bring your existing game and coding agent. Let a guest or agent take one decision. Your game enforces the rules; Stellar can independently verify the result and pay creators. Free play needs no wallet or paid model.
 
-Bagle gives game authors a way to let friends, bots and agents take turns in the same seat. The game keeps its rules. A guest gets one decision, not the full game state or control of a wallet. Stellar lets someone outside the room verify a private tally and a conditional payment to the creators.
+Inspect `detention.patch` against the 34-file baseline below. `git apply --reverse --check detention.patch` verifies the delta without editing files. Host a Free guest meeting, count Rue’s guest ballot, then return Rue to the bot in another round. Independently verify the creator split from a previous meeting and change the context to see it refused. Playing for free does not repeat the payment.
 
 **Existing game, not a rewrite.** The pre-existing MozQuest game *Detention, Please! — After the Bell* is credited to brianzilla. Its pinned source baseline is `2be9dd3becc15a25397bc567fcdb9bb695228110`. In `examples/detention/school`, `guest.js` connects the guest view and lease, `bell.js` gates both the guest and the final vote, and `play.js` and `index.html` add optional room controls. **Enter school** still works offline. A room invite lets a guest request admission, a revocable lease grants one scoped decision, and a room pass buys certification, not a vote.
 
@@ -48,6 +48,8 @@ node kit/cli.mjs verify evidence/verdict.json --sha256 9669ab211918c3fce94ff954f
 Expected: `corroborated`, exit 0 if RPC history is retained. Without `--rpc`, proof valid only. Independent CLI and raw SDK replay confirmed the seal, payment legs and certification; wrong meeting, a rehashed changed result and reversed same-key history conflicted (exit 1); missing history was unavailable (exit 2). The proof checks the seven legal committed openings and exact result, not voter identity, how or when private choices were made, whole-match fairness, or whether the host saw or chose a vote. **The host knows the votes.** The circuit and single-developer demo setup are unaudited.
 
 ### Innovation (25)
+
+[Spawn](https://www.spawn.co/) inspired getting from creating with friends and coding agents to playing together. Bagle starts from an existing game, not an in-product builder or distribution network. The design connects coding-agent review (Multiplayer Agent), lobby lifecycle (Playroom), replaceable seat control (PlayerThree), game-owned physics (Photon Fusion Web), local operations (Beamable) and a bounded proof (ZKGameKit). These are references, not measured parity, managed hosting or a proof of the entire game.
 
 [SoroDOOM](https://stellar.org/frontier/projects/sorodoom/) stores a replay; [ZKP Pong](https://stellar.org/frontier/projects/zkp-pong/) proves match rules. Bagle keeps the game off-chain and proves one hidden tally before the contract pays creators. [Quarterly Ascension](https://stellar.org/frontier/projects/quarterly-ascension/) pays for agent actions over testnet MPP. Our separate local path routes sponsorship to a room, meters an agent decision and enforces Stop: late responses cannot act, and authorized amounts still reconcile. No live provider is claimed.
 

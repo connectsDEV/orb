@@ -1,10 +1,10 @@
 # Bagle Game Kit
 
-[Inspect the exact game integration diff](detention.patch) against the 34-file school snapshot `2be9dd3becc15a25397bc567fcdb9bb695228110`. From the exported root, `git apply --reverse --check detention.patch` checks it without modifying files. The game author added a guest controller, paused the first hearing before the last vote and wired the proof to the actual tally. The guest client saw its ballot counted; the host and guest saw the same first commitment. [Verify the resulting testnet split](#check-the-recorded-stellar-result).
+Bring your existing game and coding agent. Let a guest or agent take one decision. Your game enforces the rules; Stellar can independently verify the result and pay creators. Free play needs no wallet or paid model.
 
-Bring a game and your coding agent. Let a guest take a bot’s next decision without giving them the whole game state, wallet access or a permanent seat. Try a controller swap, run a multiplayer room, operate a release and independently check a real Stellar payment. Ordinary play is free and needs no wallet or model account.
+**Follow one ballot in Detention.** Inspect [detention.patch](detention.patch) against the 34-file school snapshot `2be9dd3becc15a25397bc567fcdb9bb695228110`. From the exported root, `git apply --reverse --check detention.patch` checks the integration without editing files. The author added a guest controller, paused the first meeting before the final vote and connected the proof to the tally.
 
-**Start with the game, not the blockchain.** The game chooses what a controller sees, validates its move and acknowledges the effect. The optional certificate pays two creators only if a Soroban contract verifies the tally against the commitments. It buys certification, not a vote.
+After setup, [host a Free guest meeting](#give-a-guest-one-consequential-vote). Let a guest vote as Rue, then return Rue to the bot on a new round. Next, [check the recorded split](#check-the-recorded-stellar-result) from an earlier meeting and change the context to see the verifier refuse it. Free play does not create this payment. The buyer paid for certification, not a vote.
 
 [Verify the creator split](evidence/creator-split.md) · [Spicy and Wild evidence](evidence/README.md)
 
@@ -56,7 +56,8 @@ Stop the host with Ctrl+C. The [game rules](platform/web/game.mjs) decide which 
 
 ### Integrate and operate
 
-- **Start a game:** From a second terminal run `node kit/cli.mjs init sample`, then `node kit/cli.mjs check sample`. Try `node kit/cli.mjs demo sample` and compare guest and policy ballots. The standalone package covers scoped seven-seat decisions, not arbitrary engine networking. [Kit manual](kit/README.md) · [Coding skill](kit/skills/bagle-game-kit/SKILL.md) · [Game integration](examples/detention/school/guest.js).
+- **Try the standalone starter:** Stop the workspace with `quit`. Run `node kit/cli.mjs init sample`, then `node kit/cli.mjs check sample`. Run `node kit/cli.mjs demo sample` and compare guest and policy ballots. Stop the demo with Ctrl+C before restarting the workspace. The package covers scoped seven-seat decisions, not arbitrary engine networking. [Kit manual](kit/README.md) · [Coding skill](kit/skills/bagle-game-kit/SKILL.md) · [Game integration](examples/detention/school/guest.js).
+- **Bring an existing game:** `node kit/cli.mjs import <trusted-directory>` inspects a trusted build. With `server.mjs` and `index.html` it proposes a descriptor for you to review and save. For other layouts, supply `bagle.json` with the actual entry and preview paths. Import does not convert or host the game.
 - **Use your agent:** In `sample`, run `node ../kit/cli.mjs install-skill codex` or use `claude`. Review the project skill. Configure a stdio MCP client with Node and the absolute `kit/cli.mjs` path followed by `mcp`. Ask it to check a public seat view and verify the example. `import`, `preview` and `release-plan` inspect a trusted build; plans are unsigned. Never hand the agent a signer credential.
 - **Play Beacon:** Open the renderer studio twice in fresh tabs. Use different names, opt in to public matching on this local host, find a match and mark both ready. Start as host. Push on one side and hold on the other before the same deadline. Switch between plain JavaScript, Phaser, Three.js and React without changing seat. [Room protocol](docs/room-v2.md).
 - **Run a release:** Open Creator console. Request a tab code, then type `allow <code> creator alpha` with the displayed code in the host terminal. Use separate tabs for operator and player access. Inspect builds and compare the workspace’s two-build promotion and rollback check. It operates a separate trusted Beacon fixture, not a deployment of your own game. [Workspace guide](entry/README.md).
@@ -91,6 +92,21 @@ These are local exercises, separate from the recorded creator split.
 | [Streaming payments](evidence/metered-play.md) | Incremental MPP vouchers, interrupted work, Stop and local channel settlement; synthetic usage, no paid AI. |
 | [Cross-chain treasury](evidence/sponsor-treasury.md) | Guardrails and recovery against simulated CCTP, OFT and ITS observations; no cross-chain funds moved. |
 | [Guarded markets](evidence/guarded-markets.md) | Local compute and qualified-agent reservation, refusal and recovery; no independent suppliers, buyers or commercial revenue. |
+
+## How the kit fits
+
+[Spawn](https://www.spawn.co/) inspired the short path from making games with friends and coding agents to playing together. Bagle starts in a project you already own. It is not an in-product game builder or distribution network.
+
+| Creator job | Reference | Bagle’s boundary |
+|---|---|---|
+| Review an integration with a coding agent | Multiplayer Agent | Inspect the proposed files and decide what to keep. No one-click hosting. |
+| Bring players together | Playroom | Join, reconnect and return to a lobby. No party-queue parity claim. |
+| Hand over a decision | PlayerThree | A replaceable seat lease limits control. It does not host general-purpose agents. |
+| Preserve game authority | Photon Fusion Web | Keep physics and move validation in the game. No replication parity claim. |
+| Operate a release | Beamable | Rehearse promotion and rollback locally, not managed LiveOps. |
+| Prove a result | ZKGameKit | Verify a committed tally, not every rule or move in a match. |
+
+These are design comparisons, not measurements of speed, cost or feature parity.
 
 ## What to evaluate
 

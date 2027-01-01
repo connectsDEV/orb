@@ -2,15 +2,15 @@
 
 ## Bagle Game Kit
 
-Bagle is a game development kit. The goal is to let creators bring an existing game and their coding agent, add multiplayer with humans, bots and agents, deploy, operate and monetize it, and use Stellar where independent evidence or settlement matters.
+Bring your existing game and coding agent. Let a guest or agent take one decision. Your game enforces the rules; Stellar can independently verify the result and pay creators. Free play needs no wallet or paid model.
 
 ### What works in this checkout
 
-The private v1 kit lets a compatible game offer a ballot on loopback. The server hosts the decision, the client proposes a choice for a leased seat, and the game confirms the effect. Free play needs neither a wallet nor paid AI. An optional local proof checks a seven-seat tally against commitments, not the origin of the votes or a testnet payment.
+**Try one handoff in Detention.** Inspect [detention.patch](submission/detention.patch), then follow the [workspace setup](entry/README.md). Choose **Free → Host guest meeting**, let a guest cast Rue’s ballot, then return Rue to the bot on a fresh round. The game decides whether to count the move. Free play does not trigger a payment.
 
-Night Council is an in-house starter, not independent adoption. Detention is a showcase, not the boundary of the product. The [combined local workspace](entry/README.md) also runs Beacon multiplayer, four renderers, a creator console and offline Stellar exercises from source. These are not all included in the ballot npm package. No hosted, commercial or live settlement result is implied.
+Full-checkout evidence: [Verify the creator split](submission/evidence/creator-split.md) from a **previous** Stellar Testnet meeting. Change the meeting context and the verifier refuses it. [Spicy and Wild evidence](submission/evidence/README.md) covers the separate exercises. [How the kit fits](submission/README.md#how-the-kit-fits) compares the creator workflows.
 
-Full-checkout evidence: [Verify the creator split](submission/evidence/creator-split.md) on Stellar Testnet, or see [Spicy and Wild evidence](submission/evidence/README.md) for the separate local exercises.
+**Try the author tools separately.** Stop the game server first. Run `node kit/cli.mjs init sample`, `node kit/cli.mjs check sample`, then `node kit/cli.mjs demo sample`. Stop the demo with Ctrl+C. For your own project, `node kit/cli.mjs import <trusted-directory>` inspects a trusted directory without converting or hosting it. The standalone package covers scoped ballot decisions. The full workspace adds multiplayer, renderers, a creator console and offline checks.
 
 In the full checkout, `docs/room-v2.md` specifies the portable game harness and `docs/beacon-v2.json` pins the shared conformance exercise. These are design inputs, not v1 package commands or a runtime qualification.
 
