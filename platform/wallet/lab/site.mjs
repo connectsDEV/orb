@@ -40,7 +40,8 @@ function shell(role) {
 // an independently reviewed bundle, not a URL or an installed browser extension.
 export async function openLabSite({ directory, reviewSha256, circuits, role, sourceSha256, admit, stop }) {
   check(typeof admit === 'function' && typeof stop === 'function');
-  check(['a','b','auditor'].includes(role));
+  check(['a','b','auditor','control'].includes(role));
+  const holder = role === 'a' || role === 'b';
   const root = await artifactRoot(directory);
   const metadata = JSON.parse(await read(root, 'review.json', reviewSha256));
   check(metadata.schema === 5 && metadata.sdkCommit === SDK_COMMIT && metadata.purpose === 'one-offline-register-test');
@@ -51,10 +52,10 @@ export async function openLabSite({ directory, reviewSha256, circuits, role, sou
   };
   for (const [name, entry] of Object.entries(metadata.files)) {
     if (!entry.served || !/^(?:sdk\/|vendor\/|crs\/|stellar-facade\.mjs$)/.test(name)) continue;
-    if (role === 'auditor' && /^(?:crs\/|vendor\/bb(?:-wasm)?\/)/.test(name)) continue;
+    if (!holder && /^(?:crs\/|vendor\/bb(?:-wasm)?\/)/.test(name)) continue;
     add('/' + name, await read(root, name, entry.sha256));
   }
-  if (role !== 'auditor') {
+  if (holder) {
     const base = await artifactRoot(circuits);
     for (const name of ['register','transfer','withdraw']) {
       for (const file of [`${name}.json`, `vks/${name}.vk.bin`]) {
@@ -65,7 +66,7 @@ export async function openLabSite({ directory, reviewSha256, circuits, role, sou
   const sources = files.map(name => [name, readFileSync(new URL('../' + name, import.meta.url))]);
   check(digest(JSON.stringify(sources.map(([name, bytes]) => [name, digest(bytes)]))) === sourceSha256);
   for (const [name, bytes] of sources) {
-    if (role !== 'auditor' || name !== 'lab/prove.mjs') add('/wallet/' + name, bytes);
+    if (holder || name !== 'lab/prove.mjs') add('/wallet/' + name, bytes);
   }
   const imports = JSON.stringify({ imports: metadata.importMap });
   const stellar = '/vendor/stellar--stellar-sdk/dist/stellar-sdk.min.js';
@@ -78,7 +79,7 @@ export async function openLabSite({ directory, reviewSha256, circuits, role, sou
     'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Resource-Policy': 'same-origin',
     'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' };
   const policy = `default-src 'none'; style-src 'self'; script-src 'self' 'sha256-${digest(imports, 'base64')}' 'wasm-unsafe-eval'; ` +
-    `connect-src 'self'; worker-src ${role === 'auditor' ? "'none'" : "'self'"}; frame-src 'self'; base-uri 'none'; form-action 'none'; `;
+    `connect-src 'self'; worker-src ${holder ? "'self'" : "'none'"}; frame-src 'self'; base-uri 'none'; form-action 'none'; `;
   let refused = false, requests = 0;
   const origin = () => `http://127.0.0.1:${server.address().port}`;
   const server = createServer({ requestTimeout: 10_000 }, (req, res) => {

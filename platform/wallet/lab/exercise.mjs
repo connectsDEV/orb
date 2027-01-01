@@ -6,6 +6,7 @@ import { auditorId, holders, registry, token } from './identity.mjs';
 const digest = text => createHash('sha256').update(text).digest('hex');
 const fixture = 'bagle-wallet-local-wasm-v1';
 const roles = ['a', 'b', 'auditor'];
+const contexts = [...roles, 'control'];
 const eventTypes = ['register', 'register', 'deposit', 'merge', 'transfer', 'merge', 'withdraw'];
 const check = ok => { if (!ok) throw new Error('Wallet rehearsal evidence refused.'); };
 
@@ -26,10 +27,10 @@ function eventAt({ topic, value }, ledger) {
 /** Fixed private trial. Each named profile must be an independently provisioned
  * interactive browser capability. `host` is the original Wasm test's private pipe.
  * A failed call ends this instance: do not resume from a partial host or retry. */
-export async function exerciseWallet({ profiles, host, review, expiresAt, clock = Date.now }) {
-  check(typeof host === 'function' && typeof review === 'string' && hashPattern.test(review) &&
-    Number.isSafeInteger(expiresAt) && new Set(roles.map(role => profiles[role])).size === 3 &&
-    roles.every(role => typeof profiles[role] === 'function'));
+export async function exerciseWallet({ profiles, startHost, review, expiresAt, clock = Date.now }) {
+  check(typeof startHost === 'function' && typeof review === 'string' && hashPattern.test(review) &&
+    Number.isSafeInteger(expiresAt) && new Set(contexts.map(role => profiles[role])).size === contexts.length &&
+    contexts.every(role => typeof profiles[role] === 'function'));
   const start = clock();
   check(Number.isSafeInteger(start) && expiresAt > start && expiresAt - start <= 900_000);
   const controller = new AbortController();
@@ -39,14 +40,14 @@ export async function exerciseWallet({ profiles, host, review, expiresAt, clock 
     controller.abort();
   }, expiresAt - start);
   try {
-    return await Promise.race([promise, run(profiles, host, review, expiresAt, clock, start, controller.signal)]);
+    return await Promise.race([promise, run(profiles, startHost, review, expiresAt, clock, start, controller.signal)]);
   } finally {
     clearTimeout(timer);
     controller.abort();
   }
 }
 
-async function run(profiles, host, review, expiresAt, clock, start, signal) {
+async function run(profiles, startHost, review, expiresAt, clock, start, signal) {
   let lastTime = start;
   const current = () => {
     signal.throwIfAborted();
@@ -61,7 +62,7 @@ async function run(profiles, host, review, expiresAt, clock, start, signal) {
     return result;
   }
   const consents = [];
-  for (const role of roles) {
+  for (const role of contexts) {
     const result = await act(role, 'consent');
     check(result?.role === role && /^[a-f0-9]{32}$/.test(result.consent) && !consents.includes(result.consent));
     consents.push(result.consent);
@@ -69,11 +70,12 @@ async function run(profiles, host, review, expiresAt, clock, start, signal) {
   const publicKey = await act('auditor', 'publicKey');
   check(typeof publicKey === 'string' && /^[a-f0-9]{128}$/.test(publicKey) && !/^0+$/.test(publicKey));
   const auditor = { registry, id: auditorId, publicKey };
+  const host = startHost(signal);
   let accounts = [];
   const events = [];
   async function invoke(step, data) {
     current();
-    const result = await host(step, data, signal);
+    const result = await host(step, data);
     current();
     check(result?.step === step && Array.isArray(result.events) && Array.isArray(result.accounts));
     if (step === 'auditor' || step === 'finish') {
@@ -129,6 +131,10 @@ async function run(profiles, host, review, expiresAt, clock, start, signal) {
   await invoke('withdraw', await act('b', 'withdraw'));
   await invoke('finish');
   const terminal = cut();
+  const controlKey = await act('control', 'unrelatedControl', deposit('auditor'));
+  check(typeof controlKey === 'string' && /^[a-f0-9]{128}$/.test(controlKey) && controlKey !== publicKey);
+  check(await act('control', 'forget') === true);
+  let publicActivity;
   for (const role of roles) {
     const saved = await inspect(role, terminal);
     const restored = await inspect(role, terminal, true);
@@ -136,19 +142,30 @@ async function run(profiles, host, review, expiresAt, clock, start, signal) {
     if (role === 'auditor') {
       check(same(restored.activity.map(row => row.type), eventTypes) &&
         same(restored.activity.filter(row => row.amount !== undefined).map(row => row.amount), ['100', '37', '12']));
+      publicActivity = restored.activity.map((row, i) => {
+        const { type, ledger, txHash } = row;
+        check(ledger === events[i].ledger && txHash === events[i].txHash);
+        if (type === 'register' || type === 'merge') {
+          check(row.account === holders[i === 0 || i === 3 ? 0 : 1]);
+          return { type, ledger, txHash, account: row.account };
+        }
+        check(row.from === holders[type === 'withdraw' ? 1 : 0] && row.to === holders[type === 'deposit' ? 0 : 1]);
+        return { type, ledger, txHash, from: row.from, to: row.to, ...(type === 'transfer' ? {} : { amount: row.amount }) };
+      });
       check(restored.balances.length === 2);
       for (const [i, account] of restored.balances.entries()) {
         check(account.address === holders[i]);
         balances(account, 0, i === 0 ? 63 : 25);
       }
     } else balances(restored, 0, role === 'a' ? 63 : 25);
-    const refusals = await act(role, 'refusals', role === 'auditor' ? deposit(role) : undefined);
+    const refusals = await act(role, 'refusals', role === 'auditor' ? { ...deposit(role), controlKey } : undefined);
     check(same(refusals, { missing: true, wrong: true, unrelated: true, tamper: true,
       missingRole: true, changedRole: true, readOnly: role === 'auditor' }));
     check(await act(role, 'forget') === true);
   }
   return { status: 'local-wasm-only', review, events: events.length, profiles: roles.length, recoveredProfiles: roles.length,
-    consentReferences: Object.fromEntries(roles.map((role, i) => [role, digest(JSON.stringify([fixture, review, role, consents[i]]))])),
+    token, registry, publicActivity, syntheticCoordinates: true, separateAuditControl: true,
+    consentReferences: Object.fromEntries(contexts.map((role, i) => [role, digest(JSON.stringify([fixture, review, role, consents[i]]))])),
     duplicateTransfersRefused: 1, duplicateWithdrawalsRefused: 1, independentAuditMatched: true,
     networkVerified: false, signing: false, nonZkWarning: NON_ZK_WARNING };
 }

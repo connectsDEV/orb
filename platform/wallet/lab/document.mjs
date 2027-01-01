@@ -1,5 +1,6 @@
 import * as sdk from '/sdk/index.js';
 import { openProfile } from './profile.mjs';
+import { allowed } from './identity.mjs';
 
 const role = document.body.dataset.role;
 const stellar = globalThis.StellarSdk;
@@ -18,13 +19,13 @@ const denied = () => unexpectedPolicyViolation || !crossOriginIsolated || !isSec
 let profile;
 
 async function perform(operation, input, credential) {
-  if (denied()) throw new Error('Ineligible browser profile.');
+  if (denied() || !allowed(role, operation)) throw new Error('Ineligible browser profile.');
   profile ??= await openProfile({ sdk, stellar, role, credential, storage: localStorage,
-    prove: role === 'auditor' ? undefined : async (...args) => (await import('./prove.mjs')).prove(...args) });
+    prove: !allowed(role, 'register') ? undefined : async (...args) => (await import('./prove.mjs')).prove(...args) });
   switch (operation) {
     case 'deposit': case 'merge': return role !== 'auditor';
     case 'forget':
-      await profile.forget();
+      if (role !== 'control') await profile.forget();
       profile = undefined;
       return localStorage.length === 0;
     case 'save': case 'restore': {
@@ -32,6 +33,7 @@ async function perform(operation, input, credential) {
       return operation === 'save' ? profile.save({ ...options, captureBytes: encode(input.capture) }) : profile.restore(options);
     }
     case 'refusals': return profile.refusals(input);
+    case 'unrelatedControl': return profile.unrelatedControl(input);
     case 'publicKey': case 'register': case 'transfer': case 'withdraw': return profile[operation]();
     default: throw new Error('Unknown wallet step.');
   }

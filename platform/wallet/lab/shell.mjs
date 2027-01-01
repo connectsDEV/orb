@@ -1,11 +1,13 @@
 import { NON_ZK_WARNING } from '../policy.mjs';
+import { allowed, amounts } from './identity.mjs';
 
 const role = document.body.dataset.role;
-const names = { a: 'Holder A', b: 'Holder B', auditor: 'Read-only auditor' };
+const names = { a: 'Holder A', b: 'Holder B', auditor: 'Read-only auditor', control: 'Separate audit control' };
 const labels = {
-  consent: role === 'auditor' ? 'Accept read-only scope' : 'Consent to the dedicated auditor',
-  publicKey: 'Enroll audit view', register: 'Register holder', deposit: 'Deposit 100 test units',
-  merge: 'Merge received balance', transfer: 'Transfer 37 test units to B', withdraw: 'Withdraw 12 test units',
+  consent: allowed(role, 'register') ? 'Consent to the dedicated auditor' : 'Accept read-only scope',
+  unrelatedControl: 'Verify unrelated deposit history',
+  publicKey: 'Enroll audit view', register: 'Register holder', deposit: `Deposit ${amounts.deposit} test units`,
+  merge: 'Merge received balance', transfer: `Transfer ${amounts.transfer} test units to B`, withdraw: `Withdraw ${amounts.withdraw} test units`,
   save: 'Check and save public history', restore: 'Reload and recover balances',
   refusals: 'Check access limits', forget: 'Forget local history',
 };
@@ -80,10 +82,7 @@ globalThis.walletLab = Object.freeze({
   prepare(operation, input) {
     check(document.body.dataset.phase === 'ready' && Object.hasOwn(labels, operation) && !active && !command);
     check((operation === 'consent') === !credential);
-    if (role === 'auditor') check(['consent','publicKey','save','restore','refusals','forget'].includes(operation));
-    if (role !== 'auditor') check(operation !== 'publicKey');
-    if (role !== 'a') check(!['deposit','transfer'].includes(operation));
-    if (role !== 'b') check(operation !== 'withdraw');
+    check(allowed(role, operation));
     command = { operation, input };
     button.textContent = labels[operation];
     button.disabled = false;

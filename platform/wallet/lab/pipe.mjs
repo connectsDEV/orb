@@ -7,11 +7,11 @@ const check = ok => { if (!ok) throw new Error('Private wallet host refused the 
 
 /** The trusted operator starts one identity-checked lifecycle.rs process with
  * exclusive pipes. Never put those pipes behind a network listener. */
-export function connectWalletHost(child) {
+export function connectWalletHost(child, signal) {
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   const replies = lines[Symbol.asyncIterator]();
   const closed = once(child, 'close');
-  let cursor = 0, busy = false, failed = false, session;
+  let cursor = 0, busy = false, failed = false;
   const cancel = () => {
     failed = true;
     lines.close();
@@ -21,7 +21,9 @@ export function connectWalletHost(child) {
   const fail = () => { if (!failed) cancel(); };
   child.stdin.on('error', fail);
   child.stdout.on('error', fail);
-  closed.then(() => session?.removeEventListener('abort', cancel), fail);
+  if (signal.aborted) cancel();
+  else signal.addEventListener('abort', cancel, { once: true });
+  closed.then(() => signal.removeEventListener('abort', cancel), fail);
   async function readReply() {
     for (;;) {
       const { value, done } = await replies.next();
@@ -30,14 +32,10 @@ export function connectWalletHost(child) {
       if (value.startsWith('BAGLE ')) return JSON.parse(value.slice(6));
     }
   }
-  return async function invoke(step, data, signal) {
+  return async function invoke(step, data) {
     check(!failed && !busy && cursor < sequence.length && step === sequence[cursor]);
     signal.throwIfAborted();
-    if (!session) {
-      session = signal;
-      session.addEventListener('abort', cancel, { once: true });
-    }
-    check(session === signal && child.exitCode === null && child.signalCode === null);
+    check(child.exitCode === null && child.signalCode === null);
     busy = true;
     try {
       if (step === 'auditor') check(typeof data === 'string' && /^[a-f0-9]{128}$/.test(data));
