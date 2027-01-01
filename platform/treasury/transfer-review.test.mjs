@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { ARTIFACT, EXERCISE, PROJECT } from './index.mjs';
 import { digest } from './policy.mjs';
-import { consentRoles, journalFixture, snapshot } from './rehearsal-fixtures.mjs';
+import { consentRoles, journalFixture, receipts, snapshot } from './rehearsal-fixtures.mjs';
 import { openTransferReview } from './transfer-review.mjs';
 
 function fixture(t) {
@@ -147,6 +147,43 @@ test('an unspent cancellation cannot reassign an envelope, source or approval to
     assert.throws(() => f.review.bind(f.roles.owner, relabeled, digest(relabeled)), /fixture epoch/);
   }
   assert.equal(b.bind().state, 'bound');
+});
+
+test('a receipt cannot reuse an earlier lane’s dispatch or simulated approval after restart', t => {
+  const f = fixture(t);
+  const a = prepare(f, 'cctp');
+  a.bind();
+  const envelope = a.dispatch();
+  const { operation, direction } = a.terms;
+  const result = receipts(envelope.plan, envelope, f.now, 'delivered');
+  const observation = f.host.recordSettlement(f.roles.observer, operation, direction, result);
+  f.host.reconcile(f.roles.operator, operation, direction, observation);
+  f.now++;
+  f.reopen();
+  const b = prepare(f, 'its');
+  const approval = digest(envelope.dispatch, 'arc-approval');
+  const reused = { ...b.terms, sourceTx: approval };
+  assert.throws(() => f.review.bind(f.roles.owner, reused, digest(reused)), /simulated/);
+  b.bind();
+  b.dispatch();
+  for (const value of [approval, envelope.dispatch, envelope.message, envelope.sourceTx, envelope.destinationTx]) {
+    assert.throws(() => b.observe({ ...b.pending, sourceDigest: value }), /simulated/);
+    assert.throws(() => b.observe({ ...b.pending, evidenceDigest: value }), /simulated/);
+  }
+  assert.deepEqual(b.observe(b.pending), b.pending);
+});
+
+test('unknown plan refusals retain the trusted clock after restart', t => {
+  const f = fixture(t);
+  const cut = prepare(f, 'its');
+  cut.bind();
+  cut.dispatch();
+  f.now += 100;
+  assert.throws(() => f.review.observeOft(f.roles.observer, digest('missing'), digest('absent'), {}, new Uint8Array()), /reservation/);
+  f.reopen();
+  f.now--;
+  assert.throws(() => cut.observe(cut.pending), /backwards/);
+  assert.equal(cut.inspect().evidence, null);
 });
 
 test('an expired binding or rejected receipt cannot be retried with a rewound journal clock', t => {

@@ -58,12 +58,24 @@ export function openTransferReview({ path, principals, clock }) {
     throw error;
   }
   const selected = db.prepare(`SELECT l.root, l.leg, l.status, l.plan, l.grant_id, l.dispatch_at, l.envelope,
-      p.expires, p.roles, t.at, t.stopped, s.observed_at, s.evidence, n.lane,
+      p.expires, p.roles, t.stopped, s.observed_at, s.evidence, n.lane,
       r.terms, cut.selection, cut.reserved_at, r.review_digest, r.observation, r.observed_at AS last_seen
     FROM leg l JOIN need n ON l.root=n.root JOIN permission p ON p.id=l.grant_id AND p.plan_id=l.plan_id
     JOIN snapshot s ON s.root=l.root AND s.leg=l.leg CROSS JOIN treasury t
     LEFT JOIN transfer_selection_v1 cut ON cut.plan_id=l.plan_id
     LEFT JOIN transfer_review_v1 r ON r.plan_id=l.plan_id WHERE l.plan_id=?`);
+  const clockState = db.prepare('SELECT at FROM treasury WHERE singleton = 1');
+  const dispatches = db.prepare('SELECT envelope FROM leg WHERE envelope IS NOT NULL');
+  function excludeSimulated(values) {
+    for (const row of dispatches.iterate()) {
+      const { dispatch, sourceTx, message, destinationTx, plan } = JSON.parse(row.envelope);
+      const simulated = [dispatch, sourceTx, message, destinationTx];
+      for (const { kind } of plan.fees) {
+        if (kind.endsWith('-approval')) simulated.push(digest(dispatch, kind));
+      }
+      insist(values.every(value => !simulated.includes(value)), 'Substituted or simulated transfer coordinates.');
+    }
+  }
   const consent = db.prepare('SELECT role FROM consent WHERE permission = ? AND withdrawn = 0');
   const current = db.prepare(`SELECT 1 FROM lane_observation o WHERE lane=? AND root=? AND leg=? AND ambiguous=0
     AND NOT EXISTS (SELECT 1 FROM lane_refusal f WHERE f.lane=o.lane AND f.at >= ?)`);
@@ -83,13 +95,12 @@ export function openTransferReview({ path, principals, clock }) {
   // As in the operator, roll back the instruction, never the trusted clock.
   function instruction(planId, action) {
     const result = transact(() => {
-      const row = load(planId);
       const now = clock();
-      insist(time(now) && now >= row.at, 'Review clock has moved backwards.');
+      insist(time(now) && now >= clockState.get().at, 'Review clock has moved backwards.');
       db.prepare('UPDATE treasury SET at = ? WHERE singleton = 1').run(now);
       db.exec('SAVEPOINT review_action');
       try {
-        return { value: action(row, now) };
+        return { value: action(load(planId), now) };
       } catch (error) {
         db.exec('ROLLBACK TO review_action');
         return { error };
@@ -132,6 +143,7 @@ export function openTransferReview({ path, principals, clock }) {
       insist(approval && approval.max !== '0'
         ? hash(pinned.approvalTx) && pinned.approvalTx !== pinned.sourceTx
         : pinned.approvalTx === null, 'Unexpected or missing approval transaction.');
+      excludeSimulated([pinned.sourceTx, pinned.approvalTx, pinned.artifactDigest, pinned.laneDigest, pinned.envelopeDigest]);
       db.prepare('INSERT INTO transfer_review_v1 (plan_id,review_digest,terms) VALUES(?,?,?)')
         .run(planId, reviewDigest, JSON.stringify(pinned));
       reserveCoordinate(planId, 'envelope', pinned.envelopeDigest);
@@ -147,7 +159,6 @@ export function openTransferReview({ path, principals, clock }) {
       insist(row.envelope && row.terms && row.review_digest === reviewDigest, 'No matching dispatched review.');
       const terms = JSON.parse(row.terms), plan = JSON.parse(row.plan);
       const incoming = readObservation(row, terms, plan);
-      const envelope = JSON.parse(row.envelope);
       const prior = row.observation && JSON.parse(row.observation);
       insist(keys(incoming, [...identityFields, 'sourceTx', 'packetId', 'destinationTx', 'status', 'evidenceDigest',
         'provenance', 'externallyVerified', 'transferPass', 'sourceAt', 'destinationAt',
@@ -158,13 +169,9 @@ export function openTransferReview({ path, principals, clock }) {
         (incoming.status === 'pending' ? incoming.destinationTx === null : hash(incoming.destinationTx)) &&
         hash(incoming.sourceDigest), 'Substituted or simulated transfer coordinates.');
       const references = [terms.approvalTx, terms.sourceTx, incoming.packetId, incoming.destinationTx].filter(Boolean);
-      const simulated = [envelope.dispatch, envelope.sourceTx, envelope.message, envelope.destinationTx,
-        ...plan.fees.filter(fee => fee.kind.endsWith('-approval')).map(fee => digest(envelope.dispatch, fee.kind))];
-      const commitments = [terms.artifactDigest, terms.laneDigest, terms.envelopeDigest,
-        incoming.sourceDigest, incoming.evidenceDigest, incoming.receiptDigest];
-      insist(new Set(references).size === references.length &&
-        [...references, ...commitments].every(value => !simulated.includes(value)),
-        'Substituted or simulated transfer coordinates.');
+      insist(new Set(references).size === references.length, 'Substituted or simulated transfer coordinates.');
+      excludeSimulated([...references, terms.artifactDigest, terms.laneDigest, terms.envelopeDigest,
+        incoming.sourceDigest, incoming.evidenceDigest, incoming.receiptDigest]);
       insist(time(incoming.sourceAt) && incoming.sourceAt >= row.dispatch_at && incoming.sourceAt < row.expires &&
         incoming.sourceAt < plan.dueAt && incoming.sourceAt <= now &&
         (incoming.destinationTx === null ? incoming.destinationAt === null :

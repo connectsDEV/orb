@@ -71,6 +71,12 @@ function capture(selection, { nonce = 1n << 63n, guid = h('ab'), serial = 0 } = 
 function exactSend(selection, options) {
   const record = capture(selection, options);
   record.source.send.amountLd = selection.proposal.debit;
+  for (const tx of [record.source, record.destination]) {
+    const { payer } = selection.proposal.fees.find(fee => fee.network === tx.network);
+    const before = selection.snapshot.feeBalances[payer];
+    const after = delta(before, BigInt(tx.native.after) - BigInt(tx.native.before));
+    Object.assign(tx.native, { before, usableBefore: before, after, usableAfter: after });
+  }
   return record;
 }
 
@@ -151,6 +157,14 @@ test('journal OFT evidence must preserve the published selection, dispatch chron
     assert.throws(() => attach({ ...completed, review: substituted }), /Changed OFT snapshot/);
 
     assert.throws(() => attach(reviewed([selected])), /dust-free/);
+    for (const side of ['source', 'destination']) {
+      const mismatch = structuredClone(record);
+      for (const key of ['before', 'after', 'usableBefore', 'usableAfter']) {
+        mismatch[side].native[key] = delta(mismatch[side].native[key], 1n);
+      }
+      assert.equal(observe(selected, [selected], [mismatch]).status, 'observed');
+      assert.throws(() => attach(reviewed([selected], [mismatch])), /opening fee balance/);
+    }
     const beforeDispatch = { ...record, source: { ...record.source, at: selected.selectedAt + 49 } };
     assert.equal(observe(selected, [selected], [beforeDispatch]).status, 'observed');
     assert.throws(() => attach(reviewed([selected], [beforeDispatch])));
@@ -345,7 +359,7 @@ test('journal reverse OFT evidence requires the observed and credited original p
 
     const changed = structuredClone(forward);
     changed.destination.fees['sepolia-execution'] = '42';
-    changed.destination.native.after = changed.destination.native.usableAfter = '958';
+    changed.destination.native.after = changed.destination.native.usableAfter = delta(changed.destination.native.before, -42n);
     assert.equal(observe(returned, [original, returned], [changed, reverse]).status, 'observed');
     assert.throws(() => attach(reviewed([original, returned], [changed, reverse])));
 
