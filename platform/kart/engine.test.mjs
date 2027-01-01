@@ -81,7 +81,11 @@ test('seated driver and public spectator both lose the sealed game session', { t
   const broker = ch.options.broker;
   const tokens = new Map(['watcher', 'driver'].map(principal => [principal,
     loop.credential({ projectId, buildId, role: 'participant', principal, scope: assigned })]));
-  const options = { url: loop.url, authorize: handle => tokens.get(handle) };
+  const options = { url: loop.url, authorize(handle) {
+    const credential = tokens.get(handle);
+    tokens.delete(handle);
+    return credential;
+  } };
   assert.throws(() => broker.playerGateway(options), unavailable);
   broker.confirmCheckpoint(await host.checkpoint(assigned));
   const gateway = broker.playerGateway(options);
@@ -107,6 +111,11 @@ test('seated driver and public spectator both lose the sealed game session', { t
   }
   const spectator = await participant('watcher');
   const driver = await participant('driver');
+  const reused = new Socket(endpoint);
+  await once(reused, 'open');
+  const refused = once(reused, 'close');
+  reused.send(JSON.stringify({ op: 'authenticate', token: 'driver' }));
+  assert.equal((await refused)[0].code, 1008);
   const { result: { offerId } } = await creator.request('offer', { seatId: 'host', memberId: driver.memberId, expiresAtMs: now + 1000 });
   const { result: lease } = await driver.request('claim', { offerId });
   assert.equal(lease.seatId, 'host');
