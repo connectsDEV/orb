@@ -147,6 +147,13 @@ export async function exerciseWorkers({ leaders, store, expiresAtMs }) {
     await control(first, 'create', {}, deadline);
     requireThat(writes() === 2, 'Room creation did not commit exactly once');
 
+    const malformed = new WebSocket(first.socket);
+    sockets.push(malformed);
+    await socketStep(malformed, 'open', deadline, 'Invalid greeting');
+    await socketStep(malformed, 'close', deadline, 'Invalid greeting', () => malformed.send('{'), 1008);
+    await control(first, 'status', undefined, deadline);
+    requireThat(writes() === 2, 'Invalid greeting disturbed authority');
+
     const principal = randomUUID();
     const admission = await control(first, 'admit', { principal, expiresAtMs }, deadline);
     requireThat(typeof admission === 'string' && admission.length > 0, 'Missing participant admission');
@@ -276,7 +283,7 @@ export async function exerciseWorkers({ leaders, store, expiresAtMs }) {
     const timings = measured.writeMs.toSorted((a, b) => a - b);
     complete = true;
     return {
-      passed: true, interruptionObserved: true, staleOwnerRejected: true, resumedWithinGrace: true,
+      passed: true, interruptionObserved: true, ambiguousOwnerFenced: true, resumedWithinGrace: true,
       wakeRecovered: true, receiptReplayed: true, socketsReleased: true,
       pulses, pulseTicks, pulseWrites, lostAckWrites, takeoverWrites, alarmWrites,
       writes: measured.writes, reads: measured.reads, interruptionMs, takeoverMs, recoveryMs,

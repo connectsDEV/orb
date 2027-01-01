@@ -7,9 +7,6 @@ function objectEndpoint(url) {
   if (typeof url === 'string') {
     const local = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})\/cut$/.exec(url);
     if (local && Number(local[1]) <= 65535) return url;
-    // TLS is only the transport check. The caller must separately review the
-    // endpoint's ownership, access controls and non-reusing linearizable CAS.
-    if (/^https:\/\/[^\s@/?#\\]+(?:\/[^\s?#\\]*)?$/.test(url) && URL.canParse(url)) return new URL(url).href;
   }
   throw new TypeError('Invalid conditional object endpoint');
 }

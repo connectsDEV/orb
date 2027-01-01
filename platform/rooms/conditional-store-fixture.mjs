@@ -20,7 +20,8 @@ async function readPut(request) {
 
 // A private loopback fixture, not a hosted object provider. The SQLite CAS is
 // the only source of object state; both workers use the same HTTP endpoint.
-export async function openObjectFixture({ tokens }) {
+export async function openObjectFixture({ tokens, expiresAtMs, clock = Date.now }) {
+  if (!Number.isSafeInteger(expiresAtMs) || clock() >= expiresAtMs) throw new TypeError('Expired local fixture');
   if (!Array.isArray(tokens) || tokens.length !== 2 || !objectTokenValid(tokens[0]) || !objectTokenValid(tokens[1]) ||
       tokens[0].toLowerCase() === tokens[1].toLowerCase()) throw new TypeError('Expected two distinct object tokens');
   const grants = new Set(tokens.map(token => `Bearer ${token}`));
@@ -33,7 +34,7 @@ export async function openObjectFixture({ tokens }) {
     response.setHeader('Cache-Control', 'no-cache, no-store');
     if (request.url !== '/cut') return response.writeHead(404).end();
     const authorization = request.headersDistinct.authorization;
-    if (authorization?.length !== 1 || !grants.has(authorization[0])) {
+    if (authorization?.length !== 1 || !grants.has(authorization[0]) || clock() >= expiresAtMs) {
       return response.writeHead(401, { 'WWW-Authenticate': 'Bearer' }).end();
     }
 
@@ -70,6 +71,7 @@ export async function openObjectFixture({ tokens }) {
     failure = undefined;
     if (fault === 'before') return response.writeHead(503).end();
     const expected = match === undefined ? null : match.slice(1, -1);
+    if (clock() >= expiresAtMs) return response.writeHead(401).end();
     const version = object.compareAndSwap(expected, value);
     if (version === null) return response.writeHead(412).end();
     writeMs.push(performance.now() - started);

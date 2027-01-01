@@ -7,11 +7,33 @@ import { openObjectFixture } from './conditional-store-fixture.mjs';
 
 async function fixture(t) {
   const tokens = [randomUUID(), randomUUID()];
-  const server = await openObjectFixture({ tokens });
+  const server = await openObjectFixture({ tokens, expiresAtMs: Date.now() + 30_000 });
   t.after(() => server.close());
   const [first, second] = tokens.map(token => conditionalObject({ url: server.url, token }));
   return { ...server, first, second, tokens };
 }
+
+test('a grant that expires during PUT cannot commit or read the object', async t => {
+  const tokens = [randomUUID(), randomUUID()];
+  let time = 0;
+  const store = await openObjectFixture({ tokens, expiresAtMs: 3, clock: () => ++time });
+  t.after(() => store.close());
+  const object = conditionalObject({ url: store.url, token: tokens[0] });
+  await assert.rejects(object.compareAndSwap(null, 'uncommitted'));
+  assert.equal(time, 3);
+  assert.equal(store.metrics().writes, 0);
+  await assert.rejects(object.readVersion());
+  await assert.rejects(object.read());
+  assert.equal(store.metrics().reads, 0);
+});
+
+test('the local object grant cannot be redirected to a different origin or path', () => {
+  const token = randomUUID();
+  for (const url of ['https://example.invalid/cut', 'http://localhost:8000/cut',
+    'http://127.0.0.1:8000/cut?other', 'http://127.0.0.1:65536/cut']) {
+    assert.throws(() => conditionalObject({ url, token }), /endpoint/);
+  }
+});
 
 test('one claimant wins each conditional create and replacement across independent clients', async t => {
   const { first, second, metrics } = await fixture(t);

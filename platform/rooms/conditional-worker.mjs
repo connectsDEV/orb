@@ -3,13 +3,12 @@
 import { DurableObject } from 'cloudflare:workers';
 import { definition } from './server.mjs';
 import { MAX_MESSAGE_BYTES, ROOM_VERSION, RoomError, fields, id, int } from '../room/protocol.mjs';
-import { conditionalObject } from './conditional-object.mjs';
+import { conditionalObject, objectTokenValid } from './conditional-object.mjs';
 import { openConditionalWorkerRoom } from './recoverable-game.mjs';
 
 const scope = Object.freeze({ projectId: 'bellwake', buildId: 'bellwake-2', roomId: 'recovery' });
 const unavailable = () => new Response(null, { status: 503 });
 const denied = () => new Response(null, { status: 403 });
-const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value);
 const valid = (grant, env) => fields(grant, ['token','principal','expiresAtMs']) && grant.token === env.PLAYER &&
   id(grant.principal) && int(grant.expiresAtMs) && Date.now() < grant.expiresAtMs && grant.expiresAtMs <= Number(env.EXPIRES);
 
@@ -19,7 +18,7 @@ export default {
   async fetch(request, env) {
     const { hostname, pathname, search } = new URL(request.url);
     if (hostname !== '127.0.0.1' || search || request.headers.has('Origin') || request.headers.has('Cookie') ||
-        ![env.CONTROL, env.PLAYER, env.OBJECT].every(uuid) || new Set([env.CONTROL, env.PLAYER, env.OBJECT]).size !== 3 ||
+        ![env.CONTROL, env.PLAYER, env.OBJECT].every(objectTokenValid) || new Set([env.CONTROL, env.PLAYER, env.OBJECT]).size !== 3 ||
         !int(Number(env.EXPIRES)) || Date.now() >= Number(env.EXPIRES)) return denied();
     if (pathname === '/play') {
       if (request.method !== 'GET' || request.headers.has('Authorization') || request.headers.get('Upgrade') !== 'websocket') return denied();
@@ -56,7 +55,7 @@ export class ConditionalHost extends DurableObject {
           return sql.exec('INSERT INTO local_owner VALUES (1) ON CONFLICT DO NOTHING').rowsWritten === 1;
         })) return denied();
         const { CUT_URL, OBJECT, STAMP } = this.env;
-        if (!/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/cut$/.test(CUT_URL) || !/^[a-f0-9]{64}$/.test(STAMP)) return denied();
+        if (!/^[a-f0-9]{64}$/.test(STAMP)) return denied();
         const storage = conditionalObject({ url: CUT_URL, token: OBJECT, fetch });
         this.room = await openConditionalWorkerRoom({ scope, definition, stamp: STAMP, storage }, this.ctx.storage);
         return Response.json({ acquired: true });
@@ -104,9 +103,12 @@ export class ConditionalHost extends DurableObject {
       if (closed || this.failed) return;
       if (busy || typeof event.data !== 'string' || Buffer.byteLength(event.data) > MAX_MESSAGE_BYTES ||
           Date.now() >= Number(this.env.EXPIRES)) return server.close(1008, 'refused');
+      let message;
+      try { message = JSON.parse(event.data); }
+      catch { return server.close(1008, 'refused'); }
+      if (message === null || typeof message !== 'object' || Array.isArray(message)) return server.close(1008, 'refused');
       busy = true;
       try {
-        const message = JSON.parse(event.data);
         if (!peer) {
           if (!valid(message, this.env)) return server.close(1008, 'refused');
           const { principal, expiresAtMs } = message;

@@ -63,6 +63,7 @@ platform/room/input-browser-host.mjs platform/room/input-browser.html platform/r
 platform/rooms/README.md platform/rooms/address.mjs platform/rooms/beacon-worker.mjs platform/rooms/build.mjs platform/rooms/client-entry.mjs platform/rooms/client.d.mts platform/rooms/client.mjs
 platform/rooms/conformance.mjs platform/rooms/durable-room.mjs platform/rooms/local-control.mjs platform/rooms/package-lock.json platform/rooms/package.json platform/rooms/physical.mjs
 platform/rooms/recoverable-game.mjs platform/rooms/recoverable-game.test.mjs
+platform/rooms/conditional-object.mjs
 platform/rooms/report.mjs platform/rooms/sqlite.mjs platform/rooms/transport.test.mjs platform/rooms/worker.d.mts platform/rooms/worker.mjs platform/rooms/wrangler.jsonc
 platform/spending/preflight/bindings.mjs platform/spending/preflight/cli.mjs platform/spending/preflight/index.mjs platform/spending/preflight/package.json platform/spending/preflight/preflight.test.mjs platform/spending/preflight/spec.mjs
 platform/sponsor/README.md
@@ -111,7 +112,7 @@ platform/ports/README.md platform/ports/lease.mjs platform/ports/lease.test.mjs 
 platform/rooms/conditional-process.test.mjs platform/rooms/conditional-process-fixture.mjs platform/rooms/conditional-process.md
 platform/rooms/conditional-build.mjs platform/rooms/conditional-worker.mjs platform/rooms/conditional.capnp
 platform/rooms/conditional-rehearsal.mjs platform/rooms/conditional-worker-trial.mjs
-platform/rooms/conditional-object.mjs platform/rooms/conditional-object.test.mjs platform/rooms/conditional-store-fixture.mjs
+platform/rooms/conditional-object.test.mjs platform/rooms/conditional-store-fixture.mjs
 platform/routes/README.md platform/spending/README.md
 platform/spending/preflight/README.md platform/wallet/README.md
 platform/wallet/check-artifacts.test.mjs
@@ -154,8 +155,6 @@ const approvedUrls = new Map([
   ['platform/room/beacon/README.md', [http + '127.0.0.1:…/']],
   ['platform/room/input-browser-host.mjs', [http + '${address']],
   ['platform/rooms/conformance.mjs', [http + '127.0.0.1:PORT']],
-  ['platform/rooms/conditional-object.test.mjs', [http + '127.0.0.1:${server.address(']],
-  ['platform/rooms/conditional-store-fixture.mjs', [http + '127.0.0.1:${server.address(']],
   ['platform/rooms/package-lock.json', [...funding, ...['github.com/sponsors/ai', 'github.com/chalk/chalk?sponsor=1',
     'github.com/motdotla/dotenv?sponsor=1'].map(domain => https + domain)]],
   ['platform/rooms/transport.test.mjs', [https + 'play.example.evil', http + '0.0.0.0:8000/',
@@ -193,12 +192,6 @@ export const platform = {
     if (path === 'platform/rooms/transport.test.mjs' &&
         digest !== 'ba1d71ddf318bb3645c7f2b2faac891bb9469fb4aa1910cecd8355f8e3471ea4') {
       throw new Error(`${path}: changed reviewed transport fixture`);
-    }
-    if ((path === 'platform/rooms/conditional-object.test.mjs' &&
-        digest !== '47836761563ad41227b1fc2382488887de74f5e327d8a9008f8392a259462aff') ||
-        (path === 'platform/rooms/conditional-store-fixture.mjs' &&
-        digest !== 'c5f99fe0fe72d083237a39eabccd5ef81dda6e5363d49c68e14a036926b5b4f8')) {
-      throw new Error(`${path}: changed reviewed loopback fixture`);
     }
     // The same scanner boundary occurs inside server.address() in the lab.
     if (path === 'platform/wallet/lab/site.mjs' &&

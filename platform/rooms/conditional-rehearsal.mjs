@@ -12,13 +12,14 @@ import { exerciseWorkers } from './conditional-worker-trial.mjs';
 
 // Private, externally approved operator only. Each process gets its own
 // short-lived grants, separate disposable scratch DB and one acquisition.
-async function start({ executable, config, url, objectToken, expiresAtMs, stamp, children, directories }) {
+async function start({ executable, config, url, objectToken, expiresAtMs, stamp, children, directories, stop }) {
   const cwd = await mkdtemp(join(tmpdir(), 'bagle-conditional-'));
   directories.push(cwd);
   await mkdir(join(cwd, 'scratch'));
   const token = randomUUID(), playerToken = randomUUID();
   const env = { SystemRoot: process.env.SystemRoot, TEMP: cwd, TMP: cwd, BAGLE_OBJECT: objectToken,
     BAGLE_PLAYER: playerToken, BAGLE_CONTROL: token, BAGLE_CUT_URL: url, BAGLE_STAMP: stamp, BAGLE_EXPIRES: String(expiresAtMs) };
+  if (stop.aborted || Date.now() >= expiresAtMs) throw new Error('Local worker authority expired.');
   const child = spawn(executable, ['serve', '--control-fd=1', '--socket-addr', 'room=127.0.0.1:0',
     '--directory-path', 'scratch=' + join(cwd, 'scratch'), config, 'local'],
   { env, cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
@@ -50,7 +51,7 @@ export async function rehearseConditionalWorkers({ tools, directory, stamp, expi
   const executable = join(binaries, runtime.file);
   const config = join(await verifiedBundle(directory, stamp), 'conditional.capnp');
   const tokens = [randomUUID(), randomUUID()];
-  const store = await openObjectFixture({ tokens });
+  const store = await openObjectFixture({ tokens, expiresAtMs });
   const children = [], directories = [], leaders = [];
   const timeout = AbortSignal.timeout(Math.max(1, expiresAtMs - Date.now()));
   const stop = AbortSignal.any([timeout, signal]);
@@ -63,7 +64,7 @@ export async function rehearseConditionalWorkers({ tools, directory, stamp, expi
   try {
     for (const objectToken of tokens) {
       stop.throwIfAborted();
-      leaders.push(await start({ executable, config, url: store.url, objectToken, expiresAtMs, stamp, children, directories }));
+      leaders.push(await start({ executable, config, url: store.url, objectToken, expiresAtMs, stamp, children, directories, stop }));
     }
     stop.throwIfAborted();
     const result = await exerciseWorkers({ leaders, store, expiresAtMs });
