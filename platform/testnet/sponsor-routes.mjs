@@ -334,7 +334,7 @@ function keyedEqual(actual, expected, key) {
     row && isDeepStrictEqual(row, remaining.get(row[key])) && remaining.delete(row[key]));
 }
 
-function sameSnapshot(actual, expected) {
+export function sameSnapshot(actual, expected) {
   if (!actual?.chain || actual.version !== expected.version) return false;
   const { evidenceLedger, evidenceLedgerHash, ...chain } = actual.chain;
   const { evidenceLedger: otherLedger, evidenceLedgerHash: otherHash, ...otherChain } = expected.chain;

@@ -58,7 +58,11 @@ function checkedCut({ review, grant, prepared, database, records }) {
       applied.transactionHash === records[i].hash && applied.evidenceDigest === pin(records[i].raw) &&
       applied.amount === action.amount && applied.recipient === action.recipient);
   }
-  const retained = kind => readEvidence(database, grant.id, kind);
+  const retained = kind => {
+    const value = readEvidence(database, grant.id, kind);
+    requireReady(value !== undefined);
+    return value;
+  };
   const cut = retained('cut');
   const replay = routing.retainAllocationCut(review, records, retained('opening').raw, retained('closing').raw);
   requireMatch(pin(cut) === pin(replay));
@@ -188,8 +192,7 @@ export async function run(phase, dir, hash) {
           const raw = readJson(file('independent-opening.json'), recordLimit);
           requireMatch(pin(raw) === trusted('opening'));
           const other = validateSnapshot(review, raw);
-          const entries = snapshot => [...snapshot.entries].sort((a, b) => a.keyXdr.localeCompare(b.keyXdr));
-          requireMatch(pin(entries(opening)) === pin(entries(other)) &&
+          requireMatch(driver.sameSnapshot(opening.capture, other.capture) &&
             BigInt(other.ledger) >= BigInt(current().records[i - 1].settlement.ledger));
         }
         if (action.kind === 'release') {
