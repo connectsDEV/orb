@@ -7,7 +7,8 @@ import { ROUTE_VERSION, TESTNET, XLM_SAC, isAccount, isContract, isHash, ledgerN
 export { ROUTE_VERSION };
 const digest = text => createHash('sha256').update(text).digest('hex');
 export const routeDigest = value => digest(JSON.stringify(value));
-const source = 'synthetic-offline';
+export const ROUTE_FIXTURE_SOURCE = 'synthetic-offline';
+export const ROUTE_EXPORT_SOURCE = 'exported-testnet-rpc';
 const capability = value => value !== null && typeof value === 'object';
 const opaque = value => typeof value === 'string' && value.length > 0 && value.length <= 256 &&
   value === value.trim() && !value.includes('\0');
@@ -31,20 +32,32 @@ function insist(condition, message) {
  * fixture and absolute book path through restart.
  * None of these methods creates a transaction, requests a signature or moves XLM.
  */
-export function openSponsorRoutes({ path, approval, approvedDigest }, { creator, operator, sponsors }) {
+export function openSponsorRoutes({ path, approval, approvedDigest }, principals) {
+  insist(isAbsolute(path), 'Expected an exact offline route approval');
+  return openAllocationBook(path, approval, approvedDigest, principals, false);
+}
+
+/** Historical reconstruction only. No persistent book, signing authority or dispatch surface. */
+export function replaySponsorRoutes({ approval, approvedDigest }, principals) {
+  return openAllocationBook(':memory:', approval, approvedDigest, principals, true);
+}
+
+function openAllocationBook(path, approval, approvedDigest, { creator, operator, sponsors }, replay) {
   const encoded = JSON.stringify(approval);
-  insist(isAbsolute(path) && isHash(approvedDigest) && typeof encoded === 'string' && digest(encoded) === approvedDigest,
+  insist(isHash(approvedDigest) && typeof encoded === 'string' && digest(encoded) === approvedDigest,
     'Expected an exact offline route approval');
   const pinned = JSON.parse(encoded);
-  insist(exact(pinned, ['version', 'source', 'projectId', 'expiresAt', 'pins', 'routes', 'releases', 'captures', 'opening']) &&
-    pinned.version === ROUTE_VERSION && pinned.source === source && opaque(pinned.projectId) &&
+  const approvalKeys = ['version', 'source', 'projectId', 'expiresAt', 'pins', 'routes', 'releases', 'captures', 'opening'];
+  if (replay) approvalKeys.push('openingKeys');
+  insist(exact(pinned, approvalKeys) && pinned.version === ROUTE_VERSION &&
+    pinned.source === (replay ? ROUTE_EXPORT_SOURCE : ROUTE_FIXTURE_SOURCE) && opaque(pinned.projectId) &&
     Number.isSafeInteger(pinned.expiresAt) && pinned.expiresAt > 0, 'Invalid offline route approval');
-  const { projectId, expiresAt, pins, routes, releases, captures, opening } = pinned;
+  const { projectId, expiresAt, pins, routes, releases, captures, opening, openingKeys } = pinned;
   insist(exact(pins, ['receivingContract', 'authority', 'receiverCodeHash', 'resetAnchor']) &&
     isContract(pins.receivingContract) && pins.receivingContract !== XLM_SAC && isAccount(pins.authority) &&
     isHash(pins.receiverCodeHash) && exact(pins.resetAnchor, ['ledger', 'ledgerHash']) &&
     ledgerNumber(pins.resetAnchor.ledger) && isHash(pins.resetAnchor.ledgerHash) &&
-    Array.isArray(captures) && captures.every(isHash) && isHash(opening) &&
+    Array.isArray(captures) && captures.every(isHash) && isHash(opening) && (!replay || Array.isArray(openingKeys)) &&
     capability(creator) && capability(operator) && creator !== operator && sponsors instanceof Map &&
     Array.isArray(routes) && routes.length > 0 && Array.isArray(releases), 'Invalid offline route configuration');
   const actors = new Map(sponsors);
@@ -60,11 +73,11 @@ export function openSponsorRoutes({ path, approval, approvedDigest }, { creator,
     'Invalid or reused sponsor deposit route');
     const campaign = JSON.stringify([route.gameId, route.campaignId]);
     insist((fundingSources.get(route.source) ?? route.sponsorId) === route.sponsorId &&
-      (campaigns.get(campaign) ?? route.treasury) === route.treasury &&
+      (replay || (campaigns.get(campaign) ?? route.treasury) === route.treasury) &&
       (releaseRoutes.get(route.treasuryRouteId) ?? route.treasury) === route.treasury &&
       (treasuries.get(route.treasury) ?? route.treasuryRouteId) === route.treasuryRouteId, 'Ambiguous sponsor or treasury binding');
     fundingSources.set(route.source, route.sponsorId);
-    campaigns.set(campaign, route.treasury);
+    if (!replay) campaigns.set(campaign, route.treasury);
     releaseRoutes.set(route.treasuryRouteId, route.treasury);
     treasuries.set(route.treasury, route.treasuryRouteId);
     byTag.set(route.routeId, { ...route, projectId });
@@ -140,7 +153,7 @@ export function openSponsorRoutes({ path, approval, approvedDigest }, { creator,
   };
   const operating = actor => insist(actor === operator, 'Route operator authority required');
   function running() {
-    insist(Date.now() < expiresAt && !sql('SELECT stopped FROM w_route_epoch_v2 WHERE epoch = ?').get(epoch).stopped,
+    insist((replay || Date.now() < expiresAt) && !sql('SELECT stopped FROM w_route_epoch_v2 WHERE epoch = ?').get(epoch).stopped,
       'Route fixture is stopped or expired');
   }
   function requireIssued(tag, active = true) {
@@ -154,7 +167,7 @@ export function openSponsorRoutes({ path, approval, approvedDigest }, { creator,
   function evidence(capture, matches = hash => approvedCaptures.has(hash)) {
     const encoded = JSON.stringify(capture);
     const hash = typeof encoded === 'string' ? digest(encoded) : null;
-    insist(hash && matches(hash), 'Capture is not an approved offline fixture');
+    insist(hash && matches(hash), replay ? 'Capture is not independently pinned' : 'Capture is not an approved offline fixture');
     return { hash, capture: JSON.parse(encoded) };
   }
   function record(transfer, evidenceDigest, kind, owner) {
@@ -299,12 +312,15 @@ export function openSponsorRoutes({ path, approval, approvedDigest }, { creator,
     // stops new work but preserves uncertain reservations for later confirmation.
     reconcile(actor, baseline, snapshot) {
       operating(actor);
-      const start = readRouteBalances(pins, evidence(baseline, hash => hash === opening).capture, treasuries.keys());
+      const start = readRouteBalances(pins, evidence(baseline, hash => hash === opening).capture, treasuries.keys(), { openingKeys });
       const current = readRouteBalances(pins, evidence(snapshot).capture, treasuries.keys());
-      insist(start.ledger === pins.resetAnchor.ledger, 'Opening balance does not match the reset anchor');
+      insist(replay ? BigInt(start.ledger) > BigInt(pins.resetAnchor.ledger) &&
+        BigInt(current.ledger) > BigInt(start.ledger) : start.ledger === pins.resetAnchor.ledger,
+      'Opening balance does not match the reset anchor');
       return atomic(() => {
-        const { tip } = sql('SELECT MAX(ledger) AS tip FROM w_event_v2 WHERE epoch = ?').get(epoch);
+        const { first, tip } = sql('SELECT MIN(ledger) AS first, MAX(ledger) AS tip FROM w_event_v2 WHERE epoch = ?').get(epoch);
         insist(Number(current.ledger) >= (tip ?? 0), 'Balance snapshot predates recorded transfers');
+        insist(!replay || first === null || first > Number(start.ledger), 'Opening balance snapshot follows a recorded transfer');
         const received = new Map();
         let unreserved = 0n, reserved = 0n;
         for (const row of sql('SELECT * FROM w_route_v2 WHERE epoch = ?').iterate(epoch)) {

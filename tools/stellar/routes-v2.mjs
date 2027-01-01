@@ -79,13 +79,21 @@ function treasuryKey(treasury) {
 }
 
 /** Decode a single ledger cut of the pooled SAC balance and each recipient's classic XLM balance. */
-export function readRouteBalances(pins, capture, treasuries) {
+export function readRouteBalances(pins, capture, treasuries, { openingKeys } = {}) {
   const chain = chainFor(pins, capture);
   const pool = poolKey(pins.receivingContract);
   const poolKeyXdr = xdr.LedgerKey.contractData(pool).toXDR('base64');
   const expected = new Map([[poolKeyXdr, null]]);
   for (const treasury of treasuries) expected.set(xdr.LedgerKey.account(treasuryKey(treasury)).toXDR('base64'), treasury);
-  requireEvidence(Array.isArray(capture.entries) && capture.entries.length === expected.size, 'incomplete balance snapshot');
+  // A newly deployed receiver need not have a SAC balance entry yet. This exception
+  // applies only to a reviewed opening read with the exact requested keys.
+  const openingRead = openingKeys !== undefined;
+  if (openingRead) {
+    requireEvidence(Array.isArray(openingKeys) && openingKeys.length === expected.size &&
+      new Set(openingKeys).size === expected.size && openingKeys.every(key => expected.has(key)), 'unexpected opening query keys');
+  }
+  requireEvidence(Array.isArray(capture.entries) && (capture.entries.length === expected.size ||
+    (openingRead && capture.entries.length === expected.size - 1)), 'incomplete balance snapshot');
   let pooledStroops;
   const balances = new Map();
   for (const { keyXdr, entryXdr, lastModifiedLedger } of capture.entries) {
@@ -102,5 +110,7 @@ export function readRouteBalances(pins, capture, treasuries) {
       balances.set(treasury, data.value.balance);
     }
   }
-  return { ledger: chain.evidenceLedger, pool: pooledStroops, treasuries: balances };
+  requireEvidence(expected.size === 0 || (openingRead && expected.size === 1 && expected.has(poolKeyXdr)),
+    'missing treasury balance');
+  return { ledger: chain.evidenceLedger, pool: pooledStroops ?? 0n, treasuries: balances };
 }

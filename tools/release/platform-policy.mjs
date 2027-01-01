@@ -106,6 +106,16 @@ platform/releases/README.md platform/renderers/README.md platform/tournament/REA
 
 // Game-specific private overlays and internal research are never kit distribution inputs.
 const excluded = new Set(`
+platform/testnet/operator.mjs platform/testnet/operator.test.mjs platform/testnet/authorization.mjs
+platform/testnet/identities.ps1 platform/testnet/signer.mjs platform/testnet/signer.test.mjs
+platform/testnet/stellar.mjs platform/testnet/stellar.test.mjs platform/testnet/journal.mjs platform/testnet/journal.test.mjs
+platform/testnet/audit.mjs platform/testnet/audit.test.mjs platform/testnet/sponsor-routes.mjs platform/testnet/sponsor-routes.test.mjs
+platform/testnet/hybrid-approval.mjs platform/testnet/hybrid-approval.test.mjs platform/testnet/shared-fleet.mjs platform/testnet/shared-fleet.test.mjs
+platform/testnet/confidential-wallet.mjs platform/testnet/confidential-wallet.test.mjs platform/testnet/metered-play.mjs platform/testnet/metered-play.test.mjs
+platform/testnet/sponsor-treasury.mjs platform/testnet/sponsor-treasury.test.mjs
+platform/testnet/treasury/cctp.mjs platform/testnet/treasury/oft.mjs platform/testnet/treasury/its.mjs
+platform/testnet/treasury/cctp.test.mjs platform/testnet/treasury/oft.test.mjs platform/testnet/treasury/its.test.mjs
+platform/testnet/guarded-markets.mjs platform/testnet/guarded-markets.test.mjs platform/testnet/prepare-market.mjs platform/testnet/prepare-market.test.mjs
 platform/contributors/README.md platform/fleet/audit/README.md platform/market/README.md platform/metering/README.md
 platform/kart/README.md platform/kart/LICENSE.upstream platform/kart/kart-controls.patch platform/kart/native-input.gd
 platform/kart/authority.gd platform/kart/engine.mjs platform/kart/engine.test.mjs

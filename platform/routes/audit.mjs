@@ -1,4 +1,4 @@
-import { routeDigest, ROUTE_VERSION } from './index.mjs';
+import { routeDigest, ROUTE_VERSION, ROUTE_FIXTURE_SOURCE, ROUTE_EXPORT_SOURCE } from './index.mjs';
 import { isAccount, isContract, isHash, ledgerNumber, readRouteBalances, readRouteDeposit, readRouteRelease,
   uint, XLM_SAC } from '../../tools/stellar/routes-v2.mjs';
 
@@ -40,8 +40,10 @@ function pinned(value, digest) {
 /** Compare one complete SDK allocation cut to an independently pinned offline manifest and ledger evidence. */
 export function auditSponsorRoutes({ manifest, approvedDigest, opening, closing, captures, allocations }) {
   const plan = pinned(manifest, approvedDigest);
-  const { projectId, pins, routes, deposits, releases } = plan;
-  requireAudit(plan.version === ROUTE_AUDIT_VERSION && plan.source === 'synthetic-offline' &&
+  const { projectId, pins, routes, deposits, releases, openingKeys } = plan;
+  const live = plan.source === ROUTE_EXPORT_SOURCE;
+  requireAudit(plan.version === ROUTE_AUDIT_VERSION &&
+    (live ? Array.isArray(openingKeys) : plan.source === ROUTE_FIXTURE_SOURCE && openingKeys === undefined) &&
     plan.routeVersion === ROUTE_VERSION && id(projectId) && isContract(pins?.receivingContract) &&
     pins.receivingContract !== XLM_SAC && isAccount(pins.authority) && isHash(pins.receiverCodeHash) &&
     ledgerNumber(pins.resetAnchor?.ledger) && isHash(pins.resetAnchor.ledgerHash) &&
@@ -58,11 +60,13 @@ export function auditSponsorRoutes({ manifest, approvedDigest, opening, closing,
     treasuries.set(route.treasury, 0n);
   }
 
-  const start = readRouteBalances(pins, pinned(opening, plan.openingDigest), treasuries.keys());
+  const openingCapture = pinned(opening, plan.openingDigest);
+  const start = readRouteBalances(pins, openingCapture, treasuries.keys(), { openingKeys });
   const closingCapture = pinned(closing, plan.closingDigest);
   const end = readRouteBalances(pins, closingCapture, treasuries.keys());
-  requireAudit(start.ledger === pins.resetAnchor.ledger, 'opening cut does not match the reset anchor');
-  const ledgerHashes = new Map([[start.ledger, pins.resetAnchor.ledgerHash], [end.ledger, closingCapture.chain.evidenceLedgerHash]]);
+  requireAudit(live ? Number(start.ledger) > Number(pins.resetAnchor.ledger) && Number(end.ledger) > Number(start.ledger) :
+    start.ledger === pins.resetAnchor.ledger, 'opening cut does not match the reset anchor');
+  const ledgerHashes = new Map([[start.ledger, openingCapture.chain.evidenceLedgerHash], [end.ledger, closingCapture.chain.evidenceLedgerHash]]);
 
   const expectedCaptures = new Map(), releaseIds = new Set();
   for (const deposit of deposits) {

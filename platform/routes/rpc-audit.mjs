@@ -1,10 +1,10 @@
 import { createRequire } from 'node:module';
 import { auditSponsorRoutes, ROUTE_AUDIT_VERSION } from './audit.mjs';
-import { routeDigest, ROUTE_VERSION } from './index.mjs';
+import { routeDigest, ROUTE_VERSION, ROUTE_FIXTURE_SOURCE, ROUTE_EXPORT_SOURCE } from './index.mjs';
 import { TESTNET, XLM_SAC, isAccount, isContract, isHash, ledgerNumber } from '../../tools/stellar/routes-v2.mjs';
 import { captureKeys, captureTransaction, validateObservation } from '../../tools/stellar/xdr.mjs';
 
-const { hash, xdr } = createRequire(new URL('../../tools/stellar/package.json', import.meta.url))('@stellar/stellar-sdk');
+const { Address, hash, xdr } = createRequire(new URL('../../tools/stellar/package.json', import.meta.url))('@stellar/stellar-sdk');
 
 export const ROUTE_RPC_AUDIT_VERSION = 'bagle/sponsor-routes/rpc-audit/v1';
 const eventId = /^(\d{19})-(\d{10})$/;
@@ -140,12 +140,25 @@ function readEvents(reply, ledger, closeTime, times, contractId = XLM_SAC) {
   });
 }
 
+function checkReceiverRoutes(encoded, routes) {
+  const instance = canonicalXdr(xdr.LedgerEntryData, encoded, 'receiver instance').value.val.value;
+  const configs = instance.storage.filter(({ key }) => key.type === 'scvSymbol' && key.value === 'config');
+  const fields = configs.length === 1 && configs[0].val.type === 'scvMap' ? configs[0].val.value : [];
+  const mappings = fields.filter(({ key }) => key.type === 'scvSymbol' && key.value === 'routes');
+  const approved = new Map(routes.map(({ treasuryRouteId, treasury }) => [treasuryRouteId, treasury]));
+  const actual = mappings.length === 1 && mappings[0].val.type === 'scvMap' ? mappings[0].val.value : [];
+  requireEvidence(approved.size === routes.length && actual.length === approved.size && actual.every(({ key, val }) =>
+    key.type === 'scvU64' && val.type === 'scvAddress' &&
+    approved.get(key.value.toString()) === Address.fromScAddress(val.value).toString() && approved.delete(key.value.toString())),
+  'receiver treasury map differs from the reviewed routes');
+}
+
 /** Compare an immutable raw JSON-RPC export with a separately pinned review and the existing allocation audit. */
 export function auditRouteRpcExport({ archive, review, reviewDigest, manifest, allocations }) {
   requireEvidence(object(review) && isHash(reviewDigest) && routeDigest(review) === reviewDigest,
     'review differs from the independent review pin');
   requireEvidence(review.version === ROUTE_RPC_AUDIT_VERSION &&
-    (review.source === 'local-fixture' || review.source === 'exported-testnet-rpc') &&
+    (review.source === 'local-fixture' || review.source === ROUTE_EXPORT_SOURCE) &&
     typeof review.candidateRevision === 'string' && revision.test(review.candidateRevision) &&
     typeof review.captureRef === 'string' && review.captureRef.length > 0 && review.captureRef.length <= 256 &&
     review.captureRef.trim() === review.captureRef && /^[^\u0000-\u001f\u007f]+$/u.test(review.captureRef), 'invalid review provenance');
@@ -154,8 +167,11 @@ export function auditRouteRpcExport({ archive, review, reviewDigest, manifest, a
   requireEvidence(object(manifest) && isHash(review.auditManifestDigest) && routeDigest(manifest) === review.auditManifestDigest,
     'allocation manifest differs from the review');
   const { pins, routes, deposits, releases } = manifest;
+  const live = manifest.source === ROUTE_EXPORT_SOURCE;
   requireEvidence(manifest.version === ROUTE_AUDIT_VERSION && manifest.routeVersion === ROUTE_VERSION &&
-    manifest.source === 'synthetic-offline' && isContract(pins?.receivingContract) && pins.receivingContract !== XLM_SAC &&
+    (live ? review.source === ROUTE_EXPORT_SOURCE && Array.isArray(archive.openingKeys) &&
+      routeDigest(archive.openingKeys) === routeDigest(manifest.openingKeys) && review.protocol === 30 :
+      manifest.source === ROUTE_FIXTURE_SOURCE) && isContract(pins?.receivingContract) && pins.receivingContract !== XLM_SAC &&
     isAccount(pins.authority) && isHash(pins.receiverCodeHash) && ledgerNumber(pins.resetAnchor?.ledger) &&
     isHash(pins.resetAnchor.ledgerHash) && Array.isArray(routes) && Array.isArray(deposits) && Array.isArray(releases),
   'invalid allocation evidence manifest');
@@ -167,6 +183,7 @@ export function auditRouteRpcExport({ archive, review, reviewDigest, manifest, a
   function ledgerAt(sequence) {
     const entry = ledgers.get(sequence);
     requireEvidence(entry, 'missing ledger anchor for transaction or snapshot');
+    requireEvidence(!live || entry.protocol === review.protocol, 'reviewed ledger protocol changed');
     usedLedgers.add(sequence);
     return entry;
   }
@@ -188,8 +205,9 @@ export function auditRouteRpcExport({ archive, review, reviewDigest, manifest, a
     }) };
   }
   const opening = readSnapshot(archive.opening), closing = readSnapshot(archive.closing);
-  const closingLedger = Number(closing.chain.evidenceLedger);
-  requireEvidence(Number(opening.chain.evidenceLedger) === reset && closingLedger > reset, 'invalid opening or closing ledger cut');
+  const openingLedger = Number(opening.chain.evidenceLedger), closingLedger = Number(closing.chain.evidenceLedger);
+  requireEvidence((live ? openingLedger > reset : openingLedger === reset) && closingLedger > openingLedger,
+    'invalid opening or closing ledger cut');
 
   const routesById = new Map(routes.map(route => [route?.routeId, route]));
   const expected = new Map();
@@ -224,7 +242,7 @@ export function auditRouteRpcExport({ archive, review, reviewDigest, manifest, a
     requireEvidence(!seen.has(rpcTx.txHash), 'transaction reply replay');
     seen.add(rpcTx.txHash);
     const ledger = ledgerAt(pin.ledger);
-    requireEvidence(rpcTx.ledger === pin.ledger && pin.ledger > reset && pin.ledger <= closingLedger &&
+    requireEvidence(rpcTx.ledger === pin.ledger && pin.ledger > openingLedger && pin.ledger <= closingLedger &&
       ledger.hash === pin.ledgerHash && rpcTx.createdAt === String(ledger.closeTime), 'transaction reply differs from its reviewed ledger');
     checkHistory(rpcTx, pin.ledger, 'getTransaction', times);
     const events = readEvents(record.events, pin.ledger, ledger.closeTime, times);
@@ -247,10 +265,11 @@ export function auditRouteRpcExport({ archive, review, reviewDigest, manifest, a
     // The trusted deposit readers check either equality or inequality with the selected treasury tag.
     // Here the tag selects the receiver's treasury config; the allocation audit separately binds the actual W tag.
     const stage = kind === 'release' ? kind : row.routeId === treasuryRouteId ? 'deposit-a' : 'deposit-b';
-    const [, codeKey] = captureKeys(receiver, stage);
+    const [instanceKey, codeKey] = captureKeys(receiver, stage);
     requireEvidence(entries.some(entry => entry.keyXdr === codeKey && Number(entry.lastModifiedLedger) <= pin.ledger),
       'receiver code snapshot is missing or newer than the transaction');
     validateObservation(receiver, stage, capture);
+    if (live) checkReceiverRoutes(entries.find(entry => entry.keyXdr === instanceKey).entryXdr, routes);
     requireEvidence(routeDigest(capture) === pin.captureDigest, 'normalized transfer differs from the reviewed allocation evidence');
     observed.set(rpcTx.txHash, { ledger: pin.ledger, ledgerHash: ledger.hash, applicationOrder: rpcTx.applicationOrder,
       operationIndex, eventIndex, feeStroops: transaction.feeStroops });
