@@ -435,7 +435,8 @@ test('a draft journal needs its original verified publication again and then fen
       BEGIN
         DELETE FROM transfer_its_publication_v1 WHERE root=OLD.root AND leg=OLD.leg;
       END;
-      DROP TABLE transfer_its_observation_v1;`);
+      DROP VIEW transfer_its_current_v2;
+      DROP TABLE transfer_its_observation_v2;`);
   } finally {
     old.close();
   }
@@ -447,6 +448,31 @@ test('a draft journal needs its original verified publication again and then fen
   f.reopen();
   assert.throws(transfer.dispatch, /Bound transfer selection/);
   assert.equal(transfer.inspect().journalStatus, 'reserved');
+});
+
+test('a legacy flow-only digest cannot authorize dispatch or poison verification of the original deployment', t => {
+  const f = book(t, true);
+  const state = itsSnapshot(f.now), proof = offlineCapture(f.now);
+  const publish = () => f.review.publishItsPreflight(f.roles.observer, state, proof);
+  const pinned = publish();
+  const transfer = reserveReviewed(f, state, pinned);
+  transfer.bind();
+  const old = new DatabaseSync(f.path);
+  try {
+    old.exec(`DROP VIEW transfer_its_current_v2;
+      DROP TABLE transfer_its_observation_v2;
+      CREATE TABLE transfer_its_observation_v1 (
+        singleton INTEGER PRIMARY KEY CHECK(singleton = 1), at INTEGER NOT NULL, state_digest TEXT NOT NULL
+      ) STRICT;`);
+    old.prepare('INSERT INTO transfer_its_observation_v1 VALUES (1, ?, ?)').run(state.at, digest('flow-only'));
+  } finally {
+    old.close();
+  }
+  f.reopen();
+  assert.throws(transfer.dispatch, /Bound transfer selection/);
+  assert.deepEqual(publish(), pinned);
+  f.reopen();
+  assert.equal(transfer.dispatch().planId, transfer.terms.planId);
 });
 
 test('entry order can vary but contradictory deployment lifetimes at one ledger fence the lane', t => {

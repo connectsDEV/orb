@@ -46,9 +46,15 @@ function installReview(db) {
   CREATE TABLE IF NOT EXISTS transfer_its_selection_v1 (
     plan_id TEXT PRIMARY KEY REFERENCES leg(plan_id) ON UPDATE CASCADE, publication TEXT NOT NULL
   ) STRICT;
-  CREATE TABLE IF NOT EXISTS transfer_its_observation_v1 (
-    singleton INTEGER PRIMARY KEY CHECK(singleton = 1), at INTEGER NOT NULL, state_digest TEXT NOT NULL
+  -- V1 did not bind deployment entries. Never infer a new state digest from
+  -- the old hash or its timestamp; retain original pins for verified replay.
+  DROP TABLE IF EXISTS transfer_its_observation_v1;
+  CREATE TABLE IF NOT EXISTS transfer_its_observation_v2 (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1), at INTEGER NOT NULL,
+    state_digest TEXT NOT NULL, publication TEXT NOT NULL
   ) STRICT;
+  CREATE VIEW IF NOT EXISTS transfer_its_current_v2 AS
+    SELECT p.*, o.at FROM transfer_its_publication_v1 p JOIN transfer_its_observation_v2 o USING(publication);
   -- A previous draft invalidated only changed balance bytes. Replace it in
   -- the installation transaction, even for a journal opened by a second host.
   DROP TRIGGER IF EXISTS transfer_its_clear_v1;
@@ -64,9 +70,8 @@ function installReview(db) {
         SELECT 1 FROM transfer_selection_v1 cut JOIN snapshot s
           ON s.root=OLD.root AND s.leg=OLD.leg AND s.evidence=cut.selection
         WHERE cut.plan_id=OLD.plan_id AND (json_extract(OLD.plan, '$.lane') <> 'its' OR EXISTS (
-          SELECT 1 FROM transfer_its_selection_v1 i JOIN transfer_its_publication_v1 p USING(publication)
-          JOIN transfer_its_observation_v1 o ON o.at=s.observed_at
-          WHERE i.plan_id=OLD.plan_id AND p.root=OLD.root AND p.leg=OLD.leg)))
+          SELECT 1 FROM transfer_its_selection_v1 i JOIN transfer_its_current_v2 p USING(publication)
+          WHERE i.plan_id=OLD.plan_id AND p.root=OLD.root AND p.leg=OLD.leg AND p.at=s.observed_at)))
   BEGIN
     SELECT RAISE(ABORT, 'Bound transfer selection has been superseded.');
   END;`);
@@ -129,8 +134,7 @@ export function openTransferReview({ path, principals, clock }) {
     JOIN snapshot s ON s.root=l.root AND s.leg=l.leg CROSS JOIN treasury t
     LEFT JOIN transfer_selection_v1 cut ON cut.plan_id=l.plan_id
     LEFT JOIN transfer_its_selection_v1 its ON its.plan_id=l.plan_id
-    LEFT JOIN transfer_its_publication_v1 pub ON pub.root=l.root AND pub.leg=l.leg AND pub.publication=its.publication
-      AND EXISTS (SELECT 1 FROM transfer_its_observation_v1 WHERE at=s.observed_at)
+    LEFT JOIN transfer_its_current_v2 pub ON pub.root=l.root AND pub.leg=l.leg AND pub.publication=its.publication AND pub.at=s.observed_at
     LEFT JOIN transfer_review_v1 r ON r.plan_id=l.plan_id WHERE l.plan_id=?`);
   const clockState = db.prepare('SELECT at FROM treasury WHERE singleton = 1');
   const dispatches = db.prepare('SELECT envelope FROM leg WHERE envelope IS NOT NULL');
@@ -222,7 +226,7 @@ export function openTransferReview({ path, principals, clock }) {
       const latest = db.prepare(`SELECT observed_at, ambiguous FROM lane_observation JOIN snapshot USING(root, leg)
         WHERE lane='its'`).get();
       insist(!latest || latest.observed_at <= at, 'Treasury evidence must advance.');
-      const prior = db.prepare('SELECT at, state_digest FROM transfer_its_observation_v1 WHERE singleton=1').get();
+      const prior = db.prepare('SELECT at, state_digest FROM transfer_its_observation_v2 WHERE singleton=1').get();
       let ambiguous = prior?.at === at && prior.state_digest !== stateDigest;
       if (latest?.observed_at === at) {
         ambiguous ||= !!latest.ambiguous;
@@ -243,8 +247,10 @@ export function openTransferReview({ path, principals, clock }) {
       // Only this transaction may restore an unchanged reviewed publication.
       const previous = db.prepare(`SELECT publication FROM transfer_its_publication_v1
         WHERE root=? AND leg=? AND lane_digest=? AND artifact_digest=?`).get(operation, direction, laneDigest, artifactDigest);
-      db.prepare(`INSERT INTO transfer_its_observation_v1 VALUES (1, ?, ?) ON CONFLICT(singleton)
-        DO UPDATE SET at=excluded.at, state_digest=excluded.state_digest WHERE at<excluded.at`).run(at, stateDigest);
+      const publication = previous?.publication ?? randomUUID();
+      db.prepare(`INSERT INTO transfer_its_observation_v2 VALUES (1, ?, ?, ?) ON CONFLICT(singleton)
+        DO UPDATE SET publication=excluded.publication, at=excluded.at, state_digest=excluded.state_digest`)
+        .run(at, stateDigest, publication);
       db.prepare(`INSERT INTO snapshot VALUES (?, ?, ?, ?) ON CONFLICT(root, leg)
         DO UPDATE SET observed_at=excluded.observed_at, evidence=excluded.evidence`)
         .run(operation, direction, at, JSON.stringify(bounded));
@@ -252,7 +258,7 @@ export function openTransferReview({ path, principals, clock }) {
         DO UPDATE SET root=excluded.root, leg=excluded.leg, ambiguous=excluded.ambiguous`)
         .run(operation, direction, Number(ambiguous));
       db.prepare('INSERT INTO transfer_its_publication_v1 VALUES (?, ?, ?, ?, ?)')
-        .run(operation, direction, previous?.publication ?? randomUUID(), laneDigest, artifactDigest);
+        .run(operation, direction, publication, laneDigest, artifactDigest);
       return { ...status, operation, laneDigest, artifactDigest };
     }, fence);
   }
