@@ -5,9 +5,9 @@ import { comparePayer, readPayerCut } from './payer.mjs';
 import { fixtureStatement } from './payer-fixture.mjs';
 import { checkRoutes } from './routes.mjs';
 import { fundReleasedAllocation } from './funding.mjs';
-import { openFixtureWorker } from './worker-protocol.mjs';
+import { openFixtureWorker, openTrialWorker } from './worker-protocol.mjs';
 
-export async function checkService(lifetime, pins, cpu) {
+export async function checkService(lifetime, pins, cpu, trialKey) {
   const plan = pins.parameters;
   const f = await exercise(lifetime, undefined, { fund: false });
   const { player, sponsor, operator, provider, signer, observer } = f.roles;
@@ -51,13 +51,21 @@ export async function checkService(lifetime, pins, cpu) {
   assert.equal(beforeService.funded, true);
   assert.equal(beforeService.stopped, false);
   await assert.rejects(f.service.issue(operator, { ...first, generation: 'another-generation' }), /Substituted/);
-  const workers = [openFixtureWorker(lifetime, f, cpu), openFixtureWorker(lifetime, f, cpu)];
-  const racing = await Promise.allSettled(workers.map(worker => worker.first()));
-  assert.equal(racing.filter(result => result.status === 'fulfilled').length, 1);
-  assert.match(racing.find(result => result.status === 'rejected').reason.message, /obligation already claimed/);
-  const winner = racing.findIndex(result => result.status === 'fulfilled');
-  const worker = workers[winner];
-  const { step: one, report } = racing[winner].value;
+  const native = trialKey !== undefined;
+  let worker, initial;
+  if (native) {
+    worker = openTrialWorker(lifetime, f, cpu, trialKey);
+    initial = await worker.first();
+  } else {
+    const workers = [openFixtureWorker(lifetime, f, cpu), openFixtureWorker(lifetime, f, cpu)];
+    const racing = await Promise.allSettled(workers.map(worker => worker.first()));
+    assert.equal(racing.filter(result => result.status === 'fulfilled').length, 1);
+    assert.match(racing.find(result => result.status === 'rejected').reason.message, /obligation already claimed/);
+    const winner = racing.findIndex(result => result.status === 'fulfilled');
+    worker = workers[winner];
+    initial = racing[winner].value;
+  }
+  const { step: one, report } = initial;
   assert.throws(() => f.service.observe(player, one, report), /role/);
   assert.throws(() => f.service.observe(provider, one, { ...report, mode: 'final-total' }), /incremental/);
   assert.throws(() => f.service.observe(provider, one, { ...report, servedModel: 'substituted-model' }), /binding/);
@@ -130,7 +138,7 @@ export async function checkService(lifetime, pins, cpu) {
   return { funding, routeCut: route.routeCut, routing: { approvalSha256: route.approvalSha256, rpc: route.rpc, ...route.audit },
     payer, offer: beforeService,
     report: closed, observations, observationsSha256, statement, statementSha256, payerComparison, game, independentProof, workerEvidence,
-    refusals: [...route.refusals, 'missing-player-consent', 'wrong-generation', 'duplicate-concurrent-chunk', 'untrusted-meter',
+    refusals: [...route.refusals, 'missing-player-consent', 'wrong-generation', ...native ? [] : ['duplicate-concurrent-chunk'], 'untrusted-meter',
       'final-only-usage', 'wrong-model', 'unknown-authorization-no-retry', 'unknown-effect-no-retry', 'stale-result', 'late-after-stop',
       'unpriced-not-collectible', 'return-before-close'] };
 }

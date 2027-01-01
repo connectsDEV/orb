@@ -45,6 +45,7 @@ platform/metering/preflight/cpu.json platform/metering/preflight/index.mjs platf
 platform/local-artifacts.mjs platform/metering/preflight/staging.mjs platform/metering/preflight/compiled.mjs
 platform/metering/preflight/model.mjs platform/metering/preflight/model.test.mjs
 platform/metering/preflight/trial.mjs platform/metering/preflight/trial.test.mjs
+platform/metering/preflight/native-trial.mjs platform/metering/preflight/trial-journal.mjs platform/metering/preflight/native-trial.test.mjs
 platform/metering/preflight/funding.mjs platform/metering/preflight/funding.test.mjs
 platform/metering/preflight/payer.mjs platform/metering/preflight/payer-fixture.mjs platform/metering/preflight/payer.test.mjs
 platform/metering/preflight/route-cut.mjs platform/metering/preflight/replay.mjs platform/metering/preflight/replay.test.mjs

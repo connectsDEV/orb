@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
+import { takeNativeTrial } from './native-trial.mjs';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { delta, first, next } from '../../service-evidence/exercise.mjs';
@@ -60,7 +62,7 @@ function authorizationCut(row) {
 
 /** Check the saved redacted cuts against the independently reconciled service
  * book. These are worker-reported counters, not out-of-process observations. */
-export function verifyWorkerEvidence(evidence, book) {
+export function verifyWorkerEvidence(evidence, book, native) {
   const rows = book.steps.slice(0, 2);
   const trace = [];
   for (const cut of cuts) {
@@ -78,15 +80,18 @@ export function verifyWorkerEvidence(evidence, book) {
       promptTokens === String(promptIds) && outputTokens === String(outputIds), 'unmatched worker authorization');
     return authorizationCut(row);
   });
-  requireWorker(isDeepStrictEqual(evidence, { source, channel, steps: trial, trace, authorizationCuts }), 'substituted worker evidence');
-  return { source, authorizationPauses: authorizationCuts.length, authorizedStroops: authorizationCuts.at(-1).cumulativeStroops,
+  const origin = native ? { source: 'native-worker-reported', native } : { source };
+  requireWorker(isDeepStrictEqual(evidence, { ...origin, channel, steps: trial, trace, authorizationCuts }), 'substituted worker evidence');
+  return { ...origin, authorizationPauses: authorizationCuts.length, authorizedStroops: authorizationCuts.at(-1).cumulativeStroops,
     observedPhysicalPause: false };
 }
 
-/** The only process factory: the fixed first-party inert wire peer. */
 export function openFixtureWorker(lifetime, f, cpu) {
-  return openWorkerHost(lifetime, f, cpu, () =>
-    spawn(process.execPath, [program], { stdio: ['pipe', 'pipe', 'ignore'], env: {}, windowsHide: true }));
+  return openWorkerHost(lifetime, f, cpu);
+}
+
+export function openTrialWorker(lifetime, f, cpu, key) {
+  return openWorkerHost(lifetime, f, cpu, takeNativeTrial(key));
 }
 
 function lostReply() {
@@ -94,9 +99,7 @@ function lostReply() {
   return new Error('Offline worker: invalid or lost pipe reply.');
 }
 
-// These host transitions use the compiled worker wire profile over inherited
-// pipes. This checkout deliberately supplies only the inert process factory.
-function openWorkerHost(lifetime, f, cpu, connect) {
+function openWorkerHost(lifetime, f, cpu, native) {
   requireWorker(cpu?.status === 'proposal-only' && cpu.limits?.channel === channel && cpu.limits.externalEgress === false &&
     cpu.limits.generationsInFlight === 1 && cpu.limits.retries === 0 &&
     cpu.limits.nativeStepSeconds * 1000 === profile.stepMs && cpu.limits.runSeconds * 1000 === profile.runMs &&
@@ -106,14 +109,16 @@ function openWorkerHost(lifetime, f, cpu, connect) {
   let state = 'new', child, exited, endOfReplies, runTimer, runUntil, request, scope, one, two, firstCommand, secondCommand;
   const steps = [], trace = [];
   const acceptTrace = openWorkerTrace();
+  const abort = native && addAbortListener(native.signal, close);
 
   function close() {
     state = 'closed';
     clearTimeout(runTimer);
+    abort?.[Symbol.dispose]();
     request?.reject(lostReply());
     request = undefined;
     if (child) {
-      child.stdin.destroy();
+      child.stdin?.destroy();
       if (child.exitCode === null && child.signalCode === null && !child.killed) child.kill();
     }
     return exited;
@@ -122,11 +127,12 @@ function openWorkerHost(lifetime, f, cpu, connect) {
 
   function openPipe() {
     runUntil = performance.now() + profile.runMs;
-    child = connect();
+    child = native ? native.start(scope, one.stepId) :
+      spawn(process.execPath, [program], { stdio: ['pipe', 'pipe', 'ignore'], env: {}, windowsHide: true });
     exited = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })));
     child.on('error', close);
-    child.stdin.on('error', close);
-    runTimer = setTimeout(close, profile.runMs);
+    child.stdin?.on('error', close);
+    runTimer = setTimeout(close, Math.min(runUntil - performance.now(), native ? native.expiresAt - Date.now() : profile.runMs));
     endOfReplies = collectReplies();
   }
 
@@ -154,7 +160,9 @@ function openWorkerHost(lifetime, f, cpu, connect) {
     const command = { action, scope, stepId: step.stepId, authorization, challenge: randomUUID().replaceAll('-', '') };
     requireWorker(checkBinding(command, firstCommand, secondCommand), 'invalid command binding');
     const frame = encodeCommand(command);
-    const timer = setTimeout(close, until - now);
+    native?.check(action, child.pid, step.stepId, authorization);
+    requireWorker(state !== 'closed' && performance.now() < until, 'pipe closed or step deadline expired');
+    const timer = setTimeout(close, until - performance.now());
     try {
       const reply = new Promise((resolve, reject) => {
         request = { resolve, reject };
@@ -171,6 +179,8 @@ function openWorkerHost(lifetime, f, cpu, connect) {
         const { code, signal } = await exited;
         requireWorker(state !== 'closed' && performance.now() < until && cleanEof && child.stdin.writableFinished &&
           code === 0 && signal === null, 'unclean pipe release');
+        native?.check('closed', child.pid, step.stepId, authorization);
+        requireWorker(state !== 'closed' && performance.now() < until, 'pipe closed or step deadline expired');
         clearTimeout(runTimer);
       } else if (action === 'first') firstCommand = command;
       else secondCommand = command;
@@ -198,6 +208,7 @@ function openWorkerHost(lifetime, f, cpu, connect) {
   }
 
   function gate() {
+    native?.active();
     requireWorker(state !== 'closed' && (runUntil === undefined || performance.now() < runUntil), 'pipe closed or run deadline expired');
     const offer = f.service.offer(operator, first.grantId);
     const book = f.meter.snapshot(operator);
@@ -280,7 +291,8 @@ function openWorkerHost(lifetime, f, cpu, connect) {
       const book = gate();
       authorize(book, two, '20', '15', '35');
       const authorizationCuts = [one, two].map(row => authorizationCut(boundStep(book, row, 'authorized')));
-      return { choice: result.choice, evidence: { source, channel, steps, trace, authorizationCuts } };
+      const origin = native ? { source: 'native-worker-reported', native: native.evidence() } : { source };
+      return { choice: result.choice, evidence: { ...origin, channel, steps, trace, authorizationCuts } };
     }),
     async stop() {
       try { f.service.stop(player); }

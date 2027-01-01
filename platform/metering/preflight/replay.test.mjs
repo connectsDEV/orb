@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { closeTime, ledgerAnchor } from '../../routes/rpc-fixture.mjs';
 import { fingerprint } from '../../service-evidence/reconcile.mjs';
 import { checkPackage } from './index.mjs';
-import { replay } from './replay.mjs';
+import { replay, replayNativeTrial } from './replay.mjs';
 
 function pinRouteReview({ routeCut: { archive, manifest, review }, routing }) {
   routing.rpc.archiveSha256 = review.archiveDigest = fingerprint(archive);
@@ -47,6 +47,11 @@ test('offline replay verifies the route, funding, and payer cut without establis
     assert.deepEqual(attempts.map(attempt => [attempt.effect, attempt.paidStroops, attempt.comparisonUsd]), [
       ['accepted', '35', '0.348'], ['rejected', '6', null], ['not-submitted', '0', null],
     ]);
+  });
+
+  await t.test('native replay cannot accept even a correctly pinned inert cut', () => {
+    assert.throws(() => replayNativeTrial(cut, { replaySha256, approvalSha256: 'a'.repeat(64), receiptSha256: 'b'.repeat(64) }),
+      /substituted worker evidence/);
   });
 
   await t.test('a pin for a different cut cannot authorize the original evidence', () => {

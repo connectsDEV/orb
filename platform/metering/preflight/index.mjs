@@ -9,7 +9,8 @@ const revision = '4c11c4f55c1a8c6fa6c56b437c2a1eee433fafac';
 const entry = 'platform/metering/preflight/index.mjs';
 const parameterFile = 'platform/metering/preflight/plan.json';
 const cpuFile = 'platform/metering/preflight/cpu.json';
-const adapterFiles = ['platform/metering/preflight/worker-protocol.mjs', 'platform/metering/preflight/worker-wire.mjs'];
+const adapterFiles = ['platform/metering/preflight/worker-protocol.mjs', 'platform/metering/preflight/worker-wire.mjs',
+  'platform/metering/preflight/native-trial.mjs', 'platform/metering/preflight/trial-journal.mjs'];
 const executableFiles = [entry, 'platform/metering/preflight/routes.mjs', 'platform/metering/preflight/service.mjs',
   'platform/metering/preflight/payer.mjs', 'platform/metering/preflight/payer-fixture.mjs',
   'platform/metering/preflight/replay.mjs', 'platform/metering/preflight/route-cut.mjs',
@@ -50,12 +51,12 @@ export function inspectPackage() {
   return {
     schema: 'bagle/sponsored-run-preflight/v1', status: 'live-blocked',
     cpuStaging: { manifest: reviewedCpuPlan(cpu), fileSha256: sha256(cpu), mayAcquire: false, mayRun: false },
-    nativeAdapter: { ...adapter, scopeSha256: sha256(JSON.stringify(adapter)), status: 'inert-peer-only',
+    nativeAdapter: { ...adapter, scopeSha256: sha256(JSON.stringify(adapter)), status: 'native-trial-requires-separate-approval',
       mayRun: false, mayDispatch: false },
     local: { source: 'synthetic-offline', revision, revisionKind: 'preparation-base-not-candidate', executableHash, sources,
       executable: { entry, sha256: sources[entry], nodeVersion: process.version }, dependencyLocks, configuration,
       parameters: reviewedPlan(parameters), parameterHash: sha256(parameters),
-      endpoints: [], protocol: 'unsigned RPC/XDR fixture, durable route funding, synthetic-not-mpp Room metering and inert worker pipe' },
+      endpoints: [], protocol: 'unsigned RPC/XDR fixture, durable route funding, synthetic-not-mpp Room metering and inherited worker pipe' },
     exposure: { externalAssets: '0', fees: '0', usd: '0' },
     live: { ready: false, mayDispatch: false, supportedEndpoints: [], blockers: [
       { id: 'candidate', missing: 'Reviewed integrated live source revision, dependency closure, executable, configuration and immutable parameter hashes; existing offline binaries and locks are not a candidate.' },

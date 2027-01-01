@@ -10,7 +10,23 @@ function check(value) {
 }
 
 /** Replay the original evidence, without opening a journal, running a worker, or contacting a provider. */
-export function replay({ local, fixture }, trustedSha256) {
+export function replay(output, trustedSha256) {
+  return replayCut(output, trustedSha256);
+}
+
+/** Separate pins and evidence type: never upgrade a check output into a trial. */
+export function replayNativeTrial(output, { replaySha256, approvalSha256, receiptSha256 }) {
+  check([approvalSha256, receiptSha256].every(pin => typeof pin === 'string' && pin.length === 64 && !/[^0-9a-f]/.test(pin)));
+  const { terms, book } = output.fixture.observations;
+  const { projectId, buildId, roomId, service, allocationId, providerId } = terms;
+  const { grantId, decisionId, generation, stepId } = book.steps[0];
+  const scope = { projectId, buildId, roomId, seatId: service.seatId, seatGeneration: service.generation,
+    approvalDigest: book.approvalDigest, allocationId, grantId, decisionId, generation, providerId, servedModel: service.servedModel };
+  const obligationSha256 = fingerprint({ scope, stepId });
+  return replayCut(output, replaySha256, { approvalSha256, receiptSha256, obligationSha256, observedPhysicalPause: false });
+}
+
+function replayCut({ local, fixture }, trustedSha256, native) {
   check(fingerprint({ local, fixture }) === trustedSha256 && isDeepStrictEqual(local, inspectPackage().local));
   const { observationsSha256, statementSha256, payer, statement, payerComparison, game, independentProof } = fixture;
   const { terms, roles } = fixture.observations;
@@ -24,9 +40,10 @@ export function replay({ local, fixture }, trustedSha256) {
     isDeepStrictEqual(payerComparison, comparison) && isDeepStrictEqual(statement.balanceCut, local.parameters.payerCut) &&
     isDeepStrictEqual(payer, readPayerCut(statement.balanceCut)));
   const funding = verifyFundingCut(fixture, local);
-  const worker = verifyWorkerEvidence(fixture.workerEvidence, fixture.observations.book);
+  const worker = verifyWorkerEvidence(fixture.workerEvidence, fixture.observations.book, native);
   const { status: pricing, ...costs } = comparison;
-  return { status: 'offline-replayed', ...funding, ...costs, pricing, worker, game: actualGame, independentProof: proof };
+  const status = native ? 'native-worker-reported-synthetic-only-replayed' : 'offline-replayed';
+  return { status, ...funding, ...costs, pricing, worker, game: actualGame, independentProof: proof };
 }
 
 if (import.meta.main) {
