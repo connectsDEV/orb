@@ -171,9 +171,9 @@ impl Fixture<'_> {
         Ok(Cut { accounts, asset_balances })
     }
 
-    fn unchanged(&self, event_count: usize, before: &Cut, refusal: &'static str) -> Check {
+    fn unchanged(&self, before: &Cut, refusal: &'static str) -> Check {
         // Check events immediately after the refused invocation, before the state reads.
-        if self.events().events().len() != event_count || self.cut(before.accounts.len())? != *before {
+        if !self.events().events().is_empty() || self.cut(before.accounts.len())? != *before {
             return Err(refusal);
         }
         Ok(())
@@ -183,7 +183,6 @@ impl Fixture<'_> {
         &self,
         function: &str,
         args: &soroban_sdk::Vec<Val>,
-        event_count: usize,
         before: &Cut,
     ) -> Check {
         // SDK try_invoke_contract collapses non-contract errors. Invoke through the
@@ -204,7 +203,7 @@ impl Fixture<'_> {
         )) {
             return Err("unsigned-call-not-refused");
         }
-        self.unchanged(event_count, before, "unsigned-call-mutated-state")?;
+        self.unchanged(before, "unsigned-call-mutated-state")?;
         self.env.mock_all_auths();
         Ok(())
     }
@@ -342,7 +341,6 @@ fn run(stage: &Cell<&'static str>) -> Check {
     if before.asset_balances != FUNDED {
         return Err("asset-funding-mismatch");
     }
-    let mut event_count = fixture.events().events().len();
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
 
@@ -355,7 +353,7 @@ fn run(stage: &Cell<&'static str>) -> Check {
             _ => None,
         };
         let success = if let Some((function, args)) = &spend {
-            fixture.require_authorization(function, args, event_count, &before)?;
+            fixture.require_authorization(function, args, &before)?;
             matches!(env.try_invoke_contract::<(), Error>(
                 &token, &Symbol::new(&env, function), args.clone(),
             ), Ok(Ok(())))
@@ -386,17 +384,16 @@ fn run(stage: &Cell<&'static str>) -> Check {
         if !success {
             return Err(step);
         }
-        // Preserve the actual event cut before any account reads or replay call.
+        // SDK 28 clears the event buffer on each top-level invocation. Capture
+        // the entire current call before any account reads or replay replace it.
         let captured = fixture.events();
         let events = captured.events();
-        let mut new_token_events = events.get(event_count..).ok_or("event-cut-refused")?
-            .iter()
+        let mut new_token_events = events.iter()
             .filter(|event| event.contract_id.as_ref() == Some(&fixture.token_id));
         let event = new_token_events.next();
         if event.is_some() != !matches!(step, "auditor" | "finish") || new_token_events.next().is_some() {
             return Err("event-count-mismatch");
         }
-        event_count = events.len();
 
         let after = fixture.cut(registered)?;
         if after.asset_balances != expected_balances || (step == "finish" && after != before) {
@@ -409,7 +406,7 @@ fn run(stage: &Cell<&'static str>) -> Check {
             )) {
                 return Err("replay-not-refused");
             }
-            fixture.unchanged(event_count, &after, "replay-mutated-state")?;
+            fixture.unchanged(&after, "replay-mutated-state")?;
             report(&mut output, step, &after, event, true)?;
         } else {
             report(&mut output, step, &after, event, false)?;
