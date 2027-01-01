@@ -1,3 +1,5 @@
+import { opaque } from '../pricing.mjs';
+
 const providerId = 'controlled-text';
 const servedModel = 'bounded-v1';
 const meters = ['input', 'cacheRead', 'cacheWrite', 'output'];
@@ -22,7 +24,7 @@ function scope(condition) {
 }
 
 function reference(value) {
-  scope(typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(value));
+  scope(opaque(value));
   return value;
 }
 

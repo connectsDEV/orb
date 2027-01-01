@@ -75,7 +75,11 @@ if (import.meta.main) {
     process.exitCode = 2;
   } else {
     try {
-      const { fixture } = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(path)));
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(path)).replaceAll('\r\n', '\n').trimEnd();
+      const output = JSON.parse(text);
+      // JSON.parse alone would silently discard an earlier conflicting field.
+      requireMatch(text === JSON.stringify(output, null, 2) || text === JSON.stringify(output));
+      const { fixture } = output;
       console.log(JSON.stringify(comparePayer(fixture, { observationsSha256, statementSha256 })));
     } catch {
       console.error('Offline payer comparison refused.');

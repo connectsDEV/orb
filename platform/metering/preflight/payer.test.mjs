@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { fingerprint } from '../../service-evidence/reconcile.mjs';
 import { checkPackage } from './index.mjs';
@@ -20,6 +24,25 @@ test('the exact offline payer statement compares paid attempts without collectin
     [report.attempts[1].attemptId, 'rejected', '6', null],
     [report.attempts[2].attemptId, 'not-submitted', '0', null],
   ]);
+
+  await t.test('the CLI refuses conflicting duplicate fields even when the last value matches both pins', t => {
+    const dir = mkdtempSync(join(tmpdir(), 'payer-check-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const file = join(dir, 'cut.json');
+    const replay = text => {
+      writeFileSync(file, text);
+      return spawnSync(process.execPath, [join(import.meta.dirname, 'payer.mjs'), file, observationsSha256, statementSha256],
+        { encoding: 'utf8' });
+    };
+    const pretty = JSON.stringify({ fixture: { statement, report, observations } }, null, 2);
+    assert.equal(JSON.parse(replay(pretty).stdout).status, 'held-unpriced');
+    const conflict = pretty.replace('"payer":', `"payer": "${privateMarker}", "payer":`);
+    assert.deepEqual(JSON.parse(conflict), JSON.parse(pretty));
+    const result = replay(conflict);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.ok(!result.stderr.includes(privateMarker));
+  });
 
   await t.test('old pins do not authorize changed statement or observation bytes', () => {
     // Move one key to the end without changing any values or bindings.
