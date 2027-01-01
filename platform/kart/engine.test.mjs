@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { once } from 'node:events';
+import { connectLocal, createRoomHost, listenLoopback } from '@bagle/room/node';
+import { bindKartRoom } from './room-input.mjs';
 import { ROOM_VERSION } from '@bagle/room';
 import { openKartEngine } from './engine.mjs';
 import { openAuthorityBroker } from '../godot/authority.mjs';
@@ -11,7 +14,7 @@ const profile = { gameId: 'turbo-tots-kart', definitionVersion: 'kart-input/3' }
 const unavailable = { code: 'unavailable' };
 
 // Test endpoint at the private pipe boundary, not an engine or a simulation.
-async function channel(t, respond, reconcile) {
+async function channel(t, respond, reconcile, roomScope = scope) {
   const lifetime = new AbortController();
   t.after(() => lifetime.abort());
   const calls = [];
@@ -31,11 +34,11 @@ async function channel(t, respond, reconcile) {
       return JSON.parse(JSON.stringify(answer));
     },
   };
-  const broker = openAuthorityBroker({ filename: ':memory:', scope, profile });
+  const broker = openAuthorityBroker({ filename: ':memory:', scope: roomScope, profile });
   t.after(() => broker.close());
   const assignment = broker.issueGrant();
   const lookups = [];
-  const options = { scope, profile, epoch: assignment.epoch, seed: 77, pipe, signal: lifetime.signal, broker,
+  const options = { scope: roomScope, profile, epoch: assignment.epoch, seed: 77, pipe, signal: lifetime.signal, broker,
     reconcile(target, id) {
       lookups.push({ target, id });
       return reconcile ? reconcile(target, id) : { submissionId: id, status: 'applied' };
@@ -45,15 +48,65 @@ async function channel(t, respond, reconcile) {
     WebSocket: memoryWebSocket(broker.accept), engine: race.engine });
   t.after(() => remote.close());
   await remote.ready;
-  await broker.exchange(message('advance', { tick: 0, serverTimeMs: Date.now(), frames: [] }, 'initial'));
-  const { result } = await broker.exchange(message('checkpoint', { tick: 0 }, 'live-cut'));
-  broker.confirmCheckpoint(result);
+  if (roomScope === scope) {
+    await broker.exchange(message('advance', { tick: 0, serverTimeMs: Date.now(), frames: [] }, 'initial'));
+    const { result } = await broker.exchange(message('checkpoint', { tick: 0 }, 'live-cut'));
+    broker.confirmCheckpoint(result);
+  }
   return { race, options, calls, lifetime, loss, lookups, closed: () => closed };
 }
 
 function message(op, data, messageId) {
   return { version: ROOM_VERSION, scope, messageId, op, data };
 }
+
+test('public spectator receives a terminal interruption on loss of the sealed game process', { timeout: 5000 }, async t => {
+  const { projectId, buildId } = scope;
+  const game = bindKartRoom({ projectId, buildId });
+  let ch;
+  game.exchange = async ({ scope: assigned }) => {
+    ch = await channel(t, ({ seq, op }) => ({ seq, result: op === 'read' ?
+      { phase: 'racing', standings: [], chargeId: null, decisionId: null, deadlineMs: null } : true }), undefined, assigned);
+    return ch.options.broker.exchange;
+  };
+  const host = createRoomHost({ clock: () => 1000, games: [game] });
+  const loop = await listenLoopback(host);
+  t.after(async () => { await loop.close(); await host.shutdown(); });
+  const creator = connectLocal(host, { projectId, buildId, role: 'host', principal: 'owner' });
+  const { scope: assigned } = await creator.request('create', profile);
+  const broker = ch.options.broker;
+  const principal = 'watcher';
+  const token = loop.credential({ projectId, buildId, role: 'participant', principal, scope: assigned });
+  const options = { url: loop.url, authorize: handle => handle === 'watch' ? token : null };
+  assert.throws(() => broker.playerGateway(options), unavailable);
+  broker.confirmCheckpoint(await host.checkpoint(assigned));
+  const gateway = broker.playerGateway(options);
+  const Socket = memoryWebSocket(gateway.accept);
+  const endpoint = 'wss://authority.invalid/game';
+  const spectator = new Socket(endpoint);
+  await once(spectator, 'open');
+  async function exchange(frame) {
+    const response = once(spectator, 'message');
+    spectator.send(JSON.stringify(frame));
+    return JSON.parse((await response)[0].data);
+  }
+  assert.deepEqual(await exchange({ op: 'authenticate', token: 'watch' }), { op: 'authenticated' });
+  const request = (id, op, data) => exchange({ id, request: { version: ROOM_VERSION, scope: assigned, op, data } });
+  const joined = await request('join', 'join', { ...profile, admission: host.admit(assigned, principal, 2000) });
+  assert.ok(joined.messages.at(-1).result.memberId);
+  await ch.race.start();
+  const view = (await request('observe', 'observe', {})).messages.at(-1).result;
+  assert.equal(view.public.phase, 'racing');
+  assert.equal(view.authority, null);
+  const lost = once(spectator, 'close');
+  ch.loss.abort();
+  assert.equal((await lost)[0].code, 4000);
+  assert.equal(broker.ready, false);
+  assert.equal((await once(new Socket(endpoint), 'close'))[0].code, 4000);
+  assert.equal(broker.status, 'interrupted');
+  assert.equal(ch.lookups.length, 0);
+  assert.equal(ch.calls.includes('enqueue'), false);
+});
 
 test('authority accepts one start, reports native age ranks and never forwards a substituted scope', async t => {
   const counts = Array(100).fill(0);

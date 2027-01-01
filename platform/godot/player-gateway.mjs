@@ -5,7 +5,8 @@ const headers = credential => ({ Authorization: `Bearer ${credential}`, 'Content
 
 /** Mount on a WebSocket server with enforced WSS, origin policy and connection limits. Only the
  * configured local public Room SDK carrier is used; never use a URL supplied by a peer. */
-export function createPlayerGateway({ url, scope, authorize, beginJoin, capture, available = () => true, timeoutMs = 2000 }) {
+export function createPlayerGateway({ url, scope, authorize, beginJoin, capture, available = () => true,
+  authoritySignal, timeoutMs = 2000 }) {
   const local = new URL(url);
   requireThat(local.origin === url && local.protocol === 'http:' && local.hostname === '127.0.0.1' &&
     !!local.port && scopeValid(scope) && typeof authorize === 'function' && typeof available === 'function' &&
@@ -19,13 +20,14 @@ export function createPlayerGateway({ url, scope, authorize, beginJoin, capture,
   function interrupt() { for (const close of players) close(4000, 'authority interrupted'); }
   function accept(socket) {
     requireThat(socket.readyState === 1, 'unavailable');
-    if (!available()) { socket.close(4000, 'authority interrupted'); return; }
+    if (authoritySignal?.aborted || !available()) { socket.close(4000, 'authority interrupted'); return; }
     let closed = false, busy = false, credential;
     const abort = new AbortController();
     const signal = () => AbortSignal.any([abort.signal, AbortSignal.timeout(timeoutMs)]);
     function disconnect(token) {
       return call('/disconnect', token, { method: 'POST', signal: AbortSignal.timeout(timeoutMs) }).catch(() => {});
     }
+    const lostAuthority = () => close(4000, 'authority interrupted');
     function close(code = 1000, reason = '') {
       if (closed) return;
       closed = true;
@@ -33,6 +35,7 @@ export function createPlayerGateway({ url, scope, authorize, beginJoin, capture,
       abort.abort();
       unwatch();
       players.delete(close);
+      authoritySignal?.removeEventListener('abort', lostAuthority);
       if (credential) void disconnect(credential);
       try { socket.close(code, reason); } catch { /* Socket already lost. */ }
     }
@@ -49,7 +52,11 @@ export function createPlayerGateway({ url, scope, authorize, beginJoin, capture,
             requireThat(fields(message, 'op', 'token') && message.op === 'authenticate' && id(message.token), 'forbidden');
             const bound = await authorize(message.token, scope, abort.signal);
             requireThat(typeof bound === 'string' && /^[A-Za-z0-9_-]{43}$/.test(bound), 'forbidden');
-            if (closed) { await disconnect(bound); return; }
+            if (closed || !available()) {
+              lostAuthority();
+              await disconnect(bound);
+              return;
+            }
             credential = bound;
             clearTimeout(handshake);
             send({ op: 'authenticated' });
@@ -99,6 +106,7 @@ export function createPlayerGateway({ url, scope, authorize, beginJoin, capture,
     const handshake = setTimeout(() => close(1008, 'authentication timed out'), timeoutMs);
     handshake.unref();
     players.add(close);
+    authoritySignal?.addEventListener('abort', lostAuthority, { once: true });
   }
   return Object.freeze({ accept, interrupt });
 }

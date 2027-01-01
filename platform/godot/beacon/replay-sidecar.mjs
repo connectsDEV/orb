@@ -9,7 +9,6 @@ import { openBeaconGameStore } from '../../room/beacon/game-store.mjs';
 import { replayBeacon } from '../../room/beacon/replay.mjs';
 import { openAuthorityBroker } from '../authority.mjs';
 import { listenBeaconWss } from '../loopback-wss.mjs';
-import { createPlayerGateway } from '../player-gateway.mjs';
 import { connectSidecar } from '../sidecar.mjs';
 import { ROOM_VERSION, requireThat } from '../wire.mjs';
 import { localEngine, memoryWebSocket } from '../test-carriers.mjs';
@@ -62,13 +61,10 @@ export async function openSidecarBeacon(options, gameFactory = originalGame, tra
   };
   const local = await openLocalBeacon({ ...options, async gameFactory(context) {
     const scope = context.scope;
-    const gateways = new Set();
     const handles = new Map();
     let game, remote, engine, gateway;
     function interruptRoutes() {
       handles.clear();
-      gateway?.interrupt();
-      for (const peer of gateways) peer.interrupt();
       // Preserve the page origin only during an intentional paired restart.
       // The old gateway and all its invitations still expire immediately.
       if (active === session && retiring !== session) return closeListener();
@@ -80,7 +76,7 @@ export async function openSidecarBeacon(options, gameFactory = originalGame, tra
     const invitations = new WeakMap();
     function issue(args, socketUrl, principal) {
       requireThat(available() && socketUrl, 'unavailable');
-      gateway ??= createPlayerGateway({ url: args.url, scope, available,
+      gateway ??= authority.playerGateway({ url: args.url, available,
         authorize(handle, _scope, connection) {
           const entry = handles.get(handle);
           handles.delete(handle);
@@ -114,11 +110,12 @@ export async function openSidecarBeacon(options, gameFactory = originalGame, tra
       },
       player(args) {
         if (!transport) {
-          const peer = createPlayerGateway({ url: args.url, scope, available,
-            authorize: value => value === 'fixture-player' ? args.token : null });
-          gateways.add(peer);
-          return sdkSocketPeer(args, () => ({ Socket: memoryWebSocket(peer.accept), socketUrl: 'wss://player.invalid/room',
-            handle: 'fixture-player', release: () => gateways.delete(peer) }));
+          return sdkSocketPeer(args, () => {
+            const peer = authority.playerGateway({ url: args.url, available,
+              authorize: value => value === 'fixture-player' ? args.token : null });
+            return { Socket: memoryWebSocket(peer.accept), socketUrl: 'wss://player.invalid/room',
+              handle: 'fixture-player', release: peer.interrupt };
+          });
         }
         requireThat(available() && listener, 'unavailable');
         return sdkSocketPeer(args, () => ({ ...issue(args, listener.playerUrl), Socket: transport.WebSocket }));

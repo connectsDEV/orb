@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { createPlayerGateway } from './player-gateway.mjs';
 import {
   AUTHORITY_VERSION, RoomError, cutValid, decode, encode, fields, grantValid, id, int, profileValid,
   replyValid, requestValid, requireThat, same, scopeValid, watch,
@@ -50,6 +51,10 @@ export function openAuthorityBroker({ filename, scope, profile, clock = Date.now
       AND NOT EXISTS (SELECT 1 FROM live_process)`);
   const abortUnrestorable = db.prepare(`UPDATE authority SET grant = NULL, expires = NULL, session = NULL, phase = 'interrupted'
     WHERE epoch = ? AND phase = 'ready' AND cut IS NULL AND NOT EXISTS (SELECT 1 FROM live_process)`);
+  const drainSealed = db.prepare(`UPDATE authority SET session = NULL, grant = NULL, expires = NULL, phase = 'draining'
+    WHERE epoch = ? AND phase IN ('ready', 'draining') AND EXISTS (SELECT 1 FROM live_process WHERE epoch = authority.epoch)`);
+  const finishSealed = db.prepare(`UPDATE authority SET phase = 'interrupted'
+    WHERE epoch = ? AND phase = 'draining' AND EXISTS (SELECT 1 FROM live_process WHERE epoch = authority.epoch)`);
   const claim = db.prepare(`UPDATE authority SET session = ?, phase = ?, grant = NULL, expires = NULL
     WHERE epoch = ? AND phase = 'offered' AND grant = ? AND expires > ?`);
   const freezeEpoch = db.prepare(`UPDATE authority SET phase = ?, session = NULL, grant = NULL, expires = NULL
@@ -91,6 +96,7 @@ export function openAuthorityBroker({ filename, scope, profile, clock = Date.now
     const changed = ownsCurrent && freezeEpoch.run(phase, epoch, phase).changes === 1;
     dispose(connection, phase);
     if (changed || (connection && !ownsCurrent)) onInterruption(phase);
+    else if (connection && connection.liveProcess && ['draining', 'interrupted'].includes(row.phase)) onInterruption(row.phase);
     return changed;
   }
   function send(connection, op, data = {}) {
@@ -149,6 +155,14 @@ export function openAuthorityBroker({ filename, scope, profile, clock = Date.now
     });
   }
 
+  function confirmExit(epoch) {
+    if (!closed && finishSealed.run(epoch).changes) onInterruption('interrupted');
+  }
+
+  function matchesAssignment(assignment) {
+    return matches(assignment?.scope, scopeValid, scope) && matches(assignment?.profile, profileValid, profile);
+  }
+
   return Object.freeze({
     get status() { return closed ? 'closed' : read.get().phase; },
     get epoch() { return closed ? null : read.get().epoch; },
@@ -185,6 +199,37 @@ export function openAuthorityBroker({ filename, scope, profile, clock = Date.now
       requireThat(takeOver.run(digest(grant), expiresAtMs, previousEpoch).changes === 1, 'conflict');
       ownedEpoch = previousEpoch + 1;
       return Object.freeze({ grant, scope, profile, epoch: ownedEpoch, expiresAtMs });
+    },
+    // A sealed game cannot restore a cut. After losing its broker, the
+    // supervisor can fence that exact assignment, never mint another grant.
+    // Only its independently observed process exit permits terminal status.
+    retireLiveProcess(assignment, exited) {
+      requireThat(!closed && ownedEpoch === null && !active, 'conflict');
+      requireThat(matchesAssignment(assignment) && int(assignment.epoch, 1) && exited instanceof Promise, 'forbidden');
+      const { epoch } = assignment;
+      requireThat(drainSealed.run(epoch).changes === 1, 'conflict');
+      ownedEpoch = epoch;
+      const result = exited.then(() => {
+        requireThat(!closed, 'closed');
+        confirmExit(epoch);
+        requireThat(read.get().phase === 'interrupted', 'unavailable');
+      }, () => { throw fail(); });
+      onInterruption('draining');
+      return result;
+    },
+    // One gateway per admitted player route. Never carry invitations or
+    // connections over to a different engine session.
+    playerGateway(options) {
+      return withAuthority((signal, lease) => {
+        const { available, ...config } = options;
+        return createPlayerGateway({ ...config, scope, authoritySignal: signal, available() {
+          if (signal.aborted) return false;
+          try {
+            lease.assertCurrent();
+            return available === undefined || available() === true;
+          } catch { return false; }
+        } });
+      }, true);
     },
     accept(socket) {
       requireThat(!closed && socket.readyState === 1, 'unavailable');
@@ -267,8 +312,8 @@ export function openAuthorityBroker({ filename, scope, profile, clock = Date.now
     // Seal before starting physics. The seal survives broker crashes and is never
     // recycled, even if the child exits cleanly. A new race needs a new room.
     sealLiveProcess(assignment, session, exited) {
-      requireThat(matches(assignment?.scope, scopeValid, scope) && matches(assignment?.profile, profileValid, profile) &&
-        assignment.epoch === ownedEpoch && id(session) && session === active?.session && exited instanceof Promise, 'forbidden');
+      requireThat(matchesAssignment(assignment) && assignment.epoch === ownedEpoch && id(session) &&
+        session === active?.session && exited instanceof Promise, 'forbidden');
       return withAuthority((signal, lease) => {
         const connection = active;
         lease.persist(() => {
@@ -279,9 +324,7 @@ export function openAuthorityBroker({ filename, scope, profile, clock = Date.now
         exited.then(() => {
           if (closed) return;
           if (!connection.closed) fence(connection);
-          if (closed) return;
-          const finish = db.prepare("UPDATE authority SET phase = 'interrupted' WHERE epoch = ? AND phase = 'draining'");
-          if (finish.run(connection.epoch).changes) onInterruption('interrupted');
+          confirmExit(connection.epoch);
         }, () => { if (!closed) fence(connection); });
         return Object.freeze({ signal, assertCurrent: lease.assertCurrent });
       }, false);

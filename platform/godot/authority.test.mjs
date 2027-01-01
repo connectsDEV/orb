@@ -123,6 +123,46 @@ test('a live-only process fences takeover until exit and never reopens a memory-
   assert.throws(() => reopened.issueGrant(), code('unavailable'));
 });
 
+test('a supervisor retiring a lost sealed owner cannot recycle the cut or infer exit', async t => {
+  const phases = [];
+  const open = await offlineTest(t, { onInterruption: status => phases.push(status) });
+  const original = open();
+  const assignment = original.issueGrant();
+  let session;
+  const remote = connectSidecar({ url, assignment, WebSocket: memoryWebSocket(original.accept),
+    engine: { attached(id) { session = id; }, request: request => reply(request, cut), close() {} } });
+  await remote.ready;
+  const exit = Promise.withResolvers();
+  const lease = original.sealLiveProcess(assignment, session, exit.promise);
+  await original.exchange(command('checkpoint', { tick: 4 }));
+  original.confirmCheckpoint(cut);
+  const supervisor = open();
+  assert.throws(() => supervisor.retireLiveProcess({ ...assignment, epoch: 2 }, exit.promise), code('conflict'));
+  assert.throws(() => supervisor.retireLiveProcess({ ...assignment, scope: { ...scope, roomId: 'other' } }, exit.promise),
+    code('forbidden'));
+  assert.equal(original.ready, true);
+  const uncertain = Promise.withResolvers();
+  const retired = supervisor.retireLiveProcess(assignment, uncertain.promise);
+  assert.equal(original.ready, false);
+  assert.throws(lease.assertCurrent, code('unavailable'));
+  assert.deepEqual(phases, ['draining']);
+  uncertain.reject(new Error('lost exit observer'));
+  await assert.rejects(retired, code('unavailable'));
+  original.close();
+  await remote.done;
+  supervisor.close();
+  const next = open();
+  assert.equal(next.status, 'draining');
+  const confirmed = next.retireLiveProcess(assignment, exit.promise);
+  assert.throws(() => next.issueGrant(), code('unavailable'));
+  exit.resolve();
+  await confirmed;
+  assert.equal(next.status, 'interrupted');
+  assert.equal(phases.at(-1), 'interrupted');
+  assert.throws(() => open().recoverOwner(assignment.epoch), code('conflict'));
+  assert.throws(() => open().issueGrant(), code('unavailable'));
+});
+
 test('loss fences stale epoch replies, preserves unknown submissions and resumes from the only confirmed cut', async t => {
   const interruptions = [];
   const open = await offlineTest(t, { onInterruption: phase => interruptions.push(phase) });
