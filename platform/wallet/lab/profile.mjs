@@ -1,11 +1,11 @@
-import { forgetLocalCapture } from '../capture.mjs';
+import { forgetLocalCapture, readInspectionScope } from '../capture.mjs';
 import { inspectLifecycleCapture, openWalletInspection } from '../client.mjs';
 import { requirePinnedSdk } from '../policy.mjs';
 import { auditorId, holders, registry, token } from './identity.mjs';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-const scopeMismatch = 'Inspection scope: SHA-256 mismatch.';
+const digest = async bytes => new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)).toHex();
 const captureMismatch = 'Local capture: SHA-256 mismatch.';
 
 async function requireRefusal(operation, expected) {
@@ -78,13 +78,34 @@ export async function openProfile({ sdk, stellar, role, credential, storage, pro
         ? 'Holder credential does not match this registered account.'
         : 'Auditor view credential does not match the approved registry key.');
 
-      // An unrelated, valid scope cannot borrow this profile's original approval.
-      const unrelated = JSON.parse(decoder.decode(input.scopeBytes));
-      unrelated.token = registry;
-      unrelated.auditor.registry = token;
-      await requireRefusal(() => openWalletInspection({
-        ...reader, ...input, scopeBytes: encoder.encode(JSON.stringify(unrelated)),
-      }), scopeMismatch);
+      // Repin each negative input. A bad checksum must not mask a missing
+      // role, a valid but different role, or an unrelated auditor enrollment.
+      const manifest = JSON.parse(decoder.decode(input.scopeBytes));
+      const negative = async (scope, request) => {
+        const scopeBytes = encoder.encode(JSON.stringify(scope));
+        return inspectLifecycleCapture({ ...reader, credential, requireScope, scopeBytes,
+          approvedScopeDigest: await digest(scopeBytes) }, request);
+      };
+      const { role: ignored, ...withoutRole } = manifest;
+      await requireRefusal(() => negative(withoutRole, { kind: 'restore' }),
+        'Invalid wallet inspection scope: one dedicated token, two separately consenting holders and a separate auditor are required.');
+      const changed = { ...manifest, role: holder ? 'auditor' : 'holder' };
+      if (holder) delete changed.holder;
+      else changed.holder = holders[0];
+      await requireRefusal(() => negative(changed, { kind: 'restore' }),
+        'The scope does not match this fixed lifecycle profile.');
+
+      const scope = await readInspectionScope(input.scopeBytes, input.approvedScopeDigest);
+      const unrelated = JSON.parse(storage.getItem(scope.cacheKey));
+      unrelated.auditorId = auditorId + 1;
+      for (const account of unrelated.accounts) account.auditorId = unrelated.auditorId;
+      const captureBytes = encoder.encode(JSON.stringify(unrelated));
+      const otherScope = { ...manifest, auditor: { ...manifest.auditor, id: unrelated.auditorId },
+        captureSha256: await digest(captureBytes) };
+      const scopeBytes = encoder.encode(JSON.stringify(otherScope));
+      const other = await openWalletInspection({ ...reader, scopeBytes, approvedScopeDigest: await digest(scopeBytes) });
+      await requireRefusal(() => other.saveCapture(captureBytes),
+        'Capture registration falls outside the approved auditor binding.');
 
       // Modify the actual stored capture on read only, leaving the approved copy intact.
       const tampered = await openWalletInspection({
@@ -99,7 +120,11 @@ export async function openProfile({ sdk, stellar, role, credential, storage, pro
 
       const readOnly = ['register', 'transfer', 'withdraw'].every((name) => !(name in profile));
       if (readOnly !== (role === 'auditor')) throw new Error('The lifecycle role has unexpected spend capabilities.');
-      return { missing: true, wrong: true, unrelated: true, tamper: true, readOnly };
+      if (readOnly) {
+        await requireRefusal(() => spend({ kind: 'withdraw', amount: 1n }),
+          'This capture cannot authorize the requested operation.');
+      }
+      return { missing: true, wrong: true, unrelated: true, tamper: true, missingRole: true, changedRole: true, readOnly };
     },
   };
 

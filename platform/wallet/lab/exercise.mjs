@@ -30,16 +30,33 @@ export async function exerciseWallet({ profiles, host, review, expiresAt, clock 
   check(typeof host === 'function' && typeof review === 'string' && /^[a-f0-9]{64}$/.test(review) &&
     Number.isSafeInteger(expiresAt) && new Set(roles.map(role => profiles[role])).size === 3 &&
     roles.every(role => typeof profiles[role] === 'function'));
-  let lastTime = clock();
-  check(Number.isSafeInteger(lastTime) && expiresAt > lastTime && expiresAt - lastTime <= 900_000);
+  const start = clock();
+  check(Number.isSafeInteger(start) && expiresAt > start && expiresAt - start <= 900_000);
+  const controller = new AbortController();
+  const { promise, reject } = Promise.withResolvers();
+  const timer = setTimeout(() => {
+    reject(new Error('Wallet rehearsal expired.'));
+    controller.abort();
+  }, expiresAt - start);
+  try {
+    return await Promise.race([promise, run(profiles, host, review, expiresAt, clock, start, controller.signal)]);
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}
+
+async function run(profiles, host, review, expiresAt, clock, start, signal) {
+  let lastTime = start;
   const current = () => {
+    signal.throwIfAborted();
     const now = clock();
     check(Number.isSafeInteger(now) && now >= lastTime && now < expiresAt);
     lastTime = now;
   };
   async function act(role, operation, input) {
     current();
-    const result = await profiles[role](operation, input);
+    const result = await profiles[role](operation, input, signal);
     current();
     return result;
   }
@@ -56,7 +73,7 @@ export async function exerciseWallet({ profiles, host, review, expiresAt, clock 
   const events = [];
   async function invoke(step, data) {
     current();
-    const result = await host(step, data);
+    const result = await host(step, data, signal);
     current();
     check(result?.step === step && Array.isArray(result.events) && Array.isArray(result.accounts));
     if (step === 'auditor' || step === 'finish') {
@@ -124,10 +141,12 @@ export async function exerciseWallet({ profiles, host, review, expiresAt, clock 
         balances(account, 0, i === 0 ? 63 : 25);
       }
     } else balances(restored, 0, role === 'a' ? 63 : 25);
-    check(same(await act(role, 'refusals'), { missing: true, wrong: true, unrelated: true, tamper: true, readOnly: role === 'auditor' }));
+    check(same(await act(role, 'refusals'), { missing: true, wrong: true, unrelated: true, tamper: true,
+      missingRole: true, changedRole: true, readOnly: role === 'auditor' }));
     check(await act(role, 'forget') === true);
   }
   return { status: 'local-wasm-only', review, events: events.length, profiles: roles.length, recoveredProfiles: roles.length,
+    consentReferences: Object.fromEntries(roles.map((role, i) => [role, digest(JSON.stringify([fixture, review, role, consents[i]]))])),
     duplicateTransfersRefused: 1, duplicateWithdrawalsRefused: 1, independentAuditMatched: true,
     networkVerified: false, signing: false, nonZkWarning: NON_ZK_WARNING };
 }

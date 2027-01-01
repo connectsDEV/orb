@@ -24,8 +24,15 @@ export function connectWalletHost(child) {
       if (value.startsWith('BAGLE ')) return JSON.parse(value.slice(6));
     }
   }
-  return async function invoke(step, data) {
+  return async function invoke(step, data, signal) {
     check(!failed && !busy && cursor < sequence.length && step === sequence[cursor]);
+    signal.throwIfAborted();
+    const cancel = () => {
+      fail();
+      child.stdin.destroy();
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+    };
+    signal.addEventListener('abort', cancel, { once: true });
     busy = true;
     try {
       if (step === 'auditor') check(typeof data === 'string' && /^[a-f0-9]{128}$/.test(data));
@@ -47,6 +54,7 @@ export function connectWalletHost(child) {
       fail();
       throw new Error(`Wallet host failed at ${step}.`);
     } finally {
+      signal.removeEventListener('abort', cancel);
       busy = false;
     }
   };
