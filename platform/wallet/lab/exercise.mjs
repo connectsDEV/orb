@@ -87,7 +87,7 @@ async function run(profiles, startHost, review, expiresAt, clock, start, signal,
   const publicKey = await act('auditor', 'publicKey');
   check(typeof publicKey === 'string' && /^[a-f0-9]{128}$/.test(publicKey) && !/^0+$/.test(publicKey));
   const auditor = { registry, id: auditorId, publicKey };
-  const host = startHost(signal, stop);
+  const host = await startHost(signal, stop);
   let accounts = [];
   const events = [];
   async function invoke(step, data) {

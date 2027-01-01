@@ -25,10 +25,11 @@ for (const [reason, consent] of [['array', ['a'.repeat(32)]], ['boxed', Object('
   });
 }
 
-for (const failure of ['profile', 'host setup', 'host reply', 'stop']) {
+for (const failure of ['profile', 'host setup', 'async startup', 'host reply', 'stop']) {
   test(`a ${failure} failure never exposes controller arguments`, async () => {
     const config = inputs();
     if (failure === 'profile') config.profiles.a = fail;
+    if (failure === 'async startup') config.startHost = async () => fail();
     if (failure === 'host reply') config.startHost = () => fail;
     if (failure === 'stop') config.startHost = (_signal, stop) => () => stop(marker);
     await assert.rejects(exerciseWallet(config), error => {
