@@ -9,7 +9,8 @@ export const closedAt = seconds => new Date(Number(seconds) * 1000).toISOString(
 const zeroHash = Buffer.alloc(32);
 const wire = result => ({ jsonrpc: '2.0', id: 1, result });
 
-export function ledgerAnchor(sequence, seconds = closeTime(sequence), fraction = sequence === 100 ? 200 : 100, protocol = 30) {
+export function ledgerAnchor(sequence, seconds = closeTime(sequence), fraction = sequence === 100 ? 200 : 100, protocol = 30,
+  previousLedgerHash = zeroHash) {
   // Only the XDR shape, not consensus signatures. A null fraction selects the legacy arm.
   const lcValueSignature = new xdr.LedgerCloseValueSignature({
     nodeId: xdr.PublicKey.publicKeyTypeEd25519(zeroHash), signature: Buffer.alloc(0),
@@ -18,7 +19,7 @@ export function ledgerAnchor(sequence, seconds = closeTime(sequence), fraction =
     xdr.StellarValueExt.stellarValueSignedMs(new xdr.StellarValueSignedMsValue({
       closeTimeMs: BigInt(seconds) * 1000n + BigInt(fraction), lcValueSignature,
     }));
-  const header = new xdr.LedgerHeader({ ledgerVersion: protocol, ledgerSeq: sequence, previousLedgerHash: zeroHash,
+  const header = new xdr.LedgerHeader({ ledgerVersion: protocol, ledgerSeq: sequence, previousLedgerHash,
     txSetResultHash: zeroHash, bucketListHash: zeroHash,
     scpValue: new xdr.StellarValue({ txSetHash: zeroHash, closeTime: BigInt(seconds), upgrades: [], ext }),
     totalCoins: 0n, feePool: 0n, inflationSeq: 0, idPool: 0n, baseFee: 100, baseReserve: 5000000, maxTxSetSize: 1000,

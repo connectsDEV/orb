@@ -23,7 +23,7 @@ const scopeFields = ['format', 'fixture', 'review', 'sdkCommit', 'protocolCommit
   'role', 'holders', 'token', 'auditor', 'fromLedger', 'throughLedger', 'expiresAt'];
 const holderScopeFields = [...scopeFields, 'holder'];
 
-function parseExactJson(text) {
+export function parseExactJson(text) {
   const document = JSON.parse(text);
   // JSON.parse alone silently discards duplicate member names, including
   // escaped aliases. Exact compact encoding leaves no discarded bytes to save.
@@ -83,7 +83,7 @@ export async function readInspectionScope(bytes, approvedScopeDigest) {
   });
 }
 
-async function parseCapture(scope, bytes) {
+export async function parseCapture(scope, bytes) {
   requireUnexpired(scope);
   if (bytes?.length > MAX_CAPTURE_BYTES) throw new Error('The approved local capture exceeds the wallet inspection limit.');
   const text = decoder.decode(await requireDigest(bytes, scope.captureSha256, 'Local capture'));

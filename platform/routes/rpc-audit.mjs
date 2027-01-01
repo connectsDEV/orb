@@ -81,12 +81,13 @@ function readLedgers(replies, times) {
       'invalid millisecond ledger close time in the SCP value');
     noteTime(times, row.sequence, closeTime, 'ledger header close time');
     checkHistory(page, row.sequence, 'getLedgers', times);
-    ledgers.set(row.sequence, { hash: row.hash, sequence: row.sequence, protocol, inMilliseconds, closeTime, effectiveTime });
+    ledgers.set(row.sequence, { hash: row.hash, previousHash: header.previousLedgerHash.toXDR('hex'),
+      sequence: row.sequence, protocol, inMilliseconds, closeTime, effectiveTime });
   }
   return ledgers;
 }
 
-function readEvents(reply, ledger, closeTime, times) {
+function readEvents(reply, ledger, closeTime, times, contractId = XLM_SAC) {
   const page = result(reply, 'getEvents');
   checkHistory(page, ledger, 'getEvents', times);
   // Stellar RPC v26 emits the maximum cursor for endLedger - 1 when it exhausts the page's range.
@@ -101,10 +102,10 @@ function readEvents(reply, ledger, closeTime, times) {
     const position = typeof event?.id === 'string' && eventId.exec(event.id);
     requireEvidence(position && event.id > prior && event.id < page.cursor && event.ledger === ledger &&
       (event.ledgerClosedAt === rpcClosedAt || event.ledgerClosedAt === ledgerClosedAt) &&
-      event.contractId === XLM_SAC && event.type === 'contract' && isHash(event.txHash) &&
+      event.contractId === contractId && event.type === 'contract' && isHash(event.txHash) &&
       (event.topic === undefined || Array.isArray(event.topic)) &&
       (!Object.hasOwn(event, 'inSuccessfulContractCall') || typeof event.inSuccessfulContractCall === 'boolean'),
-    'invalid or repeated event in the native SAC page');
+    contractId === XLM_SAC ? 'invalid or repeated event in the native SAC page' : 'invalid contract event');
     const toid = BigInt(position[1]);
     const transactionIndex = Number((toid >> 12n) & BigInt(finalTransactionGroup));
     const operationIndex = Number(toid & 0xfffn);
@@ -116,7 +117,8 @@ function readEvents(reply, ledger, closeTime, times) {
     if (transactionIndex === 0 || transactionIndex === finalTransactionGroup) {
       // RPC v26 groups before-all debits and after-all refunds by (0,0) and (maxTx,0),
       // respectively. Their event suffix, not their shared Tx field, is the identity.
-      requireEvidence(operationIndex === 0 && topic.length === 2 && value.type === 'scvI128', 'invalid native SAC fee sentinel');
+      requireEvidence(contractId === XLM_SAC && operationIndex === 0 && topic.length === 2 && value.type === 'scvI128',
+        'invalid native SAC fee sentinel');
       const name = canonicalXdr(xdr.ScVal, topic[0], 'event topic');
       const payer = canonicalXdr(xdr.ScVal, topic[1], 'event topic');
       const amount = (value.value.hi << 64n) | value.value.lo;
@@ -133,7 +135,7 @@ function readEvents(reply, ledger, closeTime, times) {
       for (const encoded of topic) canonicalXdr(xdr.ScVal, encoded, 'event topic');
     }
     prior = event.id;
-    return { id: event.id, ledger, type: 'contract', contractId: XLM_SAC, txHash, transactionIndex, operationIndex,
+    return { id: event.id, ledger, type: 'contract', contractId, txHash, transactionIndex, operationIndex,
       inSuccessfulContractCall: event.inSuccessfulContractCall, topic, value: event.value };
   });
 }
@@ -255,6 +257,15 @@ export function auditRouteRpcExport({ archive, review, reviewDigest, manifest, a
     return capture;
   });
   requireEvidence(usedLedgers.size === ledgers.size, 'unexpected ledger anchors outside the reviewed evidence');
+  checkChronology(times, ledgers);
+  const report = auditSponsorRoutes({ manifest, approvedDigest: review.auditManifestDigest, opening, closing, captures, allocations });
+  return { ...report, evidence: report.evidence.map(row => ({ ...row, ...observed.get(row.transactionHash) })),
+    provenance: { source: review.source, status: review.source === 'local-fixture' ? 'local-fixture-only' : 'unverified-rpc-export',
+      ledgerInclusion: 'not-established', candidateRevision: review.candidateRevision, captureRef: review.captureRef,
+      reviewDigest, archiveDigest: review.archiveDigest } };
+}
+
+function checkChronology(times, ledgers) {
   let previous = 0, previousAnchor, previousSequence = 0, earliest = 0n;
   for (const sequence of [...times.keys()].sort((a, b) => a - b)) {
     const seconds = times.get(sequence);
@@ -275,9 +286,32 @@ export function auditRouteRpcExport({ archive, review, reviewDigest, manifest, a
     previousSequence = sequence;
     previousAnchor = anchor;
   }
-  const report = auditSponsorRoutes({ manifest, approvedDigest: review.auditManifestDigest, opening, closing, captures, allocations });
-  return { ...report, evidence: report.evidence.map(row => ({ ...row, ...observed.get(row.transactionHash) })),
-    provenance: { source: review.source, status: review.source === 'local-fixture' ? 'local-fixture-only' : 'unverified-rpc-export',
-      ledgerInclusion: 'not-established', candidateRevision: review.candidateRevision, captureRef: review.captureRef,
-      reviewDigest, archiveDigest: review.archiveDigest } };
+}
+
+/** Bounded, complete Testnet contract scan. Linked header bytes can be
+ * compared offline, but do not prove transaction inclusion or consensus. */
+export function readContractInterval({ network, ledgerPages, eventPages }, { token, fromLedger, throughLedger }) {
+  const count = throughLedger - fromLedger + 1;
+  requireEvidence(isContract(token) && token !== XLM_SAC && isLedger(fromLedger) && isLedger(throughLedger) &&
+    count > 0 && count <= 128 && Array.isArray(ledgerPages) && ledgerPages.length === count &&
+    Array.isArray(eventPages) && eventPages.length === count && result(network, 'getNetwork').passphrase === TESTNET,
+  'expected a bounded contract event interval on Testnet');
+  const times = new Map(), ledgers = readLedgers(ledgerPages, times);
+  let sequence = fromLedger, previous;
+  const events = [], seen = new Set();
+  for (const anchor of ledgers.values()) {
+    requireEvidence(sequence === anchor.sequence && (!previous || previous.hash === anchor.previousHash),
+      'disconnected or reordered ledger headers');
+    const rows = readEvents(eventPages[sequence - fromLedger], sequence, anchor.closeTime, times, token);
+    for (const { transactionIndex, operationIndex, inSuccessfulContractCall, ...event } of rows) {
+      requireEvidence(operationIndex === 1 && inSuccessfulContractCall !== false && !seen.has(event.txHash) &&
+        !/^0+$/.test(event.txHash), 'expected distinct successful single-operation transaction identities');
+      seen.add(event.txHash);
+      events.push(event);
+    }
+    previous = anchor;
+    sequence++;
+  }
+  checkChronology(times, ledgers);
+  return events;
 }

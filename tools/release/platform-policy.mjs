@@ -72,6 +72,7 @@ platform/treasury/oft/evidence.mjs platform/treasury/oft/evidence.test.mjs
 platform/treasury/transfer-review.mjs platform/treasury/transfer-review.test.mjs
 platform/wallet/browser.mjs platform/wallet/capture.mjs platform/wallet/check-artifacts.mjs platform/wallet/client.mjs platform/wallet/index.html platform/wallet/snapshot-events.mjs platform/wallet/wallet.test.mjs
 platform/wallet/operator.mjs platform/wallet/operator.test.mjs
+platform/wallet/audit.mjs platform/wallet/audit.test.mjs platform/wallet/public-events.mjs
 platform/wallet/lab/identity.mjs platform/wallet/lab/profile.mjs platform/wallet/lab/prove.mjs platform/wallet/lab/lifecycle.rs
 platform/wallet/lab/shell.mjs platform/wallet/lab/document.mjs platform/wallet/lab/style.css platform/wallet/lab/site.mjs
 platform/wallet/lab/exercise.mjs platform/wallet/lab/pipe.mjs platform/wallet/lab/exercise.test.mjs
