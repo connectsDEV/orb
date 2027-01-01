@@ -419,6 +419,42 @@ for (const standalone of ['raw snapshot', 'standalone preflight']) {
   });
 }
 
+test('an identical standalone balance publication revokes the reviewed binding through restart', t => {
+  const f = book(t, true);
+  const state = itsSnapshot(f.now);
+  const first = offlineCapture(f.now);
+  const published = f.review.publishItsPreflight(f.roles.observer, state, first);
+  const transfer = reserveReviewed(f, state, published);
+  transfer.bind();
+  const newer = offlineCapture(f.now, {}, review => { review.stellar.maxAmount = '11000000'; });
+  assert.equal(observeItsPreflight(f.host, f.roles.observer, state, newer, f.now).ready, true);
+  f.reopen();
+  assert.throws(transfer.dispatch, /Bound transfer selection/);
+  f.review.publishItsPreflight(f.roles.observer, state, first);
+  assert.throws(transfer.dispatch, /Bound transfer selection/);
+  assert.equal(transfer.inspect().journalStatus, 'reserved');
+});
+
+test('a same-block flow contradiction fences both cuts until a newer observation, not just a new RPC request ID', t => {
+  const f = book(t, true);
+  const publish = proof => f.review.publishItsPreflight(f.roles.observer, itsSnapshot(f.now), proof);
+  const first = offlineCapture(f.now);
+  publish(first);
+  const retry = structuredClone(first);
+  const { request: call, response } = retry.capture.sepolia.calls.flowLimit;
+  call.id = response.id = 'rpc-retry';
+  publish(retry);
+  assert.equal(f.host.propose(f.roles.proposer, request).lane, 'its');
+  publish(offlineCapture(f.now, { stellarOut: 21n }));
+  f.reopen();
+  assert.equal(f.host.propose(f.roles.proposer, request).reason, 'ambiguous-lane-evidence');
+  publish(first);
+  assert.equal(f.host.propose(f.roles.proposer, request).reason, 'ambiguous-lane-evidence');
+  f.now++;
+  publish(offlineCapture(f.now));
+  assert.equal(f.host.propose(f.roles.proposer, request).lane, 'its');
+});
+
 for (const replacement of ['balance cut', 'capture commitment']) {
   for (const bound of [false, true]) {
     test(`reviewed ITS rejects a replaced ${replacement} after ${bound ? 'binding' : 'reservation'}`, t => {

@@ -361,28 +361,35 @@ function preflightDueAt(snapshot, evidence, nowMs) {
   const deadline = Math.min(dueAt, at + FRESH, (oldest + FRESH_SECONDS) * 1000,
     Number((window + 1n) * FLOW_WINDOW) * 1000);
   requireThat(nowMs < deadline, 'its-evidence-window-expired');
-  return deadline;
+  // Use the verified ledger/block and flow counters, not incidental RPC IDs,
+  // for the journal's simultaneous-observation conflict check.
+  return { deadline, stellar, sepolia };
 }
 
-function checkItsPreflight(snapshot, evidence, nowMs) {
+function checkItsPreflight(snapshot, evidence, nowMs, reviewed = false) {
   if (snapshot?.lane !== 'its' || !['forward', 'reverse'].includes(snapshot.direction)) {
     throw new Error('An exact controlled ITS direction is required.');
   }
-  let dueAt;
+  let cut;
   try {
-    dueAt = preflightDueAt(snapshot, evidence, nowMs);
+    cut = preflightDueAt(snapshot, evidence, nowMs);
   } catch (error) {
     if (!(error instanceof Hold)) throw error;
     return { status: 'held', synthetic: true, ready: false, reason: error.message };
   }
-  return { status: 'observed', synthetic: true, ready: true, reason: null,
+  const { deadline: dueAt, stellar, sepolia } = cut;
+  const result = { status: 'observed', synthetic: true, ready: true, reason: null,
     snapshot: dueAt === snapshot.dueAt ? snapshot : { ...snapshot, dueAt } };
+  if (!reviewed) return result;
+  const laneDigest = evidence.reviewDigest;
+  const stateDigest = sha256(JSON.stringify({ laneDigest, stellar, sepolia },
+    (_, value) => typeof value === 'bigint' ? String(value) : value));
+  return { ...result, laneDigest, stateDigest, artifactDigest: routeDigest(evidence.capture) };
 }
 
 // The private journal owns publication and supplies its trusted transaction time.
 export function checkReviewedItsPreflight(snapshot, evidence, nowMs) {
-  const checked = checkItsPreflight(snapshot, evidence, nowMs);
-  return checked.ready ? { ...checked, laneDigest: evidence.reviewDigest, artifactDigest: routeDigest(evidence.capture) } : checked;
+  return checkItsPreflight(snapshot, evidence, nowMs, true);
 }
 
 /**

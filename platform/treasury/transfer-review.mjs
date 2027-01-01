@@ -46,8 +46,10 @@ function installReview(db) {
   CREATE TABLE IF NOT EXISTS transfer_its_selection_v1 (
     plan_id TEXT PRIMARY KEY REFERENCES leg(plan_id) ON UPDATE CASCADE, publication TEXT NOT NULL
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS transfer_its_observation_v1 (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1), at INTEGER NOT NULL, state_digest TEXT NOT NULL
+  ) STRICT;
   CREATE TRIGGER IF NOT EXISTS transfer_its_clear_v1 AFTER UPDATE OF evidence ON snapshot
-    WHEN OLD.evidence <> NEW.evidence
   BEGIN
     DELETE FROM transfer_its_publication_v1 WHERE root=OLD.root AND leg=OLD.leg;
   END;
@@ -198,7 +200,7 @@ export function openTransferReview({ path, principals, clock }) {
         fence(now);
         return checked;
       }
-      const { snapshot: bounded, laneDigest, artifactDigest, ...status } = checked;
+      const { snapshot: bounded, laneDigest, artifactDigest, stateDigest, ...status } = checked;
       readSnapshot(bounded, now);
       const { obligation, direction, at } = bounded;
       const operation = digest(ARTIFACT, PROJECT, obligation);
@@ -214,9 +216,10 @@ export function openTransferReview({ path, principals, clock }) {
       const latest = db.prepare(`SELECT observed_at, ambiguous FROM lane_observation JOIN snapshot USING(root, leg)
         WHERE lane='its'`).get();
       insist(!latest || latest.observed_at <= at, 'Treasury evidence must advance.');
-      let ambiguous = false;
+      const prior = db.prepare('SELECT at, state_digest FROM transfer_its_observation_v1 WHERE singleton=1').get();
+      let ambiguous = prior?.at === at && prior.state_digest !== stateDigest;
       if (latest?.observed_at === at) {
-        ambiguous = !!latest.ambiguous;
+        ambiguous ||= !!latest.ambiguous;
         if (!ambiguous) {
           const contemporaries = db.prepare(`SELECT root, leg, evidence FROM snapshot JOIN need USING(root)
             WHERE lane='its' AND observed_at=?`);
@@ -229,16 +232,21 @@ export function openTransferReview({ path, principals, clock }) {
         }
       }
       if (!need) db.prepare("INSERT INTO need VALUES (?, ?, 'its')").run(obligation, operation);
+      // A standalone observation has no independently reviewed capture. The
+      // trigger always revokes its predecessor, even for identical balances.
+      // Only this transaction may restore an unchanged reviewed publication.
+      const previous = db.prepare(`SELECT publication FROM transfer_its_publication_v1
+        WHERE root=? AND leg=? AND lane_digest=? AND artifact_digest=?`).get(operation, direction, laneDigest, artifactDigest);
+      db.prepare(`INSERT INTO transfer_its_observation_v1 VALUES (1, ?, ?) ON CONFLICT(singleton)
+        DO UPDATE SET at=excluded.at, state_digest=excluded.state_digest WHERE at<excluded.at`).run(at, stateDigest);
       db.prepare(`INSERT INTO snapshot VALUES (?, ?, ?, ?) ON CONFLICT(root, leg)
         DO UPDATE SET observed_at=excluded.observed_at, evidence=excluded.evidence`)
         .run(operation, direction, at, JSON.stringify(bounded));
       db.prepare(`INSERT INTO lane_observation VALUES ('its', ?, ?, ?) ON CONFLICT(lane)
         DO UPDATE SET root=excluded.root, leg=excluded.leg, ambiguous=excluded.ambiguous`)
         .run(operation, direction, Number(ambiguous));
-      db.prepare(`INSERT INTO transfer_its_publication_v1 VALUES (?, ?, ?, ?, ?) ON CONFLICT(root, leg)
-        DO UPDATE SET publication=excluded.publication, lane_digest=excluded.lane_digest, artifact_digest=excluded.artifact_digest
-        WHERE lane_digest<>excluded.lane_digest OR artifact_digest<>excluded.artifact_digest`)
-        .run(operation, direction, randomUUID(), laneDigest, artifactDigest);
+      db.prepare('INSERT INTO transfer_its_publication_v1 VALUES (?, ?, ?, ?, ?)')
+        .run(operation, direction, previous?.publication ?? randomUUID(), laneDigest, artifactDigest);
       return { ...status, operation, laneDigest, artifactDigest };
     }, fence);
   }
