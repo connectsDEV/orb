@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { exercise, first, next } from '../../service-evidence/exercise.mjs';
 import cpu from './cpu.json' with { type: 'json' };
-import { openFixtureWorker, openWorkerTrace } from './worker-protocol.mjs';
+import { openFixtureWorker, openWorkerTrace, verifyWorkerEvidence } from './worker-protocol.mjs';
 import { encodeCommand, encodeFrame, profile, readFrames, scopeFields } from './worker-wire.mjs';
 
 async function start(t) {
@@ -33,9 +33,9 @@ const book = f => f.meter.snapshot(f.roles.operator);
 
 test('one fixture context releases only after both durable cumulative authorizations', async t => {
   const { f, worker, final } = await finish(t);
-  const { choice, evidence: { trace, payments, ...meter } } = await worker.release(final);
-  assert.deepEqual(payments.map(row => row.stepId), book(f).steps.map(row => row.stepId));
-  assert.deepEqual(payments.map(row => row.cumulativeStroops), ['20', '35']);
+  const { choice, evidence: { trace, authorizationCuts, ...meter } } = await worker.release(final);
+  assert.deepEqual(authorizationCuts.map(row => row.stepId), book(f).steps.map(row => row.stepId));
+  assert.deepEqual(authorizationCuts.map(row => row.cumulativeStroops), ['20', '35']);
   assert.equal(choice, 'push');
   assert.deepEqual(meter, { source: 'synthetic-offline', channel: 'authenticated-inherited-ipc', steps: [
     { promptIds: 10, outputIds: 2, decodeEntries: 2, sampleEntries: 2, requiredCumulativeStroops: 20 },
@@ -70,6 +70,18 @@ test('one fixture context releases only after both durable cumulative authorizat
   ]);
   assert.equal(book(f).lastAuthorizationId, final.stepId);
   await assert.rejects(worker.release(final), /already claimed/);
+});
+
+test('two internally matching increments cannot reassign the worker to another request generation', async t => {
+  const { f, worker, final } = await finish(t);
+  const { evidence } = await worker.release(final);
+  const snapshot = structuredClone(book(f));
+  assert.equal(verifyWorkerEvidence(evidence, snapshot).authorizedStroops, '35');
+  for (const step of snapshot.steps) {
+    step.generation = 'other-generation';
+    step.authorization.generation = step.generation;
+  }
+  assert.throws(() => verifyWorkerEvidence(evidence, snapshot), /unrelated generation/);
 });
 
 function openPipe(t) {

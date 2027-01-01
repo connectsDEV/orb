@@ -53,7 +53,7 @@ export function openWorkerTrace() {
   };
 }
 
-function paymentCut(row) {
+function authorizationCut(row) {
   return { stepId: row.stepId, measurementId: row.measurement.evidenceId,
     authorizationEvidenceId: row.authorizationEvidenceId, cumulativeStroops: row.authorization.cumulativeStroops };
 }
@@ -66,21 +66,20 @@ export function verifyWorkerEvidence(evidence, book) {
   for (const cut of cuts) {
     for (const event of cut.events) trace.push({ ...event, sequence: trace.length + 1 });
   }
-  const [start, continuation] = rows;
-  requireWorker(rows.length === 2 && start.generation === continuation.generation &&
-    start.decisionId === continuation.decisionId && start.grantId === continuation.grantId &&
-    continuation.previousAuthorizationId === start.stepId, 'unrelated generation');
-  const payments = rows.map((row, index) => {
+  requireWorker(rows.length === 2, 'incomplete generation');
+  const requests = [first, next(rows[0])];
+  const authorizationCuts = rows.map((row, index) => {
     const { promptIds, outputIds, requiredCumulativeStroops } = trial[index];
     const { promptTokens, outputTokens } = row.measurement.usage;
-    requireWorker(row.sequence === index + 1 && row.phase === 'authorized' && row.authorizationEvidenceId &&
+    requireWorker(Object.entries(requests[index]).every(([name, value]) => row[name] === value), 'unrelated generation');
+    requireWorker(row.phase === 'authorized' && row.authorizationEvidenceId &&
       row.authorization.authorizationSequence === index + 1 && row.authorization.authorizationId === row.stepId &&
       row.authorization.measurementId === row.measurement.evidenceId && row.authorization.cumulativeStroops === String(requiredCumulativeStroops) &&
       promptTokens === String(promptIds) && outputTokens === String(outputIds), 'unmatched worker authorization');
-    return paymentCut(row);
+    return authorizationCut(row);
   });
-  requireWorker(isDeepStrictEqual(evidence, { source, channel, steps: trial, trace, payments }), 'substituted worker evidence');
-  return { source, authorizationPauses: payments.length, authorizedStroops: payments.at(-1).cumulativeStroops,
+  requireWorker(isDeepStrictEqual(evidence, { source, channel, steps: trial, trace, authorizationCuts }), 'substituted worker evidence');
+  return { source, authorizationPauses: authorizationCuts.length, authorizedStroops: authorizationCuts.at(-1).cumulativeStroops,
     observedPhysicalPause: false };
 }
 
@@ -280,8 +279,8 @@ function openWorkerHost(lifetime, f, cpu, connect) {
       const result = await exchange('release', two, authorization);
       const book = gate();
       authorize(book, two, '20', '15', '35');
-      const payments = [one, two].map(row => paymentCut(boundStep(book, row, 'authorized')));
-      return { choice: result.choice, evidence: { source, channel, steps, trace, payments } };
+      const authorizationCuts = [one, two].map(row => authorizationCut(boundStep(book, row, 'authorized')));
+      return { choice: result.choice, evidence: { source, channel, steps, trace, authorizationCuts } };
     }),
     async stop() {
       try { f.service.stop(player); }

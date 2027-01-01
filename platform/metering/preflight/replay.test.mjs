@@ -76,10 +76,10 @@ test('offline replay verifies the route, funding, and payer cut without establis
       pinRouteReview(changed);
     }],
     ['substituted worker measurement', ({ workerEvidence }) => {
-      workerEvidence.payments[0].measurementId = workerEvidence.payments[1].measurementId;
+      workerEvidence.authorizationCuts[0].measurementId = workerEvidence.authorizationCuts[1].measurementId;
     }],
     ['cumulative credit reordered across the required pause', ({ workerEvidence }) => {
-      workerEvidence.payments.reverse();
+      workerEvidence.authorizationCuts.reverse();
     }],
     ['work moved ahead of authorization', ({ workerEvidence: { trace } }) => {
       const gate = trace.findIndex(row => row.event === 'authorized');
