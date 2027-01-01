@@ -1,11 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
 import {
   MAX_MESSAGE_BYTES, ROOM_VERSION, RoomError, authorityValid, canonical, check, decode, fields, id, int, requestValid,
   schemaCheck, scopeEqual, scopeValid,
 } from '../room/protocol.mjs';
 import { DurableRoom, validGrant } from './durable-room.mjs';
-import { openDurableJournal, restoreDurableJournal, snapshotDurableJournal } from './sqlite.mjs';
+import { openDurableJournal, restoreDurableJournal, snapshotDurableJournal, sqliteStatements } from './sqlite.mjs';
 
 const schema = `
   CREATE TABLE IF NOT EXISTS recoverable_game_head (
@@ -401,8 +400,7 @@ export async function openConditionalGame({ definition, scope, stamp, storage })
 }
 
 // SQLite is a private, disposable workspace, never a second authoritative store.
-function roomWorkspace(db, cut, fail, change) {
-  let tick, time;
+function localWorkspace(db, fail, change) {
   function transactionSync(work) {
     db.exec('BEGIN');
     try {
@@ -416,7 +414,8 @@ function roomWorkspace(db, cut, fail, change) {
     }
   }
 
-  const storage = {
+  return {
+    db, transactionSync, close: () => db.close(),
     sql: { exec(statement, ...parameters) {
       try {
         if (statement.trimStart().startsWith('CREATE TABLE')) return db.exec(statement);
@@ -431,7 +430,31 @@ function roomWorkspace(db, cut, fail, change) {
         return rows;
       } catch (error) { fail(); throw error; }
     } },
-    transactionSync,
+  };
+}
+
+function workerWorkspace(storage, fail, change) {
+  const execute = (statement, ...params) => storage.sql.exec(statement, ...params);
+  const db = { ...sqliteStatements(storage.sql), exec: execute };
+  // Each acquisition gets a new private SQLite workspace. Never adopt an
+  // orphaned actor's local cursor or confuse local durability with a CAS.
+  check(!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='rooms'").get(), 'unavailable');
+  return {
+    db, transactionSync: work => storage.transactionSync(work),
+    sql: { exec(statement, ...parameters) {
+      try {
+        const result = execute(statement, ...parameters);
+        if (result.rowsWritten > 0) change();
+        return result;
+      } catch (error) { fail(); throw error; }
+    } },
+  };
+}
+
+function roomWorkspace({ db, sql, transactionSync }, cut, change) {
+  let tick, time;
+  const storage = {
+    sql, transactionSync,
     getAlarm: () => cut.wake,
     writeAlarmSync(deadline) {
       if (cut.wake !== deadline) {
@@ -472,10 +495,19 @@ function roomRequest(value, scope, operations) {
   return request;
 }
 
-// A trusted Node host acquires a bounded room explicitly. Non-Bellwake callers
+// A trusted host acquires a bounded room explicitly. Non-Bellwake callers
 // must attest the same replay restrictions, and stamp the exact executable.
 // Mutations stage privately and commit via CAS before the caller receives a result.
-export async function openConditionalRoom({ definition, scope, stamp, storage, clock = Date.now, replayProfile }) {
+export async function openConditionalRoom(options) {
+  const { DatabaseSync } = await import('node:sqlite');
+  return acquireRoom(options, (fail, change) => localWorkspace(new DatabaseSync(':memory:'), fail, change));
+}
+
+export function openConditionalWorkerRoom(options, scratch) {
+  return acquireRoom(options, (fail, change) => workerWorkspace(scratch, fail, change));
+}
+
+async function acquireRoom({ definition, scope, stamp, storage, clock = Date.now, replayProfile }, openWorkspace) {
   check(replayProfile === 'deterministic-no-ticks-v1' || (replayProfile === undefined && isBellwakeB(definition)),
     'unsupported_game');
   const binding = gameBinding(definition, scope, stamp);
@@ -499,17 +531,17 @@ export async function openConditionalRoom({ definition, scope, stamp, storage, c
       'unavailable');
   }
   const log = await storageCall(() => restoreReplayLog(definition, scope, cut));
-  const db = new DatabaseSync(':memory:');
   const sockets = new Map();
   let dirty = false, broken = false, disposed = false;
   const fail = () => { broken = true; };
   const change = () => { dirty = true; };
   const assertHealthy = () => check(!broken && !disposed, 'unavailable');
+  const scratch = openWorkspace(fail, change);
   function dispose() {
     if (disposed) return;
     disposed = true;
     sockets.clear();
-    db.close();
+    scratch.close?.();
   }
 
   function dispatch(request) {
@@ -544,7 +576,7 @@ export async function openConditionalRoom({ definition, scope, stamp, storage, c
   }
 
   await guarded(async () => {
-    workspace = roomWorkspace(db, cut, fail, change);
+    workspace = roomWorkspace(scratch, cut, change);
     carrier = new DurableRoom({ scope, storage: workspace.storage, openJournal: workspace.openJournal, sockets, wallClock: now,
       conditionalRoom: true,
       graceMs: 15_000, idleMs: 60_000, exchangeTimeoutMs: 1000, maxQueue: 32, onStorageFailure: fail,
