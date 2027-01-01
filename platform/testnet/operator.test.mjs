@@ -62,6 +62,7 @@ test('even a pinned decision needs current role consent, supported phases and un
 test('a one-unit overrun, mainnet, changed endpoint or duplicate obligation is refused before preparation', () => {
   for (const change of [r => { r.actions[0].amount = '9007199254740994'; }, r => { r.actions[0].maxResourceFee = '8'; },
     r => { r.limits.usdMicros = '1'; }, r => { r.network = 'Public Global Stellar Network ; September 2015'; },
+    r => { r.actions[0].minLedger = '1400'; r.actions[0].maxLedger = '1410'; },
     r => { r.rpc = 'https://unreviewed.invalid'; }, r => { r.actions.push({ ...r.actions[0], amount: '0', maxInclusionFee: '0', maxResourceFee: '0' }); }]) {
     const { review } = approved();
     checkScope(review);
@@ -101,6 +102,11 @@ test('a recovery grant allows original readback only and cannot re-enable the ex
     reviewHash: pin(review), preparedHash: pin(prepared), issuedAt: grant.expiresAt, expiresAt: '2027-01-01T00:10:00.000Z' };
   const verify = () => authorizeRecovery(review, prepared, grant, read, pin(read), later);
   assert.equal(verify().id, grant.id);
+  const audit = () => authorizeRecovery(review, prepared, grant, read, pin(read), later, 'audit');
+  assert.throws(audit, { code: 'conflict' });
+  read.phase = 'audit';
+  assert.equal(audit().id, grant.id);
+  assert.throws(verify, { code: 'conflict' });
   assert.throws(() => authorize(review, prepared, grant, decision, trusted, 'dispatch', later), { code: 'held' });
   read.phase = 'dispatch';
   assert.throws(verify, { code: 'conflict' });

@@ -66,6 +66,7 @@ export function checkScope(review) {
     requireMatch(token(a.obligation) && a.asset === 'XLM' && [a.amount, a.maxInclusionFee, a.maxResourceFee,
       a.minTime, a.maxTime, a.minLedger, a.maxLedger].every(decimal) && BigInt(a.minLedger) >= BigInt(review.resetAnchor.ledger) &&
       BigInt(a.maxLedger) > BigInt(a.minLedger) && BigInt(a.maxLedger) - BigInt(a.minLedger) <= 720n &&
+      BigInt(a.maxLedger) - BigInt(review.resetAnchor.ledger) <= 1022n &&
       BigInt(a.minTime) * 1000n >= BigInt(Date.parse(review.issuedAt)) && BigInt(a.maxTime) * 1000n <= BigInt(Date.parse(review.expiresAt)) &&
       BigInt(a.maxTime) > BigInt(a.minTime) && BigInt(a.maxTime) - BigInt(a.minTime) <= 3600n);
     assets += BigInt(a.amount);
@@ -150,9 +151,9 @@ export function authorize(review, prepared, grant, decision, trustedPin, phase, 
 }
 
 // A new read-only decision can recover an earlier unknown, never extend its send window.
-export function authorizeRecovery(review, prepared, grant, read, trustedPin, now) {
+export function authorizeRecovery(review, prepared, grant, read, trustedPin, now, phase = 'observe') {
   requireMatch(isHash(trustedPin) && pin(read) === trustedPin && read.owner === 'brianzilla' &&
-    ownerDecision.test(read.url) && read.operator === review.operator && read.phase === 'observe' &&
+    ownerDecision.test(read.url) && read.operator === review.operator && ['observe', 'audit'].includes(phase) && read.phase === phase &&
     read.grantId === grant.id && read.reviewHash === pin(review) && read.preparedHash === pin(prepared) &&
     grant.reviewHash === read.reviewHash && grant.preparedHash === read.preparedHash &&
     instant(read.issuedAt) && instant(read.expiresAt) && Date.parse(read.expiresAt) - Date.parse(read.issuedAt) <= 3600000);

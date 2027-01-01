@@ -497,38 +497,39 @@ function transactionResults(reply, anchor) {
 function byChangedKey(changes) {
   const groups = new Map();
   for (const change of changes) {
-    const key = change.type === 'ledgerEntryRemoved' ? b64(change.value) : entryKey(change.value?.data);
-    check(key, 'unknown ledger key in corroboration metadata');
+    const data = change.value?.data;
+    const key = change.type === 'ledgerEntryRemoved' ? b64(change.value) : data && entryKey(data);
+    if (!key) return null;
     const ordered = groups.get(key);
     if (ordered) ordered.push(b64(change));
     else groups.set(key, [b64(change)]);
   }
-  return groups;
+  return [...groups].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
 }
 
-function sameChanges(left, right) {
-  return isDeepStrictEqual(byChangedKey(left), byChangedKey(right));
+// Normalize only interleaving of independent key changes. Keep every phase,
+// operation, event slot and same-key change in its original order.
+function metadataPayload(meta) {
+  if (meta.type !== 'v4') return b64(meta);
+  const { ext, sorobanMeta, txChangesBefore, txChangesAfter, events, diagnosticEvents, operations } = meta.value;
+  const before = byChangedKey(txChangesBefore), after = byChangedKey(txChangesAfter);
+  if (!before || !after) return b64(meta);
+  const ops = [];
+  for (const operation of operations) {
+    const changes = byChangedKey(operation.changes);
+    if (!changes) return b64(meta);
+    ops.push([b64(operation.ext), changes, operation.events.map(b64)]);
+  }
+  return [b64(ext), sorobanMeta ? b64(sorobanMeta) : null, before, after, events.map(b64), diagnosticEvents.map(b64), ops];
 }
 
-function equalXdr(left, right) {
-  return left == null || right == null ? left == null && right == null : b64(left) === b64(right);
-}
-
-function equalOrdered(left, right) {
-  return left.length === right.length && left.every((item, index) => equalXdr(item, right[index]));
-}
-
-// Some RPC exports differ in the order of changes for independent keys. Never
-// reorder changes for one key, transaction phases, operations, or event slots.
 function sameMeta(left, right) {
-  if (equalXdr(left, right)) return true;
-  if (left.type !== 'v4' || right.type !== 'v4') return false;
-  const a = left.value, b = right.value;
-  return equalXdr(a.ext, b.ext) && equalXdr(a.sorobanMeta, b.sorobanMeta) &&
-    sameChanges(a.txChangesBefore, b.txChangesBefore) && sameChanges(a.txChangesAfter, b.txChangesAfter) &&
-    equalOrdered(a.events, b.events) && equalOrdered(a.diagnosticEvents, b.diagnosticEvents) &&
-    a.operations.length === b.operations.length && a.operations.every((op, i) => equalXdr(op.ext, b.operations[i].ext) &&
-      sameChanges(op.changes, b.operations[i].changes) && equalOrdered(op.events, b.operations[i].events));
+  return b64(left) === b64(right) || isDeepStrictEqual(metadataPayload(left), metadataPayload(right));
+}
+
+/** Comparison identity only; retain the original metadata XDR for provenance. */
+export function metadataPayloadDigest(encoded) {
+  return hex(digest(Buffer.from(JSON.stringify(metadataPayload(canonical(xdr.TransactionMeta, encoded))))));
 }
 
 /** Read the original obligations only. Caller must wrap this in the separate audit RPC grant guard. */

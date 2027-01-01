@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import { observe, plannedActions, prepare, audit, validateReleaseReservation } from './sponsor-routes.mjs';
+import { metadataPayloadDigest } from './audit.mjs';
 import { predictContract } from './stellar.mjs';
 import { openSponsorRoutes, replaySponsorRoutes, routeDigest, ROUTE_EXPORT_SOURCE, ROUTE_VERSION } from '../routes/index.mjs';
 import { ROUTE_AUDIT_VERSION } from '../routes/audit.mjs';
@@ -13,7 +14,8 @@ import { TESTNET, readRouteBalances, wAddress } from '../../tools/stellar/routes
 import { routeFixture } from '../../tools/stellar/routes-v2-fixture.mjs';
 import { captureTransaction } from '../../tools/stellar/xdr.mjs';
 
-const { Address, StrKey, xdr } = createRequire(new URL('../../tools/stellar/package.json', import.meta.url))('@stellar/stellar-sdk');
+const { Account, Address, Operation, StrKey, TransactionBuilder, xdr } =
+  createRequire(new URL('../../tools/stellar/package.json', import.meta.url))('@stellar/stellar-sdk');
 const publicId = byte => StrKey.encodeEd25519PublicKey(Buffer.alloc(32, byte));
 const revision = '75'.repeat(20);
 
@@ -81,6 +83,54 @@ test('absent receipts stay missing; untrusted status and a hash cannot certify a
   const fake = { obligation: review.actions[0].obligation, hash: 'aa'.repeat(32), status: 'applied', raw: {} };
   assert.throws(() => observe(review, [fake]), /Independent W audit:/);
   assert.throws(() => observe(review, [fake, { ...fake, obligation: review.actions[1].obligation }]), /replayed/);
+});
+
+test('independent receipt metadata may interleave distinct keys without changing its payload identity', () => {
+  const review = scope(), [action] = review.actions;
+  const reset = ledgerAnchor(75);
+  const current = ledgerAnchor(76, undefined, 100, 30, Buffer.from(reset.hash, 'hex'));
+  review.resetAnchor.ledgerHash = reset.hash;
+  const source = publicId(79);
+  const tx = new TransactionBuilder(new Account(source, '1'), { fee: '100', networkPassphrase: TESTNET })
+    .addOperation(Operation.createAccount({ destination: action.recipient, startingBalance: '10000.0000000' })).setTimeout(0).build();
+  const envelope = tx.toEnvelope();
+  // External-envelope fixture only; no signature is generated and nothing can be sent.
+  envelope.value.signatures.push(new xdr.DecoratedSignature({ hint: Buffer.alloc(4), signature: Buffer.alloc(64) }));
+  const hash = Buffer.from(tx.hash()).toString('hex');
+  const result = new xdr.TransactionResult({ feeCharged: 100n, ext: xdr.TransactionResultExt.v0(),
+    result: xdr.TransactionResultResult.txSuccess([
+      xdr.OperationResult.opInner(xdr.OperationResultTr.createAccount(xdr.CreateAccountResult.createAccountSuccess())),
+    ]) });
+  const ext = xdr.ExtensionPoint.v0();
+  const at = (id, balance, lastModifiedLedgerSeq) => new xdr.LedgerEntry({ ext, lastModifiedLedgerSeq,
+    data: xdr.LedgerEntryData.account(new xdr.AccountEntry({ accountId: Address.fromString(id).toScAddress().value,
+      balance, seqNum: 0n, numSubEntries: 0, inflationDest: null, flags: 0, homeDomain: '', thresholds: Buffer.alloc(4),
+      signers: [], ext: xdr.AccountEntryExt.v0() })) });
+  const amount = BigInt(action.amount);
+  const changes = [
+    xdr.LedgerEntryChange.ledgerEntryState(at(source, amount * 2n, 75)),
+    xdr.LedgerEntryChange.ledgerEntryUpdated(at(source, amount, 76)),
+    xdr.LedgerEntryChange.ledgerEntryCreated(at(action.recipient, amount, 76)),
+  ];
+  const metadata = order => xdr.TransactionMeta.v4(new xdr.TransactionMetaV4({ ext,
+    txChangesBefore: [], txChangesAfter: [],
+    operations: [new xdr.OperationMetaV2({ ext, events: [], changes: order.map(index => changes[index]) })],
+    sorobanMeta: null, events: [], diagnosticEvents: [] })).toXDR('base64');
+  const window = { oldestLedger: 75, latestLedger: 76, oldestLedgerCloseTime: Number(reset.ledgerCloseTime),
+    latestLedgerCloseTime: Number(current.ledgerCloseTime) };
+  const rpc = result => ({ jsonrpc: '2.0', id: 1, result });
+  const record = resultMetaXdr => ({ obligation: action.obligation, hash, raw: {
+    network: rpc({ passphrase: TESTNET, protocolVersion: 30, friendbotUrl: review.friendbot }),
+    ledgers: [reset, current].map(row => rpc({ ...window, cursor: String(row.sequence), ledgers: [row] })),
+    transaction: rpc({ ...window, oldestLedgerCloseTime: reset.ledgerCloseTime, latestLedgerCloseTime: current.ledgerCloseTime,
+      status: 'SUCCESS', feeBump: false, txHash: hash, ledger: 76, createdAt: current.ledgerCloseTime, applicationOrder: 1,
+      envelopeXdr: envelope.toXDR('base64'), resultXdr: result.toXDR('base64'), resultMetaXdr }),
+  } });
+
+  const [original, independent] = [[0, 1, 2], [2, 0, 1]].map(order => observe(review, [record(metadata(order))]).records[0]);
+  assert.notEqual(original.receiptDigest, independent.receiptDigest);
+  assert.equal(original.receiptPayloadDigest, independent.receiptPayloadDigest);
+  assert.notEqual(metadataPayloadDigest(metadata([0, 1, 2])), metadataPayloadDigest(metadata([1, 0, 2])));
 });
 
 // Unsigned synthetic XDR exercising the three-route export/replay adapter's real

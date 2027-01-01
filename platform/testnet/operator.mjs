@@ -3,10 +3,10 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isHash } from '../offline-dispatch.mjs';
 import { authorize, authorizeRecovery, checkBuild, checkScope, pin, preparationGaps, readBytes, readJson, requireMatch, requireReady } from './authorization.mjs';
-import { openJournal, readJournal } from './journal.mjs';
+import { openJournal, readEvidence, readJournal } from './journal.mjs';
 import { assertPrivate, projectRoot, signerReady, signTransaction } from './signer.mjs';
 import { prepareTransaction, submit, fund, checkNetwork, withRpcGuard } from './stellar.mjs';
-import { acquire, corroborateInclusion, snapshot, validateCapture, verifyAbsence } from './audit.mjs';
+import { acquire, corroborateInclusion, snapshot, validateCapture, validateSnapshot, verifyAbsence } from './audit.mjs';
 import * as routing from './sponsor-routes.mjs';
 
 // External role, browser and service workflows have their own admission paths.
@@ -47,7 +47,7 @@ function settlement(review, action, evidence) {
     ledgerTime: evidence.ledgerTime };
 }
 
-function checkedCut({ review, grant, prepared, database, records, file }) {
+function checkedCut({ review, grant, prepared, database, records }) {
   const run = readJournal(database, grant.id);
   requireReady(run && run.startedAt && run.records.every(row => row.state === 'applied'));
   requireMatch(run.pins.authorization === pin(grant) && run.reviewHash === pin(review) &&
@@ -58,11 +58,7 @@ function checkedCut({ review, grant, prepared, database, records, file }) {
       applied.transactionHash === records[i].hash && applied.evidenceDigest === pin(records[i].raw) &&
       applied.amount === action.amount && applied.recipient === action.recipient);
   }
-  const retained = kind => {
-    const data = readJson(file(`${kind}.json`), recordLimit);
-    requireMatch(pin(data) === run.pins[kind]);
-    return data;
-  };
+  const retained = kind => readEvidence(database, grant.id, kind);
   const cut = retained('cut');
   const replay = routing.retainAllocationCut(review, records, retained('opening').raw, retained('closing').raw);
   requireMatch(pin(cut) === pin(replay));
@@ -105,10 +101,11 @@ export async function run(phase, dir, hash) {
     const observations = await driver.observe(review, records);
     if (driver === routing) {
       const grant = readJson(file('grant.json'));
-      observations.cut = checkedCut({ review, grant, prepared, database, records, file });
+      observations.cut = checkedCut({ review, grant, prepared, database, records });
       const auditGuard = () => {
-        if (existsSync(file('recovery.json'))) {
-          authorizeRecovery(review, prepared, grant, readJson(file('recovery.json')), trusted('recovery'), Date.now());
+        checkBuild(review);
+        if (existsSync(file('audit-read.json'))) {
+          authorizeRecovery(review, prepared, grant, readJson(file('audit-read.json')), trusted('audit-read'), Date.now(), 'audit');
         } else {
           authorize(review, prepared, grant, readJson(file('decision.json')), trusted('owner'), 'audit', Date.now());
         }
@@ -157,15 +154,8 @@ export async function run(phase, dir, hash) {
     requireMatch(run.reviewHash === hash && run.preparedHash === intended);
     if (phase === 'dispatch') journal.retain(grant.id, 'authorization', pin(grant));
     requireMatch(current().pins.authorization === pin(grant));
-    const retain = (kind, value) => {
-      store(file(`${kind}.json`), value);
-      journal.retain(grant.id, kind, pin(value));
-    };
-    const retained = kind => {
-      const data = readJson(file(`${kind}.json`), recordLimit);
-      requireMatch(pin(data) === current().pins[kind]);
-      return data;
-    };
+    const retain = (kind, value) => journal.retain(grant.id, kind, pin(value), value);
+    const retained = kind => journal.evidence(grant.id, kind);
     const guard = () => {
       requireMatch(pin(permission()) === pin(grant));
       requireReady(trusted('signer') === hash);
@@ -192,8 +182,15 @@ export async function run(phase, dir, hash) {
         requireReady(state.state === 'reserved');
         guard();
         if (action.kind === 'deposit' && review.actions[i - 1].kind === 'deploy') {
-          if (!existsSync(file('opening.json'))) retain('opening', await authorized(() => snapshot(review)));
-          else retained('opening');
+          // An auditor cannot reconstruct a pre-deposit balance from current state later.
+          if (!current().pins.opening) retain('opening', await authorized(() => snapshot(review)));
+          const opening = retained('opening');
+          const raw = readJson(file('independent-opening.json'), recordLimit);
+          requireMatch(pin(raw) === trusted('opening'));
+          const other = validateSnapshot(review, raw);
+          const entries = snapshot => [...snapshot.entries].sort((a, b) => a.keyXdr.localeCompare(b.keyXdr));
+          requireMatch(pin(entries(opening)) === pin(entries(other)) &&
+            BigInt(other.ledger) >= BigInt(current().records[i - 1].settlement.ledger));
         }
         if (action.kind === 'release') {
           const prior = current().records.slice(0, i).map((row, j) => {
@@ -258,7 +255,7 @@ export async function run(phase, dir, hash) {
       requireReady(evidence.status === 'applied');
     }
     const complete = current().records.every(r => r.state === 'applied');
-    if (complete && !existsSync(file('closing.json'))) {
+    if (complete && !current().pins.closing) {
       permission();
       retain('closing', await authorized(() => snapshot(review)));
     }
@@ -267,7 +264,7 @@ export async function run(phase, dir, hash) {
       const observations = driver.observe(review, records);
       requireReady(!observations.missing.length);
       const cut = driver.retainAllocationCut(review, records, retained('opening').raw, retained('closing').raw);
-      if (!existsSync(file('cut.json'))) retain('cut', cut);
+      if (!current().pins.cut) retain('cut', cut);
       else requireMatch(pin(retained('cut')) === pin(cut));
     }
     if (!complete) return { status: 'held', reviewHash: hash };

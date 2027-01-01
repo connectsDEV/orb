@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { validateCapture, validateSnapshot } from './audit.mjs';
+import { metadataPayloadDigest, validateCapture, validateSnapshot } from './audit.mjs';
 import { predictContract } from './stellar.mjs';
 import { ROUTE_EXPORT_SOURCE, ROUTE_VERSION, replaySponsorRoutes, routeDigest } from '../routes/index.mjs';
 import { ROUTE_AUDIT_VERSION } from '../routes/audit.mjs';
@@ -128,7 +128,9 @@ function readRecords(review, records) {
     const record = { obligation, kind, hash, ledger, ledgerHash, ledgerTime, order, status, fee, feePayer, amount };
     if (kind === 'fund') Object.assign(record, { fundingSource, serviceFee, serviceFeePayer });
     const reply = raw.transaction.result;
+    const identity = fields(reply, ['envelopeXdr', 'resultXdr', 'createdAt']);
     record.receiptDigest = routeDigest(fields(reply, ['envelopeXdr', 'resultXdr', 'resultMetaXdr', 'createdAt']));
+    record.receiptPayloadDigest = routeDigest({ ...identity, metadata: metadataPayloadDigest(reply.resultMetaXdr) });
     if (status === 'applied' && kind === 'deposit') {
       const transfer = readRouteDeposit(pins, capture);
       requireRoute(same({ routeId: action.intent.routeId, from: action.signer, amountStroops: action.amount }, transfer),
@@ -340,6 +342,13 @@ function sameSnapshot(actual, expected) {
     keyedEqual(actual.entries, expected.entries, 'keyXdr');
 }
 
+function sameTransaction(actual, expected) {
+  const { metaXdr, ...transaction } = actual;
+  const { metaXdr: otherMeta, ...otherTransaction } = expected;
+  return isDeepStrictEqual(transaction, otherTransaction) &&
+    (metaXdr === otherMeta || metadataPayloadDigest(metaXdr) === metadataPayloadDigest(otherMeta));
+}
+
 function retainedAllocations(cut, { start, end, transfers, review }) {
   requireRoute(sameSnapshot(cut.opening, start.capture) && sameSnapshot(cut.closing, end.capture) &&
     cut.reconciliation?.ledger === cut.closing.chain.evidenceLedger, 'retained balance cuts differ from independent readback');
@@ -348,7 +357,7 @@ function retainedAllocations(cut, { start, end, transfers, review }) {
   const byHash = new Map();
   for (const [i, { capture }] of transfers.entries()) {
     const original = cut.transfers[i];
-    requireRoute(sameSnapshot(original, capture) && isDeepStrictEqual(original.transaction, capture.transaction) &&
+    requireRoute(sameSnapshot(original, capture) && sameTransaction(original.transaction, capture.transaction) &&
       isDeepStrictEqual(original.coordinates, capture.coordinates), 'retained transfer differs from independent readback');
     byHash.set(capture.transaction.hash, { eventId: capture.coordinates[0].eventId,
       originalDigest: routeDigest(original), independentDigest: review.transactions[i].captureDigest });
@@ -374,7 +383,9 @@ export function audit(review, observations, independent) {
   const prepared = independentInputs(review, { ...independent, captureRef: independent.review.captureRef });
   requireRoute(routeDigest(prepared.review) === independent.reviewDigest &&
     routeDigest(prepared.refusals) === routeDigest(independent.refusals), 'independent inputs or refusal evidence differ from their review');
-  requireRoute(routeDigest(observations.records) === routeDigest(prepared.records), 'dispatcher observations differ from independent readback');
+  const receiptPayloads = records => records.map(({ receiptDigest, ...payload }) => payload);
+  requireRoute(isDeepStrictEqual(receiptPayloads(observations.records), receiptPayloads(prepared.records)),
+    'dispatcher observations differ from independent readback');
   const allocations = retainedAllocations(observations.cut, prepared);
   const report = auditRouteRpcExport({ ...prepared, allocations, review: independent.review, reviewDigest: independent.reviewDigest });
   const expected = { remainder: ['600', '1000', '500'], recipientDeltas: ['400', '0', '0'], poolDelta: '2100' };
@@ -390,7 +401,8 @@ export function audit(review, observations, independent) {
   const unattributed = report.pool.unattributedStroops;
   const inclusionChecked = observations.inclusionChecked === true;
   return { verified: allocationMatches && poolMatches && recipientsMatch && unattributed === '0' && inclusionChecked, claims: [
-    { claim: 'ordered-action-readback', status: 'matched', records: prepared.records },
+    { claim: 'ordered-action-readback', status: 'matched', records: prepared.records,
+      originalReceipts: observations.records.map(({ obligation, receiptDigest }) => ({ obligation, receiptDigest })) },
     { claim: 'routed-credit-and-release', status: allocationMatches ? 'matched' : 'mismatch', expected, actual, report },
     { claim: 'pool-coverage', status: poolMatches ? (unattributed === '0' ? 'matched' : 'unattributed-surplus') : 'mismatch',
       openingStroops: report.pool.openingStroops, unattributedStroops: unattributed },

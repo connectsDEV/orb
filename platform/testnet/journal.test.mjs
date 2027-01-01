@@ -4,8 +4,9 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { openJournal, readJournal } from './journal.mjs';
+import { openJournal, readEvidence, readJournal } from './journal.mjs';
 
 const now = Date.parse('2027-01-01T12:00:00.000Z');
 const iso = value => new Date(value).toISOString();
@@ -226,48 +227,69 @@ test('confirmed failed Friendbot releases project exposure but keeps the indepen
   });
 });
 
-test('read-only audit sees immutable authorization and operation boundary pins', t => {
+test('audit reopens the original evidence atomically retained at each operation boundary', t => {
   const path = workspace(t);
   assert.equal(readJournal(path, 'grant-a'), null);
+  assert.equal(readEvidence(path, 'grant-a', 'opening'), undefined);
   assert.equal(existsSync(path), false);
   const [review, grant] = approval('grant-a', ['deploy', 'deposit']);
   review.actions[0].kind = 'deploy';
   grant.reviewHash = digest(review);
-  const pins = { authorization: hash('a'), opening: hash('b'), closing: hash('c'), cut: hash('d') };
+  const payloads = { opening: { ledger: '144', label: 'pooled €' }, closing: { ledger: '176', entries: [] }, cut: { counts: ['1', '0'] } };
+  const pins = { authorization: hash('a'), ...Object.fromEntries(Object.entries(payloads).map(([kind, value]) => [kind, digest(value)])) };
   usingJournal(path, journal => {
     journal.reserve(review, grant, now);
     denied(() => journal.claim(grant.id, 'deploy', hash('1'), now), 'held');
+    denied(() => journal.retain(grant.id, 'authorization', pins.authorization, payloads.opening), 'conflict');
     journal.retain(grant.id, 'authorization', pins.authorization);
-    denied(() => journal.retain(grant.id, 'opening', pins.opening), 'held');
+    denied(() => journal.retain(grant.id, 'opening', pins.opening, payloads.opening), 'held');
     journal.claim(grant.id, 'deploy', hash('1'), now);
     journal.check(grant.id, 'deploy', now);
     journal.settle(grant.id, 'deploy', evidence(review, review.actions[0], hash('1')), now);
     denied(() => journal.claim(grant.id, 'deposit', hash('2'), now), 'held');
-    journal.retain(grant.id, 'opening', pins.opening);
-    denied(() => journal.retain(grant.id, 'closing', pins.closing), 'held');
-    denied(() => journal.retain(grant.id, 'cut', pins.cut), 'held');
+    denied(() => journal.retain(grant.id, 'opening', pins.opening, { ledger: '145' }), 'conflict');
+    denied(() => journal.retain(grant.id, 'opening', pins.opening), 'conflict');
+    assert.equal(journal.evidence(grant.id, 'opening'), undefined);
+    assert.equal(journal.read(grant.id).pins.opening, undefined);
+    journal.retain(grant.id, 'opening', pins.opening, payloads.opening);
+    denied(() => journal.retain(grant.id, 'closing', pins.closing, payloads.closing), 'held');
+    denied(() => journal.retain(grant.id, 'cut', pins.cut, payloads.cut), 'held');
     journal.claim(grant.id, 'deposit', hash('2'), now);
     journal.check(grant.id, 'deposit', now);
     journal.settle(grant.id, 'deposit', evidence(review, review.actions[1], hash('2')), now);
     journal.stop();
-    journal.retain(grant.id, 'closing', pins.closing);
-    journal.retain(grant.id, 'cut', pins.cut);
+    journal.retain(grant.id, 'closing', pins.closing, payloads.closing);
+    journal.retain(grant.id, 'cut', pins.cut, payloads.cut);
   });
   const original = readFileSync(path);
   const audit = readJournal(path, grant.id);
-  assert.deepEqual(readFileSync(path), original);
   assert.equal(readJournal(path, 'missing'), null);
   assert.deepEqual(audit.pins, pins);
+  for (const [kind, payload] of Object.entries(payloads)) assert.deepEqual(readEvidence(path, grant.id, kind), payload);
+  assert.deepEqual(readFileSync(path), original);
   for (const row of audit.records) {
     assert.deepEqual([row.settlement.grantId, row.settlement.reviewHash, row.settlement.preparedHash],
       [grant.id, grant.reviewHash, grant.preparedHash]);
   }
   usingJournal(path, journal => {
-    for (const [kind, digest] of Object.entries(pins)) {
-      assert.equal(journal.retain(grant.id, kind, digest), digest);
-      denied(() => journal.retain(grant.id, kind, hash('f')), 'conflict');
+    assert.equal(journal.retain(grant.id, 'authorization', pins.authorization), pins.authorization);
+    denied(() => journal.retain(grant.id, 'authorization', hash('f')), 'conflict');
+    for (const [kind, payload] of Object.entries(payloads)) {
+      assert.deepEqual(journal.evidence(grant.id, kind), payload);
+      assert.equal(journal.retain(grant.id, kind, pins[kind], payload), pins[kind]);
+      const replacement = { ledger: '200' };
+      denied(() => journal.retain(grant.id, kind, digest(replacement), replacement), 'conflict');
     }
   });
+
+  const db = new DatabaseSync(path);
+  try {
+    db.prepare("UPDATE testnet_pin SET payload = ? WHERE grant_id = ? AND kind = 'opening'").run('{}', grant.id);
+  } finally {
+    db.close();
+  }
+  denied(() => readEvidence(path, grant.id, 'opening'), 'conflict');
+  usingJournal(path, journal => denied(() => journal.evidence(grant.id, 'opening'), 'conflict'));
 });
 
 test('competing processes cannot both consume the last project run', async t => {

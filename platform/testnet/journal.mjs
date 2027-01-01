@@ -130,17 +130,41 @@ function readSnapshot(db, grantId) {
   }
 }
 
-/** Audit an existing journal without initializing it or opening it for writes. */
-export function readJournal(absolutePath, grantId) {
+function readOnly(absolutePath, read) {
   requirePath(absolutePath);
-  requireCondition(token(grantId), 'invalid grant identity');
-  if (statSync(absolutePath, { throwIfNoEntry: false }) === undefined) return null;
+  if (statSync(absolutePath, { throwIfNoEntry: false }) === undefined) return undefined;
   const db = new DatabaseSync(absolutePath, { readOnly: true });
   try {
-    return readSnapshot(db, grantId);
+    return read(db);
   } finally {
     db.close();
   }
+}
+
+function readPin(db, grantId, kind) {
+  return db.prepare('SELECT digest, payload FROM testnet_pin WHERE grant_id = ? AND kind = ?').get(grantId, kind);
+}
+
+function requireEvidenceKey(grantId, kind) {
+  requireCondition(token(grantId) && pinKinds.has(kind) && kind !== 'authorization', 'invalid retained evidence identity');
+}
+
+function decodeEvidence(db, grantId, kind) {
+  const pin = readPin(db, grantId, kind);
+  if (!pin) return undefined;
+  requireCondition(typeof pin.payload === 'string' && digest(pin.payload) === pin.digest, 'retained evidence digest changed');
+  return JSON.parse(pin.payload);
+}
+
+/** Audit an existing journal without initializing it or opening it for writes. */
+export function readJournal(absolutePath, grantId) {
+  requireCondition(token(grantId), 'invalid grant identity');
+  return readOnly(absolutePath, db => readSnapshot(db, grantId)) ?? null;
+}
+
+export function readEvidence(absolutePath, grantId, kind) {
+  requireEvidenceKey(grantId, kind);
+  return readOnly(absolutePath, db => decodeEvidence(db, grantId, kind));
 }
 
 /** The operator supplies a single protected project path and independently verifies grants and observations before calling. */
@@ -182,7 +206,8 @@ export function openJournal(absolutePath) {
       CREATE TABLE IF NOT EXISTS testnet_pin (
         grant_id TEXT NOT NULL REFERENCES testnet_run(grant_id),
         kind TEXT NOT NULL CHECK (kind IN ('authorization','opening','closing','cut')),
-        digest TEXT NOT NULL, PRIMARY KEY (grant_id, kind)
+        digest TEXT NOT NULL, payload TEXT,
+        CHECK ((kind = 'authorization') = (payload IS NULL)), PRIMARY KEY (grant_id, kind)
       ) STRICT;
     `));
   } catch (error) {
@@ -361,15 +386,25 @@ export function openJournal(absolutePath) {
     return position > 0 && kinds[position - 1] === 'deploy' ? position : -1;
   }
 
-  function retain(grantId, kind, digest) {
-    requireCondition(token(grantId) && pinKinds.has(kind) && hash(digest), 'invalid audit pin');
+  function retain(grantId, kind, pin, value) {
+    requireCondition(token(grantId) && pinKinds.has(kind) && hash(pin), 'invalid audit pin');
+    let payload = null;
+    if (kind === 'authorization') requireCondition(value === undefined, 'authorization retains only its digest');
+    else {
+      try {
+        payload = JSON.stringify(value);
+      } catch {
+        throw new JournalError('conflict', 'retained evidence is not JSON');
+      }
+      requireCondition(typeof payload === 'string' && digest(payload) === pin, 'retained evidence does not match its digest');
+    }
     return atomic(() => {
       const run = runFor(grantId);
       requireCondition(run, 'unknown reservation', 'held');
-      const previous = retained(grantId, kind);
-      if (previous !== undefined) {
-        requireCondition(previous === digest, 'audit pin already retains different evidence');
-        return previous;
+      const previous = readPin(db, grantId, kind);
+      if (previous) {
+        requireCondition(previous.digest === pin && previous.payload === payload, 'audit pin already retains different evidence');
+        return pin;
       }
       if (kind === 'cut') requireCondition(retained(grantId, 'closing'), 'closing evidence is not retained', 'held');
       else {
@@ -387,9 +422,14 @@ export function openJournal(absolutePath) {
             'closing evidence requires the opened run to have applied', 'held');
         }
       }
-      sql('INSERT INTO testnet_pin (grant_id, kind, digest) VALUES (?, ?, ?)').run(grantId, kind, digest);
-      return digest;
+      sql('INSERT INTO testnet_pin (grant_id, kind, digest, payload) VALUES (?, ?, ?, ?)').run(grantId, kind, pin, payload);
+      return pin;
     });
+  }
+
+  function evidence(grantId, kind) {
+    requireEvidenceKey(grantId, kind);
+    return decodeEvidence(db, grantId, kind);
   }
 
   function read(grantId) {
@@ -397,5 +437,5 @@ export function openJournal(absolutePath) {
     return readSnapshot(db, grantId);
   }
 
-  return Object.freeze({ reserve, claim, check, settle, stop, retain, read, close: () => db.close() });
+  return Object.freeze({ reserve, claim, check, settle, stop, retain, evidence, read, close: () => db.close() });
 }
