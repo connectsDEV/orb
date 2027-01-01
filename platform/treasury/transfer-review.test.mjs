@@ -71,7 +71,7 @@ for (const lane of ['cctp', 'its']) {
     assert.deepEqual(cut.inspect().terms, cut.terms);
     assert.throws(() => cut.bind(), /reservation/);
     const simulated = cut.dispatch();
-    for (const packetId of [simulated.message, simulated.sourceTx, simulated.destinationTx, cut.terms.sourceTx]) {
+    for (const packetId of [simulated.dispatch, simulated.message, simulated.sourceTx, simulated.destinationTx, cut.terms.sourceTx]) {
       assert.throws(() => cut.observe({ ...cut.pending, packetId }), /simulated/);
     }
     assert.throws(() => cut.observe({ ...cut.pending, sourceEpoch: 'another' }), /Substituted/);

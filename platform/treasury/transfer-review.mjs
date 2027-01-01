@@ -144,7 +144,7 @@ export function openTransferReview({ path, principals, clock }) {
         (incoming.status === 'pending' ? incoming.destinationTx === null : hash(incoming.destinationTx)) &&
         hash(incoming.sourceDigest), 'Substituted or simulated transfer coordinates.');
       const references = [terms.approvalTx, terms.sourceTx, incoming.packetId, incoming.destinationTx].filter(Boolean);
-      const simulated = [envelope.sourceTx, envelope.message, envelope.destinationTx,
+      const simulated = [envelope.dispatch, envelope.sourceTx, envelope.message, envelope.destinationTx,
         ...plan.fees.filter(fee => fee.kind.endsWith('-approval')).map(fee => digest(envelope.dispatch, fee.kind))];
       insist(new Set(references).size === references.length && references.every(value => !simulated.includes(value)),
         'Substituted or simulated transfer coordinates.');

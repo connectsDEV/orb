@@ -329,7 +329,8 @@ function fixtureDeployment(review) {
   const { stellar: s, sepolia: e } = review;
   return s?.chain === 'stellar-its-fixture' && e?.chain === SEPOLIA &&
     review.hub === `axelar1${'q'.repeat(38)}` &&
-    s.tokenId === fixtureToken && e.tokenId === fixtureToken &&
+    // The controlled route burns and mints without an approval transaction.
+    s.managerType === 4 && e.managerType === 4 && s.tokenId === fixtureToken && e.tokenId === fixtureToken &&
     text(s.endpoint, /^https:\/\/stellar\.example\/rpc$/) && text(e.endpoint, /^https:\/\/sepolia\.example\/rpc$/) &&
     [s.service, s.gateway, s.token, s.manager].every((value, i) => value === fixtureStellar[i]) &&
     [e.service, e.implementation, e.gateway, e.token, e.manager].every((value, i) => value === fixtureSepolia[i]);

@@ -47,7 +47,8 @@ function map(values, key = sym) {
 }
 
 function fixture({ observedWasm, reviewedWasm, stellarService, observedStellarChain, trustedChain,
-  offline = false, stellarLimit = offline ? 100_000_000n : 100n, stellarOut = 20n,
+  offline = false, stellarManager = offline ? 4 : 2, sepoliaManager = 4,
+  stellarLimit = offline ? 100_000_000n : 100n, stellarOut = 20n,
   sepoliaLimit = offline ? 100_000_000n : 1000n, sepoliaIn = 150n, stellarAt = now - 5, sepoliaAt = now - 8,
   resetSequence = minLedger, wrongPredecessor = false } = {}) {
   const reset = header(resetSequence, now - 10_000);
@@ -56,11 +57,11 @@ function fixture({ observedWasm, reviewedWasm, stellarService, observedStellarCh
     hub: `axelar1${'q'.repeat(38)}`,
     stellar: { chain: offline ? 'stellar-its-fixture' : 'stellar-2026-q1-2',
       service: stellarService ?? contract(1), gateway: contract(2),
-      token: contract(3), manager: contract(4), managerType: 2, tokenId, endpoint: 'https://stellar.example/rpc',
+      token: contract(3), manager: contract(4), managerType: stellarManager, tokenId, endpoint: 'https://stellar.example/rpc',
       wasmSha256: reviewedWasm ?? sha256(rawWasm), reset: { sequence: resetSequence, hash: reset.hash },
       flowLimit: offline ? '100000000' : '100', maxAmount: offline ? '10000000' : '9' },
     sepolia: { chain: 'ethereum-sepolia', service: addr('11'), implementation: addr('22'), gateway: addr('33'),
-      token: addr('44'), manager: addr('55'), managerType: 4, tokenId, endpoint: 'https://sepolia.example/rpc',
+      token: addr('44'), manager: addr('55'), managerType: sepoliaManager, tokenId, endpoint: 'https://sepolia.example/rpc',
       proxyCodeSha256: sha256(Buffer.from('6001', 'hex')), implementationCodeSha256: sha256(Buffer.from('6002', 'hex')),
       tokenCodeSha256: sha256(Buffer.from('6003', 'hex')), flowLimit: offline ? '100000000' : '1000',
       maxAmount: offline ? '10000000' : '90' } };
@@ -92,7 +93,7 @@ function fixture({ observedWasm, reviewedWasm, stellarService, observedStellarCh
   const stTokenId = xdr.ScVal.scvBytes(Buffer.from(tokenId.slice(2), 'hex'));
   const epoch = xdr.ScVal.scvU64(BigInt(Math.floor(stellarAt / 21_600)));
   const config = contractEntry(s.service, vec([sym('TokenIdConfig'), stTokenId]), xdr.ScVal.scvMap(map({
-    token_address: stAddress(s.token), token_manager: stAddress(s.manager), token_manager_type: xdr.ScVal.scvU32(2),
+    token_address: stAddress(s.token), token_manager: stAddress(s.manager), token_manager_type: xdr.ScVal.scvU32(stellarManager),
   })));
   const flowLimit = contractEntry(s.service, vec([sym('FlowLimit'), stTokenId]), i128(stellarLimit));
   const out = contractEntry(s.service, vec([sym('FlowOut'), stTokenId, epoch]), i128(stellarOut), temporary);
@@ -129,7 +130,7 @@ function fixture({ observedWasm, reviewedWasm, stellarService, observedStellarCh
       gateway: view('gateway', 'address', e.gateway, e.service), registeredToken: tokenView('registeredTokenAddress', e.token),
       deployedManager: tokenView('deployedTokenManager', e.manager), managerTokenId: view('interchainTokenId', 'bytes32', tokenId),
       managerService: view('interchainTokenService', 'address', e.service), managerToken: view('tokenAddress', 'address', e.token),
-      managerType: view('implementationType', 'uint256', 4n), flowLimit: view('flowLimit', 'uint256', sepoliaLimit),
+      managerType: view('implementationType', 'uint256', BigInt(sepoliaManager)), flowLimit: view('flowLimit', 'uint256', sepoliaLimit),
       flowIn: view('flowInAmount', 'uint256', sepoliaIn), flowOut: view('flowOutAmount', 'uint256', 200n) } } };
   return { review, capture, rows: { service, wasm, flowLimit, manager, trusted } };
 }
@@ -330,10 +331,12 @@ for (const [limit, at, dueAt, options] of [
 }
 
 for (const [reason, delay, options] of [
+  ['unapproved-its-fixture-origin', 1, { stellarManager: 2 }],
+  ['unapproved-its-fixture-origin', 1, { sepoliaManager: 2 }],
   ['its-stellar-service-wasm-mismatch', 1, { observedWasm: 'f1'.repeat(32) }],
   ['its-evidence-window-expired', 1000, { stellarAt: now - 299 }],
 ]) {
-  test(`${reason} fences a previously reserved synthetic ITS action across restart`, t => {
+  test(`${reason} (${Object.keys(options).join()}) fences a reserved ITS action across restart`, t => {
     const f = book(t);
     const initial = itsSnapshot(f.now);
     const first = offlineCapture(f.now);
