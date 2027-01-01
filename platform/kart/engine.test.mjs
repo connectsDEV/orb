@@ -14,7 +14,7 @@ const profile = { gameId: 'turbo-tots-kart', definitionVersion: 'kart-input/3' }
 const unavailable = { code: 'unavailable' };
 
 // Test endpoint at the private pipe boundary, not an engine or a simulation.
-async function channel(t, respond, reconcile, roomScope = scope) {
+async function channel(t, respond, reconcile, { roomScope = scope, bootstrap = true } = {}) {
   const lifetime = new AbortController();
   t.after(() => lifetime.abort());
   const calls = [];
@@ -48,7 +48,7 @@ async function channel(t, respond, reconcile, roomScope = scope) {
     WebSocket: memoryWebSocket(broker.accept), engine: race.engine });
   t.after(() => remote.close());
   await remote.ready;
-  if (roomScope === scope) {
+  if (bootstrap) {
     await broker.exchange(message('advance', { tick: 0, serverTimeMs: Date.now(), frames: [] }, 'initial'));
     const { result } = await broker.exchange(message('checkpoint', { tick: 0 }, 'live-cut'));
     broker.confirmCheckpoint(result);
@@ -60,47 +60,74 @@ function message(op, data, messageId) {
   return { version: ROOM_VERSION, scope, messageId, op, data };
 }
 
-test('public spectator receives a terminal interruption on loss of the sealed game process', { timeout: 5000 }, async t => {
+test('seated driver and public spectator both lose the sealed game session', { timeout: 5000 }, async t => {
   const { projectId, buildId } = scope;
   const game = bindKartRoom({ projectId, buildId });
-  let ch;
+  let ch, motion;
   game.exchange = async ({ scope: assigned }) => {
-    ch = await channel(t, ({ seq, op }) => ({ seq, result: op === 'read' ?
-      { phase: 'racing', standings: [], chargeId: null, decisionId: null, deadlineMs: null } : true }), undefined, assigned);
+    ch = await channel(t, ({ seq, op, args }) => {
+      if (op === 'advance' && args[1].host) motion = args[1].host;
+      return { seq, result: op === 'read' ?
+        { phase: 'racing', standings: [], tactical: false, chargeId: null, decisionId: null, deadlineMs: null } : true };
+    }, undefined, { roomScope: assigned, bootstrap: false });
     return ch.options.broker.exchange;
   };
-  const host = createRoomHost({ clock: () => 1000, games: [game] });
+  let now = Date.now();
+  const host = createRoomHost({ clock: () => now, games: [game] });
   const loop = await listenLoopback(host);
   t.after(async () => { await loop.close(); await host.shutdown(); });
   const creator = connectLocal(host, { projectId, buildId, role: 'host', principal: 'owner' });
   const { scope: assigned } = await creator.request('create', profile);
   const broker = ch.options.broker;
-  const principal = 'watcher';
-  const token = loop.credential({ projectId, buildId, role: 'participant', principal, scope: assigned });
-  const options = { url: loop.url, authorize: handle => handle === 'watch' ? token : null };
+  const tokens = new Map(['watcher', 'driver'].map(principal => [principal,
+    loop.credential({ projectId, buildId, role: 'participant', principal, scope: assigned })]));
+  const options = { url: loop.url, authorize: handle => tokens.get(handle) };
   assert.throws(() => broker.playerGateway(options), unavailable);
   broker.confirmCheckpoint(await host.checkpoint(assigned));
   const gateway = broker.playerGateway(options);
   const Socket = memoryWebSocket(gateway.accept);
   const endpoint = 'wss://authority.invalid/game';
-  const spectator = new Socket(endpoint);
-  await once(spectator, 'open');
-  async function exchange(frame) {
-    const response = once(spectator, 'message');
-    spectator.send(JSON.stringify(frame));
-    return JSON.parse((await response)[0].data);
+  async function participant(principal) {
+    const socket = new Socket(endpoint);
+    await once(socket, 'open');
+    async function exchange(frame) {
+      const response = once(socket, 'message');
+      socket.send(JSON.stringify(frame));
+      return JSON.parse((await response)[0].data);
+    }
+    assert.deepEqual(await exchange({ op: 'authenticate', token: principal }), { op: 'authenticated' });
+    let serial = 0;
+    async function request(op, data = {}) {
+      const packet = await exchange({ id: String(++serial), request: { version: ROOM_VERSION, scope: assigned, op, data } });
+      return packet.messages.at(-1);
+    }
+    const joined = await request('join', { ...profile, admission: host.admit(assigned, principal, now + 1000) });
+    assert.ok(joined.result.memberId);
+    return { request, socket, memberId: joined.result.memberId };
   }
-  assert.deepEqual(await exchange({ op: 'authenticate', token: 'watch' }), { op: 'authenticated' });
-  const request = (id, op, data) => exchange({ id, request: { version: ROOM_VERSION, scope: assigned, op, data } });
-  const joined = await request('join', 'join', { ...profile, admission: host.admit(assigned, principal, 2000) });
-  assert.ok(joined.messages.at(-1).result.memberId);
+  const spectator = await participant('watcher');
+  const driver = await participant('driver');
+  const { result: { offerId } } = await creator.request('offer', { seatId: 'host', memberId: driver.memberId, expiresAtMs: now + 1000 });
+  const { result: lease } = await driver.request('claim', { offerId });
+  assert.equal(lease.seatId, 'host');
   await ch.race.start();
-  const view = (await request('observe', 'observe', {})).messages.at(-1).result;
+  now = Date.now() + 10;
+  const { result, epoch, tick } = await driver.request('snapshot');
+  assert.deepEqual(result.authority, lease);
+  const value = { steer: -0.5, throttle: 1, brake: 0, drift: false };
+  const frame = await driver.request('input', { ...lease, epoch, sampleTick: tick, frame: 0, value });
+  assert.deepEqual(frame.result, {});
+  now += 10;
+  const view = (await spectator.request('observe')).result;
   assert.equal(view.public.phase, 'racing');
   assert.equal(view.authority, null);
-  const lost = once(spectator, 'close');
+  assert.equal(view.private, null);
+  assert.equal(motion.generation, lease.generation);
+  assert.equal(motion.epoch, epoch);
+  assert.equal(motion.value.steer, value.steer);
+  const lost = Promise.all([spectator, driver].map(({ socket }) => once(socket, 'close')));
   ch.loss.abort();
-  assert.equal((await lost)[0].code, 4000);
+  for (const [event] of await lost) assert.equal(event.code, 4000);
   assert.equal(broker.ready, false);
   assert.equal((await once(new Socket(endpoint), 'close'))[0].code, 4000);
   assert.equal(broker.status, 'interrupted');
