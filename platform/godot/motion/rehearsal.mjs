@@ -17,7 +17,7 @@ export async function rehearseMotion({ transport, assets, launch, signal }) {
     const invitation = (name, url) => {
       const invite = room.invite(name);
       names.set(invite.token, name);
-      if (name === 'desktop') names.set(invite.resumeToken, name);
+      if (invite.resumeToken) names.set(invite.resumeToken, name);
       return { url, scope, ...invite };
     };
     const connections = new WeakMap();
@@ -65,11 +65,15 @@ export async function rehearseMotion({ transport, assets, launch, signal }) {
     await check(1, 'js');
     await room.revoke(lease);
     await assert.rejects(js.request('input', { ...input, frame: 1 }), error => error instanceof RoomError && error.code === 'revoked');
+    async function drive(name, x) {
+      await room.offer(participants.get(name).memberId);
+      await players.expect(name, { phase: 'view', x, done: false, driving: true, resumed: false });
+      await players.expect(name, { phase: 'sent' });
+      await room.advance();
+      await check(x + 1, name, name === 'web');
+    }
     const desktop = participants.get('desktop');
-    await room.offer(desktop.memberId);
-    await players.expect('desktop', { phase: 'sent' });
-    await room.advance();
-    await check(2, 'desktop');
+    await drive('desktop', 1);
     await players.expect('desktop', { phase: 'disconnected' });
     signal.throwIfAborted();
     const abort = () => disconnected.reject(signal.reason);
@@ -78,12 +82,11 @@ export async function rehearseMotion({ transport, assets, launch, signal }) {
     finally { signal.removeEventListener('abort', abort); }
     await room.revoke(desktop.authority);
     await players.resume();
-    await check(2, null, true);
+    await players.expect('desktop', { phase: 'view', x: 2, done: false, driving: false, resumed: true });
     assert.equal(desktop.resumedMemberId, desktop.memberId);
-    await room.offer(participants.get('web').memberId);
-    await players.expect('web', { phase: 'sent' });
-    await room.advance();
-    await check(3, 'web', true);
+    // Web can only report its driver view at x=2 after this resumed spectator checkpoint.
+    assert.deepEqual((await js.request('snapshot', {})).result.public, { x: 2, done: false });
+    await drive('web', 2);
     assert.equal(names.size, 0);
     return { checkpoints, stale: 'revoked', sameMember: true };
   } finally {
