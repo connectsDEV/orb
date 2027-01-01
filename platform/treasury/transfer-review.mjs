@@ -46,6 +46,11 @@ export function openTransferReview({ path, principals, clock }) {
         SELECT NEW.plan_id, evidence, treasury.at FROM snapshot CROSS JOIN treasury
         WHERE snapshot.root=NEW.root AND snapshot.leg=NEW.leg;
     END;
+    CREATE TABLE IF NOT EXISTS transfer_retired_v1 (commitment TEXT PRIMARY KEY) STRICT;
+    CREATE TRIGGER IF NOT EXISTS transfer_retire_v1 BEFORE UPDATE OF audit ON settlement_input
+    BEGIN
+      INSERT OR IGNORE INTO transfer_retired_v1 VALUES (OLD.id), (json_extract(OLD.audit, '$.sourceId'));
+    END;
     CREATE TABLE IF NOT EXISTS transfer_review_v1 (
       plan_id TEXT PRIMARY KEY REFERENCES transfer_selection_v1(plan_id), review_digest TEXT NOT NULL UNIQUE,
       terms TEXT NOT NULL, observation TEXT, observed_at INTEGER
@@ -66,7 +71,15 @@ export function openTransferReview({ path, principals, clock }) {
     LEFT JOIN transfer_review_v1 r ON r.plan_id=l.plan_id WHERE l.plan_id=?`);
   const clockState = db.prepare('SELECT at FROM treasury WHERE singleton = 1');
   const dispatches = db.prepare('SELECT envelope FROM leg WHERE envelope IS NOT NULL');
+  const settlement = db.prepare(`SELECT commitment FROM transfer_retired_v1
+    UNION ALL SELECT id FROM settlement_input
+    UNION ALL SELECT json_extract(audit, '$.sourceId') FROM settlement_input
+    UNION ALL SELECT json_extract(outcome, '$.evidenceId') FROM leg WHERE outcome IS NOT NULL
+    UNION ALL SELECT json_extract(outcome, '$.sourceId') FROM leg WHERE outcome IS NOT NULL`);
   function excludeSimulated(values) {
+    for (const { commitment } of settlement.iterate()) {
+      insist(!values.includes(commitment), 'Substituted or simulated settlement commitment.');
+    }
     for (const row of dispatches.iterate()) {
       const { dispatch, sourceTx, message, destinationTx, plan } = JSON.parse(row.envelope);
       const simulated = [dispatch, sourceTx, message, destinationTx];

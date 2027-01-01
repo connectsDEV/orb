@@ -40,11 +40,12 @@ const fixtureNetworks = {
     oft: fixtureEvm('54'), asset: fixtureEvm('55'), issuer: null, assetCode: null, account: fixtureSepoliaAccount,
     decimals: networks.sepolia.decimals },
 };
+const fixtureStellarFeePayer = fixtureAccount(0x57);
 const fixtureChannels = {
   forward: { sendLibrary: fixtureContract(0x56), options: '0003',
-    sourceFeePayer: fixtureAccount(0x57), destinationFeePayer: fixtureEvm('58') },
+    sourceFeePayer: fixtureStellarFeePayer, destinationFeePayer: fixtureSepoliaAccount },
   reverse: { sendLibrary: fixtureEvm('59'), options: '0003',
-    sourceFeePayer: fixtureSepoliaAccount, destinationFeePayer: fixtureAccount(0x5a) },
+    sourceFeePayer: fixtureSepoliaAccount, destinationFeePayer: fixtureStellarFeePayer },
 };
 
 /** Require the controlled synthetic corridor before attaching a capture to the treasury journal. */

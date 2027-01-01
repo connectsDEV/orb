@@ -27,8 +27,8 @@ const networks = {
 };
 const wireIds = { stellar: { oft: h('51'), account: h('60') }, sepolia: { oft: padded('54'), account: padded('61') } };
 const channels = {
-  forward: { sendLibrary: contract('56'), options: '0003', sourceFeePayer: account('57'), destinationFeePayer: evm('58') },
-  reverse: { sendLibrary: evm('59'), options: '0003', sourceFeePayer: evm('61'), destinationFeePayer: account('5a') },
+  forward: { sendLibrary: contract('56'), options: '0003', sourceFeePayer: account('57'), destinationFeePayer: evm('61') },
+  reverse: { sendLibrary: evm('59'), options: '0003', sourceFeePayer: evm('61'), destinationFeePayer: account('57') },
 };
 const delta = (left, change) => (BigInt(left) + BigInt(change)).toString();
 const int = (value, bytes) => BigInt(value).toString(16).padStart(bytes * 2, '0');

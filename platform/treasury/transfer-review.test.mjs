@@ -7,6 +7,7 @@ import { ARTIFACT, EXERCISE, PROJECT } from './index.mjs';
 import { digest } from './policy.mjs';
 import { consentRoles, journalFixture, receipts, snapshot } from './rehearsal-fixtures.mjs';
 import { openTransferReview } from './transfer-review.mjs';
+import { evidenceContinuity, inspectSettlement } from './settlement.mjs';
 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'transfer-review-'));
@@ -155,6 +156,10 @@ test('a receipt cannot reuse an earlier lane’s dispatch or simulated approval 
   a.bind();
   const envelope = a.dispatch();
   const { operation, direction } = a.terms;
+  const pending = receipts(envelope.plan, envelope, f.now, 'pending');
+  const pendingId = f.host.recordSettlement(f.roles.observer, operation, direction, pending);
+  const { sourceId } = evidenceContinuity(pending, inspectSettlement(envelope, pending));
+  f.now++;
   const result = receipts(envelope.plan, envelope, f.now, 'delivered');
   const observation = f.host.recordSettlement(f.roles.observer, operation, direction, result);
   f.host.reconcile(f.roles.operator, operation, direction, observation);
@@ -166,7 +171,8 @@ test('a receipt cannot reuse an earlier lane’s dispatch or simulated approval 
   assert.throws(() => f.review.bind(f.roles.owner, reused, digest(reused)), /simulated/);
   b.bind();
   b.dispatch();
-  for (const value of [approval, envelope.dispatch, envelope.message, envelope.sourceTx, envelope.destinationTx]) {
+  for (const value of [approval, envelope.dispatch, envelope.message, envelope.sourceTx, envelope.destinationTx,
+    pendingId, observation, sourceId]) {
     assert.throws(() => b.observe({ ...b.pending, sourceDigest: value }), /simulated/);
     assert.throws(() => b.observe({ ...b.pending, evidenceDigest: value }), /simulated/);
   }
