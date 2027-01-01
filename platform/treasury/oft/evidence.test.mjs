@@ -145,7 +145,7 @@ test('journal OFT evidence must preserve the published selection, dispatch chron
     const { planId, grantId, pin } = bindOft(f, book, selected, completed.review, record);
     const attach = ({ review, encoded }) => book.observeOft(roles.observer, planId, pin, review, encoded);
     f.now += 50;
-    host.dispatch(roles.operator, planId, grantId);
+    const simulated = host.dispatch(roles.operator, planId, grantId);
     f.now += 1000;
     const later = snapshot('oft', selected.snapshot.obligation, f.now);
     host.observe(roles.observer, later);
@@ -158,6 +158,9 @@ test('journal OFT evidence must preserve the published selection, dispatch chron
 
     assert.throws(() => attach(reviewed([selected])), /dust-free/);
     for (const side of ['source', 'destination']) {
+      const reused = structuredClone(record);
+      reused[side].blockHash = simulated.dispatch;
+      assert.throws(() => attach(reviewed([selected], [reused])), /simulated/);
       const mismatch = structuredClone(record);
       for (const key of ['before', 'after', 'usableBefore', 'usableAfter']) {
         mismatch[side].native[key] = delta(mismatch[side].native[key], 1n);

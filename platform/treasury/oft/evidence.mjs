@@ -323,19 +323,23 @@ export function readOftObservation(review, captureBytes, selection) {
   return projectObservation(review, checkOftCut(review, captureBytes), selection);
 }
 
-export function readFixtureOftObservation(review, captureBytes, selection, original) {
+export function readFixtureOftObservation(review, captureBytes, selection, original, excludeSimulated) {
   assertFixtureOftPath(review);
   insist(selection.proposal.direction === 'forward' || original, 'Original OFT publication required.');
   const cut = checkOftCut(review, captureBytes, original);
   insist(cut.inspection.transfers.every(transfer => transfer.dust === '0'), 'OFT preflight requires a dust-free send.');
+  const coordinates = [];
   for (const [index, record] of cut.records.entries()) {
     const { snapshot, proposal } = review.selections[index];
+    coordinates.push(record.source.oftSent.guid);
     for (const tx of [record.source, record.destination]) {
       if (!tx) continue;
+      coordinates.push(tx.blockHash, tx.txHash);
       const { payer } = proposal.fees.find(fee => fee.network === tx.network);
       insist(tx.native.usableBefore === snapshot.feeBalances[payer], 'OFT opening fee balance differs from the reservation.');
     }
   }
+  excludeSimulated(coordinates);
   return projectObservation(review, cut, selection);
 }
 

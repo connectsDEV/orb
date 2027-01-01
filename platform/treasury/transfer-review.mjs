@@ -222,7 +222,7 @@ export function openTransferReview({ path, principals, clock }) {
       original = { laneDigest, receiptDigest: receipt.receiptDigest, selection: {
         snapshot: JSON.parse(prior.selection), selectedAt, proposal: { ...JSON.parse(prior.plan), planId: forward.plan_id } } };
     }
-    return readFixtureOftObservation(review, bytes, selection, original);
+    return readFixtureOftObservation(review, bytes, selection, original, excludeSimulated);
   }
 
   function inspect(actor, planId, reviewDigest) {
