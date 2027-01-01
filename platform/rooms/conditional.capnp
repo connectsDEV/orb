@@ -11,7 +11,6 @@ const local :Workerd.Config = (
         (name = "rules.mjs", esModule = embed "rules.mjs")
       ],
       compatibilityDate = "2026-12-23",
-      compatibilityFlags = ["nodejs_compat"],
       bindings = [
         (name = "HOST", durableObjectNamespace = (className = "ConditionalHost")),
         (name = "CUT_URL", fromEnvironment = "BAGLE_CUT_URL"),

@@ -26,14 +26,19 @@ async function start({ executable, config, url, objectToken, expiresAtMs, stamp,
   const exited = once(child, 'exit').catch(() => [null, 'unavailable']);
   const slot = { child, exited, diagnostic: false };
   children.push(slot);
-  child.stderr.on('data', () => { slot.diagnostic = true; });
+  child.stderr.once('data', () => {
+    slot.diagnostic = true;
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+  });
+  child.stderr.resume();
   const messages = createInterface({ input: child.stdout });
   const [line] = await Promise.race([
     once(messages, 'line', { signal: AbortSignal.timeout(15_000) }),
     exited.then(() => { throw new Error('Local Worker exited before listening.'); }),
   ]);
   const ready = JSON.parse(line);
-  if (ready.event !== 'listen' || ready.socket !== 'room' || !Number.isInteger(ready.port) || ready.port < 1 || ready.port > 65535) {
+  if (slot.diagnostic || ready.event !== 'listen' || ready.socket !== 'room' || !Number.isInteger(ready.port) ||
+      ready.port < 1 || ready.port > 65535) {
     throw new Error('Unexpected private listener.');
   }
   const endpoint = new URL(url);
@@ -68,8 +73,9 @@ export async function rehearseConditionalWorkers({ tools, directory, stamp, expi
     }
     stop.throwIfAborted();
     const result = await exerciseWorkers({ leaders, store, expiresAtMs });
-    if (stop.aborted || Date.now() >= expiresAtMs || children.some(({ child, diagnostic }) =>
-      diagnostic || child.exitCode !== null || child.signalCode !== null)) throw new Error('Uncertain process state.');
+    if (children.some(slot => slot.diagnostic)) throw new Error('Unexpected worker diagnostic.');
+    if (stop.aborted || Date.now() >= expiresAtMs || children.some(({ child }) =>
+      child.exitCode !== null || child.signalCode !== null)) throw new Error('Uncertain process state.');
     return { ...result, stamp, runtime: runtime.sha256, localOnly: true };
   } finally {
     stop.removeEventListener('abort', terminate);
