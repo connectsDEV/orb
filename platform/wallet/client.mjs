@@ -80,7 +80,7 @@ function viewCredential(value, modulus) {
   return value;
 }
 
-async function inspectHolder(scope, snapshot, sdk, scalar) {
+async function recoverHolder(scope, snapshot, sdk, scalar) {
   const keys = sdk.deriveKeys(scalar, sdk.addressToField(scope.token));
   const account = snapshot.accounts.get(scope.holder);
   if (!keys.Y.equals(account.spendingKey) || !keys.PVK.equals(account.viewingPublicKey)) {
@@ -97,6 +97,13 @@ async function inspectHolder(scope, snapshot, sdk, scalar) {
     // The SDK divergence error includes spending openings; never propagate it.
     throw new Error('Holder recovery could not be reconciled with the captured commitments.');
   }
+  return { keys, engine, state };
+}
+
+async function inspectCapture(scope, capture, sdk, stellar, scalar) {
+  const { snapshot, events } = await decodeHistory(scope, capture, sdk, stellar);
+  if (scope.role === 'auditor') return inspectAuditor(scope, snapshot, sdk, scalar, events);
+  const { state } = await recoverHolder(scope, snapshot, sdk, scalar);
   return {
     role: 'holder', address: scope.holder, throughLedger: state.syncedLedger,
     receiving: state.receiving.v.toString(), spendable: state.spendable.v.toString(),
@@ -165,18 +172,22 @@ function inspectAuditor(scope, snapshot, sdk, scalar, events) {
   };
 }
 
-/** Open an explicitly approved private browser profile using externally reviewed local SDK modules. */
-export async function openWalletInspection({ sdk, stellar, ...profile }) {
+async function openInspectionStore({ sdk, stellar, ...profile }, validate) {
   requirePinnedSdk(sdk);
-  const store = await openCaptureStore({
-    ...profile,
-    validate: (scope, capture) => decodeHistory(scope, capture, sdk, stellar),
-  });
+  const store = await openCaptureStore({ ...profile, validate });
   const { scope } = store;
   if (!stellar.StrKey.isValidContract(scope.token) || !stellar.StrKey.isValidContract(scope.auditor.registry) ||
       !scope.holders.every((address) => stellar.StrKey.isValidEd25519PublicKey(address))) {
     throw new Error('The approved scope contains invalid Stellar identifiers.');
   }
+  return store;
+}
+
+/** Open an explicitly approved private browser profile using externally reviewed local SDK modules. */
+export async function openWalletInspection({ sdk, stellar, ...profile }) {
+  const store = await openInspectionStore({ sdk, stellar, ...profile },
+    (scope, capture) => decodeHistory(scope, capture, sdk, stellar));
+  const { scope } = store;
   return Object.freeze({
     role: scope.role,
     activation: 'held',
@@ -187,13 +198,54 @@ export async function openWalletInspection({ sdk, stellar, ...profile }) {
     async inspect(credential) {
       requireUnexpired(scope);
       const scalar = viewCredential(credential, sdk.FP_MODULUS);
-      const capture = await store.restore();
-      const { snapshot, events } = await decodeHistory(scope, capture, sdk, stellar);
-      const view = scope.role === 'holder'
-        ? await inspectHolder(scope, snapshot, sdk, scalar)
-        : inspectAuditor(scope, snapshot, sdk, scalar, events);
+      const view = await inspectCapture(scope, await store.restore(), sdk, stellar, scalar);
       requireUnexpired(scope);
       return view;
     },
   });
+}
+
+// Internal seam for the isolated lifecycle lab. Only reports or encoded operations
+// leave this seam; the approved reader's inspection API stays read-only.
+export async function inspectLifecycleCapture({ sdk, stellar, credential, requireScope, ...profile }, request) {
+  let view;
+  const store = await openInspectionStore({ sdk, stellar, ...profile }, async (scope, capture) => {
+    view = await inspectCapture(scope, capture, sdk, stellar, scalar);
+  });
+  const { scope } = store;
+  requireScope(scope);
+  const scalar = viewCredential(credential, sdk.FP_MODULUS);
+  if (request.kind === 'save') {
+    await store.save(request.captureBytes);
+    return view;
+  }
+
+  const capture = await store.restore();
+  if (request.kind === 'restore') {
+    view = await inspectCapture(scope, capture, sdk, stellar, scalar);
+    requireUnexpired(scope);
+    return view;
+  }
+
+  if (scope.role !== 'holder' || !['transfer', 'withdraw'].includes(request.kind)) {
+    throw new Error('This capture cannot authorize the requested operation.');
+  }
+  const { snapshot } = await decodeHistory(scope, capture, sdk, stellar);
+  const { keys, engine } = await recoverHolder(scope, snapshot, sdk, scalar);
+  let opening;
+  try {
+    opening = await engine.spendableForProof();
+  } catch {
+    throw new Error('The spendable balance could not be verified against the captured commitment.');
+  }
+  const params = { keys, ...opening, amount: request.amount, kAudS: snapshot.registryKey };
+  const witness = request.kind === 'transfer'
+    ? sdk.buildTransferWitness({
+      ...params, pvkB: snapshot.accounts.get(request.recipient).viewingPublicKey, kAudR: snapshot.registryKey,
+    })
+    : sdk.buildWithdrawWitness(params);
+  requireUnexpired(scope);
+  const operation = await request.prove(sdk, request.kind, witness);
+  requireUnexpired(scope);
+  return operation;
 }
