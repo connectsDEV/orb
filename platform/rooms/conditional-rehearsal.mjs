@@ -12,7 +12,7 @@ import { exerciseWorkers } from './conditional-worker-trial.mjs';
 
 // Private, externally approved operator only. Each process gets its own
 // short-lived grants, separate disposable scratch DB and one acquisition.
-async function start({ executable, config, url, objectToken, expiresAtMs, stamp, children, directories, stop }) {
+async function start({ executable, config, url, objectToken, expiresAtMs, stamp, children, directories, stop, failure }) {
   const cwd = await mkdtemp(join(tmpdir(), 'bagle-conditional-'));
   directories.push(cwd);
   await mkdir(join(cwd, 'scratch'));
@@ -23,21 +23,22 @@ async function start({ executable, config, url, objectToken, expiresAtMs, stamp,
   const child = spawn(executable, ['serve', '--control-fd=1', '--socket-addr', 'room=127.0.0.1:0',
     '--directory-path', 'scratch=' + join(cwd, 'scratch'), config, 'local'],
   { env, cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-  const exited = once(child, 'exit').catch(() => [null, 'unavailable']);
-  const slot = { child, exited, diagnostic: false };
-  children.push(slot);
-  child.stderr.once('data', () => {
-    slot.diagnostic = true;
-    if (child.exitCode === null && child.signalCode === null) child.kill();
-  });
+  // `exit` does not guarantee stderr has drained. The final gate also
+  // observes failures while both owned processes are being stopped.
+  const closed = new Promise(resolve => child.once('close', resolve));
+  children.push({ child, closed });
+  const abort = () => failure.abort();
+  child.once('error', abort);
+  child.stderr.once('error', abort);
+  child.stderr.once('data', abort);
   child.stderr.resume();
   const messages = createInterface({ input: child.stdout });
   const [line] = await Promise.race([
     once(messages, 'line', { signal: AbortSignal.timeout(15_000) }),
-    exited.then(() => { throw new Error('Local Worker exited before listening.'); }),
+    closed.then(() => { throw new Error('Local Worker exited before listening.'); }),
   ]);
   const ready = JSON.parse(line);
-  if (slot.diagnostic || ready.event !== 'listen' || ready.socket !== 'room' || !Number.isInteger(ready.port) ||
+  if (stop.aborted || ready.event !== 'listen' || ready.socket !== 'room' || !Number.isInteger(ready.port) ||
       ready.port < 1 || ready.port > 65535) {
     throw new Error('Unexpected private listener.');
   }
@@ -59,30 +60,34 @@ export async function rehearseConditionalWorkers({ tools, directory, stamp, expi
   const store = await openObjectFixture({ tokens, expiresAtMs });
   const children = [], directories = [], leaders = [];
   const timeout = AbortSignal.timeout(Math.max(1, expiresAtMs - Date.now()));
-  const stop = AbortSignal.any([timeout, signal]);
+  const failure = new AbortController();
+  const stop = AbortSignal.any([timeout, signal, failure.signal]);
   const terminate = () => {
     for (const { child } of children) {
       if (child.exitCode === null && child.signalCode === null && !child.killed) child.kill();
     }
   };
   stop.addEventListener('abort', terminate, { once: true });
+  let result;
   try {
     for (const objectToken of tokens) {
       stop.throwIfAborted();
-      leaders.push(await start({ executable, config, url: store.url, objectToken, expiresAtMs, stamp, children, directories, stop }));
+      leaders.push(await start({ executable, config, url: store.url, objectToken, expiresAtMs, stamp, children, directories, stop, failure }));
     }
     stop.throwIfAborted();
-    const result = await exerciseWorkers({ leaders, store, expiresAtMs });
-    if (children.some(slot => slot.diagnostic)) throw new Error('Unexpected worker diagnostic.');
+    result = await exerciseWorkers({ leaders, store, expiresAtMs });
     if (stop.aborted || Date.now() >= expiresAtMs || children.some(({ child }) =>
       child.exitCode !== null || child.signalCode !== null)) throw new Error('Uncertain process state.');
-    return { ...result, stamp, runtime: runtime.sha256, localOnly: true };
   } finally {
-    stop.removeEventListener('abort', terminate);
     terminate();
-    await store.close();
-    const exits = await Promise.all(children.map(({ exited }) => exited));
-    if (exits.some(([, signal]) => signal === 'unavailable')) throw new Error('Unable to establish process exit.');
-    for (const path of directories) await rm(path, { recursive: true, force: true, maxRetries: 3 });
+    try {
+      await Promise.all([store.close(), ...children.map(({ closed }) => closed)]);
+      for (const path of directories) await rm(path, { recursive: true, force: true, maxRetries: 3 });
+    } finally {
+      stop.removeEventListener('abort', terminate);
+    }
   }
+  if (failure.signal.aborted) throw new Error('Unexpected worker diagnostic.');
+  if (stop.aborted || Date.now() >= expiresAtMs) throw new Error('Local rehearsal expired.');
+  return { ...result, stamp, runtime: runtime.sha256, localOnly: true };
 }
