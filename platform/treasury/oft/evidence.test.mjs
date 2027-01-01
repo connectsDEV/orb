@@ -154,6 +154,13 @@ test('journal OFT evidence must preserve the published selection, dispatch chron
     const beforeDispatch = { ...record, source: { ...record.source, at: selected.selectedAt + 49 } };
     assert.equal(observe(selected, [selected], [beforeDispatch]).status, 'observed');
     assert.throws(() => attach(reviewed([selected], [beforeDispatch])));
+    const outside = { ...record, source: { ...record.source, at: selected.proposal.dueAt } };
+    f.now += 10;
+    assert.throws(() => attach(reviewed([selected], [outside])), /outside the selected window/);
+    f.now--;
+    assert.throws(() => attach(completed), /backwards/);
+    assert.equal(book.inspect(roles.auditor, planId, pin).evidence, null);
+    f.now++;
     const pending = attach(reviewed([selected], [{ ...record, destination: null }]));
     assert.equal(pending.status, 'pending');
     assert.equal(pending.destinationTx, null);

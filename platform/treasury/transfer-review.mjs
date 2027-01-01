@@ -141,12 +141,12 @@ export function openTransferReview({ path, principals, clock }) {
     });
   }
 
-  function observe(actor, planId, reviewDigest, observation) {
+  function observe(actor, planId, reviewDigest, readObservation) {
     insist(actor === observer, 'Independent observer required.');
-    const incoming = structuredClone(observation);
     return instruction(planId, (row, now) => {
       insist(row.envelope && row.terms && row.review_digest === reviewDigest, 'No matching dispatched review.');
       const terms = JSON.parse(row.terms), plan = JSON.parse(row.plan);
+      const incoming = readObservation(row, terms, plan);
       const envelope = JSON.parse(row.envelope);
       const prior = row.observation && JSON.parse(row.observation);
       insist(keys(incoming, [...identityFields, 'sourceTx', 'packetId', 'destinationTx', 'status', 'evidenceDigest',
@@ -160,7 +160,10 @@ export function openTransferReview({ path, principals, clock }) {
       const references = [terms.approvalTx, terms.sourceTx, incoming.packetId, incoming.destinationTx].filter(Boolean);
       const simulated = [envelope.dispatch, envelope.sourceTx, envelope.message, envelope.destinationTx,
         ...plan.fees.filter(fee => fee.kind.endsWith('-approval')).map(fee => digest(envelope.dispatch, fee.kind))];
-      insist(new Set(references).size === references.length && references.every(value => !simulated.includes(value)),
+      const commitments = [terms.artifactDigest, terms.laneDigest, terms.envelopeDigest,
+        incoming.sourceDigest, incoming.evidenceDigest, incoming.receiptDigest];
+      insist(new Set(references).size === references.length &&
+        [...references, ...commitments].every(value => !simulated.includes(value)),
         'Substituted or simulated transfer coordinates.');
       insist(time(incoming.sourceAt) && incoming.sourceAt >= row.dispatch_at && incoming.sourceAt < row.expires &&
         incoming.sourceAt < plan.dueAt && incoming.sourceAt <= now &&
@@ -182,13 +185,10 @@ export function openTransferReview({ path, principals, clock }) {
     });
   }
 
-  function observeOft(actor, planId, reviewDigest, review, bytes) {
-    insist(actor === observer, 'Independent observer required.');
-    const row = load(planId);
-    insist(row.terms && row.lane === 'oft' && row.review_digest === reviewDigest, 'No matching OFT reservation.');
-    const terms = JSON.parse(row.terms);
+  function readOft(row, terms, plan, review, bytes) {
+    insist(row.lane === 'oft', 'No matching OFT reservation.');
     insist(digest(review.networks, review.channels) === terms.laneDigest, 'Unreviewed OFT path.');
-    const selection = { proposal: { ...JSON.parse(row.plan), planId }, selectedAt: terms.selectedAt };
+    const selection = { proposal: { ...plan, planId: terms.planId }, selectedAt: terms.selectedAt };
     const publication = review.selections?.at(-1);
     insist(publication && same(publication.snapshot, JSON.parse(row.selection)), 'Changed OFT snapshot.');
     let original;
@@ -202,7 +202,7 @@ export function openTransferReview({ path, principals, clock }) {
       original = { laneDigest, receiptDigest: receipt.receiptDigest, selection: {
         snapshot: JSON.parse(prior.selection), selectedAt, proposal: { ...JSON.parse(prior.plan), planId: forward.plan_id } } };
     }
-    return observe(actor, planId, reviewDigest, readFixtureOftObservation(review, bytes, selection, original));
+    return readFixtureOftObservation(review, bytes, selection, original);
   }
 
   function inspect(actor, planId, reviewDigest) {
@@ -213,11 +213,14 @@ export function openTransferReview({ path, principals, clock }) {
       journalStatus: row.status, evidence: row.observation && JSON.parse(row.observation), ...inert };
   }
 
-  return Object.freeze({ bind, observeOft, inspect, close: journal.close,
+  return Object.freeze({ bind, inspect, close: journal.close,
+    observeOft(actor, planId, reviewDigest, review, bytes) {
+      return observe(actor, planId, reviewDigest, (row, terms, plan) => readOft(row, terms, plan, review, bytes));
+    },
     observeReference(actor, planId, reviewDigest, observation) {
-      insist(actor === observer, 'Independent observer required.');
-      const row = load(planId);
-      insist(row.lane !== 'oft', 'OFT requires its pinned packet and balance reader.');
-      return observe(actor, planId, reviewDigest, observation);
+      return observe(actor, planId, reviewDigest, row => {
+        insist(row.lane !== 'oft', 'OFT requires its pinned packet and balance reader.');
+        return structuredClone(observation);
+      });
     } });
 }
