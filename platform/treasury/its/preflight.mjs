@@ -335,7 +335,7 @@ function fixtureDeployment(review) {
     [e.service, e.implementation, e.gateway, e.token, e.manager].every((value, i) => value === fixtureSepolia[i]);
 }
 
-function preflightDueAt(snapshot, evidence, nowMs) {
+function checkedPreflightCut(snapshot, evidence, nowMs) {
   const { direction, at, dueAt } = snapshot;
   const { review, capture, reviewDigest } = evidence ?? {};
   const { source, target } = routes.its;
@@ -372,7 +372,7 @@ function checkItsPreflight(snapshot, evidence, nowMs, reviewed = false) {
   }
   let cut;
   try {
-    cut = preflightDueAt(snapshot, evidence, nowMs);
+    cut = checkedPreflightCut(snapshot, evidence, nowMs);
   } catch (error) {
     if (!(error instanceof Hold)) throw error;
     return { status: 'held', synthetic: true, ready: false, reason: error.message };
@@ -382,7 +382,10 @@ function checkItsPreflight(snapshot, evidence, nowMs, reviewed = false) {
     snapshot: dueAt === snapshot.dueAt ? snapshot : { ...snapshot, dueAt } };
   if (!reviewed) return result;
   const laneDigest = evidence.reviewDigest;
-  const stateDigest = sha256(JSON.stringify({ laneDigest, stellar, sepolia },
+  const entries = evidence.capture.stellar.entries.response.result.entries
+    .map(({ key, xdr, lastModifiedLedgerSeq, liveUntilLedgerSeq }) => [key, xdr, lastModifiedLedgerSeq, liveUntilLedgerSeq])
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  const stateDigest = sha256(JSON.stringify({ laneDigest, stellar, sepolia, entries },
     (_, value) => typeof value === 'bigint' ? String(value) : value));
   return { ...result, laneDigest, stateDigest, artifactDigest: routeDigest(evidence.capture) };
 }

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import test from 'node:test';
 import { ARTIFACT, EXERCISE, PROJECT } from '../index.mjs';
@@ -418,6 +419,50 @@ for (const standalone of ['raw snapshot', 'standalone preflight']) {
     assert.throws(() => transfer.observe(transfer.pending), /dispatched review/);
   });
 }
+
+test('a draft journal needs its original verified publication again and then fences standalone replacements', t => {
+  const f = book(t, true);
+  const state = itsSnapshot(f.now), proof = offlineCapture(f.now);
+  const publish = () => f.review.publishItsPreflight(f.roles.observer, state, proof);
+  const pinned = publish();
+  const transfer = reserveReviewed(f, state, pinned);
+  transfer.bind();
+  const old = new DatabaseSync(f.path);
+  try {
+    old.exec(`DROP TRIGGER transfer_its_clear_v1;
+      CREATE TRIGGER transfer_its_clear_v1 AFTER UPDATE OF evidence ON snapshot
+      WHEN OLD.evidence <> NEW.evidence
+      BEGIN
+        DELETE FROM transfer_its_publication_v1 WHERE root=OLD.root AND leg=OLD.leg;
+      END;
+      DROP TABLE transfer_its_observation_v1;`);
+  } finally {
+    old.close();
+  }
+  f.reopen();
+  assert.throws(transfer.dispatch, /Bound transfer selection/);
+  assert.deepEqual(publish(), pinned);
+  assert.deepEqual(publish(), pinned);
+  assert.equal(observeItsPreflight(f.host, f.roles.observer, state, proof, f.now).ready, true);
+  f.reopen();
+  assert.throws(transfer.dispatch, /Bound transfer selection/);
+  assert.equal(transfer.inspect().journalStatus, 'reserved');
+});
+
+test('entry order can vary but contradictory deployment lifetimes at one ledger fence the lane', t => {
+  const f = book(t, true);
+  const publish = proof => f.review.publishItsPreflight(f.roles.observer, itsSnapshot(f.now), proof);
+  const evidence = offlineCapture(f.now);
+  publish(evidence);
+  const entries = evidence.capture.stellar.entries.response.result.entries;
+  entries.reverse();
+  publish(evidence);
+  assert.equal(f.host.propose(f.roles.proposer, request).lane, 'its');
+  entries[1].liveUntilLedgerSeq++;
+  publish(evidence);
+  f.reopen();
+  assert.equal(f.host.propose(f.roles.proposer, request).reason, 'ambiguous-lane-evidence');
+});
 
 test('an identical standalone balance publication revokes the reviewed binding through restart', t => {
   const f = book(t, true);

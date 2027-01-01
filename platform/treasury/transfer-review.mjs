@@ -49,11 +49,15 @@ function installReview(db) {
   CREATE TABLE IF NOT EXISTS transfer_its_observation_v1 (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1), at INTEGER NOT NULL, state_digest TEXT NOT NULL
   ) STRICT;
-  CREATE TRIGGER IF NOT EXISTS transfer_its_clear_v1 AFTER UPDATE OF evidence ON snapshot
+  -- A previous draft invalidated only changed balance bytes. Replace it in
+  -- the installation transaction, even for a journal opened by a second host.
+  DROP TRIGGER IF EXISTS transfer_its_clear_v1;
+  CREATE TRIGGER transfer_its_clear_v1 AFTER UPDATE OF evidence ON snapshot
   BEGIN
     DELETE FROM transfer_its_publication_v1 WHERE root=OLD.root AND leg=OLD.leg;
   END;
-  CREATE TRIGGER IF NOT EXISTS transfer_dispatch_v1 BEFORE UPDATE OF envelope ON leg
+  DROP TRIGGER IF EXISTS transfer_dispatch_v1;
+  CREATE TRIGGER transfer_dispatch_v1 BEFORE UPDATE OF envelope ON leg
     WHEN OLD.status='reserved' AND NEW.envelope IS NOT NULL
       AND EXISTS (SELECT 1 FROM transfer_review_v1 WHERE plan_id=OLD.plan_id)
       AND NOT EXISTS (
@@ -61,6 +65,7 @@ function installReview(db) {
           ON s.root=OLD.root AND s.leg=OLD.leg AND s.evidence=cut.selection
         WHERE cut.plan_id=OLD.plan_id AND (json_extract(OLD.plan, '$.lane') <> 'its' OR EXISTS (
           SELECT 1 FROM transfer_its_selection_v1 i JOIN transfer_its_publication_v1 p USING(publication)
+          JOIN transfer_its_observation_v1 o ON o.at=s.observed_at
           WHERE i.plan_id=OLD.plan_id AND p.root=OLD.root AND p.leg=OLD.leg)))
   BEGIN
     SELECT RAISE(ABORT, 'Bound transfer selection has been superseded.');
@@ -125,6 +130,7 @@ export function openTransferReview({ path, principals, clock }) {
     LEFT JOIN transfer_selection_v1 cut ON cut.plan_id=l.plan_id
     LEFT JOIN transfer_its_selection_v1 its ON its.plan_id=l.plan_id
     LEFT JOIN transfer_its_publication_v1 pub ON pub.root=l.root AND pub.leg=l.leg AND pub.publication=its.publication
+      AND EXISTS (SELECT 1 FROM transfer_its_observation_v1 WHERE at=s.observed_at)
     LEFT JOIN transfer_review_v1 r ON r.plan_id=l.plan_id WHERE l.plan_id=?`);
   const clockState = db.prepare('SELECT at FROM treasury WHERE singleton = 1');
   const dispatches = db.prepare('SELECT envelope FROM leg WHERE envelope IS NOT NULL');
