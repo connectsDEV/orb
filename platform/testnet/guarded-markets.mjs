@@ -170,8 +170,10 @@ function admissionRecipe(review) {
     const ranked = [...orders].sort((a, b) => compare(int(b.maxPrice), int(a.maxPrice)) || compare(int(a.id), int(b.id)));
     for (const o of ranked) {
       const allocation = select(plan, o, available, minimum(int(p.market_cap) - marketHeld, projectHeadroom));
+      const units = int(allocation.units);
+      check(lane !== 'compute' || units >= 2n, 'compute allocation cannot support a positive partial settlement');
       o.allocation = allocation;
-      const liability = int(allocation.units) * int(allocation.unit_price);
+      const liability = units * int(allocation.unit_price);
       marketHeld += liability;
       projectHeadroom -= liability;
       available.set(allocation.inventory, available.get(allocation.inventory) - int(allocation.units));
@@ -208,6 +210,8 @@ function admissionBinding(review) {
   for (const field of ['exercise', 'revision', 'projectId', 'operator', 'network', 'rpc', 'protocol', 'resetAnchor', 'roles', 'contract', 'wasmHash']) {
     check(same(review[field], admission[field]), 'settlement scope differs from original admission');
   }
+  const missing = inputsRequired(admission);
+  check(missing.length === 0, `original admission prerequisites missing: ${missing.join(', ')}`);
   const admitted = reviewed(admission);
   const originals = originalRecords(admission, linked.records);
   check(originals.length === admitted.steps.length && Array.isArray(linked.dispatches) && linked.dispatches.length === 3,
@@ -238,6 +242,13 @@ function admissionBinding(review) {
 function settlementRecipe(review) {
   const link = admissionBinding(review);
   const { admitted, admission, state } = link;
+  const issuedMs = typeof review.issuedAt === 'string' ? Date.parse(review.issuedAt) : NaN;
+  check(Number.isSafeInteger(issuedMs) && new Date(issuedMs).toISOString() === review.issuedAt,
+    'settlement review issuance must be canonical UTC');
+  const issuedAt = BigInt(issuedMs);
+  const closingTime = int(link.linked.closing.closeTime);
+  // The pinned ledger close is reported in UTC seconds; the whole second must have elapsed.
+  check((closingTime + 1n) * 1000n <= issuedAt, 'settlement review precedes the admission checkpoint');
   const capture = review.guardedMarkets.service;
   check(capture && review.guardedMarkets.serviceDigest === pin(capture), 'measured service capture or reviewed pin missing');
   const { plans, policies, d } = admitted;
@@ -261,11 +272,13 @@ function settlementRecipe(review) {
         const play = capture.qualified?.plays?.[i];
         const permit = capture.qualified?.permits?.find(row => String(row.offer.inventory) === q.inventory);
         check(permit && play?.dispatch === booking.dispatchHash && play.capture?.leg, 'measured Room play not bound to original booking');
+        const finishedAtMs = positive(play.finishedAtMs);
+        check(finishedAtMs < issuedAt, 'settlement review precedes completion of a Room observation');
         const final = play.capture.leg.effects?.findLast(effect => effect.seatId === 'L');
         if (i === 0) check(final?.status === 'applied' && play.capture.leg.handback?.reason === 'completed', 'completed Room effect missing');
         else check(play.capture.leg.handoffs?.[0]?.reason === 'timeout', 'observed Room timeout missing');
         o.samples = i === 0 ? [{ event: pin([to, o.id, play.dispatch, final.submissionId]),
-          model: p.service.model, region: p.service.region, at: String(int(play.finishedAtMs) / 1000n), units: '1' }] : [];
+          model: p.service.model, region: p.service.region, at: String(finishedAtMs / 1000n), units: '1' }] : [];
         o.confirmation = pin(['controlled Room meter', permit.id, play]);
       }
       check(!confirmations.has(o.confirmation), 'reused settlement confirmation');
@@ -275,8 +288,9 @@ function settlementRecipe(review) {
       let prior = -1n;
       for (const sample of o.samples) {
         const at = int(sample.at);
+        check((at + 1n) * 1000n < issuedAt, 'settlement review precedes a closed service sample');
         check(!events.has(sample.event) && sample.model === p.service.model && sample.region === p.service.region &&
-          at >= int(link.linked.closing.closeTime) && at < int(p.service.until) && at > prior &&
+          at >= closingTime && at < int(p.service.until) && at > prior &&
           positive(sample.units) <= int(p.service.rate), 'invalid sample window, terms, rate or reused event');
         events.add(sample.event);
         prior = at;

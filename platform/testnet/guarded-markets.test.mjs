@@ -140,7 +140,7 @@ function settlementFixture() {
       ],
     },
   };
-  const review = { ...admission, actions: [], guardedMarkets: { stage: 'settlement',
+  const review = { ...admission, issuedAt: new Date(355_000).toISOString(), actions: [], guardedMarkets: { stage: 'settlement',
     admission: { review: admission, reviewDigest: sha256(JSON.stringify(admission)), archiveDigest: hex(312), records, dispatches, closing },
     service, serviceDigest: sha256(JSON.stringify(service)),
   } };
@@ -180,4 +180,31 @@ test('settlement derives only new calls from measured counters and immutable ori
   service.compute[1].readings[0].toCounter = '2';
   different.guardedMarkets.serviceDigest = sha256(JSON.stringify(service));
   assert.throws(() => marketIntents(different), /independent compute counters differ/);
+});
+
+test('admission refuses an allocation that cannot return capacity after positive delivery', () => {
+  const review = fixture();
+  review.guardedMarkets.auctions.compute.orders[0].cap = '20';
+  assert.throws(() => marketIntents(review), /positive partial settlement/);
+});
+
+test('settlement issuance follows the checkpoint, closed compute samples and both Room finishes', () => {
+  const review = settlementFixture();
+  const issued = ms => ({ ...review, issuedAt: new Date(ms).toISOString() });
+  assert.throws(() => marketIntents(issued(310_999)), /admission checkpoint/);
+  assert.throws(() => marketIntents(issued(316_000)), /closed service sample/);
+  assert.throws(() => marketIntents(issued(320_100)), /completion of a Room observation/);
+  assert.throws(() => marketIntents(issued(322_100)), /completion of a Room observation/);
+  assert.throws(() => marketIntents({ ...review, issuedAt: '1970-01-01T00:05:55.000+00:00' }), /canonical UTC/);
+  assert.equal(marketIntents(issued(322_101)).at(-1).obligation, 'qualified-duplicate');
+});
+
+test('settlement cannot reuse one instrument for both independently reviewed compute roles', () => {
+  const review = settlementFixture();
+  const { admission, service } = review.guardedMarkets;
+  admission.review.guardedMarkets.computeInstruments[1] = service.compute[0].instrument;
+  service.compute[1].instrument = service.compute[0].instrument;
+  admission.reviewDigest = sha256(JSON.stringify(admission.review));
+  review.guardedMarkets.serviceDigest = sha256(JSON.stringify(service));
+  assert.throws(() => marketIntents(review), /original admission prerequisites missing: reviewed supplier and meter instruments/);
 });
