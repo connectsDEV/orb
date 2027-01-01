@@ -290,30 +290,72 @@ function offlineCapture(at, options, reviewChanges) {
 
 const publish = (f, state, evidence, clock = f.now) => observeItsPreflight(f.host, f.roles.observer, state, evidence, clock);
 
-test('a held ITS publication fences a previously reserved synthetic action across restart', t => {
-  const f = book(t);
-  const initial = itsSnapshot(f.now);
-  const first = offlineCapture(f.now);
-  const result = publish(f, initial, first);
-  assert.equal(result.synthetic, true);
-  assert.equal(result.ready, true);
-  const plan = f.host.propose(f.roles.proposer, request);
-  assert.deepEqual([plan.operation, plan.debit, plan.credit], [result.operation, '10000000', '10000000']);
-  const grant = 'its-initial';
-  f.host.grant(f.roles.owner, { id: grant, project: PROJECT, exercise: EXERCISE, artifact: ARTIFACT,
-    planId: plan.planId, issuedAt: f.now, expiresAt: f.now + 60_000, fixtureEndsAt: initial.dueAt });
+function grantTerms(f, plan, expiresAt, fixtureEndsAt) {
+  return { id: 'its-initial', project: PROJECT, exercise: EXERCISE, artifact: ARTIFACT,
+    planId: plan.planId, issuedAt: f.now, expiresAt, fixtureEndsAt };
+}
+
+function grantAndConsent(f, plan, terms) {
+  const grant = f.host.grant(f.roles.owner, terms);
   for (const role of consentRoles(plan)) f.host.consent(f.roles[role], grant, plan.planId);
-  f.host.reserve(f.roles.operator, plan.planId, grant);
-  f.now += 1;
-  const broken = offlineCapture(f.now, { observedWasm: 'f1'.repeat(32) });
-  const held = publish(f, itsSnapshot(f.now, { dueAt: initial.dueAt }), broken);
-  assert.deepEqual(held, { status: 'held', synthetic: true, ready: false, reason: 'its-stellar-service-wasm-mismatch' });
-  f.open();
-  // An older valid capture cannot clear the refusal, even with the exact original grant.
-  publish(f, initial, first);
-  assert.throws(() => f.host.dispatch(f.roles.operator, plan.planId, grant), /no longer matches/);
-  assert.deepEqual(f.host.status(f.roles.auditor, plan.operation).legs, [{ leg: 'forward', status: 'reserved' }]);
-});
+  return grant;
+}
+
+const flowEnd = Math.ceil(now / 21_600) * 21_600;
+for (const [limit, at, dueAt, options] of [
+  ['Stellar ledger freshness', nowMs, nowMs + 1000, { stellarAt: now - 299 }],
+  ['Sepolia block freshness', nowMs, nowMs + 1000, { sepoliaAt: now - 299 }],
+  ['six-hour flow window', flowEnd * 1000 - 1000, flowEnd * 1000, { stellarAt: flowEnd - 2, sepoliaAt: flowEnd - 2 }],
+  ['observer cut freshness', nowMs, nowMs + 60_000, {}],
+]) {
+  test(`ITS dispatch stops at the exact ${limit} boundary`, t => {
+    const f = book(t);
+    f.now = at;
+    const state = itsSnapshot(at);
+    const evidence = offlineCapture(at, options, review => { review.expiresAt = Math.floor(at / 1000) + 600; });
+    assert.equal(publish(f, state, evidence).status, 'observed');
+    const plan = f.host.propose(f.roles.proposer, request);
+    assert.equal(plan.dueAt, dueAt);
+    const terms = grantTerms(f, plan, dueAt, state.dueAt);
+    assert.throws(() => f.host.grant(f.roles.owner, { ...terms, expiresAt: dueAt + 1 }), /outside its fixture window/);
+    const grant = grantAndConsent(f, plan, terms);
+
+    f.now = dueAt - 1;
+    f.host.reserve(f.roles.operator, plan.planId, grant);
+    f.open();
+    f.now = dueAt;
+    assert.throws(() => f.host.dispatch(f.roles.operator, plan.planId, grant), /Fresh structured treasury evidence/);
+    assert.deepEqual(f.host.status(f.roles.auditor, plan.operation).legs, [{ leg: 'forward', status: 'reserved' }]);
+  });
+}
+
+for (const [reason, delay, options] of [
+  ['its-stellar-service-wasm-mismatch', 1, { observedWasm: 'f1'.repeat(32) }],
+  ['its-evidence-window-expired', 1000, { stellarAt: now - 299 }],
+]) {
+  test(`${reason} fences a previously reserved synthetic ITS action across restart`, t => {
+    const f = book(t);
+    const initial = itsSnapshot(f.now);
+    const first = offlineCapture(f.now);
+    const result = publish(f, initial, first);
+    assert.equal(result.synthetic, true);
+    assert.equal(result.ready, true);
+    const plan = f.host.propose(f.roles.proposer, request);
+    assert.deepEqual([plan.operation, plan.debit, plan.credit], [result.operation, '10000000', '10000000']);
+    const grant = grantAndConsent(f, plan, grantTerms(f, plan, f.now + 60_000, initial.dueAt));
+    f.host.reserve(f.roles.operator, plan.planId, grant);
+
+    f.now += delay;
+    const cut = offlineCapture(f.now, options);
+    const held = publish(f, itsSnapshot(f.now, { dueAt: initial.dueAt }), cut);
+    assert.deepEqual(held, { status: 'held', synthetic: true, ready: false, reason });
+    f.open();
+    // An older valid capture cannot clear the refusal, even with the exact original grant.
+    publish(f, initial, first);
+    assert.throws(() => f.host.dispatch(f.roles.operator, plan.planId, grant), /no longer matches/);
+    assert.deepEqual(f.host.status(f.roles.auditor, plan.operation).legs, [{ leg: 'forward', status: 'reserved' }]);
+  });
+}
 
 test('ITS refuses substituted origins, anchors, digests, and subunits without affecting OFT', t => {
   const f = book(t);

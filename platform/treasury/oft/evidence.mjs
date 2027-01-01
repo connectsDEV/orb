@@ -26,6 +26,42 @@ const holder = (network, value) => contract(network, value) ||
 const addressBytes = (network, address) => network === 'sepolia' ? address.slice(2).padStart(64, '0') :
   Buffer.from(address[0] === 'C' ? StrKey.decodeContract(address) : StrKey.decodeEd25519PublicKey(address)).toString('hex');
 
+const fixtureContract = byte => StrKey.encodeContract(Buffer.alloc(32, byte));
+const fixtureAccount = byte => StrKey.encodeEd25519PublicKey(Buffer.alloc(32, byte));
+const fixtureEvm = byte => `0x${byte.repeat(20)}`;
+const fixtureIssuer = fixtureAccount(0x53);
+const fixtureSepoliaAccount = fixtureEvm('61');
+const fixtureNetworks = {
+  // The two holder addresses encode the reverse and forward recipients accepted by OFT preflight.
+  stellar: { eid: networks.stellar.eid, endpoint: networks.stellar.endpoint, epoch: 'synthetic-stellar-cut',
+    oft: fixtureContract(0x51), asset: new Asset('OFTLOCAL', fixtureIssuer).contractId(Networks.TESTNET),
+    issuer: fixtureIssuer, assetCode: 'OFTLOCAL', account: fixtureAccount(0x60), decimals: networks.stellar.decimals },
+  sepolia: { eid: networks.sepolia.eid, endpoint: networks.sepolia.endpoint, epoch: 'synthetic-sepolia-cut',
+    oft: fixtureEvm('54'), asset: fixtureEvm('55'), issuer: null, assetCode: null, account: fixtureSepoliaAccount,
+    decimals: networks.sepolia.decimals },
+};
+const fixtureChannels = {
+  forward: { sendLibrary: fixtureContract(0x56), options: '0003',
+    sourceFeePayer: fixtureAccount(0x57), destinationFeePayer: fixtureEvm('58') },
+  reverse: { sendLibrary: fixtureEvm('59'), options: '0003',
+    sourceFeePayer: fixtureSepoliaAccount, destinationFeePayer: fixtureAccount(0x5a) },
+};
+
+/** Require the controlled synthetic corridor before attaching a capture to the treasury journal. */
+export function assertFixtureOftPath(review) {
+  const refusal = 'Unreviewed OFT path: expected the controlled synthetic corridor.';
+  insist(review?.provenance === 'synthetic' && same(review.networks, fixtureNetworks) &&
+    Array.isArray(review.selections) && review.selections.length > 0, refusal);
+  const directions = new Set();
+  for (const selection of review.selections) {
+    const direction = selection?.proposal?.direction;
+    insist(direction === 'forward' || direction === 'reverse', refusal);
+    directions.add(direction);
+  }
+  insist(keys(review.channels, [...directions]), refusal);
+  for (const direction of directions) insist(same(review.channels[direction], fixtureChannels[direction]), refusal);
+}
+
 // PacketV1Codec.sol (LayerZero-Labs/LayerZero-v2, evm/protocol/contracts/messagelib/libs)
 // followed by OFTMsgCodec.sol (LayerZero-Labs/devtools, packages/oft-evm/contracts/libs).
 // Stellar oft-core/src/codec/oft_msg_codec.rs has the same bytes32/u64 plain message format.

@@ -280,6 +280,22 @@ function checkFlow(state, amount, flow) {
   requireThat(ok, stellar ? 'its-stellar-flow-capacity' : 'its-sepolia-flow-capacity');
 }
 
+function checkedSnapshot(review, capture, operation, now, observedAt) {
+  validateReview(review, now);
+  const direction = operation?.direction;
+  requireThat((direction === 'forward' || direction === 'reverse') &&
+    positive(operation.stellarAmount, BigInt(review.stellar.maxAmount)) &&
+    positive(operation.sepoliaAmount, BigInt(review.sepolia.maxAmount)), 'its-operation-outside-review');
+  requireThat(timestamp(observedAt) && observedAt <= now, 'invalid-its-observation-time');
+  const stellar = liveStellar(capture?.stellar, review, now, observedAt);
+  const sepolia = liveSepolia(capture?.sepolia, review, now, observedAt);
+  const window = BigInt(now) / FLOW_WINDOW;
+  requireThat(stellar.time / FLOW_WINDOW === window && sepolia.time / FLOW_WINDOW === window, 'its-flow-window-mismatch');
+  checkFlow(stellar, BigInt(operation.stellarAmount), direction === 'forward' ? 'out' : 'in');
+  checkFlow(sepolia, BigInt(operation.sepoliaAmount), direction === 'forward' ? 'in' : 'out');
+  return { direction, stellar, sepolia, window };
+}
+
 /**
  * Compare decoded, externally collected JSON-RPC receipts to an independently pinned review.
  * Captured RPC calls are `{ request, response }` pairs scoped to the endpoint in each chain record.
@@ -293,18 +309,7 @@ function checkFlow(state, amount, flow) {
  */
 export function verifyItsSnapshot(review, capture, operation, { now = Math.floor(Date.now() / 1000), observedAt = now } = {}) {
   try {
-    validateReview(review, now);
-    const direction = operation?.direction;
-    requireThat((direction === 'forward' || direction === 'reverse') &&
-      positive(operation.stellarAmount, BigInt(review.stellar.maxAmount)) &&
-      positive(operation.sepoliaAmount, BigInt(review.sepolia.maxAmount)), 'its-operation-outside-review');
-    requireThat(timestamp(observedAt) && observedAt <= now, 'invalid-its-observation-time');
-    const stellar = liveStellar(capture?.stellar, review, now, observedAt);
-    const sepolia = liveSepolia(capture?.sepolia, review, now, observedAt);
-    const window = BigInt(now) / FLOW_WINDOW;
-    requireThat(stellar.time / FLOW_WINDOW === window && sepolia.time / FLOW_WINDOW === window, 'its-flow-window-mismatch');
-    checkFlow(stellar, BigInt(operation.stellarAmount), direction === 'forward' ? 'out' : 'in');
-    checkFlow(sepolia, BigInt(operation.sepoliaAmount), direction === 'forward' ? 'in' : 'out');
+    const { direction, stellar, sepolia } = checkedSnapshot(review, capture, operation, now, observedAt);
     return { status: 'verified-deployment-snapshot', tokenId: review.stellar.tokenId, direction,
       stellar: { ledger: stellar.sequence, hash: stellar.hash, flowLimit: stellar.limit.toString() },
       sepolia: { block: sepolia.number, hash: sepolia.hash, flowLimit: sepolia.limit.toString() } };
@@ -330,36 +335,39 @@ function fixtureDeployment(review) {
     [e.service, e.implementation, e.gateway, e.token, e.manager].every((value, i) => value === fixtureSepolia[i]);
 }
 
-function preflightRefusal(snapshot, evidence, nowMs) {
+function preflightDueAt(snapshot, evidence, nowMs) {
   const { direction, at, dueAt } = snapshot;
   const { review, capture, reviewDigest } = evidence ?? {};
-  const { source: stellar, target: sepolia } = routes.its;
+  const { source, target } = routes.its;
   const forward = direction === 'forward';
-  if (!same(snapshot.source, forward ? stellar : sepolia) || !same(snapshot.target, forward ? sepolia : stellar) ||
-      !same(snapshot.route, routes.its[direction])) return 'its-fixture-route-mismatch';
-  if (snapshot.ready !== true) return 'unconfirmed-its-observation';
-  if (!time(nowMs) || !time(at) || at > nowMs || nowMs - at > FRESH || capture?.at !== at) {
-    return 'invalid-its-observation-time';
-  }
-  if (review?.source !== 'local-fixture' || capture.source !== review.source || !fixtureDeployment(review)) {
-    return 'unapproved-its-fixture-origin';
-  }
-  if (!sha(reviewDigest) || capture.reviewDigest !== reviewDigest || routeDigest(review) !== reviewDigest) {
-    return 'its-review-digest-mismatch';
-  }
-  // The journal rechecks dueAt before dispatch, so do not publish a snapshot that outlives the review.
-  if (!timestamp(review.expiresAt) || !time(dueAt) || dueAt <= nowMs || Math.ceil(dueAt / 1000) > review.expiresAt) {
-    return 'its-review-expired-or-outlasted';
-  }
-  const result = verifyItsSnapshot(review, capture, {
-    direction, stellarAmount: stellar.unit, sepoliaAmount: sepolia.unit,
-  }, { now: Math.floor(nowMs / 1000), observedAt: Math.floor(at / 1000) });
-  return result.status === 'held' ? result.reason : null;
+  requireThat(same(snapshot.source, forward ? source : target) && same(snapshot.target, forward ? target : source) &&
+    same(snapshot.route, routes.its[direction]), 'its-fixture-route-mismatch');
+  requireThat(snapshot.ready === true, 'unconfirmed-its-observation');
+  requireThat(time(nowMs) && time(at) && at <= nowMs && nowMs - at <= FRESH && capture?.at === at,
+    'invalid-its-observation-time');
+  requireThat(review?.source === 'local-fixture' && capture.source === review.source && fixtureDeployment(review),
+    'unapproved-its-fixture-origin');
+  requireThat(sha(reviewDigest) && capture.reviewDigest === reviewDigest && routeDigest(review) === reviewDigest,
+    'its-review-digest-mismatch');
+  requireThat(timestamp(review.expiresAt) && time(dueAt) && dueAt > nowMs && Math.ceil(dueAt / 1000) <= review.expiresAt,
+    'its-review-expired-or-outlasted');
+  const { stellar, sepolia, window } = checkedSnapshot(review, capture, {
+    direction, stellarAmount: source.unit, sepoliaAmount: target.unit,
+  }, Math.floor(nowMs / 1000), Math.floor(at / 1000));
+
+  // Dispatch requires now < dueAt. Clamp to the first deadline, without extending an inclusive
+  // whole-second freshness check into the following second.
+  const oldest = Math.min(Number(stellar.time), Number(sepolia.time));
+  const deadline = Math.min(dueAt, at + FRESH, (oldest + FRESH_SECONDS) * 1000,
+    Number((window + 1n) * FLOW_WINDOW) * 1000);
+  requireThat(nowMs < deadline, 'its-evidence-window-expired');
+  return deadline;
 }
 
 /**
  * Publish synthetic controls through the existing treasury observer. `nowMs` comes from
  * the trusted operator clock; `reviewDigest` is retained independently of the capture.
+ * The published deadline is capped by the verified evidence, even if the snapshot requests longer.
  * `ready` describes the evidence, not whether the journal permits a reservation.
  * This does not attest deployment, delivery, balances, or permission to transfer.
  */
@@ -367,17 +375,14 @@ export function observeItsPreflight(treasury, observer, snapshot, evidence, nowM
   if (snapshot?.lane !== 'its' || !['forward', 'reverse'].includes(snapshot.direction)) {
     throw new Error('An exact controlled ITS direction is required.');
   }
-  let reason;
+  let dueAt;
   try {
-    reason = preflightRefusal(snapshot, evidence, nowMs);
+    dueAt = preflightDueAt(snapshot, evidence, nowMs);
   } catch (error) {
     treasury.refuseLane(observer, 'its', snapshot.at);
-    throw error;
+    if (!(error instanceof Hold)) throw error;
+    return { status: 'held', synthetic: true, ready: false, reason: error.message };
   }
-  if (reason !== null) {
-    treasury.refuseLane(observer, 'its', snapshot.at);
-    return { status: 'held', synthetic: true, ready: false, reason };
-  }
-  const operation = treasury.observe(observer, snapshot, 'its');
+  const operation = treasury.observe(observer, dueAt === snapshot.dueAt ? snapshot : { ...snapshot, dueAt }, 'its');
   return { status: 'observed', synthetic: true, ready: true, reason: null, operation };
 }

@@ -45,7 +45,7 @@ function prepare(f, lane, key = lane) {
       amount: '1', final: true }];
   }));
   const pending = { ...identity, sourceTx, provenance, evidenceDigest: digest('pending', key), packetId: digest('packet', key),
-    sourceAt: now, destinationAt: null, fees: fees(null),
+    sourceAt: now, sourceDigest: digest('source-receipt', key), destinationAt: null, fees: fees(null),
     status: 'pending', destinationTx: null, externallyVerified: false, transferPass: false };
   const destinationTx = digest('recipient', key);
   const final = { ...pending, status: 'observed', destinationTx, destinationAt: now + 1, fees: fees(destinationTx),
@@ -71,7 +71,9 @@ for (const lane of ['cctp', 'its']) {
     assert.deepEqual(cut.inspect().terms, cut.terms);
     assert.throws(() => cut.bind(), /reservation/);
     const simulated = cut.dispatch();
-    assert.throws(() => cut.observe({ ...cut.pending, packetId: simulated.message }), /simulated/);
+    for (const packetId of [simulated.message, simulated.sourceTx, simulated.destinationTx, cut.terms.sourceTx]) {
+      assert.throws(() => cut.observe({ ...cut.pending, packetId }), /simulated/);
+    }
     assert.throws(() => cut.observe({ ...cut.pending, sourceEpoch: 'another' }), /Substituted/);
     assert.throws(() => cut.observe({ ...cut.pending, sourceAt: f.now - 1 }), /window/);
     assert.throws(() => cut.observe(cut.final), /window/);
@@ -86,6 +88,7 @@ for (const lane of ['cctp', 'its']) {
     f.now += 900_000;
     f.reopen();
     assert.throws(() => cut.observe({ ...cut.final, packetId: digest('changed') }), /Changed/);
+    assert.throws(() => cut.observe({ ...cut.final, sourceDigest: digest('changed-source') }), /Changed/);
     assert.throws(() => cut.observe({ ...cut.final, transferPass: true }), /Substituted/);
     assert.throws(() => cut.observe({ ...cut.final, approval: 'private' }), /Substituted/);
     const changed = structuredClone(cut.final);
@@ -109,6 +112,19 @@ test('the operator cannot also observe evidence, nor can the proposer approve it
   for (const alias of [{ observer: f.roles.operator }, { owner: f.roles.proposer }]) {
     assert.throws(() => openTransferReview({ path: f.path, principals: { ...f.roles, ...alias }, clock: () => f.now }), /Distinct/);
   }
+});
+
+test('a later balance cut cannot replace the reserved snapshot even with identical proposal terms', t => {
+  const f = fixture(t);
+  const cut = prepare(f, 'its');
+  const later = snapshot('its', 'reserve-its', f.now);
+  later.at = ++f.now;
+  later.sourceAvailable = String(BigInt(later.sourceAvailable) + 1n);
+  f.host.observe(f.roles.observer, later);
+  f.reopen();
+  const replaced = { ...cut.terms, selectedAt: f.now };
+  assert.throws(() => f.review.bind(f.roles.owner, replaced, digest(replaced)), /reservation/);
+  assert.throws(() => cut.bind(), /reservation/);
 });
 
 test('an unspent cancellation cannot reassign an envelope, source or approval to another proposal', t => {

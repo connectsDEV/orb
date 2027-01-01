@@ -2,7 +2,7 @@ import { isDeepStrictEqual as same } from 'node:util';
 import { openJournal } from './store.mjs';
 import { treasuryRoles } from './index.mjs';
 import { amount, digest, id, insist, keys, proposalFor, time } from './policy.mjs';
-import { readOftObservation } from './oft/evidence.mjs';
+import { assertFixtureOftPath, readOftObservation } from './oft/evidence.mjs';
 
 const hash = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value) && !/^0+$/.test(value);
 const identityFields = ['operation', 'direction', 'planId', 'sourceEpoch', 'destinationEpoch'];
@@ -34,9 +34,21 @@ export function openTransferReview({ path, principals, clock }) {
   const journal = openJournal(path);
   const { db, transact } = journal;
   try {
-    db.exec(`CREATE TABLE IF NOT EXISTS transfer_review_v1 (
-      plan_id TEXT PRIMARY KEY REFERENCES leg(plan_id), review_digest TEXT NOT NULL UNIQUE,
-      terms TEXT NOT NULL, selection TEXT NOT NULL, observation TEXT, observed_at INTEGER
+    // The journal can have several operator connections. Capture the exact
+    // balance cut in the transaction that reserves, not later at review time.
+    db.exec(`CREATE TABLE IF NOT EXISTS transfer_selection_v1 (
+      plan_id TEXT PRIMARY KEY REFERENCES leg(plan_id), selection TEXT NOT NULL, reserved_at INTEGER NOT NULL
+    ) STRICT;
+    CREATE TRIGGER IF NOT EXISTS transfer_reserve_v1 AFTER UPDATE OF status ON leg
+    WHEN NEW.status = 'reserved' AND OLD.status = 'proposed'
+    BEGIN
+      INSERT INTO transfer_selection_v1
+        SELECT NEW.plan_id, evidence, treasury.at FROM snapshot CROSS JOIN treasury
+        WHERE snapshot.root=NEW.root AND snapshot.leg=NEW.leg;
+    END;
+    CREATE TABLE IF NOT EXISTS transfer_review_v1 (
+      plan_id TEXT PRIMARY KEY REFERENCES transfer_selection_v1(plan_id), review_digest TEXT NOT NULL UNIQUE,
+      terms TEXT NOT NULL, observation TEXT, observed_at INTEGER
     ) STRICT;
     CREATE TABLE IF NOT EXISTS transfer_identity_v1 (
       coordinate TEXT PRIMARY KEY, plan_id TEXT NOT NULL REFERENCES transfer_review_v1(plan_id)
@@ -47,9 +59,10 @@ export function openTransferReview({ path, principals, clock }) {
   }
   const selected = db.prepare(`SELECT l.root, l.leg, l.status, l.plan, l.grant_id, l.dispatch_at, l.envelope,
       p.expires, p.roles, t.at, t.stopped, s.observed_at, s.evidence, n.lane,
-      r.terms, r.selection, r.review_digest, r.observation, r.observed_at AS last_seen
+      r.terms, cut.selection, cut.reserved_at, r.review_digest, r.observation, r.observed_at AS last_seen
     FROM leg l JOIN need n ON l.root=n.root JOIN permission p ON p.id=l.grant_id AND p.plan_id=l.plan_id
     JOIN snapshot s ON s.root=l.root AND s.leg=l.leg CROSS JOIN treasury t
+    LEFT JOIN transfer_selection_v1 cut ON cut.plan_id=l.plan_id
     LEFT JOIN transfer_review_v1 r ON r.plan_id=l.plan_id WHERE l.plan_id=?`);
   const consent = db.prepare('SELECT role FROM consent WHERE permission = ? AND withdrawn = 0');
   const current = db.prepare(`SELECT 1 FROM lane_observation o WHERE lane=? AND root=? AND leg=? AND ambiguous=0
@@ -91,7 +104,7 @@ export function openTransferReview({ path, principals, clock }) {
       const now = evidenceClock(row);
       insist(row.root === pinned.operation && row.leg === pinned.direction && row.grant_id === pinned.grantId &&
         row.lane === pinned.lane && row.status === 'reserved' && !row.stopped && !row.terms && now < row.expires &&
-        row.observed_at <= pinned.selectedAt && pinned.selectedAt <= now &&
+        row.selection === row.evidence && row.observed_at <= pinned.selectedAt && pinned.selectedAt <= row.reserved_at &&
         current.get(row.lane, row.root, row.leg, row.observed_at), 'Review must match a current, unspent reservation.');
       const roles = new Set(consent.all(row.grant_id).map(record => record.role));
       insist(JSON.parse(row.roles).every(name => roles.has(name)), 'Missing or withdrawn treasury consent.');
@@ -104,8 +117,8 @@ export function openTransferReview({ path, principals, clock }) {
       insist(approval && approval.max !== '0'
         ? hash(pinned.approvalTx) && pinned.approvalTx !== pinned.sourceTx
         : pinned.approvalTx === null, 'Unexpected or missing approval transaction.');
-      db.prepare('INSERT INTO transfer_review_v1 (plan_id,review_digest,terms,selection) VALUES(?,?,?,?)')
-        .run(planId, reviewDigest, JSON.stringify(pinned), row.evidence);
+      db.prepare('INSERT INTO transfer_review_v1 (plan_id,review_digest,terms) VALUES(?,?,?)')
+        .run(planId, reviewDigest, JSON.stringify(pinned));
       reserveCoordinate(planId, 'envelope', pinned.envelopeDigest);
       reserveCoordinate(planId, 'transaction', plan.source.network, pinned.sourceEpoch, pinned.sourceTx);
       if (pinned.approvalTx) reserveCoordinate(planId, 'transaction', plan.source.network, pinned.sourceEpoch, pinned.approvalTx);
@@ -124,13 +137,17 @@ export function openTransferReview({ path, principals, clock }) {
       const prior = row.observation && JSON.parse(row.observation);
       insist(keys(incoming, [...identityFields, 'sourceTx', 'packetId', 'destinationTx', 'status', 'evidenceDigest',
         'provenance', 'externallyVerified', 'transferPass', 'sourceAt', 'destinationAt',
-        ...(row.lane === 'oft' ? ['sourceDigest', 'receiptDigest'] : ['fees'])]) && same(identity(incoming), identity(terms)) &&
+        'sourceDigest', row.lane === 'oft' ? 'receiptDigest' : 'fees']) && same(identity(incoming), identity(terms)) &&
         incoming.provenance === terms.provenance && incoming.sourceTx === terms.sourceTx && hash(incoming.packetId) &&
         hash(incoming.evidenceDigest) && incoming.externallyVerified === false && incoming.transferPass === false &&
         ['observed', 'pending', 'held'].includes(incoming.status) &&
         (incoming.status === 'pending' ? incoming.destinationTx === null : hash(incoming.destinationTx)) &&
-        incoming.sourceTx !== envelope.sourceTx && incoming.packetId !== envelope.message &&
-        incoming.destinationTx !== envelope.destinationTx, 'Substituted or simulated transfer coordinates.');
+        hash(incoming.sourceDigest), 'Substituted or simulated transfer coordinates.');
+      const references = [terms.approvalTx, terms.sourceTx, incoming.packetId, incoming.destinationTx].filter(Boolean);
+      const simulated = [envelope.sourceTx, envelope.message, envelope.destinationTx,
+        ...plan.fees.filter(fee => fee.kind.endsWith('-approval')).map(fee => digest(envelope.dispatch, fee.kind))];
+      insist(new Set(references).size === references.length && references.every(value => !simulated.includes(value)),
+        'Substituted or simulated transfer coordinates.');
       insist(time(incoming.sourceAt) && incoming.sourceAt >= row.dispatch_at && incoming.sourceAt < row.expires &&
         incoming.sourceAt < plan.dueAt && incoming.sourceAt <= now &&
         (incoming.destinationTx === null ? incoming.destinationAt === null :
@@ -142,6 +159,7 @@ export function openTransferReview({ path, principals, clock }) {
         prior.sourceAt === incoming.sourceAt && prior.sourceDigest === incoming.sourceDigest &&
         prior.evidenceDigest !== incoming.evidenceDigest && now > row.last_seen), 'Changed previously observed evidence.');
       reserveCoordinate(planId, 'packet', row.lane, terms.sourceEpoch, incoming.packetId);
+      reserveCoordinate(planId, 'source', incoming.sourceDigest);
       reserveCoordinate(planId, 'capture', incoming.evidenceDigest);
       if (incoming.destinationTx) reserveCoordinate(planId, 'transaction', plan.target.network, terms.destinationEpoch, incoming.destinationTx);
       db.prepare('UPDATE transfer_review_v1 SET observation=?, observed_at=? WHERE plan_id=?')
@@ -156,6 +174,7 @@ export function openTransferReview({ path, principals, clock }) {
     insist(row.terms && row.lane === 'oft' && row.review_digest === reviewDigest, 'No matching OFT reservation.');
     const terms = JSON.parse(row.terms);
     insist(digest(review.networks, review.channels) === terms.laneDigest, 'Unreviewed OFT path.');
+    assertFixtureOftPath(review);
     const selection = { proposal: { ...JSON.parse(row.plan), planId }, selectedAt: terms.selectedAt };
     const publication = review.selections?.at(-1);
     insist(publication && same(publication.snapshot, JSON.parse(row.selection)), 'Changed OFT snapshot.');

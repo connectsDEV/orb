@@ -84,7 +84,7 @@ function publish(f, obligation, direction = 'forward') {
   assert.equal(observeOftPreflight(host, roles.observer, state, oftQuote(state, controlledOftPair)).ready, true);
   const proposal = host.propose(roles.proposer, { obligation, lane: 'oft', direction });
   assert.equal(proposal.status, 'proposed');
-  return { snapshot: state, selectedAt: now, proposal };
+  return { snapshot: state, selectedAt: state.at, proposal };
 }
 
 function reserveSynthetic({ host, roles, now }, { proposal }) {
@@ -168,6 +168,33 @@ test('journal OFT evidence must preserve the published selection, dispatch chron
     assert.deepEqual(report.evidence, observation);
     assert.equal(report.transferPass, false);
     assert.equal(report.journalStatus, 'unknown');
+  } finally { book.close(); }
+});
+
+test('journal OFT rejects an owner-pinned capture for a substituted destination account', t => {
+  const f = journal(t);
+  const { host, roles } = f;
+  const selected = publish(f, 'evidence-substituted-recipient');
+  const record = capture(selected);
+  const replacement = evm('64');
+  replacePacketField(record.source.packetSent, 113, padded('64'));
+  record.destination.oftReceived.to = replacement;
+  record.destination.token.account = replacement;
+  const { review, encoded } = reviewed([selected], [record]);
+  review.networks.sepolia.account = replacement;
+
+  // The standalone reader checks consistency with independently supplied review pins.
+  assert.equal(readOftObservation(review, encoded, {
+    proposal: selected.proposal, selectedAt: selected.selectedAt,
+  }).status, 'observed');
+
+  const book = openTransferReview({ path: f.path, principals: roles, clock: () => f.now });
+  try {
+    const { planId, grantId, pin } = bindOft(f, book, selected, review, record);
+    host.dispatch(roles.operator, planId, grantId);
+    f.now += 1000;
+    assert.throws(() => book.observeOft(roles.observer, planId, pin, review, encoded), /Unreviewed OFT path/);
+    assert.equal(book.inspect(roles.auditor, planId, pin).evidence, null);
   } finally { book.close(); }
 });
 
