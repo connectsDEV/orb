@@ -72,7 +72,7 @@ platform/wallet/browser.mjs platform/wallet/capture.mjs platform/wallet/check-ar
 platform/wallet/operator.mjs platform/wallet/operator.test.mjs
 platform/wallet/lab/identity.mjs platform/wallet/lab/profile.mjs platform/wallet/lab/prove.mjs platform/wallet/lab/lifecycle.rs
 platform/wallet/lab/shell.mjs platform/wallet/lab/document.mjs platform/wallet/lab/style.css platform/wallet/lab/site.mjs
-platform/wallet/lab/exercise.mjs platform/wallet/lab/pipe.mjs
+platform/wallet/lab/exercise.mjs platform/wallet/lab/pipe.mjs platform/wallet/lab/exercise.test.mjs
 platform/unity/Protocol.Tests/Program.cs platform/unity/Protocol.Tests/Protocol.Tests.csproj
 platform/unity/com.bagle.room/README.md platform/unity/com.bagle.room/README.md.meta platform/unity/com.bagle.room/package.json platform/unity/com.bagle.room/package.json.meta
 platform/unity/com.bagle.room/Runtime.meta platform/unity/com.bagle.room/Runtime/Bagle.Room.asmdef platform/unity/com.bagle.room/Runtime/Bagle.Room.asmdef.meta

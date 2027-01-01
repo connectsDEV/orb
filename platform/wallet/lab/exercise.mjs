@@ -27,7 +27,19 @@ function eventAt({ topic, value }, ledger) {
 /** Fixed private trial. Each named profile must be an independently provisioned
  * interactive browser capability. Start the original Wasm test only after consent.
  * A failed call ends this instance: do not resume from a partial host or retry. */
-export async function exerciseWallet({ profiles, startHost, review, expiresAt, clock = Date.now }) {
+export async function exerciseWallet(config) {
+  const timeout = new Error('Wallet rehearsal expired.');
+  const interrupted = new Error('Wallet host stopped unexpectedly.');
+  try {
+    return await rehearse(config, timeout, interrupted);
+  } catch (reason) {
+    if (reason === timeout || reason === interrupted) throw reason;
+    // Browser, process and driver errors can contain invocation data.
+    throw new Error('Wallet rehearsal refused.');
+  }
+}
+
+async function rehearse({ profiles, startHost, review, expiresAt, clock = Date.now }, timeout, interrupted) {
   check(typeof startHost === 'function' && typeof review === 'string' && hashPattern.test(review) &&
     Number.isSafeInteger(expiresAt) && new Set(contexts.map(role => profiles[role])).size === contexts.length &&
     contexts.every(role => typeof profiles[role] === 'function'));
@@ -35,11 +47,14 @@ export async function exerciseWallet({ profiles, startHost, review, expiresAt, c
   check(Number.isSafeInteger(start) && expiresAt > start && expiresAt - start <= 900_000);
   const controller = new AbortController();
   const { promise, reject } = Promise.withResolvers();
-  const stop = (message = 'Wallet host stopped unexpectedly.') => {
-    reject(new Error(message));
+  const stop = () => {
+    reject(interrupted);
     controller.abort();
   };
-  const timer = setTimeout(() => stop('Wallet rehearsal expired.'), expiresAt - start);
+  const timer = setTimeout(() => {
+    reject(timeout);
+    controller.abort();
+  }, expiresAt - start);
   try {
     return await Promise.race([promise, run(profiles, startHost, review, expiresAt, clock, start, controller.signal, stop)]);
   } finally {
@@ -65,8 +80,9 @@ async function run(profiles, startHost, review, expiresAt, clock, start, signal,
   const consents = [];
   for (const role of contexts) {
     const result = await act(role, 'consent');
-    check(result?.role === role && /^[a-f0-9]{32}$/.test(result.consent) && !consents.includes(result.consent));
-    consents.push(result.consent);
+    const consent = result?.consent;
+    check(result?.role === role && typeof consent === 'string' && /^[a-f0-9]{32}$/.test(consent) && !consents.includes(consent));
+    consents.push(consent);
   }
   const publicKey = await act('auditor', 'publicKey');
   check(typeof publicKey === 'string' && /^[a-f0-9]{128}$/.test(publicKey) && !/^0+$/.test(publicKey));
