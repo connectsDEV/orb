@@ -185,6 +185,11 @@ export const platform = {
         digest !== 'ba1d71ddf318bb3645c7f2b2faac891bb9469fb4aa1910cecd8355f8e3471ea4') {
       throw new Error(`${path}: changed reviewed transport fixture`);
     }
+    // The same scanner boundary occurs inside server.address() in the lab.
+    if (path === 'platform/wallet/lab/site.mjs' &&
+        digest !== '5b7a9cbd91cd2ac0f20f897a317a0d0b1cfca3c6b773b8035282535a1eb4ec5d') {
+      throw new Error(`${path}: changed reviewed wallet site`);
+    }
     if (path.startsWith('examples/crew/')) review(path, bytes, digest, false);
     else if (approvedUrls.has(path)) review(path, bytes, digest, true, approvedUrls.get(path));
     else combined.inspect(path, bytes, digest);
