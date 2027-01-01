@@ -1,13 +1,88 @@
+import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { isDeepStrictEqual as same } from 'node:util';
 import { openJournal } from './store.mjs';
 import { treasuryRoles } from './index.mjs';
-import { amount, digest, id, insist, keys, proposalFor, time } from './policy.mjs';
+import { ARTIFACT, PROJECT, amount, digest, id, insist, keys, proposalFor, readSnapshot, time } from './policy.mjs';
 import { readFixtureOftObservation } from './oft/evidence.mjs';
 
 const hash = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value) && !/^0+$/.test(value);
 const identityFields = ['operation', 'direction', 'planId', 'sourceEpoch', 'destinationEpoch'];
 const identity = terms => Object.fromEntries(identityFields.map(field => [field, terms[field]]));
 const inert = { externallyVerified: false, transferPass: false };
+const require = createRequire(import.meta.url);
+
+function conflictsWithItsCut(current, incoming, sameLeg) {
+  if (sameLeg) return !same(current, incoming);
+  const aligned = current.direction === incoming.direction;
+  return current.sourceAvailable !== (aligned ? incoming.sourceAvailable : incoming.targetAvailable) ||
+    current.targetAvailable !== (aligned ? incoming.targetAvailable : incoming.sourceAvailable) ||
+    Object.entries(current.feeBalances).some(([purse, balance]) =>
+      Object.hasOwn(incoming.feeBalances, purse) && incoming.feeBalances[purse] !== balance) ||
+    (aligned && (current.ready !== incoming.ready || !same(current.fees, incoming.fees)));
+}
+
+function installReview(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS transfer_selection_v1 (
+    plan_id TEXT PRIMARY KEY REFERENCES leg(plan_id) ON UPDATE CASCADE,
+    selection TEXT NOT NULL, selected_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS transfer_retired_v1 (commitment TEXT PRIMARY KEY) STRICT;
+  CREATE TRIGGER IF NOT EXISTS transfer_retire_v1 BEFORE UPDATE OF audit ON settlement_input
+  BEGIN
+    INSERT OR IGNORE INTO transfer_retired_v1 VALUES (OLD.id), (json_extract(OLD.audit, '$.sourceId'));
+  END;
+  CREATE TABLE IF NOT EXISTS transfer_review_v1 (
+    plan_id TEXT PRIMARY KEY REFERENCES transfer_selection_v1(plan_id), review_digest TEXT NOT NULL UNIQUE,
+    terms TEXT NOT NULL, observation TEXT, observed_at INTEGER
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS transfer_identity_v1 (
+    coordinate TEXT PRIMARY KEY, plan_id TEXT NOT NULL REFERENCES transfer_review_v1(plan_id)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS transfer_its_publication_v1 (
+    root TEXT NOT NULL, leg TEXT NOT NULL, publication TEXT NOT NULL, lane_digest TEXT NOT NULL, artifact_digest TEXT NOT NULL,
+    PRIMARY KEY(root, leg), FOREIGN KEY(root, leg) REFERENCES snapshot(root, leg)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS transfer_its_selection_v1 (
+    plan_id TEXT PRIMARY KEY REFERENCES leg(plan_id) ON UPDATE CASCADE, publication TEXT NOT NULL
+  ) STRICT;
+  CREATE TRIGGER IF NOT EXISTS transfer_its_clear_v1 AFTER UPDATE OF evidence ON snapshot
+    WHEN OLD.evidence <> NEW.evidence
+  BEGIN
+    DELETE FROM transfer_its_publication_v1 WHERE root=OLD.root AND leg=OLD.leg;
+  END;
+  CREATE TRIGGER IF NOT EXISTS transfer_dispatch_v1 BEFORE UPDATE OF envelope ON leg
+    WHEN OLD.status='reserved' AND NEW.envelope IS NOT NULL
+      AND EXISTS (SELECT 1 FROM transfer_review_v1 WHERE plan_id=OLD.plan_id)
+      AND NOT EXISTS (
+        SELECT 1 FROM transfer_selection_v1 cut JOIN snapshot s
+          ON s.root=OLD.root AND s.leg=OLD.leg AND s.evidence=cut.selection
+        WHERE cut.plan_id=OLD.plan_id AND (json_extract(OLD.plan, '$.lane') <> 'its' OR EXISTS (
+          SELECT 1 FROM transfer_its_selection_v1 i JOIN transfer_its_publication_v1 p USING(publication)
+          WHERE i.plan_id=OLD.plan_id AND p.root=OLD.root AND p.leg=OLD.leg)))
+  BEGIN
+    SELECT RAISE(ABORT, 'Bound transfer selection has been superseded.');
+  END;`);
+  // Proposals can be replaced before reservation, even with the same terms.
+  // Pin the exact cut, trusted time and any reviewed ITS publication at proposal.
+  for (const [name, event] of [['publish', 'INSERT'], ['replace', 'UPDATE OF plan']]) {
+    db.exec(`CREATE TRIGGER IF NOT EXISTS transfer_${name}_v1 AFTER ${event} ON leg
+      WHEN NEW.status='proposed'
+      BEGIN
+        INSERT INTO transfer_selection_v1
+          SELECT NEW.plan_id, evidence, treasury.at FROM snapshot CROSS JOIN treasury
+          WHERE snapshot.root=NEW.root AND snapshot.leg=NEW.leg
+          ON CONFLICT(plan_id) DO UPDATE SET selection=excluded.selection, selected_at=excluded.selected_at;
+      END;
+    CREATE TRIGGER IF NOT EXISTS transfer_its_${name}_v1 AFTER ${event} ON leg
+      WHEN NEW.status='proposed'
+      BEGIN
+        DELETE FROM transfer_its_selection_v1 WHERE plan_id=NEW.plan_id;
+        INSERT INTO transfer_its_selection_v1
+          SELECT NEW.plan_id, publication FROM transfer_its_publication_v1 WHERE root=NEW.root AND leg=NEW.leg;
+      END;`);
+  }
+}
 
 function checkReferenceFees(plan, terms, incoming, prior) {
   const { fees, destinationTx } = incoming;
@@ -25,7 +100,7 @@ function checkReferenceFees(plan, terms, incoming, prior) {
 }
 
 // This is an evidence attachment to the original private operator journal.
-// No signing, transport, grant creation, simulated transaction or balance writes.
+// No signing, transport, grant creation, simulated transaction or settlement.
 export function openTransferReview({ path, principals, clock }) {
   insist(keys(principals, treasuryRoles) && treasuryRoles.every(role => principals[role] && typeof principals[role] === 'object') &&
     new Set(Object.values(principals)).size === treasuryRoles.length &&
@@ -34,44 +109,20 @@ export function openTransferReview({ path, principals, clock }) {
   const journal = openJournal(path);
   const { db, transact } = journal;
   try {
-    // Proposals may be replaced before reservation, including with the same
-    // terms. Pin the exact cut and trusted time on every original publication.
-    db.exec(`CREATE TABLE IF NOT EXISTS transfer_selection_v1 (
-      plan_id TEXT PRIMARY KEY REFERENCES leg(plan_id) ON UPDATE CASCADE,
-      selection TEXT NOT NULL, selected_at INTEGER NOT NULL
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS transfer_retired_v1 (commitment TEXT PRIMARY KEY) STRICT;
-    CREATE TRIGGER IF NOT EXISTS transfer_retire_v1 BEFORE UPDATE OF audit ON settlement_input
-    BEGIN
-      INSERT OR IGNORE INTO transfer_retired_v1 VALUES (OLD.id), (json_extract(OLD.audit, '$.sourceId'));
-    END;
-    CREATE TABLE IF NOT EXISTS transfer_review_v1 (
-      plan_id TEXT PRIMARY KEY REFERENCES transfer_selection_v1(plan_id), review_digest TEXT NOT NULL UNIQUE,
-      terms TEXT NOT NULL, observation TEXT, observed_at INTEGER
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS transfer_identity_v1 (
-      coordinate TEXT PRIMARY KEY, plan_id TEXT NOT NULL REFERENCES transfer_review_v1(plan_id)
-    ) STRICT;`);
-    for (const [name, event] of [['publish', 'INSERT'], ['replace', 'UPDATE OF plan']]) {
-      db.exec(`CREATE TRIGGER IF NOT EXISTS transfer_${name}_v1 AFTER ${event} ON leg
-        WHEN NEW.status = 'proposed'
-        BEGIN
-          INSERT INTO transfer_selection_v1
-            SELECT NEW.plan_id, evidence, treasury.at FROM snapshot CROSS JOIN treasury
-            WHERE snapshot.root=NEW.root AND snapshot.leg=NEW.leg
-            ON CONFLICT(plan_id) DO UPDATE SET selection=excluded.selection, selected_at=excluded.selected_at;
-        END;`);
-    }
+    transact(() => installReview(db));
   } catch (error) {
     journal.close();
     throw error;
   }
   const selected = db.prepare(`SELECT l.root, l.leg, l.status, l.plan, l.grant_id, l.dispatch_at, l.envelope,
       p.expires, p.roles, t.stopped, s.observed_at, s.evidence, n.lane,
-      r.terms, cut.selection, cut.selected_at, r.review_digest, r.observation, r.observed_at AS last_seen
+      r.terms, cut.selection, cut.selected_at, r.review_digest, r.observation, r.observed_at AS last_seen,
+      pub.lane_digest, pub.artifact_digest
     FROM leg l JOIN need n ON l.root=n.root JOIN permission p ON p.id=l.grant_id AND p.plan_id=l.plan_id
     JOIN snapshot s ON s.root=l.root AND s.leg=l.leg CROSS JOIN treasury t
     LEFT JOIN transfer_selection_v1 cut ON cut.plan_id=l.plan_id
+    LEFT JOIN transfer_its_selection_v1 its ON its.plan_id=l.plan_id
+    LEFT JOIN transfer_its_publication_v1 pub ON pub.root=l.root AND pub.leg=l.leg AND pub.publication=its.publication
     LEFT JOIN transfer_review_v1 r ON r.plan_id=l.plan_id WHERE l.plan_id=?`);
   const clockState = db.prepare('SELECT at FROM treasury WHERE singleton = 1');
   const dispatches = db.prepare('SELECT envelope FROM leg WHERE envelope IS NOT NULL');
@@ -110,7 +161,7 @@ export function openTransferReview({ path, principals, clock }) {
     return row;
   }
   // As in the operator, roll back the instruction, never the trusted clock.
-  function instruction(action) {
+  function instruction(action, onRefusal) {
     const result = transact(() => {
       const now = clock();
       insist(time(now) && now >= clockState.get().at, 'Review clock has moved backwards.');
@@ -120,6 +171,7 @@ export function openTransferReview({ path, principals, clock }) {
         return { value: action(now) };
       } catch (error) {
         db.exec('ROLLBACK TO review_action');
+        onRefusal?.(now);
         return { error };
       } finally {
         db.exec('RELEASE review_action');
@@ -127,6 +179,68 @@ export function openTransferReview({ path, principals, clock }) {
     });
     if (result.error) throw result.error;
     return result.value;
+  }
+
+  function publishItsPreflight(actor, input, evidence) {
+    insist(actor === observer, 'Independent observer required.');
+    insist(input?.lane === 'its' && ['forward', 'reverse'].includes(input.direction), 'An exact controlled ITS direction is required.');
+    const snapshot = structuredClone(input);
+    const fence = now => {
+      const at = time(snapshot.at) && snapshot.at <= now ? snapshot.at : now;
+      db.prepare(`INSERT INTO lane_refusal VALUES ('its', ?) ON CONFLICT(lane)
+        DO UPDATE SET at=max(at, excluded.at)`).run(at);
+    };
+    return instruction(now => {
+      // Load the ITS SDK only for ITS publication; OFT and generic readers remain independent.
+      const { checkReviewedItsPreflight } = require('./its/preflight.mjs');
+      const checked = checkReviewedItsPreflight(snapshot, structuredClone(evidence), now);
+      if (!checked.ready) {
+        fence(now);
+        return checked;
+      }
+      const { snapshot: bounded, laneDigest, artifactDigest, ...status } = checked;
+      readSnapshot(bounded, now);
+      const { obligation, direction, at } = bounded;
+      const operation = digest(ARTIFACT, PROJECT, obligation);
+      const need = db.prepare('SELECT lane FROM need WHERE obligation=?').get(obligation);
+      insist(!need || need.lane === 'its', 'Obligation is already bound to a different adapter.');
+      if (direction === 'reverse') {
+        insist(db.prepare("SELECT 1 FROM leg WHERE root=? AND leg='forward' AND status='credited'").get(operation),
+          'Only a reconciled original credit can support a return.');
+      }
+
+      // Apply the original observer's ordering and ambiguity rules to the same
+      // snapshot tables, so the verified commitment and its snapshot commit together.
+      const latest = db.prepare(`SELECT observed_at, ambiguous FROM lane_observation JOIN snapshot USING(root, leg)
+        WHERE lane='its'`).get();
+      insist(!latest || latest.observed_at <= at, 'Treasury evidence must advance.');
+      let ambiguous = false;
+      if (latest?.observed_at === at) {
+        ambiguous = !!latest.ambiguous;
+        if (!ambiguous) {
+          const contemporaries = db.prepare(`SELECT root, leg, evidence FROM snapshot JOIN need USING(root)
+            WHERE lane='its' AND observed_at=?`);
+          for (const row of contemporaries.iterate(at)) {
+            if (conflictsWithItsCut(JSON.parse(row.evidence), bounded, row.root === operation && row.leg === direction)) {
+              ambiguous = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!need) db.prepare("INSERT INTO need VALUES (?, ?, 'its')").run(obligation, operation);
+      db.prepare(`INSERT INTO snapshot VALUES (?, ?, ?, ?) ON CONFLICT(root, leg)
+        DO UPDATE SET observed_at=excluded.observed_at, evidence=excluded.evidence`)
+        .run(operation, direction, at, JSON.stringify(bounded));
+      db.prepare(`INSERT INTO lane_observation VALUES ('its', ?, ?, ?) ON CONFLICT(lane)
+        DO UPDATE SET root=excluded.root, leg=excluded.leg, ambiguous=excluded.ambiguous`)
+        .run(operation, direction, Number(ambiguous));
+      db.prepare(`INSERT INTO transfer_its_publication_v1 VALUES (?, ?, ?, ?, ?) ON CONFLICT(root, leg)
+        DO UPDATE SET publication=excluded.publication, lane_digest=excluded.lane_digest, artifact_digest=excluded.artifact_digest
+        WHERE lane_digest<>excluded.lane_digest OR artifact_digest<>excluded.artifact_digest`)
+        .run(operation, direction, randomUUID(), laneDigest, artifactDigest);
+      return { ...status, operation, laneDigest, artifactDigest };
+    }, fence);
   }
 
   // The owner authenticates the review bytes independently. Hashes identify
@@ -147,6 +261,10 @@ export function openTransferReview({ path, principals, clock }) {
         row.lane === pinned.lane && row.status === 'reserved' && !row.stopped && !row.terms && now < row.expires &&
         row.selection === row.evidence && row.selected_at === pinned.selectedAt &&
         current.get(row.lane, row.root, row.leg, row.observed_at), 'Review must match a current, unspent reservation.');
+      if (row.lane === 'its') {
+        insist(row.lane_digest === pinned.laneDigest && row.artifact_digest === pinned.artifactDigest,
+          'Original reviewed ITS publication with matching lane and artifact digests required.');
+      }
       const roles = new Set(consent.all(row.grant_id).map(record => record.role));
       insist(JSON.parse(row.roles).every(name => roles.has(name)), 'Missing or withdrawn treasury consent.');
       const plan = JSON.parse(row.plan);
@@ -239,7 +357,7 @@ export function openTransferReview({ path, principals, clock }) {
       journalStatus: row.status, evidence: row.observation && JSON.parse(row.observation), ...inert };
   }
 
-  return Object.freeze({ bind, inspect, close: journal.close,
+  return Object.freeze({ bind, inspect, publishItsPreflight, close: journal.close,
     observeOft(actor, planId, reviewDigest, review, bytes) {
       return observe(actor, planId, reviewDigest, (row, terms, plan) => readOft(row, terms, plan, review, bytes));
     },

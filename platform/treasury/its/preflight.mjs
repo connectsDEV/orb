@@ -364,14 +364,7 @@ function preflightDueAt(snapshot, evidence, nowMs) {
   return deadline;
 }
 
-/**
- * Publish synthetic controls through the existing treasury observer. `nowMs` comes from
- * the trusted operator clock; `reviewDigest` is retained independently of the capture.
- * The published deadline is capped by the verified evidence, even if the snapshot requests longer.
- * `ready` describes the evidence, not whether the journal permits a reservation.
- * This does not attest deployment, delivery, balances, or permission to transfer.
- */
-export function observeItsPreflight(treasury, observer, snapshot, evidence, nowMs) {
+function checkItsPreflight(snapshot, evidence, nowMs) {
   if (snapshot?.lane !== 'its' || !['forward', 'reverse'].includes(snapshot.direction)) {
     throw new Error('An exact controlled ITS direction is required.');
   }
@@ -379,10 +372,39 @@ export function observeItsPreflight(treasury, observer, snapshot, evidence, nowM
   try {
     dueAt = preflightDueAt(snapshot, evidence, nowMs);
   } catch (error) {
-    treasury.refuseLane(observer, 'its', snapshot.at);
     if (!(error instanceof Hold)) throw error;
     return { status: 'held', synthetic: true, ready: false, reason: error.message };
   }
-  const operation = treasury.observe(observer, dueAt === snapshot.dueAt ? snapshot : { ...snapshot, dueAt }, 'its');
-  return { status: 'observed', synthetic: true, ready: true, reason: null, operation };
+  return { status: 'observed', synthetic: true, ready: true, reason: null,
+    snapshot: dueAt === snapshot.dueAt ? snapshot : { ...snapshot, dueAt } };
+}
+
+// The private journal owns publication and supplies its trusted transaction time.
+export function checkReviewedItsPreflight(snapshot, evidence, nowMs) {
+  const checked = checkItsPreflight(snapshot, evidence, nowMs);
+  return checked.ready ? { ...checked, laneDigest: evidence.reviewDigest, artifactDigest: routeDigest(evidence.capture) } : checked;
+}
+
+/**
+ * Publish synthetic controls through the existing treasury observer. `nowMs` comes from
+ * the trusted operator clock; `reviewDigest` is retained independently of the capture.
+ * Use the private transfer review's `publishItsPreflight` to pin a publication for attachment.
+ * This does not attest deployment, delivery, balances, or permission to transfer.
+ */
+export function observeItsPreflight(treasury, observer, snapshot, evidence, nowMs) {
+  let checked;
+  try {
+    checked = checkItsPreflight(snapshot, evidence, nowMs);
+  } catch (error) {
+    if (snapshot?.lane === 'its' && ['forward', 'reverse'].includes(snapshot.direction)) {
+      treasury.refuseLane(observer, 'its', snapshot.at);
+    }
+    throw error;
+  }
+  if (!checked.ready) {
+    treasury.refuseLane(observer, 'its', snapshot.at);
+    return checked;
+  }
+  const { snapshot: bounded, ...status } = checked;
+  return { ...status, operation: treasury.observe(observer, bounded, 'its') };
 }

@@ -6,7 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { ARTIFACT, EXERCISE, PROJECT } from '../index.mjs';
-import { consentRoles, journalFixture, snapshot } from '../rehearsal-fixtures.mjs';
+import { digest } from '../policy.mjs';
+import { consentRoles, journalFixture, receipts, snapshot } from '../rehearsal-fixtures.mjs';
+import { evidenceContinuity, inspectSettlement } from '../settlement.mjs';
+import { openTransferReview } from '../transfer-review.mjs';
 import { observeItsPreflight, verifyItsSnapshot } from './preflight.mjs';
 
 const { Address, Networks, StrKey, nativeToScVal, xdr } =
@@ -270,11 +273,17 @@ const nowMs = now * 1000;
 const request = { obligation: 'its-reserve-shortfall', lane: 'its', direction: 'forward' };
 const itsSnapshot = (at, changes) => snapshot('its', request.obligation, at, changes);
 
-function book(t) {
+function book(t, reviewed = false) {
   const dir = mkdtempSync(join(tmpdir(), 'bagle-its-observer-'));
   const f = journalFixture(join(dir, 'treasury.db'));
   f.now = nowMs;
+  if (reviewed) {
+    const open = () => openTransferReview({ path: f.path, principals: f.roles, clock: () => f.now });
+    f.review = open();
+    f.reopen = () => { f.review.close(); f.open(); f.review = open(); };
+  }
   t.after(() => {
+    f.review?.close();
     f.close();
     rmSync(dir, { recursive: true, force: true });
   });
@@ -301,6 +310,185 @@ function grantAndConsent(f, plan, terms) {
   for (const role of consentRoles(plan)) f.host.consent(f.roles[role], grant, plan.planId);
   return grant;
 }
+
+function reserveReviewed(f, state, pins) {
+  const { roles, host, now } = f;
+  const plan = host.propose(roles.proposer, request);
+  const grant = grantAndConsent(f, plan, grantTerms(f, plan, now + 60_000, state.dueAt));
+  host.reserve(roles.operator, plan.planId, grant);
+  const { operation, planId, direction } = plan;
+  const identity = { operation, planId, direction, sourceEpoch: plan.source.epoch, destinationEpoch: plan.target.epoch };
+  const sourceTx = digest('its-public-source');
+  const destinationTx = digest('its-public-destination');
+  const provenance = 'synthetic';
+  const terms = { ...identity, grantId: grant, lane: 'its', selectedAt: now, provenance,
+    laneDigest: pins.laneDigest, artifactDigest: pins.artifactDigest,
+    envelopeDigest: digest('its-public-envelope'), sourceTx, approvalTx: null };
+  const reviewDigest = digest(terms);
+  const fees = Object.fromEntries(plan.fees.map(({ kind, network, payer }) => {
+    const source = network === plan.source.network;
+    return [kind, { network, payer, epoch: source ? identity.sourceEpoch : identity.destinationEpoch,
+      transaction: source ? sourceTx : destinationTx, amount: '1', final: true }];
+  }));
+  const pending = { ...identity, provenance, sourceTx, destinationTx: null, packetId: digest('its-public-packet'),
+    sourceAt: now, destinationAt: null, status: 'pending', sourceDigest: digest('its-public-source-receipt'),
+    evidenceDigest: digest('its-public-pending'), externallyVerified: false, transferPass: false,
+    fees: Object.fromEntries(Object.entries(fees).filter(([, fee]) => fee.network === plan.source.network)) };
+  const final = { ...pending, destinationTx, destinationAt: now + 1, status: 'observed', fees,
+    evidenceDigest: digest('its-public-final') };
+  return { terms, pending, final,
+    bind: (chosen = terms) => f.review.bind(roles.owner, chosen, digest(chosen)),
+    dispatch: () => f.host.dispatch(roles.operator, planId, grant),
+    observe: receipt => f.review.observeReference(roles.observer, planId, reviewDigest, receipt),
+    inspect: () => f.review.inspect(roles.auditor, planId, reviewDigest) };
+}
+
+test('only the reserved reviewed ITS publication can bind and receive independent references', t => {
+  const f = book(t, true);
+  const state = itsSnapshot(f.now);
+  const evidence = offlineCapture(f.now);
+  const matching = f.review.publishItsPreflight(f.roles.observer, state, evidence);
+  assert.deepEqual(matching, { status: 'observed', synthetic: true, ready: true, reason: null,
+    operation: digest(ARTIFACT, PROJECT, request.obligation), laneDigest: evidence.reviewDigest,
+    artifactDigest: sha256(JSON.stringify(evidence.capture)) });
+  const transfer = reserveReviewed(f, state, matching);
+  f.reopen();
+  // Both alternatives describe the same fixture symbols, contracts and token ID.
+  const other = offlineCapture(f.now, {}, review => { review.stellar.maxAmount = '11000000'; });
+  for (const change of [
+    { laneDigest: other.reviewDigest },
+    { artifactDigest: sha256(JSON.stringify(other.capture)) },
+    { laneDigest: other.reviewDigest, artifactDigest: sha256(JSON.stringify(other.capture)) },
+  ]) assert.throws(() => transfer.bind({ ...transfer.terms, ...change }), /Original reviewed ITS publication/);
+  assert.throws(transfer.inspect, /No matching review/);
+  assert.throws(() => transfer.observe(transfer.pending), /dispatched/);
+  assert.equal(transfer.bind().state, 'bound');
+  assert.throws(() => transfer.observe(transfer.pending), /dispatched/);
+  f.reopen();
+  assert.deepEqual(transfer.inspect().terms, transfer.terms);
+  // An exact retry by the independent observer does not replace the pinned publication.
+  assert.deepEqual(f.review.publishItsPreflight(f.roles.observer, state, evidence), matching);
+  assert.equal(transfer.dispatch().planId, transfer.terms.planId);
+  for (const [field, value] of [
+    ['sourceTx', digest('substituted-source')], ['packetId', transfer.terms.sourceTx], ['transferPass', true],
+  ]) assert.throws(() => transfer.observe({ ...transfer.pending, [field]: value }), /Substituted/);
+  assert.throws(() => transfer.observe(transfer.final), /window/);
+  assert.throws(() => transfer.observe({ ...transfer.pending, fees: {} }), /fee/);
+  assert.deepEqual(transfer.observe(transfer.pending), transfer.pending);
+  f.now++;
+  const next = offlineCapture(f.now);
+  f.review.publishItsPreflight(f.roles.observer, itsSnapshot(f.now, { dueAt: f.now + 59_999 }), next);
+  f.host.stop(f.roles.owner);
+  f.now += 900_000;
+  f.reopen();
+  assert.throws(() => transfer.observe({ ...transfer.final, sourceDigest: digest('changed-source') }), /Changed/);
+  assert.deepEqual(transfer.observe(transfer.final), transfer.final);
+  assert.deepEqual(transfer.inspect().evidence, transfer.final);
+  assert.equal(transfer.inspect().journalStatus, 'unknown');
+  assert.equal(transfer.inspect().transferPass, false);
+});
+
+for (const standalone of ['raw snapshot', 'standalone preflight']) {
+  test(`a substituted ITS review does not publish and ${standalone} cannot be attached retroactively`, t => {
+    const f = book(t, true);
+    const state = itsSnapshot(f.now);
+    const proof = offlineCapture(f.now);
+    const fake = offlineCapture(f.now, {}, review => { review.stellar.maxAmount = '11000000'; });
+    const foreign = offlineCapture(f.now, { stellarService: contract(5) });
+    const publish = (actor, evidence) => f.review.publishItsPreflight(actor, state, evidence);
+    assert.throws(() => publish(f.roles.operator, proof), /Independent observer/);
+    assert.deepEqual(publish(f.roles.observer, foreign),
+      { status: 'held', synthetic: true, ready: false, reason: 'unapproved-its-fixture-origin' });
+    assert.deepEqual(publish(f.roles.observer, { ...fake, reviewDigest: proof.reviewDigest, capture: proof.capture }),
+      { status: 'held', synthetic: true, ready: false, reason: 'its-review-digest-mismatch' });
+    assert.throws(() => f.host.propose(f.roles.proposer, request), /No independent evidence/);
+    f.now++;
+    const fresh = itsSnapshot(f.now, { dueAt: f.now + 60_000 });
+    const good = offlineCapture(f.now);
+    if (standalone === 'raw snapshot') f.host.observe(f.roles.observer, fresh);
+    else assert.equal(observeItsPreflight(f.host, f.roles.observer, fresh, good, f.now).ready, true);
+    const transfer = reserveReviewed(f, fresh, { laneDigest: good.reviewDigest, artifactDigest: sha256(JSON.stringify(good.capture)) });
+    f.reopen();
+    assert.throws(transfer.bind, /Original reviewed ITS publication/);
+    assert.equal(f.review.publishItsPreflight(f.roles.observer, fresh, good).ready, true);
+    assert.throws(transfer.bind, /Original reviewed ITS publication/);
+    assert.throws(transfer.inspect, /No matching review/);
+    // The unbound synthetic reservation remains usable, but has no evidence attachment.
+    transfer.dispatch();
+    assert.throws(() => transfer.observe(transfer.pending), /dispatched review/);
+  });
+}
+
+for (const replacement of ['balance cut', 'capture commitment']) {
+  for (const bound of [false, true]) {
+    test(`reviewed ITS rejects a replaced ${replacement} after ${bound ? 'binding' : 'reservation'}`, t => {
+      const f = book(t, true);
+      const state = itsSnapshot(f.now);
+      const published = f.review.publishItsPreflight(f.roles.observer, state, offlineCapture(f.now));
+      const transfer = reserveReviewed(f, state, published);
+      if (bound) transfer.bind();
+      let next, proof;
+      if (replacement === 'balance cut') {
+        f.now++;
+        next = itsSnapshot(f.now, { dueAt: state.at + 60_000, sourceAvailable: String(BigInt(state.sourceAvailable) + 1n) });
+        proof = offlineCapture(f.now);
+      } else {
+        next = state;
+        proof = offlineCapture(f.now);
+        const { request, response } = proof.capture.sepolia.calls.flowLimit;
+        request.id = response.id = 'different-verified-capture';
+      }
+      const changed = f.review.publishItsPreflight(f.roles.observer, next, proof);
+      assert.equal(changed.laneDigest, published.laneDigest);
+      assert.notEqual(changed.artifactDigest, published.artifactDigest);
+      f.reopen();
+      if (bound) {
+        assert.throws(transfer.dispatch, /Bound transfer selection/);
+        assert.throws(() => transfer.observe(transfer.pending), /dispatched/);
+        assert.equal(transfer.inspect().journalStatus, 'reserved');
+      } else {
+        const reason = replacement === 'balance cut' ? /current, unspent reservation/ : /Original reviewed ITS publication/;
+        assert.throws(transfer.bind, reason);
+        assert.throws(() => transfer.bind({ ...transfer.terms, artifactDigest: changed.artifactDigest }), reason);
+      }
+    });
+  }
+}
+
+test('an ITS receipt cannot reuse an earlier lane’s dispatch or simulated approval after restart', t => {
+  const f = book(t, true);
+  const { host, roles } = f;
+  const cctp = snapshot('cctp', 'earlier-cctp', f.now);
+  host.observe(roles.observer, cctp);
+  const plan = host.propose(roles.proposer, { obligation: cctp.obligation, lane: cctp.lane, direction: cctp.direction });
+  const grant = grantAndConsent(f, plan, { ...grantTerms(f, plan, f.now + 60_000, cctp.dueAt), id: 'earlier-grant' });
+  host.reserve(roles.operator, plan.planId, grant);
+  const envelope = host.dispatch(roles.operator, plan.planId, grant);
+  const { operation, direction } = plan;
+  const pending = receipts(envelope.plan, envelope, f.now, 'pending');
+  const pendingId = host.recordSettlement(roles.observer, operation, direction, pending);
+  const { sourceId } = evidenceContinuity(pending, inspectSettlement(envelope, pending));
+  f.now++;
+  const result = receipts(envelope.plan, envelope, f.now, 'delivered');
+  const observation = host.recordSettlement(roles.observer, operation, direction, result);
+  host.reconcile(roles.operator, operation, direction, observation);
+
+  f.now++;
+  f.reopen();
+  const state = itsSnapshot(f.now);
+  const pins = f.review.publishItsPreflight(roles.observer, state, offlineCapture(f.now));
+  const transfer = reserveReviewed(f, state, pins);
+  const approval = digest(envelope.dispatch, 'arc-approval');
+  assert.throws(() => transfer.bind({ ...transfer.terms, sourceTx: approval }), /simulated/);
+  transfer.bind();
+  transfer.dispatch();
+  for (const value of [approval, envelope.dispatch, envelope.message, envelope.sourceTx, envelope.destinationTx,
+    pendingId, observation, sourceId]) {
+    assert.throws(() => transfer.observe({ ...transfer.pending, sourceDigest: value }), /simulated/);
+    assert.throws(() => transfer.observe({ ...transfer.pending, evidenceDigest: value }), /simulated/);
+  }
+  assert.deepEqual(transfer.observe(transfer.pending), transfer.pending);
+});
 
 const flowEnd = Math.ceil(now / 21_600) * 21_600;
 for (const [limit, at, dueAt, options] of [
