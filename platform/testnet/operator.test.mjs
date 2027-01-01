@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { authorize, authorizeRecovery, checkScope, pin } from './authorization.mjs';
+import { authorize, authorizeRecovery, checkScope, pin, preparationGaps } from './authorization.mjs';
 
 const now = Date.parse('2027-01-01T00:00:05.000Z');
 function approved() {
@@ -69,6 +69,29 @@ test('a one-unit overrun, mainnet, changed endpoint or duplicate obligation is r
     review.parameterHash = pin(review.actions);
     assert.throws(() => checkScope(review), { code: 'conflict' });
   }
+});
+
+test('a grant consumes one run, not the entire cumulative project allocation', () => {
+  const { review, prepared, grant, decision } = approved();
+  review.limits = { ...review.limits, runs: 2, fees: '20' };
+  checkScope(review);
+  decision.reviewHash = grant.reviewHash = decision.consents.sponsorA.reviewHash = prepared.reviewHash = pin(review);
+  decision.preparedHash = grant.preparedHash = pin(prepared);
+  grant.decisionHash = pin(decision);
+  assert.equal(authorize(review, prepared, grant, decision, grant.decisionHash, 'dispatch', now).limits.runs, 1);
+  grant.limits.runs = 2;
+  grant.decisionHash = pin(decision);
+  assert.throws(() => authorize(review, prepared, grant, decision, grant.decisionHash, 'dispatch', now), { code: 'conflict' });
+});
+
+test('non-routing preparation cannot imply readiness without independent consent, runtime and fee pins', () => {
+  const { review } = approved();
+  review.exercise = 'shared-fleet';
+  const missing = preparationGaps(review);
+  assert.ok(missing.includes('role identities and independent consent pins'));
+  assert.ok(missing.includes('executable, lock and contract pins'));
+  review.limits.fees = '9';
+  assert.throws(() => preparationGaps(review), { code: 'conflict' });
 });
 
 test('a recovery grant allows original readback only and cannot re-enable the expired grant', () => {

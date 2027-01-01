@@ -7,10 +7,11 @@ import { observe, plannedActions, prepare, audit, validateReleaseReservation } f
 import { predictContract } from './stellar.mjs';
 import { openSponsorRoutes, replaySponsorRoutes, routeDigest, ROUTE_EXPORT_SOURCE, ROUTE_VERSION } from '../routes/index.mjs';
 import { ROUTE_AUDIT_VERSION } from '../routes/audit.mjs';
-import { auditRouteRpcExport, ROUTE_RPC_AUDIT_VERSION } from '../routes/rpc-audit.mjs';
+import { auditRouteRpcExport, normalizeRouteCoordinates, ROUTE_RPC_AUDIT_VERSION } from '../routes/rpc-audit.mjs';
 import { closeTime, ledgerAnchor, makeRouteRpcFixture } from '../routes/rpc-fixture.mjs';
 import { TESTNET, readRouteBalances, wAddress } from '../../tools/stellar/routes-v2.mjs';
 import { routeFixture } from '../../tools/stellar/routes-v2-fixture.mjs';
+import { captureTransaction } from '../../tools/stellar/xdr.mjs';
 
 const { Address, StrKey, xdr } = createRequire(new URL('../../tools/stellar/package.json', import.meta.url))('@stellar/stellar-sdk');
 const publicId = byte => StrKey.encodeEd25519PublicKey(Buffer.alloc(32, byte));
@@ -138,6 +139,16 @@ function routeExport() {
       ledger: Number(capture.transaction.ledger), ledgerHash: capture.chain.evidenceLedgerHash, eventId: capture.coordinates[0].eventId })) };
   return { pins, routes, captures, opening, closing, openingKeys, approval, manifest, archive, review, releaseRequest };
 }
+
+test('coordinates from the underlying RPC capture reader retain the independently pinned transfer digest', () => {
+  const { captures, archive, review } = routeExport();
+  for (const [i, original] of captures.entries()) {
+    const { transaction, events } = archive.transfers[i];
+    const normalized = captureTransaction(original.chain, transaction.result, events.result.events);
+    const capture = { ...original, transaction: normalized.transaction, coordinates: normalizeRouteCoordinates(normalized.coordinates) };
+    assert.equal(routeDigest(capture), review.transactions[i].captureDigest);
+  }
+});
 
 test('fresh receiver has no opening pool entry; replay stays separate from offline approvals and rejects equal-value allocation swaps', () => {
   const { pins, routes, captures, opening, closing, openingKeys, approval, manifest, archive, review, releaseRequest } = routeExport();

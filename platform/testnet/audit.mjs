@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import { isDeepStrictEqual } from 'node:util';
+import { normalizeRouteCoordinates } from '../routes/rpc-audit.mjs';
 import { captureKeys, captureTransaction } from '../../tools/stellar/xdr.mjs';
 import { ROUTE_VERSION, TESTNET, XLM_SAC, isAccount, isHash, ledgerNumber, readRouteBalances,
   readRouteDeposit, readRouteRelease, wAddress } from '../../tools/stellar/routes-v2.mjs';
@@ -16,6 +17,7 @@ const symbol = xdr.ScVal.scvSymbol;
 const address = value => Address.fromString(value).toScAddress();
 const scVal = value => Address.fromString(value).toScVal();
 const limit = 10_000;
+const maxAbsenceLedgers = 1024;
 
 function check(ok, reason) {
   if (!ok) throw new Error(`Independent W audit: ${reason}`);
@@ -55,6 +57,7 @@ function entryKey(data) {
     case 'account': return b64(xdr.LedgerKey.account(new xdr.LedgerKeyAccount(data.value)));
     case 'contractData': return b64(xdr.LedgerKey.contractData(new xdr.LedgerKeyContractData(data.value)));
     case 'contractCode': return b64(xdr.LedgerKey.contractCode(new xdr.LedgerKeyContractCode(data.value)));
+    case 'ttl': return b64(xdr.LedgerKey.ttl(new xdr.LedgerKeyTtl(data.value)));
     default: return null;
   }
 }
@@ -99,7 +102,14 @@ function readLedger(reply, ledger) {
   'ledger header bytes conflict with sequence, hash, or close time');
   history(page, ledger, Number(closeTime), 'number');
   return { ledger, hash: row.hash, previous: header.previousLedgerHash.toXDR('hex'), protocol: header.ledgerVersion,
-    closeTime: Number(closeTime), effective, ms };
+    closeTime: Number(closeTime), effective, ms, history: row.headerXdr, resultHash: hex(header.txSetResultHash.value) };
+}
+
+function checkLink(prior, row) {
+  check(row.protocol === prior.protocol && row.effective >= prior.effective + BigInt(row.ledger - prior.ledger),
+    'header protocol or effective close time differs');
+  if (row.ledger === prior.ledger + 1) check(row.previous === prior.hash && row.ms === (prior.protocol >= 30),
+    'consecutive ledger headers do not link');
 }
 
 function checkNetwork(review, raw) {
@@ -119,12 +129,7 @@ function verifyChain(review, raw, ledgers) {
   for (const [index, ledger] of wanted.entries()) {
     const row = readLedger(raw.ledgers[index], ledger);
     if (!prior) check(row.hash === review.resetAnchor.ledgerHash && row.protocol === review.protocol, 'reset anchor or protocol differs');
-    else {
-      check(row.protocol === review.protocol && row.effective >= prior.effective + BigInt(ledger - prior.ledger),
-        'header protocol or effective close time differs');
-      if (ledger === prior.ledger + 1) check(row.previous === prior.hash && row.ms === (prior.protocol >= 30),
-        'consecutive ledger headers do not link');
-    }
+    else checkLink(prior, row);
     byLedger.set(ledger, row);
     prior = row;
   }
@@ -259,10 +264,12 @@ function fund(action, envelope, body, evidence, tx, review) {
     action.signer === null && action.feePayer === null && action.amount === '100000000000' &&
     action.maxInclusionFee === '0' && action.maxResourceFee === '0' && envelope.value.signatures.length > 0 && body.ext.type === 'v0',
   'invalid classic Friendbot envelope');
-  const feePayer = StrKey.encodeEd25519PublicKey(body.sourceAccount.value.value);
   const op = body.operations[0];
-  check(!Object.values(review.roles).includes(feePayer) && feePayer !== action.recipient &&
-    (!op.sourceAccount || b64(op.sourceAccount) === b64(body.sourceAccount)) && op.body.type === 'createAccount' &&
+  const source = op.sourceAccount ?? body.sourceAccount;
+  check(source.type === 'keyTypeEd25519', 'expected a classic Friendbot funding source');
+  const serviceFeePayer = StrKey.encodeEd25519PublicKey(body.sourceAccount.value.value);
+  const fundingSource = StrKey.encodeEd25519PublicKey(source.value.value);
+  check(!Object.values(review.roles).some(role => role === serviceFeePayer || role === fundingSource) && op.body.type === 'createAccount' &&
     b64(op.body.value.destination) === b64(address(action.recipient).value) &&
     op.body.value.startingBalance === BigInt(action.amount), 'Friendbot deferred operation differs from the fresh account funding intent');
   if (evidence.applied) {
@@ -271,9 +278,9 @@ function fund(action, envelope, body, evidence, tx, review) {
     const credit = changesFor(evidence.meta.operations[0], accountKey(action.recipient));
     check(credit.length === 1 && credit[0].type === 'ledgerEntryCreated', 'Friendbot did not create a fresh balance');
     delta(evidence.meta.operations[0], accountKey(action.recipient), tx.ledger, classicBalance, BigInt(action.amount));
-    delta(evidence.meta.operations[0], accountKey(feePayer), tx.ledger, classicBalance, -BigInt(action.amount));
+    delta(evidence.meta.operations[0], accountKey(fundingSource), tx.ledger, classicBalance, -BigInt(action.amount));
   }
-  return feePayer;
+  return { fundingSource, serviceFeePayer, serviceFee: String(evidence.feeCharged) };
 }
 
 function verifyHost(evidence) {
@@ -318,6 +325,11 @@ function matchCreated(operation, key, row, ledger) {
   check(changes.length === 1 && changes[0].type === 'ledgerEntryCreated' &&
     changes[0].value.lastModifiedLedgerSeq === ledger && row.lastModifiedLedger === String(ledger) &&
     b64(changes[0].value.data) === row.entryXdr, 'new instance, code, or release marker did not match the observed ledger entry');
+}
+
+function eventsRequest(review, ledger) {
+  return rpc(review, 'getEvents', { startLedger: ledger, endLedger: ledger + 1,
+    filters: [{ type: 'contract', contractIds: [XLM_SAC] }], pagination: { limit } });
 }
 
 function eventPage(reply, anchor) {
@@ -387,7 +399,8 @@ function readAppliedSoroban(review, action, raw, tx, anchor, evidence, stateAnch
   const captureChain = chain(review, stateAnchor);
   const { transaction, coordinates } = captureTransaction(captureChain, tx, eventPage(raw.events, anchor));
   check(coordinates.length === 1, 'expected exactly one routed SAC transfer');
-  const capture = { version: ROUTE_VERSION, chain: captureChain, transaction, entries, coordinates };
+  const capture = { version: ROUTE_VERSION, chain: captureChain, transaction, entries,
+    coordinates: normalizeRouteCoordinates(coordinates) };
   const amount = BigInt(action.amount);
   const pool = poolKey(review);
   const poolBalance = data => readRouteBalances(receiver, { version: ROUTE_VERSION, chain: captureChain,
@@ -432,10 +445,8 @@ export function validateCapture(review, action, hash, raw) {
   check(body.operations.length === 1 && hex(new Transaction(envelope, TESTNET).hash()) === hash, 'original transaction hash or operation count differs');
   const evidence = resultAndMeta(tx, body);
   let service;
-  if (action.kind === 'fund') {
-    const serviceFeePayer = fund(action, envelope, body, evidence, tx, review);
-    service = { serviceFee: String(evidence.feeCharged), serviceFeePayer };
-  } else {
+  if (action.kind === 'fund') service = fund(action, envelope, body, evidence, tx, review);
+  else {
     check(inspectSigned(review, action, tx.envelopeXdr) === hash, 'signature or signed operation conflicts with the review');
     const { ledgerBounds, timeBounds } = body.cond.value;
     check(tx.ledger >= ledgerBounds.minLedger && tx.ledger < ledgerBounds.maxLedger &&
@@ -465,10 +476,147 @@ export async function acquire(review, action, hash) {
     raw.entries = await rpc(review, 'getLedgerEntries', { keys: raw.keys });
     ledgers.push(result(raw.entries, 'getLedgerEntries').latestLedger);
     if (action.kind === 'deposit' || action.kind === 'release') {
-      raw.events = await rpc(review, 'getEvents', { startLedger: tx.ledger, endLedger: tx.ledger + 1,
-        filters: [{ type: 'contract', contractIds: [XLM_SAC] }], pagination: { limit } });
+      raw.events = await eventsRequest(review, tx.ledger);
     }
   }
   await getAnchors(review, ledgers, raw);
   return validateCapture(review, action, hash, raw);
+}
+
+function transactionResults(reply, anchor) {
+  const { metadataXdr } = result(reply, 'getLedgers').ledgers[0];
+  available(typeof metadataXdr === 'string' && metadataXdr.length > 0, 'complete ledger metadata unavailable');
+  check(metadataXdr.length <= (16 << 20), 'ledger metadata exceeds the read bound');
+  const { ledgerHeader, txProcessing } = canonical(xdr.LedgerCloseMeta, metadataXdr).value;
+  check(ledgerHeader && b64(ledgerHeader) === anchor.history && Array.isArray(txProcessing), 'ledger metadata differs from header');
+  const results = new xdr.TransactionResultSet({ results: txProcessing.map(tx => tx.result) });
+  check(hex(digest(results.toXDR())) === anchor.resultHash, 'ledger transaction results are incomplete or differ from the header commitment');
+  return txProcessing;
+}
+
+function byChangedKey(changes) {
+  const groups = new Map();
+  for (const change of changes) {
+    const key = change.type === 'ledgerEntryRemoved' ? b64(change.value) : entryKey(change.value?.data);
+    check(key, 'unknown ledger key in corroboration metadata');
+    const ordered = groups.get(key);
+    if (ordered) ordered.push(b64(change));
+    else groups.set(key, [b64(change)]);
+  }
+  return groups;
+}
+
+function sameChanges(left, right) {
+  return isDeepStrictEqual(byChangedKey(left), byChangedKey(right));
+}
+
+function equalXdr(left, right) {
+  return left == null || right == null ? left == null && right == null : b64(left) === b64(right);
+}
+
+function equalOrdered(left, right) {
+  return left.length === right.length && left.every((item, index) => equalXdr(item, right[index]));
+}
+
+// Some RPC exports differ in the order of changes for independent keys. Never
+// reorder changes for one key, transaction phases, operations, or event slots.
+function sameMeta(left, right) {
+  if (equalXdr(left, right)) return true;
+  if (left.type !== 'v4' || right.type !== 'v4') return false;
+  const a = left.value, b = right.value;
+  return equalXdr(a.ext, b.ext) && equalXdr(a.sorobanMeta, b.sorobanMeta) &&
+    sameChanges(a.txChangesBefore, b.txChangesBefore) && sameChanges(a.txChangesAfter, b.txChangesAfter) &&
+    equalOrdered(a.events, b.events) && equalOrdered(a.diagnosticEvents, b.diagnosticEvents) &&
+    a.operations.length === b.operations.length && a.operations.every((op, i) => equalXdr(op.ext, b.operations[i].ext) &&
+      sameChanges(op.changes, b.operations[i].changes) && equalOrdered(op.events, b.operations[i].events));
+}
+
+/** Read the original obligations only. Caller must wrap this in the separate audit RPC grant guard. */
+export async function corroborateInclusion(review, records) {
+  requireReview(review);
+  available(Array.isArray(records) && records.length > 0 && records.length === review.actions.length,
+    'incomplete original observations');
+  const byObligation = new Map(records.map(row => [row.obligation, row]));
+  check(byObligation.size === records.length, 'repeated original obligation');
+  const seen = new Set();
+  const originals = review.actions.map(action => {
+    const record = byObligation.get(action.obligation);
+    available(record, 'original observation missing');
+    const validated = validateCapture(review, action, record.hash, record.raw);
+    check(!seen.has(validated.hash), 'reused original transaction hash');
+    seen.add(validated.hash);
+    return validated;
+  });
+
+  const base = await begin(review);
+  const txLedgers = originals.map(row => Number(row.ledger));
+  await getAnchors(review, txLedgers, base);
+  const anchors = verifyChain(review, base, txLedgers);
+  const retained = new Map(base.ledgers.map(page => [page.result.ledgers[0].sequence, page]));
+  const processed = new Map(), eventPages = new Map();
+  for (const original of originals) {
+    const tx = txReply({ transaction: await rpc(review, 'getTransaction', { hash: original.hash }) }, original.hash);
+    const approved = original.raw.transaction.result;
+    const anchor = anchors.get(Number(original.ledger));
+    check(anchor.hash === original.ledgerHash && tx.ledger === anchor.ledger && tx.createdAt === String(anchor.closeTime) &&
+      tx.applicationOrder === original.order && tx.status === approved.status &&
+      tx.envelopeXdr === approved.envelopeXdr && tx.resultXdr === approved.resultXdr,
+    'fresh transaction or header differs from the original obligation');
+    history(tx, tx.ledger, anchor.closeTime, 'string');
+
+    if (!processed.has(tx.ledger)) processed.set(tx.ledger, transactionResults(retained.get(tx.ledger), anchor));
+    const slot = processed.get(tx.ledger)[tx.applicationOrder - 1];
+    const independentMeta = canonical(xdr.TransactionMeta, tx.resultMetaXdr);
+    check(slot?.result && hex(slot.result.transactionHash.value) === original.hash && b64(slot.result.result) === tx.resultXdr &&
+      slot.txApplyProcessing && sameMeta(slot.txApplyProcessing, independentMeta) &&
+      (tx.resultMetaXdr === approved.resultMetaXdr ||
+        sameMeta(independentMeta, canonical(xdr.TransactionMeta, approved.resultMetaXdr))),
+    'ledger result, application slot, or operation metadata differs from original');
+    if (!original.capture) continue;
+    if (!eventPages.has(tx.ledger)) eventPages.set(tx.ledger, eventPage(await eventsRequest(review, tx.ledger), anchor));
+    const { coordinates } = captureTransaction(chain(review, anchor), tx, eventPages.get(tx.ledger));
+    check(isDeepStrictEqual(normalizeRouteCoordinates(coordinates), original.capture.coordinates),
+      'fresh transfer event differs from the original operation slot');
+  }
+  return true;
+}
+
+function includesTransaction(row, hash) {
+  const { transactionHash, result } = row.result;
+  if (hex(transactionHash.value) === hash) return true;
+  const outcome = result.result;
+  return (outcome.type === 'txFeeBumpInnerSuccess' || outcome.type === 'txFeeBumpInnerFailed') &&
+    hex(outcome.value.transactionHash.value) === hash;
+}
+
+/** Prove non-inclusion from a separately obtained and pinned, complete linked ledger scan. */
+export function verifyAbsence(review, action, hash, raw) {
+  requireReview(review);
+  requireAction(review, action, hash);
+  available(action.kind !== 'fund', 'Friendbot envelope validity is not bounded by the review');
+  checkNetwork(review, raw?.network);
+  available(Array.isArray(raw.ledgers) && raw.ledgers.length >= 2, 'complete ledger interval missing');
+  check(raw.ledgers.length <= maxAbsenceLedgers, 'ledger interval exceeds the bounded absence scope');
+
+  const reset = Number(review.resetAnchor.ledger);
+  const minimum = Number(action.minLedger);
+  const maximum = Number(action.maxLedger);
+  const lastTime = Number(action.maxTime);
+  let prior;
+  for (const [i, reply] of raw.ledgers.entries()) {
+    const row = readLedger(reply, reset + i);
+    if (i === 0) check(row.hash === review.resetAnchor.ledgerHash && row.protocol === review.protocol, 'reset anchor or protocol differs');
+    else checkLink(prior, row);
+    const closed = row.ledger >= minimum && (row.ledger > maximum || row.closeTime > lastTime);
+    if (row.ledger >= minimum) {
+      const results = transactionResults(reply, row);
+      check(!results.some(tx => includesTransaction(tx, hash)), 'original transaction is in the examined ledger history');
+    }
+    if (closed) {
+      check(i === raw.ledgers.length - 1, 'ledger evidence extends beyond the first validity closure');
+      return { ledger: String(row.ledger), ledgerTime: String(row.closeTime), ledgerHash: row.hash };
+    }
+    prior = row;
+  }
+  available(false, 'the complete ledger scan did not reach the end of the original validity window');
 }

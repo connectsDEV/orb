@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { validateCapture, validateSnapshot } from './audit.mjs';
 import { predictContract } from './stellar.mjs';
 import { ROUTE_EXPORT_SOURCE, ROUTE_VERSION, replaySponsorRoutes, routeDigest } from '../routes/index.mjs';
@@ -115,7 +116,7 @@ function readRecords(review, records) {
     const { obligation, kind } = action;
     const { hash, raw } = input;
     const validated = validateCapture(review, action, hash, raw);
-    const { ledger, ledgerHash, ledgerTime, order, status, fee, feePayer, serviceFee, serviceFeePayer, amount, capture } = validated;
+    const { ledger, ledgerHash, ledgerTime, order, status, fee, feePayer, fundingSource, serviceFee, serviceFeePayer, amount, capture } = validated;
     requireRoute(ledgerNumber(ledger) && isHash(ledgerHash) && Number.isSafeInteger(order) && order > 0 &&
       (status === 'applied' || status === 'failed') && uint(fee, 63) &&
       BigInt(ledger) >= BigInt(action.minLedger) && BigInt(ledger) <= BigInt(action.maxLedger) &&
@@ -125,7 +126,7 @@ function readRecords(review, records) {
       (previous.ledger === ledger && previous.ledgerHash === ledgerHash && previous.order < order),
     'confirmed actions differ from the reviewed order');
     const record = { obligation, kind, hash, ledger, ledgerHash, ledgerTime, order, status, fee, feePayer, amount };
-    if (kind === 'fund') Object.assign(record, { serviceFee, serviceFeePayer });
+    if (kind === 'fund') Object.assign(record, { fundingSource, serviceFee, serviceFeePayer });
     const reply = raw.transaction.result;
     record.receiptDigest = routeDigest(fields(reply, ['envelopeXdr', 'resultXdr', 'resultMetaXdr', 'createdAt']));
     if (status === 'applied' && kind === 'deposit') {
@@ -190,7 +191,35 @@ export function validateReleaseReservation(review, records, opening) {
   });
 }
 
-function allocationReplay(approval, { opening, closing }, transfers) {
+function completeEvidence(review, records, opening, closing) {
+  const { found, missing } = readRecords(review, records);
+  requireRoute(!missing.length && found.every(({ record }) => record.status === 'applied'), 'missing or unsuccessful actions');
+  const start = validateSnapshot(review, opening), end = validateSnapshot(review, closing);
+  const deploy = found.find(({ action }) => action.kind === 'deploy').record;
+  const transfers = found.filter(({ action }) => action.kind === 'deposit' || action.kind === 'release');
+  openingBeforeTransfers(start, deploy, transfers[0].record);
+  requireRoute(BigInt(end.ledger) >= BigInt(transfers.at(-1).record.ledger), 'closing balance cut predates release');
+  const captureDigests = transfers.map(({ capture }) => routeDigest(capture));
+  const closingDigest = routeDigest(end.capture);
+  const approval = bookApproval(review, start.capture, opening.keys, [...captureDigests, closingDigest]);
+  return { found, start, end, transfers, captureDigests, closingDigest, approval };
+}
+
+/** Retain once from the validated, durably authorized dispatcher receipts and cuts.
+ * The independent reader never supplies or recreates the observed allocations. */
+export function retainAllocationCut(review, records, openingRaw, closingRaw) {
+  const { start, end, transfers, approval } = completeEvidence(review, records, openingRaw, closingRaw);
+  return inBook(approval, ({ book, operator, scope }) => {
+    for (const [i, route] of approval.routes.entries()) book.credit(operator, scope(route), transfers[i].capture);
+    const [request] = approval.releases;
+    requireRoute(book.reserveRelease(operator, request).applied, 'reviewed release was not reserved');
+    book.confirmRelease(operator, request.releaseId, transfers.at(-1).capture);
+    return { allocations: book.auditCut(operator), reconciliation: book.reconcile(operator, start.capture, end.capture),
+      opening: start.capture, closing: end.capture, transfers: transfers.map(({ capture }) => capture) };
+  });
+}
+
+function replayRefusals(approval, { opening, closing }, transfers) {
   const [first, second, late, release] = transfers;
   const [route1, route2, route3] = approval.routes;
   const [request] = approval.releases;
@@ -214,7 +243,7 @@ function allocationReplay(approval, { opening, closing }, transfers) {
       'source differs from the route binding', first.record.hash);
   });
 
-  const result = inBook(approval, ctx => {
+  const attributedSurplus = inBook(approval, ctx => {
     const { book, operator, scope } = ctx;
     const credit = (route, item) => book.credit(operator, scope(route), item.capture);
     const reserve = () => book.reserveRelease(operator, request);
@@ -231,7 +260,7 @@ function allocationReplay(approval, { opening, closing }, transfers) {
     book.confirmRelease(operator, request.releaseId, release.capture);
     refusal(ctx, 'release-replay', () => !reserve().applied && denied(() => book.confirmRelease(operator, request.releaseId,
       release.capture), 'Release is not reserved or is already confirmed'), 'allocation already released', release.record.hash);
-    return { allocations: book.auditCut(operator), reconciliation: book.reconcile(operator, opening, closing) };
+    return BigInt(book.reconcile(operator, opening, closing).pool.unattributedStroops);
   });
   inBook(approval, ctx => {
     const { book, creator, operator, sponsors, scope } = ctx;
@@ -246,11 +275,11 @@ function allocationReplay(approval, { opening, closing }, transfers) {
     book.confirmRelease(operator, request.releaseId, release.capture);
     const cut = book.reconcile(operator, opening, closing);
     requireRoute(cut.pool.matches && cut.recipients.every(row => row.matches) &&
-      BigInt(cut.pool.unattributedStroops) === BigInt(result.reconciliation.pool.unattributedStroops) + BigInt(route3.limitStroops),
+      BigInt(cut.pool.unattributedStroops) === attributedSurplus + BigInt(route3.limitStroops),
     'late deposit did not remain unallocated in the replay');
     refusals.at(-1).unattributedIncreaseStroops = route3.limitStroops;
   });
-  return { ...result, refusals };
+  return refusals;
 }
 
 function assembleArchive(opening, closing, transfers) {
@@ -271,44 +300,74 @@ function assembleArchive(opening, closing, transfers) {
 
 function independentInputs(review, { captureRef, actions, opening, closing }) {
   requireRoute(text(captureRef), 'missing independent source reference');
-  const { found, missing } = readRecords(review, actions);
-  requireRoute(!missing.length && found.every(({ record }) => record.status === 'applied'), 'missing or unsuccessful independent actions');
-  const start = validateSnapshot(review, opening), end = validateSnapshot(review, closing);
-  const deploy = found.find(({ action }) => action.kind === 'deploy').record;
-  const transfers = found.filter(({ action }) => action.kind === 'deposit' || action.kind === 'release');
-  openingBeforeTransfers(start, deploy, transfers[0].record);
-  requireRoute(BigInt(end.ledger) >= BigInt(transfers.at(-1).record.ledger), 'closing balance cut predates release');
-  const captures = transfers.map(({ capture }) => routeDigest(capture));
-  const closingDigest = routeDigest(end.capture);
-  const approval = bookApproval(review, start.capture, opening.keys, [...captures, closingDigest]);
+  const { found, start, end, transfers, captureDigests, closingDigest, approval } = completeEvidence(review, actions, opening, closing);
   const { source, pins, routes, releases: [request], opening: openingDigest } = approval;
-  const { allocations, reconciliation, refusals } = allocationReplay(approval, { opening: start.capture, closing: end.capture }, transfers);
+  const refusals = replayRefusals(approval, { opening: start.capture, closing: end.capture }, transfers);
   const manifest = { version: ROUTE_AUDIT_VERSION, routeVersion: ROUTE_VERSION, source, projectId: review.projectId,
     pins, routes: routes.map(({ limitStroops, ...route }) => ({ ...route, retired: false })), openingDigest, closingDigest,
     openingKeys: opening.keys, deposits: routes.map(({ routeId, limitStroops }, i) =>
-      ({ routeId, amountStroops: limitStroops, digest: captures[i] })), releases: [{ ...request, digest: captures.at(-1) }] };
+      ({ routeId, amountStroops: limitStroops, digest: captureDigests[i] })), releases: [{ ...request, digest: captureDigests.at(-1) }] };
   const archive = assembleArchive(opening, closing, transfers);
-  const transactions = transfers.map(({ record }, i) => ({ captureDigest: captures[i], transactionHash: record.hash,
+  const transactions = transfers.map(({ record }, i) => ({ captureDigest: captureDigests[i], transactionHash: record.hash,
     ledger: Number(record.ledger), ledgerHash: record.ledgerHash, eventId: record.eventId }));
   const independentReview = { version: ROUTE_RPC_AUDIT_VERSION, source, protocol: review.protocol,
     candidateRevision: review.revision, captureRef, scopeDigest: routeDigest(review), archiveDigest: routeDigest(archive),
     auditManifestDigest: routeDigest(manifest), actionEvidenceDigest: routeDigest({
       actions: found.map(({ record, raw }) => ({ obligation: record.obligation, hash: record.hash, raw })), opening, closing, refusals,
     }), transactions };
-  return { review: independentReview, refusals, archive, manifest, allocations, reconciliation, records: found.map(item => item.record) };
+  return { review: independentReview, refusals, archive, manifest, transfers, start, end, records: found.map(item => item.record) };
 }
 
 /** Unsigned proposal for the independent reader to inspect and pin outside the dispatcher. */
 export function proposeIndependentReview(review, independent) {
   const prepared = independentInputs(review, independent);
-  const readback = auditRouteRpcExport({ ...prepared, reviewDigest: routeDigest(prepared.review) });
-  return { review: prepared.review, refusals: prepared.refusals, readback };
+  const readback = auditRouteRpcExport({ ...prepared, allocations: [], reviewDigest: routeDigest(prepared.review) });
+  return { review: prepared.review, refusals: prepared.refusals, readback: { ...readback, allocationComparison: 'not-performed' } };
 }
 
-/** Only call with reviewDigest obtained through the operator's independent review boundary. */
+function keyedEqual(actual, expected, key) {
+  if (!Array.isArray(actual) || actual.length !== expected.length) return false;
+  const remaining = new Map(expected.map(row => [row[key], row]));
+  return remaining.size === expected.length && actual.every(row =>
+    row && isDeepStrictEqual(row, remaining.get(row[key])) && remaining.delete(row[key]));
+}
+
+function sameSnapshot(actual, expected) {
+  if (!actual?.chain || actual.version !== expected.version) return false;
+  const { evidenceLedger, evidenceLedgerHash, ...chain } = actual.chain;
+  const { evidenceLedger: otherLedger, evidenceLedgerHash: otherHash, ...otherChain } = expected.chain;
+  return isDeepStrictEqual(chain, otherChain) && (evidenceLedger !== otherLedger || evidenceLedgerHash === otherHash) &&
+    keyedEqual(actual.entries, expected.entries, 'keyXdr');
+}
+
+function retainedAllocations(cut, { start, end, transfers, review }) {
+  requireRoute(sameSnapshot(cut.opening, start.capture) && sameSnapshot(cut.closing, end.capture) &&
+    cut.reconciliation?.ledger === cut.closing.chain.evidenceLedger, 'retained balance cuts differ from independent readback');
+  requireRoute(Array.isArray(cut.transfers) && cut.transfers.length === transfers.length && Array.isArray(cut.allocations),
+    'missing retained transfers or allocations');
+  const byHash = new Map();
+  for (const [i, { capture }] of transfers.entries()) {
+    const original = cut.transfers[i];
+    requireRoute(sameSnapshot(original, capture) && isDeepStrictEqual(original.transaction, capture.transaction) &&
+      isDeepStrictEqual(original.coordinates, capture.coordinates), 'retained transfer differs from independent readback');
+    byHash.set(capture.transaction.hash, { eventId: capture.coordinates[0].eventId,
+      originalDigest: routeDigest(original), independentDigest: review.transactions[i].captureDigest });
+  }
+  const align = row => {
+    const pin = byHash.get(row.transactionHash);
+    requireRoute(pin && row.eventId === pin.eventId && row.digest === pin.originalDigest,
+      'retained allocation is not bound to its original transfer');
+    // The observations still come from the retained book. Translate only the
+    // capture digest, after checking all receipt fields and snapshot entries.
+    return { ...row, digest: pin.independentDigest };
+  };
+  return cut.allocations.map(row => ({ ...row, deposits: row.deposits.map(align), releases: row.releases.map(align) }));
+}
+
+/** Only call with reviewDigest and inclusionChecked supplied by the independent operator boundary. */
 export function audit(review, observations, independent) {
   if (!isHash(independent?.reviewDigest) || !independent.review || !independent.opening || !independent.closing ||
-      !independent.actions || !independent.refusals || !observations?.records || observations.missing?.length) {
+      !independent.actions || !independent.refusals || !observations?.records || !observations.cut || observations.missing?.length) {
     return { verified: false, claims: [{ claim: 'independent-evidence', status: 'missing' }] };
   }
   requireRoute(routeDigest(independent.review) === independent.reviewDigest, 'independent review pin differs');
@@ -316,22 +375,28 @@ export function audit(review, observations, independent) {
   requireRoute(routeDigest(prepared.review) === independent.reviewDigest &&
     routeDigest(prepared.refusals) === routeDigest(independent.refusals), 'independent inputs or refusal evidence differ from their review');
   requireRoute(routeDigest(observations.records) === routeDigest(prepared.records), 'dispatcher observations differ from independent readback');
-  const report = auditRouteRpcExport({ ...prepared, review: independent.review, reviewDigest: independent.reviewDigest });
+  const allocations = retainedAllocations(observations.cut, prepared);
+  const report = auditRouteRpcExport({ ...prepared, allocations, review: independent.review, reviewDigest: independent.reviewDigest });
   const expected = { remainder: ['600', '1000', '500'], recipientDeltas: ['400', '0', '0'], poolDelta: '2100' };
-  const actual = { remainder: report.allocations.map(row => row.observed.availableStroops),
+  const actual = { remainder: report.allocations.map(row => row.observed?.availableStroops ?? null),
     recipientDeltas: report.recipients.map(row => String(BigInt(row.observedStroops) - BigInt(row.openingStroops))),
     poolDelta: String(BigInt(report.pool.observedStroops) - BigInt(report.pool.openingStroops)) };
   const allocationMatches = report.matches && routeDigest(actual.remainder) === routeDigest(expected.remainder) &&
     routeDigest(actual.recipientDeltas) === routeDigest(expected.recipientDeltas) && report.pool.reservedStroops === '0';
+  const { reconciliation } = observations.cut;
   const poolMatches = BigInt(actual.poolDelta) === BigInt(expected.poolDelta) + BigInt(report.pool.unattributedStroops) &&
-    report.pool.matches && prepared.reconciliation.pool.unattributedStroops === report.pool.unattributedStroops;
+    report.pool.matches && isDeepStrictEqual(reconciliation.pool, report.pool);
+  const recipientsMatch = keyedEqual(reconciliation.recipients, report.recipients, 'treasury');
   const unattributed = report.pool.unattributedStroops;
-  return { verified: allocationMatches && poolMatches && unattributed === '0', claims: [
+  const inclusionChecked = observations.inclusionChecked === true;
+  return { verified: allocationMatches && poolMatches && recipientsMatch && unattributed === '0' && inclusionChecked, claims: [
     { claim: 'ordered-action-readback', status: 'matched', records: prepared.records },
     { claim: 'routed-credit-and-release', status: allocationMatches ? 'matched' : 'mismatch', expected, actual, report },
     { claim: 'pool-coverage', status: poolMatches ? (unattributed === '0' ? 'matched' : 'unattributed-surplus') : 'mismatch',
       openingStroops: report.pool.openingStroops, unattributedStroops: unattributed },
+    { claim: 'recipient-balance-cuts', status: recipientsMatch ? 'matched' : 'mismatch' },
     { claim: 'allocation-refusals', status: 'matched', refusals: prepared.refusals },
+    { claim: 'ledger-inclusion', status: inclusionChecked ? 'corroborated' : 'missing' },
   ], sources: { reviewDigest: independent.reviewDigest, captureRef: independent.review.captureRef,
     archiveDigest: prepared.review.archiveDigest, actionEvidenceDigest: prepared.review.actionEvidenceDigest } };
 }

@@ -58,7 +58,7 @@ export function checkScope(review) {
     instant(review.issuedAt) && instant(review.expiresAt) && Date.parse(review.expiresAt) > Date.parse(review.issuedAt));
   for (const field of ['stop', 'recovery', 'retention', 'disposal', 'disclosure', 'rightsReview']) requireReady(text(review[field]));
   const { limits, actions } = review;
-  requireMatch(limits.runs === 1 && limits.usdMicros === '0' && exact(limits.assets, ['XLM']) &&
+  requireMatch(Number.isSafeInteger(limits.runs) && limits.runs > 0 && limits.usdMicros === '0' && exact(limits.assets, ['XLM']) &&
     decimal(limits.assets.XLM) && decimal(limits.fees) && Array.isArray(actions) && actions.length > 0 &&
     pin(actions) === review.parameterHash && new Set(actions.map(a => a.obligation)).size === actions.length);
   let assets = 0n, fees = 0n;
@@ -74,6 +74,53 @@ export function checkScope(review) {
   requireMatch(assets <= BigInt(limits.assets.XLM) && fees <= BigInt(limits.fees));
 }
 
+export function preparationGaps(review) {
+  const missing = [];
+  for (const field of ['stop', 'recovery', 'retention', 'disposal', 'disclosure', 'rightsReview']) {
+    if (!text(review[field])) missing.push(field);
+  }
+  if (review.operator !== 'Shipyard' || !/^[0-9a-f]{40}$/.test(review.revision)) missing.push('operator or revision');
+  if (!instant(review.issuedAt) || !instant(review.expiresAt) || review.issuedAt >= review.expiresAt) missing.push('validity interval');
+  if (review.network !== 'Test SDF Network ; September 2015' || review.protocol !== 30 ||
+      review.rpc !== 'https://soroban-testnet.stellar.org' || !decimal(review.resetAnchor?.ledger) ||
+      !isHash(review.resetAnchor?.ledgerHash)) missing.push('reviewed Stellar endpoint, protocol and epoch');
+  const roles = Object.entries(review.roles ?? {});
+  if (!roles.length || new Set(roles.map(([, id]) => id)).size !== roles.length ||
+      !roles.every(([role, id]) => text(id) && review.consents?.[role]?.account === id &&
+        isHash(review.consents[role].evidenceHash))) missing.push('role identities and independent consent pins');
+  const limits = review.limits;
+  if (!Number.isSafeInteger(limits?.runs) || limits.runs < 1 || limits.usdMicros !== '0' ||
+      !decimal(limits.fees) || !Object.keys(limits.assets ?? {}).length || !Object.values(limits.assets).every(decimal)) {
+    missing.push('project run, asset, fee and USD limits');
+  } else {
+    let fees = 0n;
+    const totals = new Map();
+    for (const action of review.actions ?? []) {
+      if (![action.amount, action.maxInclusionFee, action.maxResourceFee].every(decimal) ||
+          !Object.hasOwn(limits.assets, action.asset)) {
+        missing.push('action amount or fee bounds');
+        break;
+      }
+      fees += BigInt(action.maxInclusionFee) + BigInt(action.maxResourceFee);
+      totals.set(action.asset, (totals.get(action.asset) ?? 0n) + BigInt(action.amount));
+    }
+    requireMatch(fees <= BigInt(limits.fees) && [...totals].every(([asset, amount]) => amount <= BigInt(limits.assets[asset])));
+  }
+  if (!Array.isArray(review.actions) || !review.actions.length || pin(review.actions) !== review.parameterHash ||
+      !review.actions.every(a => token(a.obligation)) || new Set(review.actions.map(a => a.obligation)).size !== review.actions.length) {
+    missing.push('ordered obligation and parameter pins');
+  }
+  if (!isHash(review.executableHash) || !isHash(review.lockHash) || !isHash(review.wasmHash)) {
+    missing.push('executable, lock and contract pins');
+  } else {
+    requireMatch(review.executableHash === digest(readFileSync(process.execPath)) &&
+      review.lockHash === digest(readFileSync(join(source, 'tools/stellar/package-lock.json'))));
+    if (!review.wasmPath) missing.push('reviewed Wasm');
+    else requireMatch(isAbsolute(review.wasmPath) && digest(readBytes(review.wasmPath, 16 * 1024 * 1024)) === review.wasmHash);
+  }
+  return missing;
+}
+
 // The decision digest is delivered by the independent reviewer outside the run
 // directory. Neither a prepared intent nor a grant can nominate its own pin.
 export function authorize(review, prepared, grant, decision, trustedPin, phase, now) {
@@ -85,7 +132,9 @@ export function authorize(review, prepared, grant, decision, trustedPin, phase, 
     grant.reviewHash === decision.reviewHash && grant.preparedHash === decision.preparedHash && grant.operator === review.operator &&
     grant.expiresAt === decision.expiresAt && instant(decision.issuedAt) && instant(decision.expiresAt) &&
     Date.parse(decision.issuedAt) >= Date.parse(review.issuedAt) && decision.expiresAt === review.expiresAt &&
-    pin(grant.limits) === pin(review.limits) && pin(decision.limits) === pin(review.limits) && decision.limits.runs === 1);
+    pin(grant.limits) === pin(decision.limits) && decision.limits.runs === 1 && decision.limits.usdMicros === '0' &&
+    exact(grant.limits.assets, ['XLM']) && decimal(grant.limits.assets.XLM) && decimal(grant.limits.fees) &&
+    BigInt(grant.limits.assets.XLM) <= BigInt(review.limits.assets.XLM) && BigInt(grant.limits.fees) <= BigInt(review.limits.fees));
   requireReady(Date.parse(decision.issuedAt) <= now && now < Date.parse(grant.expiresAt) &&
     Array.isArray(decision.phases) && decision.phases.includes(phase) && prepared.blockers.length === 0 &&
     decision.phases.includes('observe') && Date.parse(decision.expiresAt) - Date.parse(decision.issuedAt) <= 3600000);

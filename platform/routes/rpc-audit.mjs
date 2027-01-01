@@ -153,6 +153,12 @@ function checkReceiverRoutes(encoded, routes) {
   'receiver treasury map differs from the reviewed routes');
 }
 
+/** Preserve the documented byte order of all transfer coordinate fields. */
+export function normalizeRouteCoordinates(coordinates) {
+  return coordinates.map(({ transactionHash, scope, operationIndex, eventIndex, eventId }) =>
+    ({ transactionHash, scope, operationIndex, eventIndex, eventId }));
+}
+
 /** Compare an immutable raw JSON-RPC export with a separately pinned review and the existing allocation audit. */
 export function auditRouteRpcExport({ archive, review, reviewDigest, manifest, allocations }) {
   requireEvidence(object(review) && isHash(reviewDigest) && routeDigest(review) === reviewDigest,
@@ -255,9 +261,8 @@ export function auditRouteRpcExport({ archive, review, reviewDigest, manifest, a
     const priorPage = pagesByLedger.get(pin.ledger);
     requireEvidence(priorPage === undefined || pageDigest === priorPage, 'conflicting complete event pages for one ledger');
     pagesByLedger.set(pin.ledger, pageDigest);
-    const { transactionHash, scope, operationIndex, eventIndex } = coordinates[0];
-    const capture = { version, chain, transaction, entries,
-      coordinates: [{ transactionHash, scope, operationIndex, eventIndex, eventId: pin.eventId }] };
+    const { operationIndex, eventIndex } = coordinates[0];
+    const capture = { version, chain, transaction, entries, coordinates: normalizeRouteCoordinates(coordinates) };
     const { kind, row } = expected.get(pin.captureDigest);
     const { treasury, treasuryRouteId } = routesById.get(row.routeId);
     const receiver = { ...pins, networkPassphrase: TESTNET, xlmSac: XLM_SAC, instance: pins.receivingContract,

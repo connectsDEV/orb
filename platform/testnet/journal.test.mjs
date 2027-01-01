@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { openJournal } from './journal.mjs';
+import { openJournal, readJournal } from './journal.mjs';
 
 const now = Date.parse('2027-01-01T12:00:00.000Z');
 const iso = value => new Date(value).toISOString();
@@ -77,7 +77,9 @@ test('unknown survives closing the dispatcher and fences sign and send until mat
   const original = hash('1');
   usingJournal(path, journal => {
     journal.reserve(review, grant, now);
+    journal.retain(grant.id, 'authorization', hash('e'));
     journal.reserve(otherReview, otherGrant, now);
+    journal.retain(otherGrant.id, 'authorization', hash('f'));
     denied(() => journal.claim(grant.id, 'release', hash('2'), now), 'held');
     journal.claim(grant.id, 'deposit', original, now);
     usingJournal(path, foreign => denied(() => foreign.check(grant.id, 'deposit', now), 'held'));
@@ -99,7 +101,9 @@ test('unknown survives closing the dispatcher and fences sign and send until mat
     ]) denied(() => journal.settle(grant.id, 'deposit', { ...included, ...patch }, now), 'conflict');
     assert.equal(journal.read(grant.id).records[0].state, 'unknown');
     assert.equal(journal.settle(grant.id, 'deposit', included, now).state, 'applied');
-    assert.deepEqual(journal.settle(grant.id, 'deposit', included, now).settlement, included);
+    assert.deepEqual(journal.settle(grant.id, 'deposit', included, now).settlement, {
+      ...included, grantId: grant.id, reviewHash: grant.reviewHash, preparedHash: grant.preparedHash,
+    });
     denied(() => journal.settle(grant.id, 'deposit', { ...included, ledgerHash: hash('e') }, now), 'conflict');
     denied(() => journal.claim(grant.id, 'release', original, now), 'conflict');
     journal.claim(grant.id, 'release', hash('2'), now);
@@ -112,6 +116,7 @@ test('stop between reservation and claim or claim and send survives reopening an
   const [review, grant] = approval('grant-a', ['deposit', 'follow-up']);
   usingJournal(path, journal => {
     journal.reserve(review, grant, now);
+    journal.retain(grant.id, 'authorization', hash('e'));
     journal.claim(grant.id, 'deposit', hash('1'), now);
     usingJournal(path, another => another.stop());
     denied(() => journal.check(grant.id, 'deposit', now), 'held');
@@ -131,9 +136,11 @@ test('expiry is rechecked between phases, with a one-hour limit after the first 
   usingJournal(workspace(t), journal => {
     const [review, grant] = approval('grant-a', ['deposit'], { grant: { expiresAt: iso(now + 1000) } });
     journal.reserve(review, grant, now);
+    journal.retain(grant.id, 'authorization', hash('e'));
     denied(() => journal.claim(grant.id, 'deposit', hash('1'), now + 1000), 'held');
     const [shortReview, shortGrant] = approval('grant-short', ['short-deposit'], { grant: { expiresAt: iso(now + 2000) } });
     journal.reserve(shortReview, shortGrant, now + 1000);
+    journal.retain(shortGrant.id, 'authorization', hash('f'));
     journal.claim(shortGrant.id, 'short-deposit', hash('1'), now + 1000);
     denied(() => journal.check(shortGrant.id, 'short-deposit', now + 2000), 'held');
     const absent = evidence(shortReview, shortReview.actions[0], hash('1'), {
@@ -142,6 +149,7 @@ test('expiry is rechecked between phases, with a one-hour limit after the first 
     journal.settle(shortGrant.id, 'short-deposit', absent, now + 2000);
     const [lateReview, lateGrant] = approval('grant-b', ['other-deposit', 'follow-up']);
     journal.reserve(lateReview, lateGrant, now + 2000);
+    journal.retain(lateGrant.id, 'authorization', hash('f'));
     journal.claim(lateGrant.id, 'other-deposit', hash('2'), now + 2000);
     denied(() => journal.check(lateGrant.id, 'other-deposit', now + 3_602_000), 'held');
     assert.equal(journal.read(lateGrant.id).records[0].sendAuthorizedAt, null);
@@ -153,6 +161,7 @@ test('failed inclusion spends actual fees, releases reserved principal and cance
     const limits = ceiling(3, '60', '6');
     const [review, grant] = approval('grant-a', ['deposit', 'follow-up'], { review: { limits } });
     journal.reserve(review, grant, now);
+    journal.retain(grant.id, 'authorization', hash('e'));
     denied(() => journal.reserve(...approval('grant-b', ['other'], { review: { limits } }), now), 'held');
     journal.claim(grant.id, 'deposit', hash('1'), now);
     journal.check(grant.id, 'deposit', now);
@@ -178,9 +187,12 @@ test('principal limits use exact units above the safe JavaScript number range', 
 test('Friendbot receipt is independently bound before learning the originally unknown hash', t => {
   usingJournal(workspace(t), journal => {
     const [review, grant] = approval('grant-a', ['fund', 'deposit']);
-    Object.assign(review.actions[0], { kind: 'fund', signer: null, feePayer: null, recipient: 'GSponsor' });
+    Object.assign(review.actions[0], {
+      kind: 'fund', signer: null, feePayer: null, recipient: 'GSponsor', maxInclusionFee: '0', maxResourceFee: '0',
+    });
     grant.reviewHash = digest(review);
     journal.reserve(review, grant, now);
+    journal.retain(grant.id, 'authorization', hash('e'));
     denied(() => journal.claim(grant.id, 'fund', hash('1'), now), 'conflict');
     journal.claim(grant.id, 'fund', null, now);
     journal.check(grant.id, 'fund', now);
@@ -190,6 +202,71 @@ test('Friendbot receipt is independently bound before learning the originally un
     journal.settle(grant.id, 'fund', reported, now);
     denied(() => journal.claim(grant.id, 'deposit', hash('1'), now), 'conflict');
     journal.claim(grant.id, 'deposit', hash('2'), now);
+  });
+});
+
+test('confirmed failed Friendbot releases project exposure but keeps the independent service fee', t => {
+  usingJournal(workspace(t), journal => {
+    const limits = ceiling(2, '60', '3');
+    const [review, grant] = approval('grant-a', ['fund', 'dependent'], { review: { limits } });
+    Object.assign(review.actions[0], {
+      kind: 'fund', signer: null, feePayer: null, recipient: 'GSponsor', maxInclusionFee: '0', maxResourceFee: '0',
+    });
+    grant.reviewHash = digest(review);
+    journal.reserve(review, grant, now);
+    journal.retain(grant.id, 'authorization', hash('e'));
+    journal.claim(grant.id, 'fund', null, now);
+    journal.check(grant.id, 'fund', now);
+    const reported = evidence(review, review.actions[0], hash('1'), { outcome: 'failed', fees: '100' });
+    denied(() => journal.settle(grant.id, 'fund', reported, now), 'conflict');
+    const settled = journal.settle(grant.id, 'fund', { ...reported, amount: '0' }, now);
+    assert.equal(settled.settlement.fees, '100');
+    assert.deepEqual(journal.read(grant.id).records.map(record => record.state), ['failed', 'canceled']);
+    journal.reserve(...approval('grant-b', ['other'], { review: { limits }, action: { amount: '60' } }), now);
+  });
+});
+
+test('read-only audit sees immutable authorization and operation boundary pins', t => {
+  const path = workspace(t);
+  assert.equal(readJournal(path, 'grant-a'), null);
+  assert.equal(existsSync(path), false);
+  const [review, grant] = approval('grant-a', ['deploy', 'deposit']);
+  review.actions[0].kind = 'deploy';
+  grant.reviewHash = digest(review);
+  const pins = { authorization: hash('a'), opening: hash('b'), closing: hash('c'), cut: hash('d') };
+  usingJournal(path, journal => {
+    journal.reserve(review, grant, now);
+    denied(() => journal.claim(grant.id, 'deploy', hash('1'), now), 'held');
+    journal.retain(grant.id, 'authorization', pins.authorization);
+    denied(() => journal.retain(grant.id, 'opening', pins.opening), 'held');
+    journal.claim(grant.id, 'deploy', hash('1'), now);
+    journal.check(grant.id, 'deploy', now);
+    journal.settle(grant.id, 'deploy', evidence(review, review.actions[0], hash('1')), now);
+    denied(() => journal.claim(grant.id, 'deposit', hash('2'), now), 'held');
+    journal.retain(grant.id, 'opening', pins.opening);
+    denied(() => journal.retain(grant.id, 'closing', pins.closing), 'held');
+    denied(() => journal.retain(grant.id, 'cut', pins.cut), 'held');
+    journal.claim(grant.id, 'deposit', hash('2'), now);
+    journal.check(grant.id, 'deposit', now);
+    journal.settle(grant.id, 'deposit', evidence(review, review.actions[1], hash('2')), now);
+    journal.stop();
+    journal.retain(grant.id, 'closing', pins.closing);
+    journal.retain(grant.id, 'cut', pins.cut);
+  });
+  const original = readFileSync(path);
+  const audit = readJournal(path, grant.id);
+  assert.deepEqual(readFileSync(path), original);
+  assert.equal(readJournal(path, 'missing'), null);
+  assert.deepEqual(audit.pins, pins);
+  for (const row of audit.records) {
+    assert.deepEqual([row.settlement.grantId, row.settlement.reviewHash, row.settlement.preparedHash],
+      [grant.id, grant.reviewHash, grant.preparedHash]);
+  }
+  usingJournal(path, journal => {
+    for (const [kind, digest] of Object.entries(pins)) {
+      assert.equal(journal.retain(grant.id, kind, digest), digest);
+      denied(() => journal.retain(grant.id, kind, hash('f')), 'conflict');
+    }
   });
 });
 

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -16,6 +17,7 @@ const anchor = value => exact(value, ['ledger', 'ledgerHash']) && units(value.le
 const sameAnchor = (a, b) => a.ledger === b.ledger && a.ledgerHash === b.ledgerHash;
 const evidenceFields = ['network', 'resetAnchor', 'outcome', 'transactionHash', 'signer', 'feePayer', 'recipient', 'asset',
   'amount', 'fees', 'evidenceDigest', 'ledger', 'ledgerHash', 'ledgerTime'];
+const pinKinds = new Set(['authorization', 'opening', 'closing', 'cut']);
 
 export class JournalError extends Error {
   constructor(code, reason) {
@@ -93,9 +95,57 @@ function approved(review, grant, now) {
   return { expiresAt, projectLimits, cost, epoch: JSON.stringify([review.network, review.resetAnchor.ledger, review.resetAnchor.ledgerHash]) };
 }
 
+function requirePath(absolutePath) {
+  requireCondition(typeof absolutePath === 'string' && isAbsolute(absolutePath), 'absolute project journal path required');
+}
+
+const record = (row, action = JSON.parse(row.action)) => ({
+  action, state: row.state, expectedHash: action.kind === 'fund' ? null : row.tx_hash,
+  claimedAt: row.claimed_at, sendAuthorizedAt: row.send_at,
+  settlement: row.settlement === null ? null : JSON.parse(row.settlement),
+});
+
+const operationsFor = (db, id) => db.prepare('SELECT * FROM testnet_operation WHERE grant_id = ? ORDER BY position').all(id);
+
+function snapshot(db, run) {
+  return {
+    grantId: run.grant_id, reviewHash: run.review_hash, preparedHash: run.prepared_hash, expiresAt: run.expires_at,
+    startedAt: run.started_at, stopped: db.prepare('SELECT stopped FROM testnet_project WHERE singleton = 1').get().stopped === 1,
+    records: operationsFor(db, run.grant_id).map(row => record(row)),
+    pins: Object.fromEntries(db.prepare('SELECT kind, digest FROM testnet_pin WHERE grant_id = ? ORDER BY kind')
+      .all(run.grant_id).map(({ kind, digest }) => [kind, digest])),
+  };
+}
+
+function readSnapshot(db, grantId) {
+  db.exec('BEGIN');
+  try {
+    const run = db.prepare('SELECT * FROM testnet_run WHERE grant_id = ?').get(grantId);
+    const result = run ? snapshot(db, run) : null;
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+/** Audit an existing journal without initializing it or opening it for writes. */
+export function readJournal(absolutePath, grantId) {
+  requirePath(absolutePath);
+  requireCondition(token(grantId), 'invalid grant identity');
+  if (statSync(absolutePath, { throwIfNoEntry: false }) === undefined) return null;
+  const db = new DatabaseSync(absolutePath, { readOnly: true });
+  try {
+    return readSnapshot(db, grantId);
+  } finally {
+    db.close();
+  }
+}
+
 /** The operator supplies a single protected project path and independently verifies grants and observations before calling. */
 export function openJournal(absolutePath) {
-  requireCondition(typeof absolutePath === 'string' && isAbsolute(absolutePath), 'absolute project journal path required');
+  requirePath(absolutePath);
   const db = new DatabaseSync(absolutePath);
   const sql = statement => db.prepare(statement);
   function atomic(run) {
@@ -129,6 +179,11 @@ export function openJournal(absolutePath) {
         PRIMARY KEY (grant_id, obligation), UNIQUE (epoch, obligation), UNIQUE (epoch, tx_hash)
       ) STRICT;
       CREATE INDEX IF NOT EXISTS testnet_operation_state ON testnet_operation(state);
+      CREATE TABLE IF NOT EXISTS testnet_pin (
+        grant_id TEXT NOT NULL REFERENCES testnet_run(grant_id),
+        kind TEXT NOT NULL CHECK (kind IN ('authorization','opening','closing','cut')),
+        digest TEXT NOT NULL, PRIMARY KEY (grant_id, kind)
+      ) STRICT;
     `));
   } catch (error) {
     db.close();
@@ -138,13 +193,8 @@ export function openJournal(absolutePath) {
   const project = () => sql('SELECT project_id, limits, stopped FROM testnet_project WHERE singleton = 1').get();
   const runFor = id => sql('SELECT * FROM testnet_run WHERE grant_id = ?').get(id);
   const operationFor = (id, obligation) => sql('SELECT * FROM testnet_operation WHERE grant_id = ? AND obligation = ?').get(id, obligation);
-  const operationsFor = id => sql('SELECT * FROM testnet_operation WHERE grant_id = ? ORDER BY position').all(id);
   const unknown = () => sql("SELECT 1 FROM testnet_operation WHERE state = 'unknown' LIMIT 1").get();
-  const record = (row, action = JSON.parse(row.action)) => ({
-    action, state: row.state, expectedHash: action.kind === 'fund' ? null : row.tx_hash,
-    claimedAt: row.claimed_at, sendAuthorizedAt: row.send_at,
-    settlement: row.settlement === null ? null : JSON.parse(row.settlement),
-  });
+  const retained = (id, kind) => sql('SELECT digest FROM testnet_pin WHERE grant_id = ? AND kind = ?').get(id, kind)?.digest;
 
   function requireLive(run, now) {
     requireCondition(project().stopped === 0, 'project is stopped', 'held');
@@ -196,7 +246,7 @@ export function openJournal(absolutePath) {
         if (row.settlement === null) add(cost, action.asset, action.amount, feeCap(action));
         else {
           const settled = JSON.parse(row.settlement);
-          add(cost, action.asset, settled.amount, settled.fees);
+          add(cost, action.asset, settled.amount, action.kind === 'fund' ? '0' : settled.fees);
         }
       }
       requireCondition(within(cost, projectLimits), 'project exposure is exhausted', 'held');
@@ -205,7 +255,7 @@ export function openJournal(absolutePath) {
         .run(grant.id, grant.reviewHash, grant.preparedHash, review.network, JSON.stringify(review.resetAnchor), expiresAt);
       const insert = sql('INSERT INTO testnet_operation (grant_id, position, epoch, obligation, action) VALUES (?, ?, ?, ?, ?)');
       review.actions.forEach((action, position) => insert.run(grant.id, position, epoch, action.obligation, JSON.stringify(action)));
-      return snapshot(runFor(grant.id));
+      return snapshot(db, runFor(grant.id));
     });
   }
 
@@ -219,9 +269,14 @@ export function openJournal(absolutePath) {
       requireLive(run, now);
       requireWindow(action, now);
       requireCondition(row.state === 'reserved', 'obligation has no unused reservation', 'held');
+      requireCondition(retained(grantId, 'authorization'), 'original authorization is not retained', 'held');
       requireCondition(!unknown(), 'an earlier effect is unresolved', 'held');
       requireCondition(!sql("SELECT 1 FROM testnet_operation WHERE grant_id = ? AND position < ? AND state != 'applied' LIMIT 1")
         .get(grantId, row.position), 'earlier action did not apply', 'held');
+      if ((action.kind === 'deposit' || action.kind === 'release') && !retained(grantId, 'opening')) {
+        const opening = openingPosition(operationsFor(db, grantId));
+        requireCondition(opening === -1 || row.position < opening, 'opening evidence is not retained', 'held');
+      }
       requireUnusedHash(row, expectedHash);
       if (run.started_at === null) sql('UPDATE testnet_run SET started_at = ? WHERE grant_id = ?').run(now, grantId);
       sql("UPDATE testnet_operation SET state = 'unknown', tx_hash = ?, claimed_at = ? WHERE grant_id = ? AND obligation = ?")
@@ -258,7 +313,7 @@ export function openJournal(absolutePath) {
         'independent evidence does not match the reviewed obligation');
       const normalized = Object.fromEntries(evidenceFields.map(key => [key, independent[key]]));
       normalized.resetAnchor = { ledger: independent.resetAnchor.ledger, ledgerHash: independent.resetAnchor.ledgerHash };
-      const encoded = JSON.stringify(normalized);
+      const encoded = JSON.stringify({ ...normalized, grantId: run.grant_id, reviewHash: run.review_hash, preparedHash: run.prepared_hash });
       if (row.settlement !== null) {
         requireCondition(row.settlement === encoded, 'obligation already settled against different evidence');
         return record(row, action);
@@ -276,8 +331,8 @@ export function openJournal(absolutePath) {
           (ledger > maximumLedger || ledgerTime > maximumTime), 'absence does not cover the original validity window');
       } else {
         requireCondition(row.send_at !== null && hash(transactionHash) && ledger <= maximumLedger && ledgerTime <= maximumTime &&
-          ledgerTime >= seconds(row.send_at) && (action.kind === 'fund' ? outcome === 'applied' : transactionHash === row.tx_hash) &&
-          amount === (outcome === 'applied' ? action.amount : '0') && BigInt(fees) <= feeCap(action),
+          ledgerTime >= seconds(row.send_at) && (action.kind === 'fund' || transactionHash === row.tx_hash) &&
+          amount === (outcome === 'applied' ? action.amount : '0') && (action.kind === 'fund' || BigInt(fees) <= feeCap(action)),
           'inclusion conflicts with the expected transaction or reviewed effect');
         requireUnusedHash(row, transactionHash);
       }
@@ -300,26 +355,47 @@ export function openJournal(absolutePath) {
     });
   }
 
-  function snapshot(run) {
-    return {
-      grantId: run.grant_id, reviewHash: run.review_hash, preparedHash: run.prepared_hash, expiresAt: run.expires_at,
-      startedAt: run.started_at, stopped: project().stopped === 1, records: operationsFor(run.grant_id).map(row => record(row)),
-    };
+  function openingPosition(rows) {
+    const kinds = rows.map(row => JSON.parse(row.action).kind);
+    const position = kinds.indexOf('deposit');
+    return position > 0 && kinds[position - 1] === 'deploy' ? position : -1;
+  }
+
+  function retain(grantId, kind, digest) {
+    requireCondition(token(grantId) && pinKinds.has(kind) && hash(digest), 'invalid audit pin');
+    return atomic(() => {
+      const run = runFor(grantId);
+      requireCondition(run, 'unknown reservation', 'held');
+      const previous = retained(grantId, kind);
+      if (previous !== undefined) {
+        requireCondition(previous === digest, 'audit pin already retains different evidence');
+        return previous;
+      }
+      if (kind === 'cut') requireCondition(retained(grantId, 'closing'), 'closing evidence is not retained', 'held');
+      else {
+        const rows = operationsFor(db, grantId);
+        if (kind === 'authorization') {
+          requireCondition(run.started_at === null && rows.every(row => row.state === 'reserved'),
+            'authorization must precede operation claims', 'held');
+        } else if (kind === 'opening') {
+          const position = openingPosition(rows);
+          requireCondition(retained(grantId, 'authorization') && position > 0 &&
+            rows.slice(0, position).every(row => row.state === 'applied') &&
+            rows.slice(position).every(row => row.state === 'reserved'), 'opening evidence is not at the reviewed cut', 'held');
+        } else {
+          requireCondition(retained(grantId, 'opening') && rows.every(row => row.state === 'applied'),
+            'closing evidence requires the opened run to have applied', 'held');
+        }
+      }
+      sql('INSERT INTO testnet_pin (grant_id, kind, digest) VALUES (?, ?, ?)').run(grantId, kind, digest);
+      return digest;
+    });
   }
 
   function read(grantId) {
     requireCondition(token(grantId), 'invalid grant identity');
-    db.exec('BEGIN');
-    try {
-      const run = runFor(grantId);
-      const result = run ? snapshot(run) : null;
-      db.exec('COMMIT');
-      return result;
-    } catch (error) {
-      db.exec('ROLLBACK');
-      throw error;
-    }
+    return readSnapshot(db, grantId);
   }
 
-  return Object.freeze({ reserve, claim, check, settle, stop, read, close: () => db.close() });
+  return Object.freeze({ reserve, claim, check, settle, stop, retain, read, close: () => db.close() });
 }
