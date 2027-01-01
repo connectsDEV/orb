@@ -33,7 +33,9 @@ const book = f => f.meter.snapshot(f.roles.operator);
 
 test('one fixture context releases only after both durable cumulative authorizations', async t => {
   const { f, worker, final } = await finish(t);
-  const { choice, evidence: { trace, ...meter } } = await worker.release(final);
+  const { choice, evidence: { trace, payments, ...meter } } = await worker.release(final);
+  assert.deepEqual(payments.map(row => row.stepId), book(f).steps.map(row => row.stepId));
+  assert.deepEqual(payments.map(row => row.cumulativeStroops), ['20', '35']);
   assert.equal(choice, 'push');
   assert.deepEqual(meter, { source: 'synthetic-offline', channel: 'authenticated-inherited-ipc', steps: [
     { promptIds: 10, outputIds: 2, decodeEntries: 2, sampleEntries: 2, requiredCumulativeStroops: 20 },

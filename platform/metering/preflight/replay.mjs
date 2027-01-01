@@ -3,6 +3,7 @@ import { fingerprint } from '../../service-evidence/reconcile.mjs';
 import { inspectPackage } from './index.mjs';
 import { comparePayer, readCheckOutput, readPayerCut } from './payer.mjs';
 import { verifyFundingCut } from './route-cut.mjs';
+import { verifyWorkerEvidence } from './worker-protocol.mjs';
 
 function check(value) {
   if (!value) throw new Error('Inconsistent offline sponsor evidence.');
@@ -23,8 +24,9 @@ export function replay({ local, fixture }, trustedSha256) {
     isDeepStrictEqual(payerComparison, comparison) && isDeepStrictEqual(statement.balanceCut, local.parameters.payerCut) &&
     isDeepStrictEqual(payer, readPayerCut(statement.balanceCut)));
   const funding = verifyFundingCut(fixture, local);
+  const worker = verifyWorkerEvidence(fixture.workerEvidence, fixture.observations.book);
   const { status: pricing, ...costs } = comparison;
-  return { status: 'offline-replayed', ...funding, ...costs, pricing, game: actualGame, independentProof: proof };
+  return { status: 'offline-replayed', ...funding, ...costs, pricing, worker, game: actualGame, independentProof: proof };
 }
 
 if (import.meta.main) {

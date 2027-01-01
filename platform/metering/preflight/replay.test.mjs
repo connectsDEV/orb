@@ -75,6 +75,18 @@ test('offline replay verifies the route, funding, and payer cut without establis
       tx.envelopeXdr += 'AAAA';
       pinRouteReview(changed);
     }],
+    ['substituted worker measurement', ({ workerEvidence }) => {
+      workerEvidence.payments[0].measurementId = workerEvidence.payments[1].measurementId;
+    }],
+    ['cumulative credit reordered across the required pause', ({ workerEvidence }) => {
+      workerEvidence.payments.reverse();
+    }],
+    ['work moved ahead of authorization', ({ workerEvidence: { trace } }) => {
+      const gate = trace.findIndex(row => row.event === 'authorized');
+      [trace[gate], trace[gate + 1]] = [trace[gate + 1], trace[gate]];
+    }],
+    ['prefill billed again on continuation', ({ workerEvidence }) => { workerEvidence.steps[1].promptIds = 10; }],
+    ['fixture mislabeled as native', ({ workerEvidence }) => { workerEvidence.source = 'compiled'; }],
     ['funding attached to the comparison room', ({ funding, routeCut }) => {
       funding.roomId = routeCut.manifest.routes[1].roomId;
     }],

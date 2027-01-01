@@ -4,10 +4,10 @@ import { createHash } from 'node:crypto';
 import { linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { compareInputs } from './staging.mjs';
+import { compareInputs, reviewedCpuPlan } from './staging.mjs';
 import { inspectCompiled, reviewedCompiledManifest } from './compiled.mjs';
 import { test } from 'node:test';
-import { checkPackage, inspectPackage, reviewedCpuPlan, reviewedPlan } from './index.mjs';
+import { checkPackage, inspectPackage, reviewedPlan } from './index.mjs';
 import { reconcile } from '../../service-evidence/reconcile.mjs';
 
 test('rejects substituted scope and extra private fields without reflecting their values', () => {

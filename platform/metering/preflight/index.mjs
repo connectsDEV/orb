@@ -2,19 +2,20 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { compiledReceipt, nativeSources } from './compiled.mjs';
 import { profile, scopeFields } from './worker-wire.mjs';
+import { compareInputs, cpuPlanSha256, reviewedCpuPlan, reviewedJson } from './staging.mjs';
 
 const root = new URL('../../../', import.meta.url);
 const revision = '4c11c4f55c1a8c6fa6c56b437c2a1eee433fafac';
 const entry = 'platform/metering/preflight/index.mjs';
 const parameterFile = 'platform/metering/preflight/plan.json';
 const cpuFile = 'platform/metering/preflight/cpu.json';
-const cpuPlanSha256 = '560e9900d59de9b1dbda408433323630049d630feb0208eff314f58655811c4a';
 const adapterFiles = ['platform/metering/preflight/worker-protocol.mjs', 'platform/metering/preflight/worker-wire.mjs'];
 const executableFiles = [entry, 'platform/metering/preflight/routes.mjs', 'platform/metering/preflight/service.mjs',
   'platform/metering/preflight/payer.mjs', 'platform/metering/preflight/payer-fixture.mjs',
   'platform/metering/preflight/replay.mjs', 'platform/metering/preflight/route-cut.mjs',
   ...adapterFiles, 'platform/metering/preflight/worker-child.mjs', 'platform/metering/preflight/compiled.mjs',
   'platform/local-artifacts.mjs', 'platform/metering/preflight/staging.mjs', 'platform/metering/preflight/model.mjs',
+  'platform/metering/preflight/trial.mjs',
   'platform/offline-dispatch.mjs', 'platform/routes/audit.mjs', 'platform/routes/dispatch.mjs', 'platform/routes/index.mjs',
   'platform/routes/rpc-audit.mjs', 'platform/routes/rpc-fixture.mjs', 'platform/metering/preflight/funding.mjs',
   'platform/metering/core.mjs', 'platform/metering/index.mjs', 'platform/metering/pricing.mjs', 'platform/metering/registry.mjs',
@@ -31,20 +32,8 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const file = path => readFileSync(new URL(path, root));
 const hashes = paths => Object.fromEntries(paths.map(path => [path, sha256(file(path))]));
 
-// Only the reviewed offline parameter set may be disclosed, including nested
-// fields. Reject unknown bytes before parsing; never echo unreviewed input.
-function reviewedJson(bytes, expected) {
-  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes).replaceAll('\r\n', '\n');
-  if (sha256(text) !== expected) throw new Error('Unreviewed offline plan.');
-  return JSON.parse(text);
-}
-
 export function reviewedPlan(bytes) {
   return reviewedJson(bytes, '7cba30f6661331b943e3832b3c72356a9d9fe3f81e2b9b5cb2164ca5ed4bd134');
-}
-
-export function reviewedCpuPlan(bytes) {
-  return reviewedJson(bytes, cpuPlanSha256);
 }
 
 /** Inventory the current local bytes. Neither hashes nor fixture results confer authority. */
@@ -101,7 +90,6 @@ if (import.meta.main) {
   if (command === 'check-inputs' && extra.length === 1) {
     try {
       const inventory = inspectPackage();
-      const { compareInputs } = await import('./staging.mjs');
       const { manifest, fileSha256 } = inventory.cpuStaging;
       const result = await compareInputs(extra[0], manifest);
       console.log(JSON.stringify({ ...result, manifestSha256: fileSha256, status: 'inputs-and-local-source-matched',
@@ -124,6 +112,14 @@ if (import.meta.main) {
       console.error('Model inspection refused. Check the local model name, length, SHA-256 and GGUF metadata.');
       process.exitCode = 1;
     }
+  } else if (command === 'check-trial' && extra.length === 3) {
+    try {
+      const { inspectTrial } = await import('./trial.mjs');
+      console.log(JSON.stringify(await inspectTrial(...extra, inspectPackage()), null, 2));
+    } catch {
+      console.error('Trial inputs refused. Check the compiled receipt, model, prompt commitment and directory contents.');
+      process.exitCode = 1;
+    }
   } else if (command === 'check-compiled' && extra.length === 1) {
     try {
       const { inspectCompiled } = await import('./compiled.mjs');
@@ -133,7 +129,7 @@ if (import.meta.main) {
       process.exitCode = 1;
     }
   } else if (extra.length || !['inspect', 'check'].includes(command)) {
-    console.error('Usage: node platform/metering/preflight/index.mjs [inspect|check|check-inputs <trusted-directory>|check-model <trusted-directory>|check-compiled <trusted-directory>]');
+    console.error('Usage: node platform/metering/preflight/index.mjs [inspect|check|check-inputs <trusted-directory>|check-model <trusted-directory>|check-compiled <trusted-directory>|check-trial <compiled-directory> <trial-directory> <prompt-sha256>]');
     process.exitCode = 2;
   } else {
     try {

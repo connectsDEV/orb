@@ -44,6 +44,7 @@ platform/lap-rule/circuit.go platform/lap-rule/consumer.test.mjs platform/lap-ru
 platform/metering/preflight/cpu.json platform/metering/preflight/index.mjs platform/metering/preflight/plan.json platform/metering/preflight/preflight.test.mjs platform/metering/preflight/routes.mjs platform/metering/preflight/service.mjs
 platform/local-artifacts.mjs platform/metering/preflight/staging.mjs platform/metering/preflight/compiled.mjs
 platform/metering/preflight/model.mjs platform/metering/preflight/model.test.mjs
+platform/metering/preflight/trial.mjs platform/metering/preflight/trial.test.mjs
 platform/metering/preflight/funding.mjs platform/metering/preflight/funding.test.mjs
 platform/metering/preflight/payer.mjs platform/metering/preflight/payer-fixture.mjs platform/metering/preflight/payer.test.mjs
 platform/metering/preflight/route-cut.mjs platform/metering/preflight/replay.mjs platform/metering/preflight/replay.test.mjs

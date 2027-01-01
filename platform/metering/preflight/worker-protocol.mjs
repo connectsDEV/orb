@@ -53,6 +53,37 @@ export function openWorkerTrace() {
   };
 }
 
+function paymentCut(row) {
+  return { stepId: row.stepId, measurementId: row.measurement.evidenceId,
+    authorizationEvidenceId: row.authorizationEvidenceId, cumulativeStroops: row.authorization.cumulativeStroops };
+}
+
+/** Check the saved redacted cuts against the independently reconciled service
+ * book. These are worker-reported counters, not out-of-process observations. */
+export function verifyWorkerEvidence(evidence, book) {
+  const rows = book.steps.slice(0, 2);
+  const trace = [];
+  for (const cut of cuts) {
+    for (const event of cut.events) trace.push({ ...event, sequence: trace.length + 1 });
+  }
+  const [start, continuation] = rows;
+  requireWorker(rows.length === 2 && start.generation === continuation.generation &&
+    start.decisionId === continuation.decisionId && start.grantId === continuation.grantId &&
+    continuation.previousAuthorizationId === start.stepId, 'unrelated generation');
+  const payments = rows.map((row, index) => {
+    const { promptIds, outputIds, requiredCumulativeStroops } = trial[index];
+    const { promptTokens, outputTokens } = row.measurement.usage;
+    requireWorker(row.sequence === index + 1 && row.phase === 'authorized' && row.authorizationEvidenceId &&
+      row.authorization.authorizationSequence === index + 1 && row.authorization.authorizationId === row.stepId &&
+      row.authorization.measurementId === row.measurement.evidenceId && row.authorization.cumulativeStroops === String(requiredCumulativeStroops) &&
+      promptTokens === String(promptIds) && outputTokens === String(outputIds), 'unmatched worker authorization');
+    return paymentCut(row);
+  });
+  requireWorker(isDeepStrictEqual(evidence, { source, channel, steps: trial, trace, payments }), 'substituted worker evidence');
+  return { source, authorizationPauses: payments.length, authorizedStroops: payments.at(-1).cumulativeStroops,
+    observedPhysicalPause: false };
+}
+
 /** The only process factory: the fixed first-party inert wire peer. */
 export function openFixtureWorker(lifetime, f, cpu) {
   return openWorkerHost(lifetime, f, cpu, () =>
@@ -247,8 +278,10 @@ function openWorkerHost(lifetime, f, cpu, connect) {
       requireWorker(isDeepStrictEqual(step, two), 'replaced step scope');
       const authorization = authorize(gate(), two, '20', '15', '35');
       const result = await exchange('release', two, authorization);
-      authorize(gate(), two, '20', '15', '35');
-      return { choice: result.choice, evidence: { source, channel, steps, trace } };
+      const book = gate();
+      authorize(book, two, '20', '15', '35');
+      const payments = [one, two].map(row => paymentCut(boundStep(book, row, 'authorized')));
+      return { choice: result.choice, evidence: { source, channel, steps, trace, payments } };
     }),
     async stop() {
       try { f.service.stop(player); }
