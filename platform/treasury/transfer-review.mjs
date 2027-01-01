@@ -34,18 +34,12 @@ export function openTransferReview({ path, principals, clock }) {
   const journal = openJournal(path);
   const { db, transact } = journal;
   try {
-    // The journal can have several operator connections. Capture the exact
-    // balance cut in the transaction that reserves, not later at review time.
+    // Proposals may be replaced before reservation, including with the same
+    // terms. Pin the exact cut and trusted time on every original publication.
     db.exec(`CREATE TABLE IF NOT EXISTS transfer_selection_v1 (
-      plan_id TEXT PRIMARY KEY REFERENCES leg(plan_id), selection TEXT NOT NULL, reserved_at INTEGER NOT NULL
+      plan_id TEXT PRIMARY KEY REFERENCES leg(plan_id) ON UPDATE CASCADE,
+      selection TEXT NOT NULL, selected_at INTEGER NOT NULL
     ) STRICT;
-    CREATE TRIGGER IF NOT EXISTS transfer_reserve_v1 AFTER UPDATE OF status ON leg
-    WHEN NEW.status = 'reserved' AND OLD.status = 'proposed'
-    BEGIN
-      INSERT INTO transfer_selection_v1
-        SELECT NEW.plan_id, evidence, treasury.at FROM snapshot CROSS JOIN treasury
-        WHERE snapshot.root=NEW.root AND snapshot.leg=NEW.leg;
-    END;
     CREATE TABLE IF NOT EXISTS transfer_retired_v1 (commitment TEXT PRIMARY KEY) STRICT;
     CREATE TRIGGER IF NOT EXISTS transfer_retire_v1 BEFORE UPDATE OF audit ON settlement_input
     BEGIN
@@ -58,13 +52,23 @@ export function openTransferReview({ path, principals, clock }) {
     CREATE TABLE IF NOT EXISTS transfer_identity_v1 (
       coordinate TEXT PRIMARY KEY, plan_id TEXT NOT NULL REFERENCES transfer_review_v1(plan_id)
     ) STRICT;`);
+    for (const [name, event] of [['publish', 'INSERT'], ['replace', 'UPDATE OF plan']]) {
+      db.exec(`CREATE TRIGGER IF NOT EXISTS transfer_${name}_v1 AFTER ${event} ON leg
+        WHEN NEW.status = 'proposed'
+        BEGIN
+          INSERT INTO transfer_selection_v1
+            SELECT NEW.plan_id, evidence, treasury.at FROM snapshot CROSS JOIN treasury
+            WHERE snapshot.root=NEW.root AND snapshot.leg=NEW.leg
+            ON CONFLICT(plan_id) DO UPDATE SET selection=excluded.selection, selected_at=excluded.selected_at;
+        END;`);
+    }
   } catch (error) {
     journal.close();
     throw error;
   }
   const selected = db.prepare(`SELECT l.root, l.leg, l.status, l.plan, l.grant_id, l.dispatch_at, l.envelope,
       p.expires, p.roles, t.stopped, s.observed_at, s.evidence, n.lane,
-      r.terms, cut.selection, cut.reserved_at, r.review_digest, r.observation, r.observed_at AS last_seen
+      r.terms, cut.selection, cut.selected_at, r.review_digest, r.observation, r.observed_at AS last_seen
     FROM leg l JOIN need n ON l.root=n.root JOIN permission p ON p.id=l.grant_id AND p.plan_id=l.plan_id
     JOIN snapshot s ON s.root=l.root AND s.leg=l.leg CROSS JOIN treasury t
     LEFT JOIN transfer_selection_v1 cut ON cut.plan_id=l.plan_id
@@ -106,14 +110,14 @@ export function openTransferReview({ path, principals, clock }) {
     return row;
   }
   // As in the operator, roll back the instruction, never the trusted clock.
-  function instruction(planId, action) {
+  function instruction(action) {
     const result = transact(() => {
       const now = clock();
       insist(time(now) && now >= clockState.get().at, 'Review clock has moved backwards.');
       db.prepare('UPDATE treasury SET at = ? WHERE singleton = 1').run(now);
       db.exec('SAVEPOINT review_action');
       try {
-        return { value: action(load(planId), now) };
+        return { value: action(now) };
       } catch (error) {
         db.exec('ROLLBACK TO review_action');
         return { error };
@@ -129,18 +133,19 @@ export function openTransferReview({ path, principals, clock }) {
   // an approved artifact and lane, not the authenticity of an outside event.
   function bind(actor, terms, reviewDigest) {
     insist(actor === owner, 'Owner approval required.');
-    const pinned = structuredClone(terms);
-    insist(keys(pinned, [...identityFields, 'grantId', 'lane', 'artifactDigest', 'laneDigest', 'selectedAt',
-      'envelopeDigest', 'sourceTx', 'approvalTx', 'provenance']) && digest(pinned) === reviewDigest &&
-      pinned.provenance === 'synthetic' &&
-      [pinned.sourceEpoch, pinned.destinationEpoch].every(id) &&
-      [pinned.artifactDigest, pinned.laneDigest, pinned.envelopeDigest, pinned.sourceTx].every(hash) && time(pinned.selectedAt),
-    'Exact approved transfer identity required.');
-    const { planId } = pinned;
-    return instruction(planId, (row, now) => {
+    return instruction(now => {
+      const pinned = structuredClone(terms);
+      insist(keys(pinned, [...identityFields, 'grantId', 'lane', 'artifactDigest', 'laneDigest', 'selectedAt',
+        'envelopeDigest', 'sourceTx', 'approvalTx', 'provenance']) && digest(pinned) === reviewDigest &&
+        pinned.provenance === 'synthetic' &&
+        [pinned.sourceEpoch, pinned.destinationEpoch].every(id) &&
+        [pinned.artifactDigest, pinned.laneDigest, pinned.envelopeDigest, pinned.sourceTx].every(hash) && time(pinned.selectedAt),
+      'Exact approved transfer identity required.');
+      const { planId } = pinned;
+      const row = load(planId);
       insist(row.root === pinned.operation && row.leg === pinned.direction && row.grant_id === pinned.grantId &&
         row.lane === pinned.lane && row.status === 'reserved' && !row.stopped && !row.terms && now < row.expires &&
-        row.selection === row.evidence && row.observed_at <= pinned.selectedAt && pinned.selectedAt <= row.reserved_at &&
+        row.selection === row.evidence && row.selected_at === pinned.selectedAt &&
         current.get(row.lane, row.root, row.leg, row.observed_at), 'Review must match a current, unspent reservation.');
       const roles = new Set(consent.all(row.grant_id).map(record => record.role));
       insist(JSON.parse(row.roles).every(name => roles.has(name)), 'Missing or withdrawn treasury consent.');
@@ -168,7 +173,8 @@ export function openTransferReview({ path, principals, clock }) {
 
   function observe(actor, planId, reviewDigest, readObservation) {
     insist(actor === observer, 'Independent observer required.');
-    return instruction(planId, (row, now) => {
+    return instruction(now => {
+      const row = load(planId);
       insist(row.envelope && row.terms && row.review_digest === reviewDigest, 'No matching dispatched review.');
       const terms = JSON.parse(row.terms), plan = JSON.parse(row.plan);
       const incoming = readObservation(row, terms, plan);

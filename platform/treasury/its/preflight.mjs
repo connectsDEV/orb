@@ -304,12 +304,11 @@ function checkedSnapshot(review, capture, operation, now, observedAt) {
  * This does not prove historical ancestry across a ledger gap.
  * Both amounts are separately reviewed local units; this does not infer precision, quote conversion,
  * authenticate the receipt provider, prove Hub state, authorize execution, or attest delivery.
- * `now` is the operator's clock in Unix seconds. `observedAt` is an optional earlier cut;
- * captured ledger and block times cannot be later than it.
+ * `now` is the operator's clock in Unix seconds.
  */
-export function verifyItsSnapshot(review, capture, operation, { now = Math.floor(Date.now() / 1000), observedAt = now } = {}) {
+export function verifyItsSnapshot(review, capture, operation, { now = Math.floor(Date.now() / 1000) } = {}) {
   try {
-    const { direction, stellar, sepolia } = checkedSnapshot(review, capture, operation, now, observedAt);
+    const { direction, stellar, sepolia } = checkedSnapshot(review, capture, operation, now, now);
     return { status: 'verified-deployment-snapshot', tokenId: review.stellar.tokenId, direction,
       stellar: { ledger: stellar.sequence, hash: stellar.hash, flowLimit: stellar.limit.toString() },
       sepolia: { block: sepolia.number, hash: sepolia.hash, flowLimit: sepolia.limit.toString() } };

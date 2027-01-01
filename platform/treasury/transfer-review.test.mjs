@@ -179,6 +179,43 @@ test('a receipt cannot reuse an earlier lane’s dispatch or simulated approval 
   assert.deepEqual(b.observe(b.pending), b.pending);
 });
 
+test('replacement proposals pin their actual publication time, not observation or reservation time', t => {
+  const f = fixture(t);
+  const request = { obligation: 'fresh-time', lane: 'its', direction: 'forward' };
+  const at = f.now;
+  f.host.observe(f.roles.observer, snapshot('its', request.obligation, at));
+  f.host.propose(f.roles.proposer, request);
+  f.now++;
+  const plan = f.host.propose(f.roles.proposer, request);
+  const { operation, planId, direction } = plan;
+  const grantId = 'new-offer';
+  f.host.grant(f.roles.owner, { id: grantId, planId, project: PROJECT, exercise: EXERCISE, artifact: ARTIFACT,
+    issuedAt: f.now, expiresAt: f.now + 60_000, fixtureEndsAt: at + 300_000 });
+  for (const role of consentRoles(plan)) f.host.consent(f.roles[role], grantId, planId);
+  f.now++;
+  f.host.reserve(f.roles.operator, planId, grantId);
+  f.reopen();
+  const bindAt = selectedAt => {
+    const terms = { operation, planId, direction, grantId, lane: 'its', sourceEpoch: plan.source.epoch,
+      destinationEpoch: plan.target.epoch, provenance: 'synthetic', sourceTx: digest('source'), approvalTx: null,
+      artifactDigest: digest('artifact'), laneDigest: digest('lane'), envelopeDigest: digest('review'), selectedAt };
+    return f.review.bind(f.roles.owner, terms, digest(terms));
+  };
+  assert.throws(() => bindAt(at), /reservation/);
+  assert.throws(() => bindAt(f.now), /reservation/);
+  assert.equal(bindAt(at + 1).state, 'bound');
+});
+
+test('a rejected owner pin retains the time even when it is invalid before lookup', t => {
+  const f = fixture(t);
+  const cut = prepare(f, 'its');
+  f.now += 60_000;
+  assert.throws(() => f.review.bind(f.roles.owner, cut.terms, digest('wrong')), /approved/);
+  f.reopen();
+  f.now--;
+  assert.throws(cut.bind, /backwards/);
+});
+
 test('unknown plan refusals retain the trusted clock after restart', t => {
   const f = fixture(t);
   const cut = prepare(f, 'its');

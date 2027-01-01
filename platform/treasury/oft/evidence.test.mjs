@@ -137,11 +137,11 @@ function reviewed(selections, records = selections.map(selection => capture(sele
 test('journal OFT evidence must preserve the published selection, dispatch chronology, and pending source', t => {
   const f = journal(t);
   const { roles, host } = f;
-  const selected = publish(f, 'evidence-attachment');
-  const record = exactSend(selected);
-  const completed = reviewed([selected], [record]);
   const book = openTransferReview({ path: f.path, principals: roles, clock: () => f.now });
   try {
+    const selected = publish(f, 'evidence-attachment');
+    const record = exactSend(selected);
+    const completed = reviewed([selected], [record]);
     const { planId, grantId, pin } = bindOft(f, book, selected, completed.review, record);
     const attach = ({ review, encoded }) => book.observeOft(roles.observer, planId, pin, review, encoded);
     f.now += 50;
@@ -205,6 +205,7 @@ test('journal OFT evidence must preserve the published selection, dispatch chron
 test('journal OFT rejects an owner-pinned capture for a substituted destination account', t => {
   const f = journal(t);
   const { host, roles } = f;
+  const book = openTransferReview({ path: f.path, principals: roles, clock: () => f.now });
   const selected = publish(f, 'evidence-substituted-recipient');
   const record = exactSend(selected);
   const replacement = evm('64');
@@ -219,7 +220,6 @@ test('journal OFT rejects an owner-pinned capture for a substituted destination 
     proposal: selected.proposal, selectedAt: selected.selectedAt,
   }).status, 'observed');
 
-  const book = openTransferReview({ path: f.path, principals: roles, clock: () => f.now });
   try {
     const { planId, grantId, pin } = bindOft(f, book, selected, review, record);
     host.dispatch(roles.operator, planId, grantId);
@@ -333,11 +333,11 @@ test('the same published scope supports a separately linked reverse encoding, no
 test('journal reverse OFT evidence requires the observed and credited original publication and receipt', t => {
   const f = journal(t);
   const { host, roles } = f;
-  const original = publish(f, 'evidence-return');
-  const forward = exactSend(original);
-  const forwardCut = reviewed([original], [forward]);
   const book = openTransferReview({ path: f.path, principals: roles, clock: () => f.now });
   try {
+    const original = publish(f, 'evidence-return');
+    const forward = exactSend(original);
+    const forwardCut = reviewed([original], [forward]);
     const bound = bindOft(f, book, original, forwardCut.review, forward);
     const dispatched = host.dispatch(roles.operator, bound.planId, bound.grantId);
     f.now += 1000;
