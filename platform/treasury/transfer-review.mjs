@@ -1,0 +1,160 @@
+import { isDeepStrictEqual as same } from 'node:util';
+import { openJournal } from './store.mjs';
+import { digest, id, insist, keys, proposalFor, time } from './policy.mjs';
+import { readOftObservation } from './oft/evidence.mjs';
+
+const hash = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value) && !/^0+$/.test(value);
+const identityFields = ['operation', 'direction', 'planId', 'sourceEpoch', 'destinationEpoch'];
+const identity = terms => Object.fromEntries(identityFields.map(field => [field, terms[field]]));
+const inert = { externallyVerified: false, transferPass: false };
+
+// This is an evidence attachment to the original private operator journal.
+// No signing, transport, grant creation, simulated transaction or balance writes.
+export function openTransferReview({ path, principals, clock }) {
+  const { owner, observer, auditor } = principals;
+  const actors = [owner, observer, auditor];
+  insist(actors.every(actor => actor && typeof actor === 'object') && new Set(actors).size === actors.length &&
+    typeof clock === 'function', 'Distinct review roles and trusted clock required.');
+  const journal = openJournal(path);
+  const { db, transact } = journal;
+  try {
+    db.exec(`CREATE TABLE IF NOT EXISTS transfer_review_v1 (
+      plan_id TEXT PRIMARY KEY REFERENCES leg(plan_id), review_digest TEXT NOT NULL UNIQUE,
+      terms TEXT NOT NULL, selection TEXT NOT NULL, observation TEXT, observed_at INTEGER
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS transfer_identity_v1 (
+      coordinate TEXT PRIMARY KEY, plan_id TEXT NOT NULL REFERENCES transfer_review_v1(plan_id)
+    ) STRICT;`);
+  } catch (error) {
+    journal.close();
+    throw error;
+  }
+  const selected = db.prepare(`SELECT l.root, l.leg, l.status, l.plan, l.grant_id, l.dispatch_at, l.envelope,
+      p.expires, p.roles, t.at, t.stopped, s.observed_at, s.evidence, n.lane,
+      r.terms, r.selection, r.review_digest, r.observation, r.observed_at AS last_seen
+    FROM leg l JOIN need n ON l.root=n.root JOIN permission p ON p.id=l.grant_id AND p.plan_id=l.plan_id
+    JOIN snapshot s ON s.root=l.root AND s.leg=l.leg CROSS JOIN treasury t
+    LEFT JOIN transfer_review_v1 r ON r.plan_id=l.plan_id WHERE l.plan_id=?`);
+  const consent = db.prepare('SELECT role FROM consent WHERE permission = ? AND withdrawn = 0');
+  const current = db.prepare(`SELECT 1 FROM lane_observation o WHERE lane=? AND root=? AND leg=? AND ambiguous=0
+    AND NOT EXISTS (SELECT 1 FROM lane_refusal f WHERE f.lane=o.lane AND f.at >= ?)`);
+  const claim = db.prepare('INSERT OR IGNORE INTO transfer_identity_v1 VALUES (?,?)');
+  const used = db.prepare('SELECT plan_id FROM transfer_identity_v1 WHERE coordinate=?');
+  const reserveCoordinate = (planId, ...parts) => {
+    const key = JSON.stringify(parts);
+    claim.run(key, planId);
+    insist(used.get(key).plan_id === planId, 'Transfer identity already belongs to another operation.');
+  };
+
+  function load(planId) {
+    const row = hash(planId) && selected.get(planId);
+    insist(row && !['proposed','cancelled'].includes(row.status), 'Original treasury reservation required.');
+    return row;
+  }
+  function evidenceClock(row) {
+    const now = clock();
+    insist(time(now) && now >= row.at && now >= (row.last_seen ?? 0), 'Review clock has moved backwards.');
+    db.prepare('UPDATE treasury SET at = ? WHERE singleton = 1').run(now);
+    return now;
+  }
+
+  // The owner authenticates the review bytes independently. Hashes identify
+  // an approved artifact and lane, not the authenticity of an outside event.
+  function bind(actor, terms, reviewDigest) {
+    insist(actor === owner, 'Owner approval required.');
+    const pinned = structuredClone(terms);
+    insist(keys(pinned, [...identityFields, 'grantId', 'lane', 'artifactDigest', 'laneDigest', 'selectedAt',
+      'envelopeDigest', 'sourceTx', 'approvalTx', 'provenance']) && digest(pinned) === reviewDigest &&
+      ['synthetic', 'external-assertions'].includes(pinned.provenance) &&
+      [pinned.sourceEpoch, pinned.destinationEpoch].every(id) &&
+      [pinned.artifactDigest, pinned.laneDigest, pinned.envelopeDigest, pinned.sourceTx].every(hash) && time(pinned.selectedAt),
+    'Exact approved transfer identity required.');
+    const { planId } = pinned;
+    return transact(() => {
+      const row = load(planId);
+      const now = evidenceClock(row);
+      insist(row.root === pinned.operation && row.leg === pinned.direction && row.grant_id === pinned.grantId &&
+        row.lane === pinned.lane && row.status === 'reserved' && !row.stopped && !row.terms && now < row.expires &&
+        row.observed_at <= pinned.selectedAt && pinned.selectedAt <= now &&
+        current.get(row.lane, row.root, row.leg, row.observed_at), 'Review must match a current, unspent reservation.');
+      const roles = new Set(consent.all(row.grant_id).map(record => record.role));
+      insist(JSON.parse(row.roles).every(name => roles.has(name)), 'Missing or withdrawn treasury consent.');
+      const plan = JSON.parse(row.plan);
+      const available = proposalFor(JSON.parse(row.evidence), now);
+      insist(same(plan, { ...available, artifact: plan.artifact, exercise: plan.exercise,
+        project: plan.project, operation: row.root }) && digest(journal.id, plan) === planId,
+      'Selection has been superseded or is no longer ready.');
+      const approval = plan.fees.find(fee => fee.kind.endsWith('-approval'));
+      insist(approval && approval.max !== '0'
+        ? hash(pinned.approvalTx) && pinned.approvalTx !== pinned.sourceTx
+        : pinned.approvalTx === null, 'Unexpected or missing approval transaction.');
+      db.prepare('INSERT INTO transfer_review_v1 (plan_id,review_digest,terms,selection) VALUES(?,?,?,?)')
+        .run(planId, reviewDigest, JSON.stringify(pinned), row.evidence);
+      reserveCoordinate(planId, 'envelope', pinned.envelopeDigest);
+      reserveCoordinate(planId, 'transaction', plan.source.network, pinned.sourceEpoch, pinned.sourceTx);
+      if (pinned.approvalTx) reserveCoordinate(planId, 'transaction', plan.source.network, pinned.sourceEpoch, pinned.approvalTx);
+      return { planId, reviewDigest, state: 'bound', ...inert };
+    });
+  }
+
+  function observe(actor, planId, reviewDigest, observation) {
+    insist(actor === observer, 'Independent observer required.');
+    const incoming = structuredClone(observation);
+    return transact(() => {
+      const row = load(planId);
+      insist(row.envelope && row.terms && row.review_digest === reviewDigest, 'No matching dispatched review.');
+      const now = evidenceClock(row), terms = JSON.parse(row.terms), plan = JSON.parse(row.plan);
+      const envelope = JSON.parse(row.envelope);
+      const prior = row.observation && JSON.parse(row.observation);
+      insist(keys(incoming, [...identityFields, 'sourceTx', 'packetId', 'destinationTx', 'status', 'evidenceDigest',
+        'provenance', 'externallyVerified', 'transferPass']) && same(identity(incoming), identity(terms)) &&
+        incoming.provenance === terms.provenance && incoming.sourceTx === terms.sourceTx && hash(incoming.packetId) &&
+        hash(incoming.evidenceDigest) && incoming.externallyVerified === false && incoming.transferPass === false &&
+        ['observed', 'pending', 'held'].includes(incoming.status) &&
+        (incoming.status === 'pending' ? incoming.destinationTx === null : hash(incoming.destinationTx)) &&
+        incoming.sourceTx !== envelope.sourceTx && incoming.packetId !== envelope.message &&
+        incoming.destinationTx !== envelope.destinationTx, 'Substituted or simulated transfer coordinates.');
+      if (prior && same(prior, incoming)) return prior;
+      insist(!prior || (prior.status === 'pending' && incoming.status !== 'pending' && prior.packetId === incoming.packetId &&
+        prior.evidenceDigest !== incoming.evidenceDigest && now > row.last_seen), 'Changed previously observed evidence.');
+      reserveCoordinate(planId, 'packet', row.lane, terms.sourceEpoch, incoming.packetId);
+      reserveCoordinate(planId, 'capture', incoming.evidenceDigest);
+      if (incoming.destinationTx) reserveCoordinate(planId, 'transaction', plan.target.network, terms.destinationEpoch, incoming.destinationTx);
+      db.prepare('UPDATE transfer_review_v1 SET observation=?, observed_at=? WHERE plan_id=?')
+        .run(JSON.stringify(incoming), now, planId);
+      return incoming;
+    });
+  }
+
+  function observeOft(actor, planId, reviewDigest, review, bytes) {
+    insist(actor === observer, 'Independent observer required.');
+    const row = load(planId);
+    insist(row.terms && row.lane === 'oft' && row.review_digest === reviewDigest, 'No matching OFT reservation.');
+    const terms = JSON.parse(row.terms);
+    insist(digest(review.networks, review.channels) === terms.laneDigest, 'Unreviewed OFT path.');
+    const selection = { proposal: { ...JSON.parse(row.plan), planId }, selectedAt: terms.selectedAt };
+    const publication = review.selections?.at(-1);
+    insist(publication && same(publication.snapshot, JSON.parse(row.selection)), 'Changed OFT snapshot.');
+    if (row.leg === 'reverse') {
+      const original = db.prepare("SELECT plan_id FROM leg WHERE root=? AND leg='forward' AND status='credited'").get(row.root);
+      insist(original && review.selections[0].proposal.planId === original.plan_id, 'Original OFT selection missing.');
+    }
+    return observe(actor, planId, reviewDigest, readOftObservation(review, bytes, selection));
+  }
+
+  function inspect(actor, planId, reviewDigest) {
+    insist(actor === auditor, 'Independent auditor required.');
+    const row = load(planId);
+    insist(row.terms && row.review_digest === reviewDigest, 'No matching review.');
+    return { operation: row.root, direction: row.leg, lane: row.lane, planId, reviewDigest, terms: JSON.parse(row.terms),
+      journalStatus: row.status, evidence: row.observation && JSON.parse(row.observation), ...inert };
+  }
+
+  return Object.freeze({ bind, observeOft, inspect, close: journal.close,
+    observeReference(actor, planId, reviewDigest, observation) {
+      insist(actor === observer, 'Independent observer required.');
+      const row = load(planId);
+      insist(row.lane !== 'oft', 'OFT requires its pinned packet and balance reader.');
+      return observe(actor, planId, reviewDigest, observation);
+    } });
+}

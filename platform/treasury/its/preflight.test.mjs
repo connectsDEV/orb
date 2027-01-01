@@ -1,8 +1,13 @@
 import { strict as assert } from 'node:assert';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
-import { verifyItsSnapshot } from './preflight.mjs';
+import { ARTIFACT, EXERCISE, PROJECT } from '../index.mjs';
+import { consentRoles, journalFixture, snapshot } from '../rehearsal-fixtures.mjs';
+import { observeItsPreflight, verifyItsSnapshot } from './preflight.mjs';
 
 const { Address, Networks, StrKey, nativeToScVal, xdr } =
   createRequire(new URL('../../../tools/stellar/package.json', import.meta.url))('@stellar/stellar-sdk');
@@ -41,21 +46,24 @@ function map(values, key = sym) {
   return Object.keys(values).sort().map(name => new xdr.ScMapEntry({ key: key(name), val: values[name] }));
 }
 
-function fixture({ observedWasm, reviewedWasm, stellarService, observedStellarChain, trustedChain, stellarLimit = 100n,
-  stellarOut = 20n, sepoliaLimit = 1000n, sepoliaIn = 150n, stellarAt = now - 5, sepoliaAt = now - 8,
+function fixture({ observedWasm, reviewedWasm, stellarService, observedStellarChain, trustedChain,
+  offline = false, stellarLimit = offline ? 100_000_000n : 100n, stellarOut = 20n,
+  sepoliaLimit = offline ? 100_000_000n : 1000n, sepoliaIn = 150n, stellarAt = now - 5, sepoliaAt = now - 8,
   resetSequence = minLedger, wrongPredecessor = false } = {}) {
   const reset = header(resetSequence, now - 10_000);
   const latest = header(ledger, stellarAt, wrongPredecessor ? '17'.repeat(32) : reset.hash);
-  const review = { operatorKind: 'stellar-js-sdk', abi: 'axelar-its-v2.1.1', expiresAt: now + 30,
+  const review = { operatorKind: 'stellar-js-sdk', abi: 'axelar-its-v2.1.1', expiresAt: now + (offline ? 600 : 30),
     hub: `axelar1${'q'.repeat(38)}`,
-    stellar: { chain: 'stellar-2026-q1-2', service: stellarService ?? contract(1), gateway: contract(2),
+    stellar: { chain: offline ? 'stellar-its-fixture' : 'stellar-2026-q1-2',
+      service: stellarService ?? contract(1), gateway: contract(2),
       token: contract(3), manager: contract(4), managerType: 2, tokenId, endpoint: 'https://stellar.example/rpc',
       wasmSha256: reviewedWasm ?? sha256(rawWasm), reset: { sequence: resetSequence, hash: reset.hash },
-      flowLimit: '100', maxAmount: '9' },
+      flowLimit: offline ? '100000000' : '100', maxAmount: offline ? '10000000' : '9' },
     sepolia: { chain: 'ethereum-sepolia', service: addr('11'), implementation: addr('22'), gateway: addr('33'),
       token: addr('44'), manager: addr('55'), managerType: 4, tokenId, endpoint: 'https://sepolia.example/rpc',
       proxyCodeSha256: sha256(Buffer.from('6001', 'hex')), implementationCodeSha256: sha256(Buffer.from('6002', 'hex')),
-      tokenCodeSha256: sha256(Buffer.from('6003', 'hex')), flowLimit: '1000', maxAmount: '90' } };
+      tokenCodeSha256: sha256(Buffer.from('6003', 'hex')), flowLimit: offline ? '100000000' : '1000',
+      maxAmount: offline ? '10000000' : '90' } };
   const { stellar: s, sepolia: e } = review;
   let id = 0;
   const rpc = (method, params, result) => ({
@@ -255,4 +263,113 @@ test('cannot turn missing, unbounded, changed, exhausted or stale flow observati
   held(fixture({ stellarAt: now - 301 }), 'stale-its-stellar-ledger');
   held(fixture({ sepoliaAt: now + 1 }), 'stale-its-sepolia-block');
   held(fixture(), 'its-operation-outside-review', { ...operation, stellarAmount: '10' });
+});
+
+const nowMs = now * 1000;
+const request = { obligation: 'its-reserve-shortfall', lane: 'its', direction: 'forward' };
+const itsSnapshot = (at, changes) => snapshot('its', request.obligation, at, changes);
+
+function book(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'bagle-its-observer-'));
+  const f = journalFixture(join(dir, 'treasury.db'));
+  f.now = nowMs;
+  t.after(() => {
+    f.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return f;
+}
+
+function offlineCapture(at, options, reviewChanges) {
+  const { review, capture } = fixture({ ...options, offline: true });
+  review.source = 'local-fixture';
+  reviewChanges?.(review);
+  const reviewDigest = sha256(JSON.stringify(review));
+  return { review, reviewDigest, capture: { ...capture, source: 'local-fixture', at, reviewDigest } };
+}
+
+const publish = (f, state, evidence, clock = f.now) => observeItsPreflight(f.host, f.roles.observer, state, evidence, clock);
+
+test('a held ITS publication fences a previously reserved synthetic action across restart', t => {
+  const f = book(t);
+  const initial = itsSnapshot(f.now);
+  const first = offlineCapture(f.now);
+  const result = publish(f, initial, first);
+  assert.equal(result.synthetic, true);
+  assert.equal(result.ready, true);
+  const plan = f.host.propose(f.roles.proposer, request);
+  assert.deepEqual([plan.operation, plan.debit, plan.credit], [result.operation, '10000000', '10000000']);
+  const grant = 'its-initial';
+  f.host.grant(f.roles.owner, { id: grant, project: PROJECT, exercise: EXERCISE, artifact: ARTIFACT,
+    planId: plan.planId, issuedAt: f.now, expiresAt: f.now + 60_000, fixtureEndsAt: initial.dueAt });
+  for (const role of consentRoles(plan)) f.host.consent(f.roles[role], grant, plan.planId);
+  f.host.reserve(f.roles.operator, plan.planId, grant);
+  f.now += 1;
+  const broken = offlineCapture(f.now, { observedWasm: 'f1'.repeat(32) });
+  const held = publish(f, itsSnapshot(f.now, { dueAt: initial.dueAt }), broken);
+  assert.deepEqual(held, { status: 'held', synthetic: true, ready: false, reason: 'its-stellar-service-wasm-mismatch' });
+  f.open();
+  // An older valid capture cannot clear the refusal, even with the exact original grant.
+  publish(f, initial, first);
+  assert.throws(() => f.host.dispatch(f.roles.operator, plan.planId, grant), /no longer matches/);
+  assert.deepEqual(f.host.status(f.roles.auditor, plan.operation).legs, [{ leg: 'forward', status: 'reserved' }]);
+});
+
+test('ITS refuses substituted origins, anchors, digests, and subunits without affecting OFT', t => {
+  const f = book(t);
+  const oft = snapshot('oft', 'other-lane', f.now);
+  f.host.observe(f.roles.observer, oft);
+  const other = { obligation: oft.obligation, lane: 'oft', direction: 'forward' };
+  const otherPlan = f.host.propose(f.roles.proposer, other);
+  const state = itsSnapshot(f.now);
+  assert.throws(() => publish(f, oft, offlineCapture(f.now)), /exact controlled ITS direction/);
+  const altered = offlineCapture(f.now);
+  altered.review.stellar.maxAmount = '11000000';
+  const wrongOrigin = offlineCapture(f.now);
+  wrongOrigin.capture.source = 'exported-testnet-rpc';
+  const wrongAnchor = offlineCapture(f.now);
+  wrongAnchor.capture.stellar.resetHeaderXdr = header(minLedger, now - 20_000).encoded;
+  const foreign = offlineCapture(f.now, {
+    stellarService: 'CC7LAC4S7KAPIM26WKWFSOXWLNLSG7EXTC2EVY2H2UPKSTX3Z2A7M5YP',
+  });
+  const wrongRoute = { ...state, source: { ...state.source, unit: '9999999' } };
+  const tooSmall = offlineCapture(f.now, {}, review => { review.sepolia.maxAmount = '9999999'; });
+  for (const [candidate, evidence, reason] of [
+    [state, altered, 'its-review-digest-mismatch'],
+    [state, wrongOrigin, 'unapproved-its-fixture-origin'],
+    [state, wrongAnchor, 'its-stellar-reset-mismatch'],
+    [state, foreign, 'unapproved-its-fixture-origin'],
+    [wrongRoute, offlineCapture(f.now), 'its-fixture-route-mismatch'],
+    [state, tooSmall, 'its-operation-outside-review'],
+  ]) assert.equal(publish(f, candidate, evidence).reason, reason);
+  assert.throws(() => f.host.propose(f.roles.proposer, request), /No independent evidence/);
+  assert.equal(f.host.propose(f.roles.proposer, other).planId, otherPlan.planId);
+  f.now += 1;
+  const fresh = itsSnapshot(f.now);
+  const evidence = offlineCapture(f.now);
+  publish(f, fresh, evidence);
+  assert.throws(() => publish(f, { ...fresh, direction: 'outbound' }, evidence), /exact controlled ITS direction/);
+  assert.throws(() => publish(f, { ...oft, at: f.now }, evidence), /exact controlled ITS direction/);
+  assert.equal(f.host.propose(f.roles.proposer, request).status, 'proposed');
+});
+
+test('an expired or delayed ITS cut cannot be made current by relabeling it', t => {
+  const f = book(t);
+  const state = itsSnapshot(f.now);
+  const first = offlineCapture(f.now);
+  const approved = publish(f, state, first);
+  f.now += 1;
+  const newer = itsSnapshot(f.now);
+  assert.equal(publish(f, newer, first).reason, 'invalid-its-observation-time');
+  assert.deepEqual(f.host.propose(f.roles.proposer, request), { status: 'abstain', reason: 'failed-preflight' });
+  assert.equal(publish(f, newer, offlineCapture(f.now), f.now - 1).reason, 'invalid-its-observation-time');
+  assert.equal(publish(f, newer, offlineCapture(f.now, {}, review => { review.expiresAt = now; })).reason,
+    'its-review-expired-or-outlasted');
+  assert.equal(publish(f, newer, offlineCapture(f.now, {}, review => { review.expiresAt = now + 1; })).reason,
+    'its-review-expired-or-outlasted');
+  assert.equal(publish(f, newer, offlineCapture(f.now, { stellarAt: now - 301 })).reason, 'stale-its-stellar-ledger');
+  f.now += 1;
+  const fresh = publish(f, itsSnapshot(f.now), offlineCapture(f.now));
+  assert.equal(fresh.operation, approved.operation);
+  assert.equal(f.host.propose(f.roles.proposer, request).status, 'proposed');
 });

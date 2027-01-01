@@ -69,6 +69,7 @@ platform/tenants/README.md platform/tenants/index.mjs platform/tenants/tenants.t
 platform/treasury/award/preflight.test.mjs platform/treasury/cctp/preflight.test.mjs platform/treasury/its/its.test.mjs platform/treasury/oft/preflight.test.mjs
 platform/treasury/its/preflight.mjs platform/treasury/its/preflight.test.mjs
 platform/treasury/oft/evidence.mjs platform/treasury/oft/evidence.test.mjs
+platform/treasury/transfer-review.mjs platform/treasury/transfer-review.test.mjs
 platform/wallet/browser.mjs platform/wallet/capture.mjs platform/wallet/check-artifacts.mjs platform/wallet/client.mjs platform/wallet/index.html platform/wallet/snapshot-events.mjs platform/wallet/wallet.test.mjs
 platform/wallet/operator.mjs platform/wallet/operator.test.mjs
 platform/wallet/lab/identity.mjs platform/wallet/lab/profile.mjs platform/wallet/lab/prove.mjs platform/wallet/lab/lifecycle.rs

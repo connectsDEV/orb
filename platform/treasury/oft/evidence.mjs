@@ -266,3 +266,23 @@ export function inspectOftCut(review, captureBytes) {
   return { provenance: review.provenance, captureSha256: review.captureSha256, externallyVerified: false,
     transferPass: false, transfers };
 }
+
+/**
+ * Project a checked cut onto an independently supplied journal publication ({ proposal, selectedAt }).
+ * A return can include its linked original leg, but a later leg cannot stand in for the selected one.
+ */
+export function readOftObservation(review, captureBytes, selection) {
+  const { provenance, captureSha256: evidenceDigest, externallyVerified, transferPass, transfers } =
+    inspectOftCut(review, captureBytes);
+  const { proposal, selectedAt } = review.selections.at(-1);
+  const { operation, direction, planId, guid: packetId, source, destination, status } = transfers.at(-1);
+  insist(keys(selection, ['proposal', 'selectedAt']) && same(selection.proposal, proposal) &&
+    selection.selectedAt === selectedAt && proposal.planId === planId &&
+    transfers.length === (direction === 'forward' ? 1 : 2),
+  'OFT observation requires the exact selected journal publication with no later or replacement leg.');
+
+  return { operation, direction, planId, sourceEpoch: review.networks[proposal.source.network].epoch,
+    destinationEpoch: review.networks[proposal.target.network].epoch, sourceTx: source.txHash, packetId,
+    destinationTx: destination?.txHash ?? null, status: destination === null ? 'pending' : status === 'linked' ? 'observed' : 'held',
+    evidenceDigest, provenance, externallyVerified, transferPass };
+}

@@ -6,9 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ARTIFACT, EXERCISE, PROJECT } from '../index.mjs';
-import { DAY } from '../policy.mjs';
+import { DAY, digest } from '../policy.mjs';
+import { openTransferReview } from '../transfer-review.mjs';
 import { consentRoles, journalFixture, oftQuote, receipts, snapshot } from '../rehearsal-fixtures.mjs';
-import { inspectOftCut } from './evidence.mjs';
+import { inspectOftCut, readOftObservation } from './evidence.mjs';
 import { controlledOftPair, observeOftPreflight } from './preflight.mjs';
 
 const { Asset, Networks, StrKey } = createRequire(new URL('../../../kit/package.json', import.meta.url))('@stellar/stellar-sdk/base');
@@ -108,9 +109,55 @@ function reviewed(selections, records = selections.map(selection => capture(sele
     selections } };
 }
 
+test('only the original published journal selection can link a reviewed OFT capture', t => {
+  const f = journal(t);
+  const { roles, host, now } = f;
+  const selected = publish(f, 'evidence-attachment');
+  const { review, encoded } = reviewed([selected]);
+  const { planId, operation, direction } = selected.proposal;
+  const grantId = 'review-operation';
+  host.grant(roles.owner, { id: grantId, planId, project: PROJECT, exercise: EXERCISE, artifact: ARTIFACT,
+    issuedAt: now, expiresAt: now + 60_000, fixtureEndsAt: now + 300_000 });
+  for (const role of consentRoles(selected.proposal)) host.consent(roles[role], grantId, planId);
+  host.reserve(roles.operator, planId, grantId);
+  const book = openTransferReview({ path: f.path, principals: roles, clock: () => f.now });
+  try {
+    const terms = { planId, operation, direction, grantId, lane: 'oft', provenance: 'synthetic',
+      artifactDigest: h('61'), envelopeDigest: h('62'), laneDigest: digest(review.networks, review.channels),
+      sourceTx: h('10'), sourceEpoch: networks.stellar.epoch, destinationEpoch: networks.sepolia.epoch,
+      selectedAt: now, approvalTx: null };
+    const pin = digest(terms);
+    book.bind(roles.owner, terms, pin);
+    host.dispatch(roles.operator, planId, grantId);
+    f.now += 1000;
+    const later = snapshot('oft', selected.snapshot.obligation, f.now);
+    host.observe(roles.observer, later);
+    const attach = current => book.observeOft(roles.observer, planId, pin, current, encoded);
+    const other = structuredClone(review);
+    other.channels.forward.options = '000301';
+    assert.throws(() => attach(other), /Unreviewed OFT path/);
+    const substituted = structuredClone(review);
+    substituted.selections[0].snapshot.sourceAvailable = '90000000';
+    assert.throws(() => attach(substituted), /Changed OFT snapshot/);
+    const observation = attach(review);
+    assert.equal(observation.packetId, h('ab'));
+    assert.equal(observation.destinationTx, h('30'));
+    assert.throws(() => book.observeReference(roles.observer, planId, pin, observation), /OFT requires/);
+    const report = book.inspect(roles.auditor, planId, pin);
+    assert.deepEqual(report.evidence, observation);
+    assert.equal(report.transferPass, false);
+    assert.equal(report.journalStatus, 'unknown');
+  } finally { book.close(); }
+});
+
 function inspect(selections, records) {
   const { review, encoded } = reviewed(selections, records);
   return inspectOftCut(review, encoded);
+}
+
+function observe({ proposal, selectedAt }, selections, records) {
+  const { review, encoded } = reviewed(selections, records);
+  return readOftObservation(review, encoded, { proposal, selectedAt });
 }
 
 function swapDestinationEventIndices({ destination: { packetDelivered, oftReceived } }) {
@@ -138,6 +185,29 @@ test('published reserve selection joins a pinned standard packet without conferr
   assert.equal(transfer.fees['stellar-messaging'], '111');
 });
 
+test('observation binds the current journal publication and separates the two network identities', t => {
+  const selected = publish(journal(t), 'shortfall');
+  const { proposal, selectedAt } = selected;
+  const { review, encoded } = reviewed([structuredClone(selected)]);
+  assert.deepEqual(readOftObservation(review, encoded, { proposal, selectedAt }), {
+    operation: proposal.operation, direction: 'forward', planId: proposal.planId,
+    sourceEpoch: 'synthetic-stellar-cut', destinationEpoch: 'synthetic-sepolia-cut',
+    sourceTx: h('10'), packetId: h('ab'), destinationTx: h('30'), status: 'observed',
+    evidenceDigest: review.captureSha256, provenance: 'synthetic', externallyVerified: false, transferPass: false,
+  });
+  assert.throws(() => readOftObservation(review, encoded, { proposal, selectedAt: selectedAt + 1 }), /journal publication/);
+});
+
+test('observation rejects a replacement publication for the same operation', t => {
+  const f = journal(t);
+  const original = publish(f, 'shortfall');
+  f.now += 1000;
+  const replacement = publish(f, 'shortfall');
+  assert.equal(replacement.proposal.operation, original.proposal.operation);
+  assert.notEqual(replacement.proposal.planId, original.proposal.planId);
+  assert.throws(() => observe(original, [replacement]), /journal publication/);
+});
+
 test('the same published scope supports a separately linked reverse encoding, not a retry', t => {
   const f = journal(t);
   const original = publish(f, 'shortfall');
@@ -156,12 +226,23 @@ test('the same published scope supports a separately linked reverse encoding, no
   assert.equal(result.transfers[1].sourceDebit, '1000000000000000000');
   assert.equal(result.transfers[1].usableCredit, '10000000');
   assert.equal(result.transfers[1].operation, result.transfers[0].operation);
-  assert.throws(() => inspect([returned], [reverse]), /earlier linked original credit/);
+  const observation = observe(returned, [original, returned], [forward, reverse]);
+  assert.deepEqual({ operation: observation.operation, direction: observation.direction, planId: observation.planId,
+    sourceEpoch: observation.sourceEpoch, destinationEpoch: observation.destinationEpoch, sourceTx: observation.sourceTx,
+    packetId: observation.packetId, destinationTx: observation.destinationTx, status: observation.status }, {
+    operation: original.proposal.operation, direction: 'reverse', planId: returned.proposal.planId,
+    sourceEpoch: 'synthetic-sepolia-cut', destinationEpoch: 'synthetic-stellar-cut',
+    sourceTx: h('50'), packetId: h('cd'), destinationTx: h('70'), status: 'observed',
+  });
+  assert.throws(() => observe(original, [original, returned], [forward, reverse]), /journal publication/);
+  assert.throws(() => observe(returned, [returned, original], [forward, reverse]), /journal publication/);
+  assert.throws(() => observe(returned, [original, returned], [reverse, forward]), /earlier linked original credit/);
+  assert.throws(() => observe(returned, [returned], [reverse]), /earlier linked original credit/);
   const wrongStellarOrder = structuredClone(reverse);
   swapDestinationEventIndices(wrongStellarOrder);
-  assert.throws(() => inspect([original, returned], [forward, wrongStellarOrder]), /event order/);
+  assert.throws(() => observe(returned, [original, returned], [forward, wrongStellarOrder]), /event order/);
   forward.destination = null;
-  assert.throws(() => inspect([original, returned], [forward, reverse]), /earlier linked original credit/);
+  assert.throws(() => observe(returned, [original, returned], [forward, reverse]), /earlier linked original credit/);
 });
 
 test('export pin covers original bytes and synthetic provenance cannot be relabeled', t => {
@@ -202,7 +283,15 @@ test('a covered reserve can publish only abstention, not accept a substitute cap
 test('valid delivery without a corroborated usable credit holds', t => {
   const selected = publish(journal(t), 'shortfall');
   const record = capture(selected);
-  assert.equal(inspect([selected], [{ ...record, destination: null }]).transfers[0].reason, 'no-destination-evidence');
+  const pending = { ...record, destination: null };
+  assert.equal(inspect([selected], [pending]).transfers[0].reason, 'no-destination-evidence');
+  const waiting = observe(selected, [selected], [pending]);
+  assert.equal(waiting.status, 'pending');
+  assert.equal(waiting.sourceTx, h('10'));
+  assert.equal(waiting.packetId, h('ab'));
+  assert.equal(waiting.destinationEpoch, 'synthetic-sepolia-cut');
+  assert.equal(waiting.destinationTx, null);
+  assert.equal(waiting.transferPass, false);
   const noCredit = structuredClone(record);
   const token = noCredit.destination.token;
   token.after = token.before;
@@ -211,6 +300,12 @@ test('valid delivery without a corroborated usable credit holds', t => {
   assert.equal(inspect([selected], [noCredit]).transfers[0].reason, 'delivered-without-oft-credit');
   record.destination.token.usableAfter = record.destination.token.usableBefore;
   assert.equal(inspect([selected], [record]).transfers[0].reason, 'destination-credit-not-fully-usable');
+  for (const unusable of [noCredit, record]) {
+    const observation = observe(selected, [selected], [unusable]);
+    assert.equal(observation.status, 'held');
+    assert.equal(observation.destinationTx, h('30'));
+    assert.equal(observation.transferPass, false);
+  }
 });
 
 for (const [name, mutate, reason] of [
@@ -241,7 +336,7 @@ for (const [name, mutate, reason] of [
     const selected = publish(journal(t), 'shortfall');
     const record = capture(selected);
     mutate(record);
-    assert.throws(() => inspect([selected], [record]), reason);
+    assert.throws(() => observe(selected, [selected], [record]), reason);
   });
 }
 

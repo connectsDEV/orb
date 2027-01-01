@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { isDeepStrictEqual } from 'node:util';
+import { routeDigest } from '../../routes/index.mjs';
+import { FRESH, routes, same, time } from '../policy.mjs';
 
 const { Address, Networks, StrKey, nativeToScVal, scValToNative, xdr } =
   createRequire(new URL('../../../tools/stellar/package.json', import.meta.url))('@stellar/stellar-sdk');
@@ -151,7 +153,7 @@ function flowValue(value) {
   return amount;
 }
 
-function liveStellar(snapshot, review, now) {
+function liveStellar(snapshot, review, now, observedAt) {
   const s = review.stellar;
   requireThat(snapshot?.endpoint === s.endpoint &&
     rpc(snapshot.network, 'getNetwork', [])?.passphrase === Networks.TESTNET, 'its-stellar-network-mismatch');
@@ -165,7 +167,7 @@ function liveStellar(snapshot, review, now) {
     (latest.sequence !== s.reset.sequence || latest.id === s.reset.hash) &&
     (latest.sequence !== s.reset.sequence + 1 || header.previousLedgerHash.toXDR('hex') === s.reset.hash),
     'its-stellar-reset-mismatch');
-  requireThat(closed <= BigInt(now) && closed >= BigInt(now - FRESH_SECONDS), 'stale-its-stellar-ledger');
+  requireThat(closed <= BigInt(observedAt) && closed >= BigInt(now - FRESH_SECONDS), 'stale-its-stellar-ledger');
   const tokenId = nativeToScVal(Buffer.from(s.tokenId.slice(2), 'hex'));
   const epoch = nativeToScVal(closed / FLOW_WINDOW, { type: 'u64' });
   const service = dataKey(s.service, instanceKey);
@@ -218,7 +220,7 @@ function liveStellar(snapshot, review, now) {
     in: entries.has(incoming) ? flowValue(entries.get(incoming).val) : 0n };
 }
 
-function liveSepolia(snapshot, review, now) {
+function liveSepolia(snapshot, review, now, observedAt) {
   const e = review.sepolia;
   requireThat(snapshot?.endpoint === e.endpoint && rpc(snapshot.chainId, 'eth_chainId', []) === SEPOLIA_ID,
     'its-sepolia-network-mismatch');
@@ -226,7 +228,7 @@ function liveSepolia(snapshot, review, now) {
   requireThat(word(block?.hash) && !/^0x0+$/.test(block.hash) && quantity(block.number) && quantity(block.timestamp),
     'invalid-its-sepolia-block');
   const closed = BigInt(block.timestamp);
-  requireThat(closed <= BigInt(now) && closed >= BigInt(now - FRESH_SECONDS), 'stale-its-sepolia-block');
+  requireThat(closed <= BigInt(observedAt) && closed >= BigInt(now - FRESH_SECONDS), 'stale-its-sepolia-block');
   const at = { blockHash: block.hash, requireCanonical: true };
   const checkCode = (record, address, digest, reason) => {
     const code = rpc(record, 'eth_getCode', [address, at]);
@@ -286,19 +288,21 @@ function checkFlow(state, amount, flow) {
  * This does not prove historical ancestry across a ledger gap.
  * Both amounts are separately reviewed local units; this does not infer precision, quote conversion,
  * authenticate the receipt provider, prove Hub state, authorize execution, or attest delivery.
- * `now` is the operator's clock in Unix seconds; capture content never controls it.
+ * `now` is the operator's clock in Unix seconds. `observedAt` is an optional earlier cut;
+ * captured ledger and block times cannot be later than it.
  */
-export function verifyItsSnapshot(review, capture, operation, { now = Math.floor(Date.now() / 1000) } = {}) {
+export function verifyItsSnapshot(review, capture, operation, { now = Math.floor(Date.now() / 1000), observedAt = now } = {}) {
   try {
     validateReview(review, now);
     const direction = operation?.direction;
     requireThat((direction === 'forward' || direction === 'reverse') &&
       positive(operation.stellarAmount, BigInt(review.stellar.maxAmount)) &&
       positive(operation.sepoliaAmount, BigInt(review.sepolia.maxAmount)), 'its-operation-outside-review');
-    const stellar = liveStellar(capture?.stellar, review, now);
-    const sepolia = liveSepolia(capture?.sepolia, review, now);
-    requireThat(stellar.time / FLOW_WINDOW === BigInt(now) / FLOW_WINDOW &&
-      sepolia.time / FLOW_WINDOW === BigInt(now) / FLOW_WINDOW, 'its-flow-window-mismatch');
+    requireThat(timestamp(observedAt) && observedAt <= now, 'invalid-its-observation-time');
+    const stellar = liveStellar(capture?.stellar, review, now, observedAt);
+    const sepolia = liveSepolia(capture?.sepolia, review, now, observedAt);
+    const window = BigInt(now) / FLOW_WINDOW;
+    requireThat(stellar.time / FLOW_WINDOW === window && sepolia.time / FLOW_WINDOW === window, 'its-flow-window-mismatch');
     checkFlow(stellar, BigInt(operation.stellarAmount), direction === 'forward' ? 'out' : 'in');
     checkFlow(sepolia, BigInt(operation.sepoliaAmount), direction === 'forward' ? 'in' : 'out');
     return { status: 'verified-deployment-snapshot', tokenId: review.stellar.tokenId, direction,
@@ -308,4 +312,72 @@ export function verifyItsSnapshot(review, capture, operation, { now = Math.floor
     if (!(error instanceof Hold)) throw error;
     return { status: 'held', reason: error.message };
   }
+}
+
+// The offline observer accepts only this fabricated deployment identity, not a claimed
+// fixture origin wrapped around addresses from a real review.
+const fixtureToken = `0x${'ee'.repeat(32)}`;
+const fixtureStellar = [1, 2, 3, 4].map(byte => StrKey.encodeContract(Buffer.alloc(32, byte)));
+const fixtureSepolia = ['11', '22', '33', '44', '55'].map(byte => `0x${byte.repeat(20)}`);
+
+function fixtureDeployment(review) {
+  const { stellar: s, sepolia: e } = review;
+  return s?.chain === 'stellar-its-fixture' && e?.chain === SEPOLIA &&
+    review.hub === `axelar1${'q'.repeat(38)}` &&
+    s.tokenId === fixtureToken && e.tokenId === fixtureToken &&
+    text(s.endpoint, /^https:\/\/stellar\.example\/rpc$/) && text(e.endpoint, /^https:\/\/sepolia\.example\/rpc$/) &&
+    [s.service, s.gateway, s.token, s.manager].every((value, i) => value === fixtureStellar[i]) &&
+    [e.service, e.implementation, e.gateway, e.token, e.manager].every((value, i) => value === fixtureSepolia[i]);
+}
+
+function preflightRefusal(snapshot, evidence, nowMs) {
+  const { direction, at, dueAt } = snapshot;
+  const { review, capture, reviewDigest } = evidence ?? {};
+  const { source: stellar, target: sepolia } = routes.its;
+  const forward = direction === 'forward';
+  if (!same(snapshot.source, forward ? stellar : sepolia) || !same(snapshot.target, forward ? sepolia : stellar) ||
+      !same(snapshot.route, routes.its[direction])) return 'its-fixture-route-mismatch';
+  if (snapshot.ready !== true) return 'unconfirmed-its-observation';
+  if (!time(nowMs) || !time(at) || at > nowMs || nowMs - at > FRESH || capture?.at !== at) {
+    return 'invalid-its-observation-time';
+  }
+  if (review?.source !== 'local-fixture' || capture.source !== review.source || !fixtureDeployment(review)) {
+    return 'unapproved-its-fixture-origin';
+  }
+  if (!sha(reviewDigest) || capture.reviewDigest !== reviewDigest || routeDigest(review) !== reviewDigest) {
+    return 'its-review-digest-mismatch';
+  }
+  // The journal rechecks dueAt before dispatch, so do not publish a snapshot that outlives the review.
+  if (!timestamp(review.expiresAt) || !time(dueAt) || dueAt <= nowMs || Math.ceil(dueAt / 1000) > review.expiresAt) {
+    return 'its-review-expired-or-outlasted';
+  }
+  const result = verifyItsSnapshot(review, capture, {
+    direction, stellarAmount: stellar.unit, sepoliaAmount: sepolia.unit,
+  }, { now: Math.floor(nowMs / 1000), observedAt: Math.floor(at / 1000) });
+  return result.status === 'held' ? result.reason : null;
+}
+
+/**
+ * Publish synthetic controls through the existing treasury observer. `nowMs` comes from
+ * the trusted operator clock; `reviewDigest` is retained independently of the capture.
+ * `ready` describes the evidence, not whether the journal permits a reservation.
+ * This does not attest deployment, delivery, balances, or permission to transfer.
+ */
+export function observeItsPreflight(treasury, observer, snapshot, evidence, nowMs) {
+  if (snapshot?.lane !== 'its' || !['forward', 'reverse'].includes(snapshot.direction)) {
+    throw new Error('An exact controlled ITS direction is required.');
+  }
+  let reason;
+  try {
+    reason = preflightRefusal(snapshot, evidence, nowMs);
+  } catch (error) {
+    treasury.refuseLane(observer, 'its', snapshot.at);
+    throw error;
+  }
+  if (reason !== null) {
+    treasury.refuseLane(observer, 'its', snapshot.at);
+    return { status: 'held', synthetic: true, ready: false, reason };
+  }
+  const operation = treasury.observe(observer, snapshot, 'its');
+  return { status: 'observed', synthetic: true, ready: true, reason: null, operation };
 }
