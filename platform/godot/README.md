@@ -1,5 +1,14 @@
 # Godot Room v2 and Beacon
 
+## Rehearse a moving room with three local participants
+
+`motion/rehearsal.mjs` is a private operator exercise, not part of the add-on. Unlike the two Beacon pairings it requires **one** room, three simultaneous clients and one terminal result. A scripted JS driver takes one step, loses its seat and tries another input. Windows takes the next step, disconnects and returns as a spectator after revocation. Web finishes. The clients report explicit snapshots, not interpolated guesses. A controlled clock advances 10 ms per step; this is not a latency, physical input, game or remote hosting qualification.
+
+- Stage a fresh Godot 4.8 Standard project with this directory’s `project.godot`, `export_presets.cfg`, both add-on scripts and `motion/participant.{gd,tscn}` only. In those two configuration files replace `beacon/player` with `motion/participant`. Import headlessly and run `godot --headless --path <stage> --export-pack "Beacon Web" <absolute-output>/index.pck`. Use the matching single-thread Web runtime and a separate Windows process, not a second tab impersonating Windows.
+- Call `rehearseMotion({ transport, assets, launch, signal })` under a bounded operator. Supply the same temporary loopback TLS and `WebSocketServer` as Beacon. Map `motion/index.html`, `motion/boot.js`, `index.pck`, `index.js`, `index.wasm` and both audio worklet scripts by basename under `/` using `pairedPlayerAssets` types. Never serve invitations as assets.
+- `launch({ origin, desktop, web })` receives private single-use invitations. Give only `JSON.stringify(desktop)` to the native process via `BAGLE_INVITE`, with the temporary public CA override below. Enter only the Web JSON in the password field at `/index.html` on that origin. Protect the operator’s pipes; never log invitations or pass them on the command line.
+- Return `expect(name, row)` to wait for an exact report from that participant (`MOTION ` JSON lines on native stdout or `#trace` lines on Web), `resume()` to write the six ASCII bytes `resume` to native stdin once, and `close()` to confirm both exits. Reject client errors, unexpected exits, missing checkpoints and timeouts. Abort the signal on failure, clean up partial launches and remove the disposable profiles, CA, key and runtime copies. Retain only reviewed digests and non-sensitive results.
+
 ## Install or remove the private client
 
 `@bagle/godot` 0.1.0 targets Godot 4.8 Standard. The archive is a source bundle, not an editor plugin or a Node runtime dependency. Windows x64 and single-threaded Web are export targets; paired play is not yet qualified.

@@ -33,6 +33,8 @@ platform/godot/beacon/paired-evidence.mjs platform/godot/beacon/replay-evidence.
 platform/godot/browser-player.mjs platform/godot/beacon/browser-transport.test.mjs platform/godot/beacon/paired-room.mjs
 platform/godot/beacon/browser.html platform/godot/beacon/browser.mjs platform/godot/beacon/peer.css platform/godot/beacon/peer.mjs
 platform/godot/beacon/participant.mjs
+platform/godot/motion/room.mjs platform/godot/motion/rehearsal.mjs platform/godot/motion/participant.gd platform/godot/motion/participant.tscn
+platform/godot/motion/index.html platform/godot/motion/boot.js
 platform/godot/beacon/export-assets.mjs platform/godot/beacon/paired-controller.mjs platform/godot/beacon/paired-controller.test.mjs
 platform/godot/beacon/windows/BeaconPanel.csproj platform/godot/beacon/windows/BeaconPanel.cs
 platform/godot/beacon/windows/checks/PanelChecks.csproj platform/godot/beacon/windows/checks/Program.cs
@@ -144,6 +146,7 @@ const approvedUrls = new Map([
   ['platform/godot/browser-player.mjs', [https + '${host', wss + '${host']],
   ['platform/godot/beacon/windows/BeaconPanel.cs', [wss + '127.0.0.1:{port']],
   ['platform/godot/beacon/browser.mjs', [wss + '${location.host']],
+  ['platform/godot/motion/boot.js', [wss + '${location.host']],
   ['platform/godot/beacon/browser-transport.test.mjs', [https + '${host', wss + '${host',
     wss + 'user:synthetic@${host', https + 'test@${host']],
   ['platform/releases/README.md', [...controlOrigins('studio.test'), https + 'developers.cloudflare.com/dynamic-workers/usage/limits/']],
