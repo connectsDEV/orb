@@ -328,7 +328,7 @@ function readTransaction(review, action, step, record, ledgers) {
     ledgerBounds.minLedger >= Number(action.minLedger) && ledgerBounds.minLedger <= tx.ledger &&
     ledgerBounds.maxLedger > tx.ledger && ledgerBounds.maxLedger <= Number(action.maxLedger) &&
     timeBounds.minTime >= BigInt(action.minTime) && timeBounds.minTime <= anchor.closeTime &&
-    timeBounds.maxTime >= anchor.closeTime && timeBounds.maxTime <= BigInt(action.maxTime) && body.ext.type === 'v1' &&
+    timeBounds.maxTime >= anchor.closeTime && timeBounds.maxTime <= BigInt(action.maxTime) && body.ext.type === 'sorobanData' &&
     resources > 0n && resources <= BigInt(action.maxResourceFee) && BigInt(body.fee) - resources >= 100n &&
     BigInt(body.fee) - resources <= BigInt(action.maxInclusionFee), 'wrong transaction bounds or fee');
   const [operation] = body.operations;

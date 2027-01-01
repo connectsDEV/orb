@@ -354,7 +354,7 @@ function readAction(a, step, candidate, record) {
     cut.ledger >= ledgerBounds.minLedger && cut.ledger < ledgerBounds.maxLedger && minSeqNum === null && minSeqAge === 0n &&
     minSeqLedgerGap === 0 && !extraSigners.length, 'unexpected signed time, ledger or sequence bounds');
   const resourceFee = body.ext.value?.resourceFee;
-  check(body.ext.type === 'v1' && body.ext.value.ext.type === 'v0' && resourceFee > 0n && resourceFee <= BigInt(a.maxResourceFee) &&
+  check(body.ext.type === 'sorobanData' && body.ext.value.ext.type === 'v0' && resourceFee > 0n && resourceFee <= BigInt(a.maxResourceFee) &&
     BigInt(body.fee) > resourceFee && BigInt(outer.fee) >= BigInt(body.fee) &&
     BigInt(outer.fee) - resourceFee <= BigInt(a.maxInclusionFee), 'invalid sponsored fee caps or archived ledger footprint');
   const { hostFunction, auth } = op.body.value;

@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import test from 'node:test';
 import { credentialDigest, credentialFor, obligation, portableConsentScope } from '../achievement/portable/contract.mjs';
 import { pin } from './authorization.mjs';
-import { audit, observe, prepare } from './sponsor-treasury.mjs';
+import { audit, externalWalletPayload, observe, prepare } from './sponsor-treasury.mjs';
+
+const { Networks, StrKey } = createRequire(new URL('../../tools/stellar/package.json', import.meta.url))('@stellar/stellar-sdk');
+const { hashTypedData, recoverAddress } = createRequire(new URL('../../kit/package.json', import.meta.url))('viem');
+const account = byte => StrKey.encodeEd25519PublicKey(Buffer.alloc(32, byte));
+const contract = byte => StrKey.encodeContract(Buffer.alloc(32, byte));
 
 const projectId = '85504cb3-656b-489c-85d1-539f67dd9051';
 function run(job, fields = {}) {
@@ -43,6 +49,44 @@ test('a session link cannot supply scoped wallet permission and legal and fraud 
   for (const reason of [/legal review/, /eligibility review/, /fraud review/, /operator review/]) {
     assert(award.blockers.some(gate => reason.test(gate)));
   }
+});
+
+test('a reviewed EVM signature binds the displayed Stellar action, network and distinct fee payer without proving execution', async () => {
+  const smartAccount = contract(1);
+  const review = run('externalWallet', { externalWallet: { chainId: '11155111', signer: `0x${'fe'.repeat(20)}`,
+    sepoliaEpoch: '34'.repeat(32), actionNonce: '47'.repeat(32), account: smartAccount } });
+  Object.assign(review, { network: Networks.TESTNET, executableHash: '77'.repeat(32), limits: { usdMicros: '0', runs: 1 },
+    actions: [{ obligation: 'need-payment', kind: 'invoke', signer: account(3), feePayer: account(4), recipient: account(5),
+      asset: 'XLM', amount: '100', maxInclusionFee: '100', maxResourceFee: '2000',
+      intent: { authorizer: smartAccount, contract: contract(2), method: 'transfer', args: [smartAccount, account(5), '100'] } }] });
+  const payload = externalWalletPayload(review);
+  assert.match(payload.message.display, new RegExp(`Independent fee payer: ${account(4)}`));
+  // A fixed public recovery vector, not signing or use of a private key.
+  const signature = `0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798${'0'.repeat(63)}11b`;
+  const signer = (await recoverAddress({ hash: hashTypedData(payload), signature })).toLowerCase();
+  review.sponsorTreasury.externalWallet.signer = signer;
+  const externalWallet = { kind: 'ScopedAction', display: payload.message.display, signature };
+  assert.deepEqual((await observe(review, {})).missing, ['externalWallet']);
+  const observations = await observe(review, { externalWallet });
+  assert.deepEqual(observations.missing, []);
+  assert.equal(observations.artifact.feePayer, account(4));
+  const reviewed = { scopeDigest: pin(review) };
+  const report = await audit(review, observations, { review: reviewed, reviewDigest: pin(reviewed), sponsorTreasury: { externalWallet } });
+  assert.deepEqual(report.claims.map(({ claim, status }) => [claim, status]),
+    [['external-wallet-typed-action', 'matched'], ['external-wallet-scoped-authorization', 'held']]);
+  for (const patch of [{ kind: 'SessionLink' }, { display: externalWallet.display.replace(account(4), account(6)) }]) {
+    await assert.rejects(observe(review, { externalWallet: { ...externalWallet, ...patch } }), { code: 'conflict' });
+  }
+  const otherRun = structuredClone(review);
+  otherRun.sponsorTreasury.externalWallet.actionNonce = '48'.repeat(32);
+  await assert.rejects(observe(otherRun, { externalWallet: { ...externalWallet,
+    display: externalWalletPayload(otherRun).message.display } }), { code: 'conflict' });
+  const otherFeePayer = structuredClone(review);
+  otherFeePayer.actions[0].feePayer = account(6);
+  await assert.rejects(observe(otherFeePayer, { externalWallet: { ...externalWallet,
+    display: externalWalletPayload(otherFeePayer).message.display } }), { code: 'conflict' });
+  otherFeePayer.actions[0].feePayer = otherFeePayer.actions[0].signer;
+  assert.throws(() => prepare(otherFeePayer), { code: 'conflict' });
 });
 
 test('portable status input is independently compared but does not award a reward, and revocation fails closed', async () => {

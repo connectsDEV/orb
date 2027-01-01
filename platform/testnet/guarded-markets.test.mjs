@@ -18,24 +18,22 @@ function fixture() {
   }));
   const policy = (base, from, until) => ({ service: { model: hex(base), region: hex(base + 1), from, until, rate: '1' },
     opens: base === 10 ? '110' : '240', closes: base === 10 ? '150' : '280', max_age: '90', tolerance_bps: '200', market_cap: '900', ends_ledger: '999' });
-  const policies = { journal: policy(10, '170', '220'), compute: policy(10, '170', '220'), qualified: policy(20, '300', '350') };
+  const policies = { journal: policy(10, '300', '350'), compute: policy(10, '300', '350'), qualified: policy(20, '300', '350') };
   const market = (base, units, until, priceAt, staleAt) => ({
     offers: [0, 1].map(i => ({ id: String(i + 1), seller: roles[`seller${i + 1}`], origin: hex(40 + i), rights: hex(base + i),
       units, ask: String(20 + i), expires: until })),
     direct: { id: '1', provider: roles.direct, origin: hex(42), units, price: '20', expires: until },
     stalePrice: { value: '10000', at: staleAt }, prices: [{ value: '9900', at: priceAt }, { value: '10000', at: priceAt }, { value: '10100', at: priceAt }],
   });
-  const order = (lane, i, base, units, time) => {
-    const { model, region, until } = policies[lane].service;
-    return { id: String(5 + i), buyer: roles[`buyer${i + 1}`], origin: hex(45 + i), cap: '200', units,
-      maxPrice: '40', expires: until, intent: hex(base), confirmation: hex(base + 1),
-      samples: time ? [{ model, region, event: hex(base + 2), at: time, units: '1' }] : [] };
-  };
-  const guardedMarkets = { scope: hex(1), targets, policies, projectCap: '900',
+  const order = (i, base, units) => ({
+    id: String(5 + i), buyer: roles[`buyer${i + 1}`], origin: hex(45 + i), cap: '200', units,
+    maxPrice: '40', expires: '350', intent: hex(base),
+  });
+  const guardedMarkets = { stage: 'admission', scope: hex(1), targets, policies, projectCap: '900',
     computeInstruments: ['seller-counter', 'separate-meter'], qualification: { rulesSha256: hex(155) },
-    auctions: { compute: { ...market(60, '3', '220', '120', '20'), orders: [order('compute', 0, 70, '3', '180')] },
+    auctions: { compute: { ...market(60, '3', '350', '120', '20'), orders: [order(0, 70, '3')] },
       qualified: { ...market(80, '1', '350', '242', '140'), wrongWorkId: '87',
-        orders: [order('qualified', 0, 90, '1', '306'), order('qualified', 1, 95, '1', null)] } } };
+        orders: [order(0, 90, '1'), order(1, 95, '1')] } } };
   const review = { exercise: 'guarded-markets', operator: 'Shipyard', network: testnet, protocol: 30, rpc: 'https://soroban-testnet.stellar.org',
     resetAnchor: { ledger: '100', ledgerHash: hex(159) }, roles, guardedMarkets, contract: targets.journal.contract, wasmHash: sha256(wasm) };
   guardedMarkets.sourceSha256 = expectedSourcePins(review);
@@ -45,18 +43,19 @@ function fixture() {
     const lane = compute || name.startsWith('qualified-');
     let start = lane ? compute ? 130 : 250 : 20;
     if (name.endsWith('-clear')) start = compute ? 154 : 285;
-    if (name.includes('-dispatch-')) start = compute ? 175 : 305;
-    if (/-(expire|report|settle|duplicate)-?\d*$/.test(name)) {
-      start = compute ? 221 : /-(report|settle)-0$/.test(name) ? 310 : 351;
-    }
+    if (name.includes('-dispatch-')) start = 305;
     return { ...action, minTime: String(start), maxTime: String(start + 1), minLedger: '110', maxLedger: '190', maxInclusionFee: '100', maxResourceFee: '10000' };
   });
   return review;
 }
 
-test('uses only public operations for one journal and two exact nonredeemable market auctions', () => {
+test('pre-service intent ends at dispatch, with no forecast delivery, charge or payout', async () => {
   const review = fixture();
-  assert.deepEqual(prepare(review).blockers, []);
+  assert.match((await prepare(review)).blockers[0], /pre-service Room standings and two exact service permits required/);
+  const functions = review.actions.map(a => a.intent.function);
+  assert.deepEqual(functions.slice(-3), ['dispatch', 'dispatch', 'dispatch']);
+  assert(!functions.includes('reconcile'));
+  assert(!functions.includes('report'));
   const [upload, journal, compute, qualified, approve] = review.actions;
   assert.deepEqual([upload.kind, journal.kind, compute.kind, qualified.kind, approve.intent.function],
     ['market-upload', 'market-deploy', 'market-deploy', 'market-deploy', 'project_approve']);
@@ -71,27 +70,31 @@ test('uses only public operations for one journal and two exact nonredeemable ma
   for (const action of review.actions) assert.equal(action.amount, '0');
 });
 
-test('rejects a changed destination, extra operation and shortened service window', () => {
+test('rejects a changed destination, extra operation and shortened service window', async () => {
   const review = fixture();
   const changed = structuredClone(review);
   changed.actions.find(a => a.obligation === 'approve-compute').recipient = review.guardedMarkets.targets.qualified.contract;
-  assert.throws(() => prepare(changed), /exact XDR differs/);
-  assert.throws(() => prepare({ ...review, actions: [...review.actions, review.actions[1]] }), /action count differs/);
+  await assert.rejects(prepare(changed), /exact XDR differs/);
+  await assert.rejects(prepare({ ...review, actions: [...review.actions, review.actions[1]] }), /action count differs/);
   const moved = structuredClone(review);
   const dispatch = moved.actions.find(a => a.obligation === 'compute-dispatch-0');
-  dispatch.minTime = '220';
-  dispatch.maxTime = '221';
-  assert.throws(() => prepare(moved), /dispatch outside reviewed window/);
+  dispatch.minTime = '350';
+  dispatch.maxTime = '351';
+  await assert.rejects(prepare(moved), /dispatch outside reviewed window/);
 });
 
-test('refuses zero service used to stand in for measured partial compute and rejects bundled substitution', () => {
+test('admission rejects forecast samples, work above contracted capacity and changed work arguments', async () => {
   const review = fixture();
   review.guardedMarkets.auctions.compute.orders[0].samples = [];
-  assert.throws(() => marketIntents(review), /partial compute/);
+  assert.throws(() => marketIntents(review), /invalid work fields/);
+  const oversized = fixture();
+  const compute = oversized.guardedMarkets.auctions.compute;
+  compute.orders[0].units = compute.direct.units = '33';
+  assert.throws(() => marketIntents(oversized), /service capacity/);
   const exact = fixture();
   const a = exact.actions.find(row => row.obligation === 'compute-work-0');
   a.intent.arguments[1] = xdr.ScVal.scvVoid().toXDR('base64');
-  assert.throws(() => prepare(exact), /exact XDR differs/);
+  await assert.rejects(prepare(exact), /exact XDR differs/);
 });
 
 test('missing originals or raw independent inclusion cannot be upgraded by a verdict field', async () => {
@@ -108,4 +111,73 @@ test('missing originals or raw independent inclusion cannot be upgraded by a ver
   assert.equal(result.claims.at(-1).claim, 'independent-demand');
   records[1].hash = records[0].hash;
   assert.throws(() => observe(review, records), /transaction reused/);
+});
+
+function settlementFixture() {
+  const admission = fixture();
+  const records = admission.actions.map((a, i) => ({ obligation: a.obligation, hash: hex(300 + i), sequence: String(i) }));
+  const dispatches = records.filter(r => r.obligation.includes('-dispatch-')).map((r, i) => ({
+    obligation: r.obligation, hash: r.hash, ledger: '150', ledgerHash: hex(150), order: i + 1, closeTime: '305',
+  }));
+  const closing = { ledger: 151, hash: hex(151), closeTime: '310', digest: hex(152) };
+  const { policies, targets, auctions } = admission.guardedMarkets;
+  const { model, region, from, until, rate } = policies.compute.service;
+  const measured = { market: targets.compute.contract, intent: auctions.compute.orders[0].intent,
+    dispatch: dispatches[0].hash, model, region, from, until, rate, finished: 'partial',
+    readings: [{ at: '315', fromCounter: '0', toCounter: '1' }] };
+  const service = {
+    compute: [
+      { ...measured, principal: admission.roles.seller1, instrument: 'seller-counter' },
+      { ...measured, readings: structuredClone(measured.readings), principal: admission.roles.meter, instrument: 'separate-meter' },
+    ],
+    qualified: {
+      permits: [{ id: 'one', offer: { inventory: 1 } }, { id: 'two', offer: { inventory: 2 } }],
+      plays: [
+        { dispatch: dispatches[1].hash, finishedAtMs: '320100', capture: {
+          leg: { effects: [{ seatId: 'L', status: 'applied', submissionId: 'effect' }], handback: { reason: 'completed' } },
+        } },
+        { dispatch: dispatches[2].hash, finishedAtMs: '322100', capture: { leg: { handoffs: [{ reason: 'timeout' }] } } },
+      ],
+    },
+  };
+  const review = { ...admission, actions: [], guardedMarkets: { stage: 'settlement',
+    admission: { review: admission, reviewDigest: sha256(JSON.stringify(admission)), archiveDigest: hex(312), records, dispatches, closing },
+    service, serviceDigest: sha256(JSON.stringify(service)),
+  } };
+  return review;
+}
+
+test('settlement holds without actual service instead of replaying hypothetical admission results', async () => {
+  const review = settlementFixture();
+  delete review.guardedMarkets.service;
+  const prepared = await prepare(review);
+  assert.match(prepared.blockers[0], /measured compute and Room evidence required/);
+  assert.equal(prepared.intents.length, 0);
+});
+
+test('settlement derives only new calls from measured counters and immutable original obligations', async () => {
+  const review = settlementFixture();
+  const intents = marketIntents(review);
+  assert.deepEqual(intents.map(a => a.intent.function), [
+    'expire', 'report', 'reconcile', 'reconcile', 'report', 'reconcile', 'expire', 'reconcile', 'reconcile',
+  ]);
+  review.actions = intents.map(a => ({
+    ...a, minTime: '360', maxTime: '370', minLedger: '155', maxLedger: '190', maxInclusionFee: '100', maxResourceFee: '10000',
+  }));
+  const attempted = await prepare(review);
+  assert.match(attempted.blockers[0], /Room competition, permits, plays and refusal required/);
+
+  const orphan = structuredClone(review);
+  orphan.guardedMarkets.admission.dispatches[0].hash = hex(999);
+  await assert.rejects(prepare(orphan), /exact original dispatch/);
+
+  const changed = structuredClone(review);
+  changed.guardedMarkets.admission.review.actions[0].maxResourceFee = '101';
+  assert.throws(() => marketIntents(changed), /previous reviewed admission/);
+
+  const different = structuredClone(review);
+  const service = different.guardedMarkets.service;
+  service.compute[1].readings[0].toCounter = '2';
+  different.guardedMarkets.serviceDigest = sha256(JSON.stringify(service));
+  assert.throws(() => marketIntents(different), /independent compute counters differ/);
 });

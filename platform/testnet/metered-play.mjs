@@ -105,11 +105,11 @@ export async function prepare(review) {
 export function observe(review, records) {
   inputs(review);
   requireMatch(Array.isArray(records) && records.length <= 1, 'Expected one retained offline metering cut or none.');
-  if (!records.length) return {};
+  if (!records.length) return { missing: ['offline-metering-cut'] };
   const { status, local, fixture } = records[0] ?? {};
   requireMatch(status === 'offline-fixture-checked-live-blocked' && local?.source === 'synthetic-offline' && fixture,
     'Expected the original synthetic metering preflight output.');
-  return { local, fixture };
+  return { local, fixture, missing: [] };
 }
 
 /** Independent pins can corroborate the offline replay, never provider settlement or inclusion. */

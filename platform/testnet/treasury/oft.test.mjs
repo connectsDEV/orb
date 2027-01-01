@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import test from 'node:test';
+import { ARTIFACT, EXERCISE, PROJECT, digest as operationDigest, proposalFor } from '../../treasury/policy.mjs';
+import { snapshot } from '../../treasury/rehearsal-fixtures.mjs';
+import { digest } from '../authorization.mjs';
 import { audit, checkPreflight, observe } from './oft.mjs';
 
 const { Networks, StrKey } = createRequire(new URL('../../../tools/stellar/package.json', import.meta.url))('@stellar/stellar-sdk');
@@ -29,7 +32,7 @@ function fixture() {
       amountLd: '10000000', minAmountLd: '10000000', sentLd: '10000000', receivedLd: '10000000', creditLd: '1000000000000000000',
       nativeFee: '42', lzTokenFee: '0', tokenFeeLd: '0' },
     maxFees: { stellarMessaging: '45', stellarExecution: '100000', sepoliaExecution: '5000000000000' } };
-  review.sponsorTreasury = { rails: { oft: terms } };
+  review.sponsorTreasury = { need: 'reviewed-reserve', rails: { oft: terms } };
   return { review, terms };
 }
 
@@ -56,4 +59,58 @@ test('OFT cannot promote a quote or a synthetic packet cut to delivery', () => {
   assert.deepEqual(report.claims.map(c => c.status), ['matched', 'missing', 'held']);
   assert.equal(report.verified, false);
   assert.throws(() => observe(review, { cut: { review: { provenance: 'synthetic' }, captureBytes: '{}' } }), { code: 'conflict' });
+});
+
+function selection(need, at, planId) {
+  const state = snapshot('oft', need, at);
+  const operation = operationDigest(ARTIFACT, PROJECT, need);
+  return { snapshot: state, selectedAt: at,
+    proposal: { ...proposalFor(state, at), project: PROJECT, exercise: EXERCISE, artifact: ARTIFACT, operation, planId } };
+}
+
+function cut(terms, chosen) {
+  const { stellar: s, sepolia: e } = terms;
+  const networks = {};
+  for (const [key, side, epoch] of [['stellar', s, s.resetAnchor.ledgerHash], ['sepolia', e, e.epoch.hash]]) {
+    const { eid, endpoint, oft, asset, issuer, assetCode, account, decimals } = side;
+    networks[key] = { eid, endpoint, epoch, oft, asset, issuer, assetCode, account, decimals };
+  }
+  const position = (network, peer, tx, at) => ({ network, epoch: networks[network].epoch, height: 200,
+    blockHash: '20'.repeat(32), txIndex: 1, txHash: tx.repeat(32), at, success: true, final: true, peer });
+  const balances = (account, asset, before, after) => ({ account, asset, before, after, usableBefore: before, usableAfter: after });
+  const guid = 'aa'.repeat(32), stellarBytes = e.peer, sepoliaBytes = s.peer;
+  const packet = `01000000000000000100009e98${stellarBytes}00009ce1${sepoliaBytes}${guid}${word(e.account)}00000000000f4240`;
+  const { operation, planId, debit, credit } = chosen.proposal;
+  const records = [{ operation, planId, direction: 'forward', source: {
+    ...position('stellar', sepoliaBytes, '21', terms.at + 10),
+    packetSent: { emitter: s.endpoint, index: 1, bytes: packet, sendLibrary: s.send.library, options: terms.options },
+    oftSent: { emitter: s.oft, index: 2, guid, dstEid: e.eid, from: s.account, sentLd: debit, receivedLd: debit },
+    send: { amountLd: debit, minAmountLd: debit, lzTokenFee: '0' },
+    token: balances(s.account, s.asset, '30000000', '20000000'),
+    native: balances(s.feePayer, 'XLM', '1000', '835'),
+    fees: { 'stellar-messaging': terms.quote.nativeFee, 'stellar-execution': '123' },
+  }, destination: {
+    ...position('sepolia', stellarBytes, '22', terms.at + 11),
+    packetDelivered: { emitter: e.endpoint, index: 8, origin: { srcEid: s.eid, sender: stellarBytes, nonce: '1' }, receiver: e.oft },
+    oftReceived: { emitter: e.oft, index: 7, guid, srcEid: s.eid, to: e.account, receivedLd: credit },
+    token: balances(e.account, e.asset, '1000000000000000000', '2000000000000000000'),
+    native: balances(e.feePayer, 'ETH', '1000', '959'), fees: { 'sepolia-execution': '41' },
+  } }];
+  const format = 'oft-evidence/v1', provenance = 'external-assertions';
+  const captureBytes = JSON.stringify({ format, provenance, records });
+  return { cut: { captureBytes, review: { networks, channels: { forward: { sendLibrary: s.send.library, options: terms.options,
+    sourceFeePayer: s.feePayer, destinationFeePayer: e.feePayer } }, provenance, captureSha256: digest(captureBytes), selections: [chosen] } } };
+}
+
+test('OFT accepts the retained selection but rejects an internally consistent equal-value attachment for a different need or proposal', () => {
+  const { review, terms } = fixture();
+  const original = selection(review.sponsorTreasury.need, terms.at, '11'.repeat(32));
+  const capture = cut(terms, original);
+  assert.deepEqual(observe(review, capture).missing, ['oft-original-reviewed-selection']);
+  terms.selection = original;
+  const observed = observe(review, capture);
+  assert.deepEqual(observed.missing, []);
+  assert.equal(observed.packet.usableCredit, '1000000000000000000');
+  assert.throws(() => observe(review, cut(terms, selection('different-need', terms.at, '12'.repeat(32)))), { code: 'conflict' });
+  assert.throws(() => observe(review, cut(terms, selection(review.sponsorTreasury.need, terms.at, '13'.repeat(32)))), { code: 'conflict' });
 });

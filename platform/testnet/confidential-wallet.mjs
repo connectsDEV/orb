@@ -269,7 +269,7 @@ function matchCode(p, reply) {
   for (const role of contractRoles) {
     const { address, wasmSha256 } = p.contracts[role];
     const instanceKey = new xdr.LedgerKeyContractData({ contract: Address.fromString(address).toScAddress(),
-      key: xdr.ScVal.scvLedgerKeyContractInstance(), durability: xdr.ContractDataDurability.persistent() });
+      key: xdr.ScVal.scvLedgerKeyContractInstance(), durability: xdr.ContractDataDurability.persistent });
     const codeKey = new xdr.LedgerKeyContractCode({ hash: Buffer.from(wasmSha256, 'hex') });
     const read = key => {
       const row = entries.get(b64(key));

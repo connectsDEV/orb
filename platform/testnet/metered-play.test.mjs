@@ -43,7 +43,9 @@ test('missing compiled bytes hold; an existing substituted inventory conflicts w
 
 test('no retained cut or an asserted native run cannot establish metered play', async () => {
   const pinned = await pinnedReview();
-  const result = await audit(pinned, observe(pinned, []), { meteredPlay: { verified: true } });
+  const empty = observe(pinned, []);
+  assert.deepEqual(empty.missing, ['offline-metering-cut']);
+  const result = await audit(pinned, empty, { meteredPlay: { verified: true } });
   assert.equal(result.verified, false);
   assert.equal(result.claims[0].status, 'held');
   assert.throws(() => observe(pinned, [{ status: 'native-worker-reported-synthetic-only', fixture: {} }]), { code: 'conflict' });

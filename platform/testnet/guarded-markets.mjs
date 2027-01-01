@@ -57,7 +57,7 @@ function unique(values) {
 
 // This recipe is the narrow controlled path; it is not an arbitrary contract dispatcher.
 // The auction has one compute order and two qualified orders; inventory is distinct across lanes.
-function recipe(review) {
+function admissionRecipe(review) {
   const d = deployment(review);
   const input = review.guardedMarkets;
   const { owner, marketOperator, meter, oracle1, oracle2, oracle3 } = review.roles;
@@ -96,8 +96,8 @@ function recipe(review) {
   for (const lane of ['compute', 'qualified']) mk(`approve-${lane}`, target('journal'), owner, 'project_approve', [addr(target(lane))], { expected: nil(), lane });
   const rights = new Set();
   const intents = new Set();
-  const serviceEvents = new Set();
-  const confirmations = new Set();
+  let projectHeadroom = cap;
+  const dispatches = [];
   for (const lane of ['compute', 'qualified']) {
     const to = target(lane);
     const p = policies.get(lane);
@@ -130,9 +130,11 @@ function recipe(review) {
       units: u32(direct.units), price: u64(direct.price), expires: u64(direct.expires) })], { expected: nil(), window: 'offer' });
     const orderRows = [];
     orders.forEach((order, i) => {
-      check(positive(order.id) && positive(order.cap) && positive(order.maxPrice) && !intents.has(order.intent) &&
-        order.units === direct.units && (lane !== 'qualified' || order.units === '1') &&
-        int(order.expires) > int(p.service.from) && int(order.expires) <= int(p.service.until), 'invalid or reused work intent');
+      const workCapacity = minimum(int(p.service.until) - int(p.service.from), 32n) * int(p.service.rate);
+      check(has(order, { id: null, buyer: null, origin: null, cap: null, units: null, maxPrice: null, expires: null, intent: null }) &&
+        positive(order.id) && positive(order.cap) && positive(order.maxPrice) && !intents.has(order.intent) &&
+        positive(order.units, maxU32) <= workCapacity && order.units === direct.units && (lane !== 'qualified' || order.units === '1') &&
+        int(order.expires) > int(p.service.from) && int(order.expires) <= int(p.service.until), 'invalid work fields, service capacity or reused intent');
       intents.add(order.intent);
       enroll(`buyer-${i}`, order.buyer, 'Buyer', order.origin, order.cap);
       const argument = { buyer: order.buyer, units: order.units, bundled_in: null, intent: order.intent };
@@ -153,13 +155,11 @@ function recipe(review) {
     const plan = { lane, to, p, offers, orders, direct, median, terms };
     plans.push(plan);
     const available = new Map(offers.map(o => [o.id, int(o.units)]));
-    let projectHeadroom = cap;
-    if (lane === 'qualified') projectHeadroom -= plans[0].orders.reduce((sum, o) => sum + o.charge, 0n);
-    const pendingBudget = () => minimum(int(p.market_cap), projectHeadroom);
+    const previewBudget = minimum(int(p.market_cap), projectHeadroom);
     orders.forEach((o, i) => {
       o = { ...o, ...orderRows[i] };
       orders[i] = o;
-      const preview = select(plan, o, available, pendingBudget());
+      const preview = select(plan, o, available, previewBudget);
       o.preview = preview;
       add(`quote-${i}`, o.buyer, 'quote', [u64(o.id), u64(direct.id), u64(o.maxPrice), u64(o.expires)],
         { expected: quote(preview), window: 'offer', prices });
@@ -177,43 +177,11 @@ function recipe(review) {
       available.set(allocation.inventory, available.get(allocation.inventory) - int(allocation.units));
     }
     add('clear', marketOperator, 'clear', [], { expected: vec(...ranked.map(o => u64(o.id))), window: 'clear', prices, awards: ranked });
-    orders.forEach((o, i) => add(`dispatch-${i}`, marketOperator, 'dispatch', [u64(o.id)], { order: o, orderStatus: 'Dispatched', window: 'dispatch' }));
-    orders.forEach((o, i) => {
-      const { samples, confirmation } = o;
-      const q = o.allocation;
-      const seller = offers.find(o => o.id === q.inventory).seller;
-      check(isHash(confirmation) && !confirmations.has(confirmation), 'reused settlement confirmation');
-      confirmations.add(confirmation);
-      log(samples);
-      let measured = 0n;
-      let prior = -1n;
-      for (const sample of samples) {
-        check(!serviceEvents.has(sample.event) && sample.model === p.service.model && sample.region === p.service.region &&
-          int(sample.at) >= int(p.service.from) && int(sample.at) < int(p.service.until) && int(sample.at) > prior &&
-          positive(sample.units) <= int(p.service.rate), 'invalid sample window, terms, rate or reused event');
-        serviceEvents.add(sample.event);
-        prior = int(sample.at);
-        measured += int(sample.units);
-      }
-      const reserved = int(q.units);
-      check(lane === 'compute' ? measured > 0n && measured < reserved : measured === (i === 0 ? 1n : 0n),
-        'controlled exercise needs partial compute, one completed leg and one miss');
-      const result = measured === reserved ? 'Delivered' : measured === 0n ? 'Unavailable' : 'Interrupted';
-      if (result !== 'Delivered') add(`expire-${i}`, marketOperator, 'expire', [u64(o.id)], { order: o, orderStatus: 'Unknown', window: 'cutoff' });
-      if (measured > 0n) add(`report-${i}`, seller, 'report', [u64(o.id), log(samples)],
-        { expected: u32(String(measured)), window: 'sample', order: o });
-      const args = [u64(o.id), bytes(confirmation), outcome(result), log(samples)];
-      o.charge = measured * int(q.unit_price);
-      o.returned = (reserved - measured) * int(q.unit_price);
-      o.directCost = measured * int(direct.price);
-      o.outcome = result;
-      o.measured = measured;
-      check(lane !== 'qualified' || i !== 0 || o.charge === o.directCost, 'qualified direct comparator must be price matched');
-      add(`settle-${i}`, meter, 'reconcile', args, { window: result === 'Delivered' ? 'sample' : 'cutoff', order: o });
-      if (i === orders.length - 1) add('duplicate', meter, 'reconcile', args, { denial: 11, order: o });
-    });
+    orders.forEach((o, i) => dispatches.push(() =>
+      add(`dispatch-${i}`, marketOperator, 'dispatch', [u64(o.id)], { order: o, orderStatus: 'Dispatched', window: 'dispatch' })));
   }
-  return { steps, plans, policies, d };
+  for (const dispatch of dispatches) dispatch();
+  return { stage: 'admission', steps, plans, policies, d };
 }
 
 const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
@@ -232,6 +200,116 @@ function select(plan, order, available, budget) {
   throw new Error('Guarded markets: insufficient compatible supply or exposure for reviewed booking');
 }
 
+function admissionBinding(review) {
+  const linked = review.guardedMarkets.admission;
+  const admission = linked?.review;
+  check(admission?.guardedMarkets?.stage === 'admission' && linked.reviewDigest === pin(admission) &&
+    isHash(linked.archiveDigest), 'previous reviewed admission or independent archive pin missing');
+  for (const field of ['exercise', 'revision', 'projectId', 'operator', 'network', 'rpc', 'protocol', 'resetAnchor', 'roles', 'contract', 'wasmHash']) {
+    check(same(review[field], admission[field]), 'settlement scope differs from original admission');
+  }
+  const admitted = reviewed(admission);
+  const originals = originalRecords(admission, linked.records);
+  check(originals.length === admitted.steps.length && Array.isArray(linked.dispatches) && linked.dispatches.length === 3,
+    'original admission obligations or dispatch identifiers missing');
+  const state = new Map();
+  const steps = admitted.steps.filter(row => row.fn === 'dispatch');
+  for (const [i, step] of steps.entries()) {
+    const dispatch = linked.dispatches[i];
+    const original = originals.find(o => o.obligation === step.id);
+    const a = admission.actions.find(a => a.obligation === step.id);
+    check(dispatch?.obligation === original.obligation && dispatch.hash === original.hash && isHash(dispatch.ledgerHash) &&
+      Number.isSafeInteger(dispatch.order) && dispatch.order > 0, 'settlement is not linked to the exact original dispatch');
+    const close = int(dispatch.closeTime);
+    const ledger = positive(dispatch.ledger, maxU32);
+    check(close >= int(a.minTime) && close <= int(a.maxTime) && ledger >= int(a.minLedger) && ledger < int(a.maxLedger),
+      'original dispatch is outside its admission bounds');
+    const key = storageKey(step.to, 'Order', u64(step.order.id));
+    state.set(wire(key), { dispatch: close, dispatchHash: dispatch.hash });
+  }
+  const last = linked.dispatches.at(-1);
+  const cut = linked.closing;
+  check(Number.isSafeInteger(cut?.ledger) && cut.ledger >= Number(last.ledger) && isHash(cut.hash) && isHash(cut.digest) &&
+    int(cut.closeTime) >= int(last.closeTime) && (String(cut.ledger) !== last.ledger || cut.hash === last.ledgerHash),
+  'original booking checkpoint missing or precedes dispatch');
+  return { admitted, admission, originals, state, linked };
+}
+
+function settlementRecipe(review) {
+  const link = admissionBinding(review);
+  const { admitted, admission, state } = link;
+  const capture = review.guardedMarkets.service;
+  check(capture && review.guardedMarkets.serviceDigest === pin(capture), 'measured service capture or reviewed pin missing');
+  const { plans, policies, d } = admitted;
+  const steps = [];
+  const confirmations = new Set();
+  const events = new Set();
+  for (const plan of plans) {
+    const { lane, to, p, offers, orders, direct } = plan;
+    const add = (id, signer, fn, args, extra) => steps.push({
+      id: `${lane}-${id}`, to, signer, fn, args, lane, kind: 'market-call',
+      intent: { function: fn, arguments: args.map(wire) }, ...extra,
+    });
+    for (const [i, o] of orders.entries()) {
+      const q = o.allocation;
+      const booking = state.get(wire(storageKey(to, 'Order', u64(o.id))));
+      const seller = offers.find(offer => offer.id === q.inventory).seller;
+      if (lane === 'compute') {
+        o.samples = computeSamples(plan, booking, capture.compute, review.roles.meter, admission.guardedMarkets.computeInstruments);
+        o.confirmation = pin(['controlled compute reconciliation', booking.dispatchHash, capture.compute]);
+      } else {
+        const play = capture.qualified?.plays?.[i];
+        const permit = capture.qualified?.permits?.find(row => String(row.offer.inventory) === q.inventory);
+        check(permit && play?.dispatch === booking.dispatchHash && play.capture?.leg, 'measured Room play not bound to original booking');
+        const final = play.capture.leg.effects?.findLast(effect => effect.seatId === 'L');
+        if (i === 0) check(final?.status === 'applied' && play.capture.leg.handback?.reason === 'completed', 'completed Room effect missing');
+        else check(play.capture.leg.handoffs?.[0]?.reason === 'timeout', 'observed Room timeout missing');
+        o.samples = i === 0 ? [{ event: pin([to, o.id, play.dispatch, final.submissionId]),
+          model: p.service.model, region: p.service.region, at: String(int(play.finishedAtMs) / 1000n), units: '1' }] : [];
+        o.confirmation = pin(['controlled Room meter', permit.id, play]);
+      }
+      check(!confirmations.has(o.confirmation), 'reused settlement confirmation');
+      confirmations.add(o.confirmation);
+      log(o.samples);
+      let measured = 0n;
+      let prior = -1n;
+      for (const sample of o.samples) {
+        const at = int(sample.at);
+        check(!events.has(sample.event) && sample.model === p.service.model && sample.region === p.service.region &&
+          at >= int(link.linked.closing.closeTime) && at < int(p.service.until) && at > prior &&
+          positive(sample.units) <= int(p.service.rate), 'invalid sample window, terms, rate or reused event');
+        events.add(sample.event);
+        prior = at;
+        measured += int(sample.units);
+      }
+      const reserved = int(q.units);
+      check(lane === 'compute' ? measured > 0n && measured < reserved : measured === (i === 0 ? 1n : 0n),
+        'controlled exercise needs partial compute, one completed leg and one miss');
+      o.charge = measured * int(q.unit_price);
+      o.returned = (reserved - measured) * int(q.unit_price);
+      o.directCost = measured * int(direct.price);
+      o.outcome = measured === reserved ? 'Delivered' : measured === 0n ? 'Unavailable' : 'Interrupted';
+      o.measured = measured;
+      check(lane !== 'qualified' || i !== 0 || o.charge === o.directCost, 'qualified direct comparator must be price matched');
+      if (o.outcome !== 'Delivered') add(`expire-${i}`, review.roles.marketOperator, 'expire', [u64(o.id)],
+        { order: o, orderStatus: 'Unknown', window: 'cutoff' });
+      if (measured > 0n) add(`report-${i}`, seller, 'report', [u64(o.id), log(o.samples)],
+        { expected: u32(String(measured)), window: 'sample', order: o });
+      const args = [u64(o.id), bytes(o.confirmation), outcome(o.outcome), log(o.samples)];
+      add(`settle-${i}`, review.roles.meter, 'reconcile', args, { window: o.outcome === 'Delivered' ? 'sample' : 'cutoff', order: o });
+      if (i === orders.length - 1) add('duplicate', review.roles.meter, 'reconcile', args, { denial: 11, order: o });
+    }
+  }
+  return { stage: 'settlement', steps, plans, policies, d, link };
+}
+
+function recipe(review) {
+  const stage = review.guardedMarkets?.stage;
+  if (stage === 'admission') return admissionRecipe(review);
+  check(stage === 'settlement', 'explicit admission or settlement stage required');
+  return settlementRecipe(review);
+}
+
 function reviewed(review) {
   const run = recipe(review);
   check(Array.isArray(review.actions) && review.actions.length === run.steps.length, 'reviewed action count differs');
@@ -248,6 +326,10 @@ function reviewed(review) {
     check(positive(review.resetAnchor.ledger, maxU32) <= first && last > first && last - first <= 720n &&
       until > from && until - earliest <= 3600n && from >= prior && positive(a.maxInclusionFee, maxU32) >= 100n &&
       positive(a.maxResourceFee, maxU32) + int(a.maxInclusionFee) <= maxU32, 'unbounded or out-of-order action');
+    if (run.stage === 'settlement') {
+      const closing = run.link.linked.closing;
+      check(from > int(closing.closeTime) && first >= BigInt(closing.ledger), 'settlement may not precede original admissions');
+    }
     prior = from;
     bound(run, step, from, first);
     bound(run, step, until, last);
@@ -277,19 +359,39 @@ export function marketIntents(review) {
     feePayer: signer, asset: 'XLM', amount: '0', intent }));
 }
 
-export function prepare(review) {
-  const intents = review.actions;
+const inputsRequired = (review) => {
   const input = review.guardedMarkets;
-  if (!input?.sourceSha256 || !input.auctions || !review.wasmHash) {
-    return { intents, blockers: ['reviewed market source, two auctions and candidate Wasm required'] };
+  if (!input || !review.wasmHash) return ['reviewed market input and candidate Wasm required'];
+  if (input.stage === 'settlement') {
+    return input.admission?.review && input.service?.compute && input.service?.qualified && input.serviceDigest
+      ? [] : ['immutable market admission and measured compute and Room evidence required'];
   }
-  reviewed(review);
+  if (!input.sourceSha256 || !input.auctions) return ['reviewed market source and two auctions required'];
   const blockers = [];
   if (!Array.isArray(input.computeInstruments) || input.computeInstruments.length !== 2 ||
     !input.computeInstruments.every(label) || !unique(input.computeInstruments)) {
     blockers.push('reviewed supplier and meter instruments required');
   }
   if (!isHash(input.qualification?.rulesSha256)) blockers.push('reviewed qualified Room rules required');
+  return blockers;
+};
+
+export async function prepare(review) {
+  const intents = review.actions;
+  const blockers = inputsRequired(review);
+  if (blockers.length) return { intents, blockers };
+  const run = reviewed(review);
+  try {
+    if (run.stage === 'admission') {
+      await qualify(run.plans[1], review.guardedMarkets.qualification);
+    } else {
+      await verifyQualified(run.plans[1], run.link.state, run.link.admission.guardedMarkets.qualification,
+        review.guardedMarkets.service.qualified, int(run.link.linked.closing.closeTime));
+    }
+  } catch (error) {
+    blockers.push(error.message.startsWith('Guarded markets: ') ? error.message :
+      'independent Room evidence or reviewed Room installation unavailable or inconsistent');
+  }
   return { intents, blockers };
 }
 
@@ -325,12 +427,12 @@ function reply(raw) {
   return raw.result;
 }
 
-function chain(review, independent) {
+function chain(review, independent, boundary = review.resetAnchor) {
   check(reply(independent.network).passphrase === testnet && reply(independent.network).protocolVersion === 30, 'wrong readback network');
   const ledgers = independent.ledgers;
   check(Array.isArray(ledgers) && ledgers.length > 0 && ledgers.length <= 1024, 'missing contiguous reset-anchored ledger headers');
   const byLedger = new Map();
-  let seq = Number(review.resetAnchor.ledger);
+  let seq = Number(boundary.ledger);
   let prior = null;
   for (const raw of ledgers) {
     const rows = reply(raw).ledgers;
@@ -341,7 +443,7 @@ function chain(review, independent) {
     const close = header.scpValue.closeTime;
     check(seq === row.sequence && seq === header.ledgerSeq && anchor === row.hash && anchor === Buffer.from(hash.toBytes()).toString('hex') &&
       String(close) === row.ledgerCloseTime && header.ledgerVersion === 30 &&
-      (prior === null ? anchor === review.resetAnchor.ledgerHash : header.previousLedgerHash.toXDR('hex') === prior.hash && close >= prior.close),
+      (prior === null ? anchor === boundary.ledgerHash : header.previousLedgerHash.toXDR('hex') === prior.hash && close >= prior.close),
     'ledger sequence, timestamp, epoch or hash differs');
     prior = { hash: anchor, close };
     byLedger.set(seq++, prior);
@@ -427,7 +529,7 @@ function verifyEnvelope(review, step, a, original, tx) {
   const envelope = canonical(xdr.TransactionEnvelope, tx.envelopeXdr);
   check(envelope.type === 'envelopeTypeTx' && envelope.value.signatures.length === 1, 'unexpected signed transaction type');
   const body = envelope.value.tx;
-  check(body.ext.type === 'v1' && body.seqNum === int(original.sequence) + 1n, 'different original sequence or Soroban data');
+  check(body.ext.type === 'sorobanData' && body.seqNum === int(original.sequence) + 1n, 'different original sequence or Soroban data');
   const upload = body.operations[0]?.body?.value?.hostFunction;
   const op = operation(step, step.kind === 'market-upload' && upload?.type === 'hostFunctionTypeUploadContractWasm' ? upload.value : undefined);
   const host = op.body.value.hostFunction;
@@ -497,10 +599,7 @@ function transaction(review, run, step, a, original, raw, byLedger) {
     changes: effects(meta.value, Object.values(run.d.targets).map(o => o.contract), review.wasmHash) };
 }
 
-/** The operator's bounded private records identify only original obligations and hashes. */
-export function observe(review, records) {
-  const { blockers } = prepare(review);
-  if (blockers.length) return { original: [], missing: blockers };
+function originalRecords(review, records) {
   check(Array.isArray(records) && records.length <= review.actions.length, 'original records differ');
   const original = records.map((row, i) => {
     check(row?.obligation === review.actions[i].obligation && isHash(row.hash), 'original record identity or order differs');
@@ -508,14 +607,23 @@ export function observe(review, records) {
     return { obligation: row.obligation, hash: row.hash, sequence: row.sequence };
   });
   check(unique(original.map(r => r.hash)), 'original transaction reused');
+  return original;
+}
+
+/** The operator's bounded private records identify only original obligations and hashes. */
+export function observe(review, records) {
+  const blockers = inputsRequired(review);
+  if (blockers.length) return { original: [], missing: blockers };
+  reviewed(review);
+  const original = originalRecords(review, records);
   return { original, missing: review.actions.slice(original.length).map(a => a.obligation) };
 }
 
-function applyEvidence(run, review, rows) {
-  const state = new Map();
-  const values = new Map();
-  let paid = 0n;
-  let held = 0n;
+function applyEvidence(run, review, rows, prior) {
+  const state = prior?.state ?? new Map();
+  const values = prior?.values ?? new Map();
+  let paid = prior?.paid ?? 0n;
+  let held = prior?.held ?? 0n;
   const totals = (held, paid) => money({ held: String(held), paid: String(paid), earned: String(paid) });
   const journal = run.d.targets.journal.contract;
   function storage(row, key, value) {
@@ -547,7 +655,7 @@ function applyEvidence(run, review, rows) {
     if (step.fn === 'dispatch') {
       times.dispatch = row.close;
       times.dispatchHash = row.hash;
-      check(o.samples.every(sample => int(sample.at) >= row.close), 'service predates dispatch');
+      check(!times.settle, 'booking was already settled');
       storage(row, storageKey(journal, 'ProjectClaim', bytes(o.intent)), map({ market: addr(step.to), order: u64(o.id) }));
     }
     if (step.fn === 'expire') times.expiry = int(run.policies.get(step.lane).service.until);
@@ -570,33 +678,42 @@ function applyEvidence(run, review, rows) {
     }
     state.set(id, times);
   }
-  check(held === 0n, 'outstanding controlled reservations');
+  const admission = run.stage === 'admission';
+  if (!admission) check(held === 0n, 'outstanding controlled reservations');
+  const liability = o => admission ? int(o.allocation.units) * int(o.allocation.unit_price) : 0n;
+  const charged = o => admission ? 0n : o.charge;
   for (const plan of run.plans) {
-    const charge = plan.orders.reduce((sum, o) => sum + o.charge, 0n);
+    const marketHeld = plan.orders.reduce((sum, o) => sum + liability(o), 0n);
+    const charge = plan.orders.reduce((sum, o) => sum + charged(o), 0n);
     for (const contract of [plan.to, journal]) {
       const key = contract === journal ? storageKey(journal, 'Account', addr(plan.to)) : storageKey(plan.to, 'Totals');
-      values.set(wire(key), totals(0n, charge));
+      values.set(wire(key), totals(marketHeld, charge));
     }
     for (const o of plan.orders) {
-      values.set(wire(storageKey(plan.to, 'Account', addr(o.buyer))), money({ held: '0', paid: String(o.charge), earned: '0' }));
+      values.set(wire(storageKey(plan.to, 'Account', addr(o.buyer))), money({ held: String(liability(o)), paid: String(charged(o)), earned: '0' }));
     }
     for (const offer of plan.offers) {
       const uses = plan.orders.filter(o => o.allocation.inventory === offer.id);
-      const sold = uses.reduce((sum, o) => sum + o.charge, 0n);
-      const measured = uses.reduce((sum, o) => sum + o.measured, 0n);
-      if (uses.length) values.set(wire(storageKey(plan.to, 'Account', addr(offer.seller))), money({ held: '0', paid: '0', earned: String(sold) }));
+      const sold = uses.reduce((sum, o) => sum + charged(o), 0n);
+      const reserved = admission ? uses.reduce((sum, o) => sum + int(o.allocation.units), 0n) : 0n;
+      const measured = admission ? 0n : uses.reduce((sum, o) => sum + o.measured, 0n);
+      if (!admission && uses.length) {
+        values.set(wire(storageKey(plan.to, 'Account', addr(offer.seller))), money({ held: '0', paid: '0', earned: String(sold) }));
+      }
       values.set(wire(storageKey(plan.to, 'Inventory', u64(offer.id))), inventory({
-        seller: offer.seller, rights: offer.rights, units: offer.units, available: String(int(offer.units) - measured), held: '0', used: String(measured),
+        seller: offer.seller, rights: offer.rights, units: offer.units,
+        available: String(int(offer.units) - measured - reserved), held: String(reserved), used: String(measured),
       }));
     }
   }
-  return { state, values };
+  return { state, values, held, paid };
 }
 
 function verifyClosingCut(review, run, values, raw, headers, last) {
   const cut = reply(raw);
   const codeId = wire(codeKey(review.wasmHash));
-  const instances = new Map(run.steps.filter(step => step.kind === 'market-deploy').map(step => [wire(instanceKey(step.to)), step]));
+  const deployments = (run.link?.admitted ?? run).steps.filter(step => step.kind === 'market-deploy');
+  const instances = new Map(deployments.map(step => [wire(instanceKey(step.to)), step]));
   check(Number.isSafeInteger(cut.latestLedger) && cut.latestLedger >= last.ledger && headers.has(cut.latestLedger) &&
     Array.isArray(cut.entries) && cut.entries.length === values.size + instances.size + 1, 'closing cut missing or incomplete');
   const seen = new Set();
@@ -615,22 +732,24 @@ function verifyClosingCut(review, run, values, raw, headers, last) {
       match(data.value.val, values.get(row.key), 'independent closing ledger state differs');
     }
   }
-  return { ledger: cut.latestLedger, hash: headers.get(cut.latestLedger).hash,
-    digest: pin(raw) };
+  const header = headers.get(cut.latestLedger);
+  return { ledger: cut.latestLedger, hash: header.hash, closeTime: String(header.close), digest: pin(raw) };
 }
 
-function verifyCompute(plan, booking, observed, meter, instruments) {
+function computeSamples(plan, booking, observed, meter, instruments) {
   const [order] = plan.orders;
   const seller = plan.offers.find(o => o.id === order.allocation.inventory).seller;
   check(Array.isArray(observed) && observed.length === 2 && observed[0]?.principal === seller &&
     observed[1]?.principal === meter, 'separate supplier and meter observations required');
   const [supplier, observer] = observed;
   check(same([supplier.instrument, observer.instrument], instruments), 'independent compute instruments differ from review');
+  let approved;
   for (const stream of observed) {
     check(stream.market === plan.to && stream.intent === order.intent && stream.dispatch === booking.dispatchHash &&
       stream.model === plan.p.service.model && stream.region === plan.p.service.region && stream.from === plan.p.service.from &&
       stream.until === plan.p.service.until && stream.rate === plan.p.service.rate && stream.finished === 'partial' &&
-      Array.isArray(stream.readings) && stream.readings.length === order.samples.length, 'metered compute is not the reserved service');
+      Array.isArray(stream.readings) && stream.readings.length > 0 && stream.readings.length <= 32,
+    'metered compute is not the reserved service');
     let prior = null;
     const samples = stream.readings.map(row => {
       const { at, fromCounter, toCounter } = row;
@@ -640,22 +759,21 @@ function verifyCompute(plan, booking, observed, meter, instruments) {
       return { at, units: String(units), model: stream.model, region: stream.region,
         event: pin([plan.to, order.intent, booking.dispatchHash, at, fromCounter, toCounter]) };
     });
-    check(same(samples, order.samples), 'raw measured compute differs from acknowledged samples');
+    if (approved) check(same(samples, approved), 'independent compute counters differ from supplier samples');
+    approved = samples;
   }
-  return { measured: String(order.measured), reserved: order.allocation.units, charged: String(order.charge),
-    returned: String(order.returned), direct: String(order.directCost) };
+  return approved;
 }
 
-async function verifyQualified(plan, states, input, observed) {
-  check(observed?.standings && observed.permits?.length === 2 && observed.plays?.length === 2 &&
-    observed.refusal && isHash(input?.rulesSha256), 'Room competition, permits, plays and refusal required');
-  const { verifyStandings, verifyServicePlay } = await import('../tournament/verify.mjs');
-  const report = observed.standings;
-  verifyStandings(report);
+async function qualify(plan, input) {
+  check(input?.standings && input.permits?.length === 2 && isHash(input.rulesSha256),
+    'pre-service Room standings and two exact service permits required');
+  const verifier = await import('../tournament/verify.mjs');
+  const report = input.standings;
+  verifier.verifyStandings(report);
   check(pin(report.rules) === input.rulesSha256 && report.qualifications?.length === 2 &&
-    unique(observed.permits.map(permit => permit.id)), 'reviewed rules or qualification roster differs');
-  const roomIds = new Set(report.legs.map(leg => leg.roomId));
-  for (const [i, permit] of observed.permits.entries()) {
+    unique(input.permits.map(permit => permit.id)), 'reviewed rules or qualification roster differs');
+  for (const [i, permit] of input.permits.entries()) {
     const offer = plan.offers[i];
     const terms = permit.offer;
     check(permit.kind === 'service' && label(permit.id) && same(permit.qualification, report.qualifications[i]) &&
@@ -664,10 +782,20 @@ async function verifyQualified(plan, states, input, observed) {
       String(terms.until) === plan.p.service.until && String(terms.expires) === offer.expires &&
       permit.scope === 'one local Beacon seat for one leg; no spend', 'permit is not the reviewed inventory commitment');
   }
-  check(observed.permits[0].qualification.entry.pin.digest !== observed.permits[1].qualification.entry.pin.digest,
+  check(input.permits[0].qualification.entry.pin.digest !== input.permits[1].qualification.entry.pin.digest,
     'qualified policies are not distinct reviewed implementations');
   const expectedPool = pin(['Beacon qualified leg', report.rules, 'L', 'free-hold', plan.p.service.from, plan.p.service.until]);
   check(plan.p.service.model === expectedPool && plan.p.service.rate === '1', 'qualified rules, role, window or opponent differ');
+  return verifier.verifyServicePlay;
+}
+
+async function verifyQualified(plan, states, input, observed, closingTime) {
+  check(observed?.standings && observed.permits?.length === 2 && observed.plays?.length === 2 &&
+    observed.refusal && isHash(input?.rulesSha256), 'Room competition, permits, plays and refusal required');
+  check(same(observed.standings, input.standings) && same(observed.permits, input.permits),
+    'Room competition or permits differ from the admission review');
+  const verifyServicePlay = await qualify(plan, input);
+  const roomIds = new Set(observed.standings.legs.map(leg => leg.roomId));
   const metrics = plan.orders.map((order, i) => {
     const play = observed.plays[i];
     const key = storageKey(plan.to, 'Order', u64(order.id));
@@ -676,6 +804,11 @@ async function verifyQualified(plan, states, input, observed) {
     check(permit && play?.dispatch === booking.dispatchHash && !roomIds.has(play.capture.leg.roomId), 'Room result is not the unique dispatched booking');
     roomIds.add(play.capture.leg.roomId);
     const { service, leg } = play.capture;
+    const started = positive(play.startedAtMs);
+    const finished = positive(play.finishedAtMs);
+    check(started >= closingTime * 1000n && started < finished && Number(finished - started) >= leg.elapsedMs &&
+      finished < minimum(int(plan.p.service.until), int(order.allocation.expires)) * 1000n,
+    'Room observation falls outside the dispatched service window');
     check(String(service.order) === order.id && String(service.at) === String(booking.dispatch) &&
       String(service.expires) === order.allocation.expires && String(service.price) === order.allocation.unit_price &&
       service.marketId === plan.to && service.permit === permit.id, 'Room booking, price or allocation differs');
@@ -686,7 +819,7 @@ async function verifyQualified(plan, states, input, observed) {
       const final = leg.effects.findLast(effect => effect.seatId === 'L');
       check(leg.handback?.reason === 'completed' && plan.p.service.region === pin(permit) &&
         order.samples[0].event === pin([plan.to, order.id, play.dispatch, final.submissionId]) &&
-        int(order.samples[0].at) === booking.dispatch + 1n, 'measured effect, handback or equivalent direct right differs');
+        int(order.samples[0].at) === int(play.finishedAtMs) / 1000n, 'measured effect, handback or equivalent direct right differs');
     } else check(leg.handoffs[0]?.reason === 'timeout' && order.samples.length === 0, 'miss without observed free fallback');
     return { status: metric.status, attempts: metric.attempts, responseMs: metric.responseMs, handbackMs: metric.handbackMs,
       returned: String(order.returned), charged: String(order.charge), direct: String(order.directCost) };
@@ -708,53 +841,96 @@ function held(claim, expected, missing) {
   return { claim, expected, status: 'held', missing };
 }
 
+function replayStage(review, run, original, archive, prior) {
+  check(archive?.reviewDigest === pin(review), 'independent capture reviewed a different package');
+  const boundary = prior && { ledger: prior.closing.ledger, ledgerHash: prior.closing.hash };
+  const headers = chain(review, archive, boundary);
+  const raw = archive.transactions;
+  check(Array.isArray(raw) && raw.length === run.steps.length, 'missing independent transaction receipts');
+  const rows = raw.map((entry, i) => transaction(review, run, run.steps[i], review.actions[i], original[i], entry, headers));
+  check(rows.every((row, i) => {
+    if (i === 0) return !prior || row.ledger > prior.closing.ledger;
+    return row.ledger > rows[i - 1].ledger || (row.ledger === rows[i - 1].ledger && row.order > rows[i - 1].order);
+  }), 'transactions do not follow reviewed order and checkpoint');
+  const replay = applyEvidence(run, review, rows, prior?.replay);
+  const closing = verifyClosingCut(review, run, replay.values, archive.closing, headers, rows.at(-1));
+  const transactions = rows.map(({ obligation, hash, ledger, ledgerHash, order, fee, status }) =>
+    ({ obligation, hash, ledger, ledgerHash, order, fee, status }));
+  const dispatches = rows.filter((_, i) => run.steps[i].fn === 'dispatch').map(({ obligation, hash, ledger, ledgerHash, order, close }) =>
+    ({ obligation, hash, ledger: String(ledger), ledgerHash, order, closeTime: String(close) }));
+  return { replay, closing, dispatches, transactions };
+}
+
+const failure = error => error.message.startsWith('Guarded markets: ') ? error.message :
+  'independent raw evidence unavailable or inconsistent';
+
 /** Adoption requires the private operator's separate trusted digest over the entire independent archive. */
 export async function audit(review, observations, independent) {
   const independentDemand = held('independent-demand', 'consenting independent suppliers, authors and buyer demand',
     'controlled nonredeemable evidence never qualifies as independent demand');
-  const claims = [];
   const scope = 'controlled-nonredeemable';
+  const stage = review.guardedMarkets?.stage;
+  const claims = [];
+  const bookingExpected = 'exact admission and held nonredeemable exposure on the shared journal without principal transfers';
+  const settlementExpected = 'exact settlement, bounded fees and no duplicate service or charge';
+  const expected = stage === 'admission' ? bookingExpected : settlementExpected;
   if (!independent || observations.missing.length) {
-    return { verified: false, scope, claims: [held('market-inclusion', 'all original obligations independently included',
+    return { verified: false, scope, stage, claims: [held('market-inclusion', expected,
       observations.missing.length ? observations.missing : 'independent archive missing'), independentDemand] };
   }
   const run = reviewed(review);
-  check(independent.reviewDigest === pin(review), 'independent capture reviewed a different package');
-  let rows, state, closing;
+  let booking, settlement;
   try {
-    const headers = chain(review, independent);
-    const raw = independent.transactions;
-    check(Array.isArray(raw) && raw.length === run.steps.length, 'missing independent transaction receipts');
-    rows = raw.map((entry, i) => transaction(review, run, run.steps[i], review.actions[i], observations.original[i], entry, headers));
-    check(rows.every((row, i) => i === 0 || row.ledger > rows[i - 1].ledger ||
-      (row.ledger === rows[i - 1].ledger && row.order > rows[i - 1].order)), 'transactions do not follow reviewed order');
-    const replay = applyEvidence(run, review, rows);
-    state = replay.state;
-    closing = verifyClosingCut(review, run, replay.values, independent.closing, headers, rows.at(-1));
-    claims.push({ claim: 'market-inclusion', expected: 'exact public calls, code, shared journal, fees and denial with unchanged market state',
-      status: 'verified', actual: { closing, transactions: rows.map(({ obligation, hash, ledger, ledgerHash, order, fee, status }) =>
-        ({ obligation, hash, ledger, ledgerHash, order, fee, status })) }, source: pin({ network: independent.network, ledgers: independent.ledgers,
-        transactions: independent.transactions, closing: independent.closing }) });
+    if (stage === 'admission') {
+      booking = replayStage(review, run, observations.original, independent);
+      await qualify(run.plans[1], review.guardedMarkets.qualification);
+    } else {
+      const { admission, admitted, originals, linked } = run.link;
+      check(independent.admission && pin(independent.admission) === linked.archiveDigest, 'original independent admission archive pin differs');
+      booking = replayStage(admission, admitted, originals, independent.admission);
+      await qualify(admitted.plans[1], admission.guardedMarkets.qualification);
+      check(same(booking.dispatches, linked.dispatches) && same(booking.closing, linked.closing),
+        'independent dispatch receipts or closing checkpoint differ from the reviewed settlement binding');
+    }
   } catch (error) {
-    return { verified: false, scope, claims: [held('market-inclusion', 'all original obligations independently included',
-      error.message.startsWith('Guarded markets: ') ? error.message : 'invalid transaction or ledger evidence'), independentDemand] };
+    return { verified: false, scope, stage, claims: [held('market-admission', bookingExpected, failure(error)), independentDemand] };
+  }
+  claims.push({ claim: 'market-admission', expected: bookingExpected, status: 'verified',
+    actual: { closing: booking.closing, transactions: booking.transactions, dispatches: booking.dispatches, held: String(booking.replay.held) },
+    source: stage === 'admission' ? pin(independent) : run.link.linked.archiveDigest });
+  if (stage === 'admission') return { verified: false, scope, stage, claims: [...claims,
+    held('market-settlement', settlementExpected, 'admission is not delivery; measured service and separate settlement review required'),
+    independentDemand] };
+  try {
+    settlement = replayStage(review, run, observations.original, independent, booking);
+    claims.push({ claim: 'market-settlement', expected: settlementExpected, status: 'verified',
+      actual: { closing: settlement.closing, transactions: settlement.transactions }, source: pin(independent) });
+  } catch (error) {
+    return { verified: false, scope, stage, claims: [...claims, held('market-settlement', settlementExpected, failure(error)), independentDemand] };
   }
   const [compute, qualified] = run.plans;
+  const state = settlement.replay.state;
+  const { service } = review.guardedMarkets;
   const serviceClaims = [
     ['compute-service', 'measured partial service, released capacity and equal direct terms', () => {
-      const booking = state.get(wire(storageKey(compute.to, 'Order', u64(compute.orders[0].id))));
-      return verifyCompute(compute, booking, independent.compute, review.roles.meter, review.guardedMarkets.computeInstruments);
-    }, independent.compute],
+      const order = compute.orders[0];
+      const booking = state.get(wire(storageKey(compute.to, 'Order', u64(order.id))));
+      const actual = computeSamples(compute, booking, independent.compute, review.roles.meter, run.link.admission.guardedMarkets.computeInstruments);
+      check(same(actual, order.samples), 'independent compute readings differ from settled samples');
+      return { measured: String(order.measured), reserved: order.allocation.units, charged: String(order.charge),
+        returned: String(order.returned), direct: String(order.directCost) };
+    }, independent.compute, service.compute],
     ['qualified-service', 'two eligible controlled policy commitments, one completion, one timeout and free fallback',
-      () => verifyQualified(qualified, state, review.guardedMarkets.qualification, independent.qualified), independent.qualified],
+      () => verifyQualified(qualified, state, run.link.admission.guardedMarkets.qualification, independent.qualified,
+        int(booking.closing.closeTime)), independent.qualified, service.qualified],
   ];
-  for (const [claim, expected, verify, source] of serviceClaims) {
+  for (const [claim, expectedService, verify, source, reviewedSource] of serviceClaims) {
     try {
-      claims.push({ claim, expected, status: 'verified', actual: await verify(), source: pin(source) });
+      check(source && pin(source) === pin(reviewedSource), 'independent service artifacts differ from the settlement review');
+      claims.push({ claim, expected: expectedService, status: 'verified', actual: await verify(), source: pin(source) });
     } catch (error) {
-      claims.push(held(claim, expected, error.message.startsWith('Guarded markets: ') ? error.message :
-        'independent service evidence or reviewed Room installation unavailable or inconsistent'));
+      claims.push(held(claim, expectedService, failure(error)));
     }
   }
-  return { verified: claims.every(claim => claim.status === 'verified'), scope, claims: [...claims, independentDemand] };
+  return { verified: claims.every(claim => claim.status === 'verified'), scope, stage, claims: [...claims, independentDemand] };
 }

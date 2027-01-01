@@ -60,11 +60,21 @@ export function checkPreflight(review, terms) {
   return { debit: quote.amountLd, shared: String(shared), expectedCredit: quote.creditLd, dust: '0', fee: quote.nativeFee };
 }
 
+function reviewedSelection(review, terms) {
+  const selection = terms.selection;
+  if (!selection) return null;
+  const { snapshot, proposal } = selection;
+  requireMatch(typeof review.sponsorTreasury.need === 'string' && snapshot?.obligation === review.sponsorTreasury.need &&
+    snapshot.lane === 'oft' && proposal?.direction === 'forward' && hash(proposal.operation) && hash(proposal.planId));
+  return selection;
+}
+
 export function prepare(review) {
   const terms = termsFor(review);
   if (terms) checkPreflight(review, terms);
   return { intents: review.actions, blockers: [
-    ...(!terms ? ['OFT requires a reviewed Stellar/Sepolia token pair, mutual peers, security settings, epochs and lossless quote'] : []),
+    ...(!terms ? ['OFT requires a reviewed Stellar/Sepolia token pair, mutual peers, security settings, epochs and lossless quote'] :
+      !reviewedSelection(review, terms) ? ['OFT requires the original selection for the reviewed treasury need'] : []),
     'OFT requires live treasury reservation and reviewed end-to-end cross-network operator; controlled OFT preflight is fixture-only',
   ] };
 }
@@ -83,9 +93,13 @@ export function observe(review, records) {
     cut?.provenance === 'external-assertions' && same(cut.networks, { stellar: network(s, s.resetAnchor.ledgerHash),
       sepolia: network(e, e.epoch.hash) }) && same(cut.channels, { forward: { sendLibrary: s.send.library,
       options: terms.options, sourceFeePayer: s.feePayer, destinationFeePayer: e.feePayer } }));
+  const selection = reviewedSelection(review, terms);
+  if (!selection) return { missing: ['oft-original-reviewed-selection'], packet: null };
+  requireMatch(same(cut.selections, [selection]));
   const report = inspectOftCut(cut, Buffer.from(captureBytes));
   const [packet] = report.transfers;
-  requireMatch(report.transfers.length === 1 && packet.direction === 'forward' && packet.sourceDebit === expected.debit &&
+  requireMatch(report.transfers.length === 1 && packet.operation === selection.proposal.operation &&
+    packet.planId === selection.proposal.planId && packet.direction === 'forward' && packet.sourceDebit === expected.debit &&
     packet.dust === '0' && packet.source.height >= Number(s.resetAnchor.ledger) &&
     (BigInt(packet.source.height) !== BigInt(s.resetAnchor.ledger) || packet.source.blockHash === s.resetAnchor.ledgerHash) &&
     packet.fees['stellar-messaging'] === expected.fee);
