@@ -1,24 +1,11 @@
 import assert from 'node:assert/strict';
 import { exercise, first, interrupted, next, second } from '../../service-evidence/exercise.mjs';
-import { fingerprint, reconcile } from '../../service-evidence/reconcile.mjs';
+import { fingerprint } from '../../service-evidence/reconcile.mjs';
+import { comparePayer, readPayerCut } from './payer.mjs';
+import { fixtureStatement } from './payer-fixture.mjs';
 import { checkRoutes } from './routes.mjs';
 import { fundReleasedAllocation } from './funding.mjs';
 import { openFixtureWorker } from './worker-protocol.mjs';
-
-/** Compare fixture payer movements, not a provider invoice or a Testnet credit. */
-function readPayerCut(cut) {
-  assert.equal(cut.currency, 'test-stroop');
-  const difference = (start, end) => {
-    const amount = BigInt(cut[end]) - BigInt(cut[start]);
-    assert.ok(amount >= 0n, 'Fixture payer cut moves in the wrong direction.');
-    return String(amount);
-  };
-  return { source: 'synthetic-offline', currency: cut.currency,
-    releasedStroops: difference('treasuryBeforeRelease', 'treasuryAfterRelease'),
-    fundedStroops: difference('treasuryAfterFunding', 'treasuryAfterRelease'),
-    paidStroops: difference('recipientBeforeClose', 'recipientAfterClose'),
-    returnedStroops: difference('treasuryAfterFunding', 'treasuryAfterReturn') };
-}
 
 export async function checkService(lifetime, pins, cpu) {
   const plan = pins.parameters;
@@ -128,7 +115,11 @@ export async function checkService(lifetime, pins, cpu) {
   const { report: closed, observations } = f.service.exportEvidence(operator);
   assert.equal(observations.roles.returnRecipientId, fingerprint([approvalDigest, plan.service.returnRecipientId]));
   const observationsSha256 = fingerprint(observations);
-  const { game, independentProof } = reconcile(closed, observations, observationsSha256);
+  const statement = fixtureStatement(closed, plan.payerCut);
+  const statementSha256 = fingerprint(statement);
+  const { game, independentProof, ...payerComparison } = comparePayer({ report: closed, observations, statement },
+    { observationsSha256, statementSha256 });
+  assert.equal(payerComparison.status, 'held-unpriced');
   assert.deepEqual(game, { accepted: 1, rejected: 1, unknown: 0, notSubmitted: 1 });
   assert.deepEqual(closed.attempts.flatMap(attempt => attempt.increments.map(increment => increment.cumulativeStroops)), ['20', '35', '41', null]);
   assert.equal(closed.charges.fundedStroops, payer.fundedStroops);
@@ -137,7 +128,7 @@ export async function checkService(lifetime, pins, cpu) {
   assert.equal(closed.attempts[1].costs.providerReportedUsd, null);
   assert.ok(closed.attempts.every(attempt => attempt.costs.collectibleUsd === null));
   return { funding, routing: { approvalSha256: route.approvalSha256, rpc: route.rpc, ...route.audit }, payer, offer: beforeService,
-    report: closed, observations, observationsSha256, game, independentProof, workerEvidence,
+    report: closed, observations, observationsSha256, statement, statementSha256, payerComparison, game, independentProof, workerEvidence,
     refusals: [...route.refusals, 'missing-player-consent', 'wrong-generation', 'duplicate-concurrent-chunk', 'untrusted-meter',
       'final-only-usage', 'wrong-model', 'unknown-authorization-no-retry', 'unknown-effect-no-retry', 'stale-result', 'late-after-stop',
       'unpriced-not-collectible', 'return-before-close'] };

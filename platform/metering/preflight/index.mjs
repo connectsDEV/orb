@@ -11,6 +11,7 @@ const cpuFile = 'platform/metering/preflight/cpu.json';
 const cpuPlanSha256 = '560e9900d59de9b1dbda408433323630049d630feb0208eff314f58655811c4a';
 const adapterFiles = ['platform/metering/preflight/worker-protocol.mjs', 'platform/metering/preflight/worker-wire.mjs'];
 const executableFiles = [entry, 'platform/metering/preflight/routes.mjs', 'platform/metering/preflight/service.mjs',
+  'platform/metering/preflight/payer.mjs', 'platform/metering/preflight/payer-fixture.mjs',
   ...adapterFiles, 'platform/metering/preflight/worker-child.mjs', 'platform/metering/preflight/compiled.mjs',
   'platform/local-artifacts.mjs', 'platform/metering/preflight/staging.mjs', 'platform/metering/preflight/model.mjs',
   'platform/offline-dispatch.mjs', 'platform/routes/audit.mjs', 'platform/routes/dispatch.mjs', 'platform/routes/index.mjs',
