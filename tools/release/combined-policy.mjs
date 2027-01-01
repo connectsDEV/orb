@@ -72,7 +72,16 @@ const urls = new Map([
   ['docs/room-v2.md', [http + '127.0.0.1:PORT']],
   ['platform/bindings/install.mjs', [https + 'registry.npmjs.org/']],
   ['submission/detention.patch', [loopbackAddress]],
-  ['submission/README.md', ['sorodoom', 'zkp-pong', 'quarterly-ascension'].map(name => https + 'stellar.org/frontier/projects/' + name + '/')],
+  ['submission/README.md', [
+    ...['sorodoom', 'zkp-pong', 'quarterly-ascension'].map(name => https + 'stellar.org/frontier/projects/' + name + '/'),
+    https + 'www.spawn.co/',
+  ]],
+  ['submission/evidence/creator-split.md', [
+    '211d989b18f005fd32f447d17c8447378b99001b434af7a17461cfc648346fac',
+    '8ffa72da300bc64db96aa44e4848e8d8d0c11281f1d075c7c7385d998ed1c814',
+    '6cf8a82c9ea8e52746551470b232ccb22e85cbed89979a5a68ab06d49e575745',
+    '438258625c7d28188cf9aafd2297a6fbfd00cb198f919538a681f9e2c7aebf8f',
+  ].map(hash => https + 'stellar.expert/explorer/testnet/tx/' + hash)],
   ['platform/console/server.mjs', [requestHost, loopbackAddress]],
   ['platform/lobby/server.mjs', [loopbackAddress]],
   ['platform/metering/sdk/package-lock.json', [
@@ -110,7 +119,7 @@ export const combined = {
 };
 
 // The submission is a separate, history-free product. Never promote a local
-// rehearsal or discover evidence by scanning a working directory.
+// rehearsal to live evidence or discover evidence by scanning a working directory.
 const prefix = 'submission/';
 const submissionPins = new Map([
   ['submission/LICENSE', 'f8364926580ea0e3fcf0124ab05d27882887d58040979c6b9ff308c1c98eb002'],
@@ -118,7 +127,19 @@ const submissionPins = new Map([
   ['submission/evidence/verdict.json', '9669ab211918c3fce94ff954f9d2bb88624b2c575b892e35bf2c74524b65d508'],
   ['submission/evidence/release.json', '7244e76e264c09c03862e9192e52b4e398c30f2b32f48c416f3b2688fc12269c'],
 ]);
-const extra = new Set(['submission/README.md', 'submission/NOTICE', 'submission/.gitattributes', ...submissionPins.keys()]);
+const extra = new Set([
+  'submission/README.md', 'submission/NOTICE', 'submission/.gitattributes',
+  'submission/evidence/README.md',
+  'submission/evidence/creator-split.md',
+  'submission/evidence/sponsor-routes.md',
+  'submission/evidence/hybrid-approval.md',
+  'submission/evidence/shared-fleet.md',
+  'submission/evidence/confidential-wallet.md',
+  'submission/evidence/metered-play.md',
+  'submission/evidence/sponsor-treasury.md',
+  'submission/evidence/guarded-markets.md',
+  ...submissionPins.keys(),
+]);
 export const submission = {
   name: 'submission', tools, required: new Set([...required, ...extra]),
   pathspecs: [...combined.pathspecs, 'submission'],

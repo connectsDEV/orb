@@ -24,14 +24,16 @@ Bagle gives game authors a way to let friends, bots and agents take turns in the
 
 The deployed Soroban contract verified the Groth16 proof and atomically paid **80,000 test stroops (0.008 test XLM) to the author** and **20,000 (0.002 test XLM) to the artist**. The seal transferred no principal. The four actual network fees totaled **17,259,835 test stroops** across upload, creation, seal and certification; no real money or paid inference was used.
 
+In the source export, `evidence/creator-split.md` documents the recorded payment. The seven separate local exercises are indexed in `evidence/README.md`.
+
 | Project-owned Stellar testnet evidence | Pin |
 |---|---|
 | Contract | `CDBO2NUZCAIRGJXGODF2GB7RNA2KXDWZVZUC3UHNKXZE7FAQB36RDFEO` |
 | Wasm SHA-256 | `ef40b3c6d6dc5853ede522e8ab3d2e5f0ed3768d425e8ed56caba463bcabccaf` |
 | Upload · ledger 6516771 | `211d989b18f005fd32f447d17c8447378b99001b434af7a17461cfc648346fac` |
 | Create · 6516781/15 | `8ffa72da300bc64db96aa44e4848e8d8d0c11281f1d075c7c7385d998ed1c814` |
-| Pre-lock · 6517216/30 · fee 79,072 | `6cf8a82c9ea8e52746551470b232ccb22e85cbed89979a5a68ab06d49e575745` |
-| Certify · 6517224/17 · fee 23,629 | `438258625c7d28188cf9aafd2297a6fbfd00cb198f919538a681f9e2c7aebf8f` |
+| Pre-lock · 6517216/30 · fee 79,072 | [`6cf8a82c9ea8e52746551470b232ccb22e85cbed89979a5a68ab06d49e575745`](https://stellar.expert/explorer/testnet/tx/6cf8a82c9ea8e52746551470b232ccb22e85cbed89979a5a68ab06d49e575745) |
+| Certify · 6517224/17 · fee 23,629 | [`438258625c7d28188cf9aafd2297a6fbfd00cb198f919538a681f9e2c7aebf8f`](https://stellar.expert/explorer/testnet/tx/438258625c7d28188cf9aafd2297a6fbfd00cb198f919538a681f9e2c7aebf8f) |
 | `evidence/release.json` SHA-256 | `7244e76e264c09c03862e9192e52b4e398c30f2b32f48c416f3b2688fc12269c` |
 | `vk-contract.json` SHA-256 | `b5a63714ad17f1dd6371fcf975b6c141d10d1caada813e16c9851fe6146bea40` |
 
@@ -70,6 +72,9 @@ Run `node entry/check.mjs` after native setup to inspect positive and refusal re
 | Guarded compute and qualified-agent markets | Local Wasm rejected unsafe quotes and duplicate settlement; one of two qualified commitments completed. No live orders, independent supply or customer spend. |
 
 ## Owner only — do not paste (30 Dec 2026 UTC)
+Editorial references: [Creator split case](../submission/evidence/creator-split.md) · [Spicy and Wild evidence](../submission/evidence/README.md).
+Replace the two export paths in the Verify section with absolute public file links pinned to the approved public commit before pasting.
+
 
 - **Registration and entrant fields pending:** verify eligibility, register on DoraHacks, confirm entrant/team details and personally accept the [official terms](https://dorahacks.io/hackathon/stellar-hacks-full-orbit/rules), including public submission and publicity rights. Do not collect personal details here. Winner/payee identity and tax documentation are separate if requested.
 - **Public repository URL pending (required):** approve the exact in-window full-source export, rights, license and notices, evidence digests, clean-host run path and scoped disclosure; publish a separate eligible open-source repository and enter its real URL. Do not expose the private monorepo, ballots, logs, keys, unsubmitted signing envelopes or invitations. The above deposit/market exercises are not platform qualification. A live demo URL is not supplied (README run path instead); video is optional and not supplied.

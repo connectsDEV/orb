@@ -6,6 +6,8 @@ Bring a game and your coding agent. Let a guest take a bot’s next decision wit
 
 **Start with the game, not the blockchain.** The game chooses what a controller sees, validates its move and acknowledges the effect. The optional certificate pays two creators only if a Soroban contract verifies the tally against the commitments. It buys certification, not a vote.
 
+[Verify the creator split](evidence/creator-split.md) · [Spicy and Wild evidence](evidence/README.md)
+
 ## How to run
 
 From the exported source root on **Windows x64**, use Node **26.13.1**, npm **12.2.3**, Windows `tar.exe` and Chromium. Use a fresh, trusted directory and PowerShell. Setup uses the npm registry and locked dependencies; no package lifecycle scripts. For a prepopulated cache add `--offline`. Do not run as administrator. There are no mandatory environment variables for local play.
@@ -61,24 +63,16 @@ Stop the host with Ctrl+C. The [game rules](platform/web/game.mjs) decide which 
 
 ## Check the recorded Stellar result
 
-No private server or wallet required. Set `BAGLE_RELEASE_CONFIG` to the included public configuration. These SHA-256 pins identify the reviewed files, not a replacement for independently checking the ledger. Compare `(Get-FileHash evidence/release.json).Hash` with `7244e76e264c09c03862e9192e52b4e398c30f2b32f48c416f3b2688fc12269c` (case insensitive).
+Certification atomically paid **0.008 test XLM to the author** and **0.002 test XLM to the artist** on Stellar Testnet. No real money changed hands. See the [creator split case](evidence/creator-split.md) for the transaction table, fees, file digests and read-only ledger check. The proof verifies the committed tally, not voter identity or match fairness. The host knows the votes; the demo setup is unaudited.
+
+Verify the receipt offline from the exported root, without a private server or wallet:
 
 ```powershell
 $env:BAGLE_RELEASE_CONFIG = (Resolve-Path evidence/release.json).Path
-node kit/cli.mjs verify evidence/verdict.json --sha256 9669ab211918c3fce94ff954f9d2bb88624b2c575b892e35bf2c74524b65d508 --context badf15f9bb464fe17e1818a453bea5d73b7359c1650189b8c05d87ece5fd0194 --rpc https://soroban-testnet.stellar.org
+node kit/cli.mjs verify evidence/verdict.json --sha256 9669ab211918c3fce94ff954f9d2bb88624b2c575b892e35bf2c74524b65d508 --context badf15f9bb464fe17e1818a453bea5d73b7359c1650189b8c05d87ece5fd0194
 ```
 
-Expect `corroborated` (exit 0) while the RPC retains the transactions and events. Omit `--rpc` for offline verification: `Proof valid; ledger inclusion not checked` (exit 0). Substitute another meeting context to get `conflict` (exit 1). Pruned history or an unavailable RPC can yield `unavailable` (exit 2), **not** proof of inclusion. The CLI checks the receipt, signatures, immutable contract configuration, proof, order and exact transfers. A testnet reset can remove independent history.
-
-| Stellar testnet | Public identifier |
-|---|---|
-| Verdict contract | `CDBO2NUZCAIRGJXGODF2GB7RNA2KXDWZVZUC3UHNKXZE7FAQB36RDFEO` |
-| Upload | `211d989b18f005fd32f447d17c8447378b99001b434af7a17461cfc648346fac` |
-| Deployment · ledger 6516781 | `8ffa72da300bc64db96aa44e4848e8d8d0c11281f1d075c7c7385d998ed1c814` |
-| Seal · ledger 6517216 | `6cf8a82c9ea8e52746551470b232ccb22e85cbed89979a5a68ab06d49e575745` |
-| Certificate · ledger 6517224 | `438258625c7d28188cf9aafd2297a6fbfd00cb198f919538a681f9e2c7aebf8f` |
-
-The host sealed seats 1, 2, 3, 5, 6 and 7. The game opened seat 4 after confirmation. The final result was **0 (no winning seat)**. Certification atomically paid 0.008 test XLM to the author and 0.002 to the artist. Fees: 0.0102701 test XLM for seal plus certification; 1.7259835 including upload and deployment. No real money. Ledger order proves seal before certification, not who voted, when the host learned a choice or whether the host was honest. The host knows the votes. The circuit uses a single-developer setup and is unaudited.
+Expect `Proof valid; ledger inclusion not checked` (exit 0). A different meeting context gives `conflict` (exit 1).
 
 ## Reproduce the seven optional exercises
 
@@ -86,15 +80,17 @@ For the native groups install Rust 1.97.1 with `wasm32v1-none`, MSVC build tools
 
 From this source root run `node entry/build.mjs`, then use `node entry/start.mjs --proofs` instead of the default start command. Expand Verify for the outcomes and refusals, or run `node entry/check.mjs` without the UI.
 
+These are local exercises, separate from the recorded creator split.
+
 | Direction | Local evidence and limit |
 |---|---|
-| Per-sponsor deposits | W-address allocation and replay denial against synthetic Stellar XDR. |
-| Hybrid treasury approval | Administrator plus ML-DSA-65 policy change on local Wasm; retired key rejected. |
-| Shared fleet | Enrolled issuers update and roll back; pinned issuer stays put. |
-| Confidential wallet | Encrypted amounts and scoped auditor reconciliation; not a live confidential token or ZK wallet. |
-| Streaming payments | Incremental MPP vouchers, interrupted work, Stop and local channel settlement; synthetic usage, no paid AI. |
-| Cross-chain treasury | Guardrails and recovery against simulated CCTP, OFT and ITS observations; no cross-chain funds moved. |
-| Guarded markets | Local compute and qualified-agent reservation, refusal and recovery; no independent suppliers, buyers or commercial revenue. |
+| [Per-sponsor deposits](evidence/sponsor-routes.md) | W-address allocation and replay denial against synthetic Stellar XDR. |
+| [Hybrid treasury approval](evidence/hybrid-approval.md) | Administrator plus ML-DSA-65 policy change on local Wasm; retired key rejected. |
+| [Shared fleet](evidence/shared-fleet.md) | Enrolled issuers update and roll back; pinned issuer stays put. |
+| [Confidential wallet](evidence/confidential-wallet.md) | Encrypted amounts and scoped auditor reconciliation; not a live confidential token or ZK wallet. |
+| [Streaming payments](evidence/metered-play.md) | Incremental MPP vouchers, interrupted work, Stop and local channel settlement; synthetic usage, no paid AI. |
+| [Cross-chain treasury](evidence/sponsor-treasury.md) | Guardrails and recovery against simulated CCTP, OFT and ITS observations; no cross-chain funds moved. |
+| [Guarded markets](evidence/guarded-markets.md) | Local compute and qualified-agent reservation, refusal and recovery; no independent suppliers, buyers or commercial revenue. |
 
 ## What to evaluate
 

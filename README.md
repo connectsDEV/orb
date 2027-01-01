@@ -10,6 +10,8 @@ The private v1 kit lets a compatible game offer a ballot on loopback. The server
 
 Night Council is an in-house starter, not independent adoption. Detention is a showcase, not the boundary of the product. The [combined local workspace](entry/README.md) also runs Beacon multiplayer, four renderers, a creator console and offline Stellar exercises from source. These are not all included in the ballot npm package. No hosted, commercial or live settlement result is implied.
 
+Full-checkout evidence: [Verify the creator split](submission/evidence/creator-split.md) on Stellar Testnet, or see [Spicy and Wild evidence](submission/evidence/README.md) for the separate local exercises.
+
 In the full checkout, `docs/room-v2.md` specifies the portable game harness and `docs/beacon-v2.json` pins the shared conformance exercise. These are design inputs, not v1 package commands or a runtime qualification.
 
 ## How to run
