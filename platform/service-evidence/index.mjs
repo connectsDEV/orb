@@ -51,7 +51,7 @@ const revisionOf = decisionId => Number(decisionId.slice(decisionId.lastIndexOf(
 
 // Constructed only by the trusted operator at registry.openService. The room client
 // is the joined participant's own session, not a principal from a request body.
-function bindService({ meter, approval, actors, allowed, sql, current, transact, snapshot, boundStep, decisions, grants, ports }) {
+function bindService({ meter, approval, actors, allowed, sql, current, inspect, transact, snapshot, boundStep, decisions, grants, ports }) {
   const { service, projectId, buildId, roomId, allocationId, playerId, providerId } = approval;
   const { seatId, generation, servedModel, mode } = service;
   const scope = { projectId, buildId, roomId };
@@ -70,7 +70,7 @@ function bindService({ meter, approval, actors, allowed, sql, current, transact,
     insist(grant, 'Unknown service grant.');
     const { decisionId, expiresAt } = grant;
     const { chunks, generation: requestGeneration } = decisions.get(decisionId);
-    return current((status, now) => ({ ...scope, seatId, generation, decisionId, requestGeneration, grantId,
+    return inspect((status, now) => ({ ...scope, seatId, generation, decisionId, requestGeneration, grantId,
       route: allocationId, providerId, servedModel, activity: 'choose-room-intent', tariff: TARIFF, expiresAt,
       maximumLiabilityStroops: String(liability(chunks)), capStroops: approval.capStroops,
       consent: consents().find(row => row.grantId === grantId) ?? { grantId, sponsor: false, player: false },

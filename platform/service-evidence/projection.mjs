@@ -61,7 +61,8 @@ export function project({ terms, roles, book, channel, effects, consents }, view
   const unknown = book.steps.some(step => step.phase === 'authorization-unknown');
   return { schema: SERVICE_VERSION, source: 'synthetic-offline', mode, viewer, projectId, buildId, roomId, epoch,
     allocationId, fundingId, approvalDigest, tariff: TARIFF, stopped,
-    ...(viewer === 'operator' ? { roles, consents } : { sponsor: roles.sponsorId }),
+    ...(viewer === 'operator' ? { roles, consents, ...(book.continuations ? { continuations: book.continuations } : {}) } :
+      { sponsor: roles.sponsorId }),
     charges: { currency: 'XLM:stroop', capStroops, fundedStroops, heldStroops, measuredStroops, authorizedStroops,
       signedStroops: channel && !unknown ? authorizedStroops : null, lastAuthorizationId, paidStroops, returnedStroops,
       depositEvidenceId: channel?.deposit?.evidenceId ?? null, observedDepositStroops: channel?.deposit?.balance ?? null,

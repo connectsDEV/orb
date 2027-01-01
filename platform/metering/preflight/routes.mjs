@@ -114,8 +114,9 @@ export function unsignedRouteInputs({ projectId, roomId }, plan) {
 }
 
 export function checkRoutes({ after, retainIn }, { projectId, roomId }, plan, auditPins, roles) {
-  const directory = retainIn ? join(retainIn, 'routes') : mkdtempSync(join(tmpdir(), 'bagle-metering-routes-'));
-  if (retainIn) mkdirSync(directory, { mode: 0o700 });
+  const retained = retainIn !== undefined;
+  const directory = retained ? join(retainIn, 'routes') : mkdtempSync(join(tmpdir(), 'bagle-metering-routes-'));
+  if (retained) mkdirSync(directory, { mode: 0o700 });
   else after(() => rmSync(directory, { recursive: true, force: true }));
   const path = join(directory, 'routes.sqlite');
   const { routed: { serviceRouteId, comparisonRouteId, comparisonRoomId, comparisonCampaignId, releaseStroops }, payerCut } = plan;

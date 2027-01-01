@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { exercise, first, next, second, interrupted, delta } from './exercise.mjs';
+import { project } from './projection.mjs';
 import { reconcile, fingerprint } from './reconcile.mjs';
 
 test('one Beacon decision needs two bounded authorizations and an independent room acknowledgement', async t => {
@@ -46,6 +47,75 @@ test('one Beacon decision needs two bounded authorizations and an independent ro
 });
 
 const inputs = ({ report, observations }) => [report, observations, fingerprint(observations)];
+
+test('native-style continuation liability reconciles before service, across an unknown handoff and after confirmation', async t => {
+  const f = await exercise(t);
+  const { operator, provider, signer, observer, sponsor } = f.roles;
+  const { expiresAt } = f.service.offer(sponsor, first.grantId);
+  f.consent(first);
+  const one = await f.service.issue(operator, first);
+  f.meter.holdContinuation(operator, one);
+  const held = () => f.service.exportEvidence(operator);
+  function verify(cut, phase, heldStroops, authorizedStroops) {
+    const result = reconcile(...inputs(cut));
+    assert.deepEqual([result.charges.heldStroops, result.charges.authorizedStroops], [heldStroops, authorizedStroops]);
+    const [attempt] = result.attempts;
+    assert.deepEqual(attempt.increments.map(row => [row.stepId, row.phase]), [[one.stepId, phase]]);
+    assert.deepEqual(result.continuations.holds, [{ decisionId: one.decisionId, grantId: one.grantId,
+      expiresAt, afterStepId: one.stepId, nextSequence: 2, heldStroops: '15' }]);
+  }
+  verify(held(), 'issued', '35', '0');
+  assert.equal(Object.hasOwn(f.service.read(sponsor), 'continuations'), false);
+  f.service.observe(provider, one, delta(one));
+  const intent = f.meter.beginAuthorization(signer, one);
+  f.meter.checkAuthorization(signer, intent);
+  const unknown = held();
+  verify(unknown, 'authorization-unknown', '35', '0');
+  await f.restart();
+  assert.deepEqual(held(), unknown);
+  assert.throws(() => f.meter.checkAuthorization(signer, intent), /already used/);
+  await assert.rejects(f.service.issue(operator, next(one)), /preceding authorization/);
+  const confirmation = { authorizationId: intent.authorizationId, evidenceId: 'first-confirmation', result: 'confirmed' };
+  f.meter.recordAuthorization(observer, intent, confirmation);
+  verify(held(), 'authorization-unknown', '35', '0');
+  f.meter.reconcileAuthorization(operator, intent, confirmation);
+  const confirmed = held();
+  verify(confirmed, 'authorized', '15', '20');
+
+  for (const substitute of [
+    o => {
+      const hold = o.book.continuations.holds[0];
+      hold.grantId = 'alternate-grant';
+      o.terms.grants.push({ grantId: hold.grantId, decisionId: hold.decisionId, expiresAt });
+      o.consents.push({ grantId: hold.grantId, sponsor: true, player: true });
+    },
+    o => { o.book.continuations.holds[0].decisionId = second.decisionId; },
+    o => { o.book.continuations.holds[0].afterStepId = '0'.repeat(32); },
+    o => { o.book.continuations.holds[0].nextSequence++; },
+    o => { o.book.continuations.holds[0].expiresAt++; },
+    o => { o.book.continuations.asOf = o.book.continuations.holds[0].expiresAt; },
+    o => { o.book.continuations.holds[0].heldStroops = o.book.heldStroops = '14'; },
+    o => { o.book.continuations.holds.push(o.book.continuations.holds[0]); o.book.heldStroops = '30'; },
+    o => { delete o.book.continuations; },
+  ]) {
+    const copy = structuredClone(confirmed.observations);
+    substitute(copy);
+    assert.throws(() => reconcile(project(copy, 'operator'), copy, fingerprint(copy)), /Invalid or incomplete local service evidence/);
+  }
+  const omitted = structuredClone(confirmed.observations);
+  delete omitted.book.continuations;
+  omitted.book.heldStroops = '0';
+  assert.throws(() => reconcile(project(omitted, 'operator'), omitted, fingerprint(confirmed.observations)),
+    /Invalid or incomplete local service evidence/);
+
+  const two = await f.service.issue(operator, next(one));
+  const transferred = held();
+  const result = reconcile(...inputs(transferred));
+  assert.equal(result.charges.heldStroops, '15');
+  assert.deepEqual(result.attempts[0].increments.map(row => [row.stepId, row.phase]), [[one.stepId, 'authorized'], [two.stepId, 'issued']]);
+  assert.equal(Object.hasOwn(result, 'continuations'), false);
+  assert.equal(Object.hasOwn(transferred.observations.book, 'continuations'), false);
+});
 
 for (const refusal of ['pending_effect', 'closed', 'illegal_choice']) {
   test(`room refusal ${refusal} is terminal without claiming a journal event or a late provider result`, async t => {

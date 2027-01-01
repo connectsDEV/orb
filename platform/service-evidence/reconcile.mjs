@@ -81,6 +81,34 @@ function verifySettlement({ terms, book, channel }, last, authorized, held) {
   }
 }
 
+function verifyContinuations(book, decisions, grants, progress) {
+  if (!Object.hasOwn(book, 'continuations')) return 0n;
+  const { continuations } = book;
+  check(!book.stopped && exact(continuations, ['asOf', 'holds']));
+  const { asOf, holds } = continuations;
+  check(Number.isSafeInteger(asOf) && asOf > 0 && Array.isArray(holds) && holds.length > 0);
+  let held = 0n, previousDecision = null;
+  for (const row of holds) {
+    check(row && typeof row === 'object');
+    const { decisionId, grantId } = row;
+    const step = progress.get(decisionId), decision = decisions.get(decisionId), grant = grants.get(grantId);
+    check(step && grant && step.grantId === grantId && grant.decisionId === decisionId && asOf < grant.expiresAt &&
+      (step.phase === 'reserved' ? step.sequence > 1 : ['issued', 'measured', 'authorization-unknown', 'authorized'].includes(step.phase)) &&
+      (previousDecision === null || previousDecision < decisionId));
+    let remaining = 0n;
+    for (let index = step.sequence; index < decision.chunks.length; index++) {
+      const { maximumPromptTokens, maximumOutputTokens } = decision.chunks[index];
+      remaining += tariff(maximumPromptTokens, maximumOutputTokens);
+    }
+    check(remaining > 0n);
+    same(row, { decisionId, grantId, expiresAt: grant.expiresAt, afterStepId: step.stepId,
+      nextSequence: step.sequence + 1, heldStroops: String(remaining) });
+    held += remaining;
+    previousDecision = decisionId;
+  }
+  return held;
+}
+
 function verify({ terms, roles, book, consents, channel, effects }) {
   check(exact(roles, ['sponsorId', 'playerId', 'recipientId', 'returnRecipientId']) && Object.values(roles).every(digest) &&
     terms.version === SERVICE_VERSION && !Object.keys(roles).some(key => Object.hasOwn(terms, key)));
@@ -89,7 +117,8 @@ function verify({ terms, roles, book, consents, channel, effects }) {
   check(Array.isArray(consents) && Array.isArray(book.steps) && Array.isArray(effects));
   check(exact(book, ['source', 'evidenceMode', 'approvalDigest', 'allocationId', 'fundingId', 'capStroops', 'fundedStroops',
     'stopped', 'heldStroops', 'measuredStroops', 'authorizedStroops', 'lastAuthorizationId', 'signedStroops', 'paidStroops',
-    'returnedStroops', 'closeEvidenceId', 'returnEvidenceId', 'steps']));
+    'returnedStroops', 'closeEvidenceId', 'returnEvidenceId', 'steps',
+    ...(Object.hasOwn(book, 'continuations') ? ['continuations'] : [])]));
   for (const row of consents) {
     check(exact(row, ['grantId', 'sponsor', 'player']) && grants.has(row.grantId) &&
       typeof row.sponsor === 'boolean' && typeof row.player === 'boolean');
@@ -161,7 +190,7 @@ function verify({ terms, roles, book, consents, channel, effects }) {
       confirmed.add(last);
     }
   }
-  verifySettlement({ terms, book, channel }, last, authorized, held);
+  verifySettlement({ terms, book, channel }, last, authorized, held + verifyContinuations(book, decisions, grants, progress));
 }
 
 export function reconcile(report, observations, trustedDigest) {

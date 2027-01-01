@@ -10,9 +10,9 @@ export function openStore(path) {
   const sql = statement => db.prepare(statement);
   const exec = statement => db.exec(statement);
   let closed = false;
-  function transact(run) {
+  function transact(run, begin = 'BEGIN IMMEDIATE') {
     insist(!closed, 'Metering registry is closed.');
-    db.exec('BEGIN IMMEDIATE');
+    db.exec(begin);
     try {
       const value = run();
       db.exec('COMMIT');
@@ -70,7 +70,7 @@ export function openStore(path) {
       sql('INSERT INTO meter_registry_v1 VALUES (1, ?, ?)').run(created, location);
       return created;
     });
-    return { id, sql, exec, transact, close() { if (!closed) { db.close(); closed = true; } } };
+    return { id, sql, exec, transact, read: run => transact(run, 'BEGIN'), close() { if (!closed) { db.close(); closed = true; } } };
   } catch (error) {
     db.close();
     throw error;
