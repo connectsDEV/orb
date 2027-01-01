@@ -1,6 +1,6 @@
 # Bound sponsor treasury actions and reconcile delivery
 
-**Wild · Local exercise.** A creator authorizes one exact obligation, the participants consent separately, and an operator reserves it before acting. The entry groups **five synthetic jobs** under sponsor treasury; one of those jobs, reserve replenishment, exercises three different rail fixtures. No real assets, fees or USD were spent.
+**Wild · Local exercise.** The treasury owner authorizes one exact obligation, the participants consent separately, and an operator reserves it before acting. The entry groups **five synthetic jobs** under sponsor treasury; one of those jobs, reserve replenishment, exercises three different rail fixtures. No real assets, fees or USD were spent.
 
 ## Reserve replenishment, by rail
 

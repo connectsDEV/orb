@@ -72,10 +72,7 @@ const urls = new Map([
   ['docs/room-v2.md', [http + '127.0.0.1:PORT']],
   ['platform/bindings/install.mjs', [https + 'registry.npmjs.org/']],
   ['submission/detention.patch', [loopbackAddress]],
-  ['submission/README.md', [
-    ...['sorodoom', 'zkp-pong', 'quarterly-ascension'].map(name => https + 'stellar.org/frontier/projects/' + name + '/'),
-    https + 'www.spawn.co/',
-  ]],
+  ['submission/README.md', ['sorodoom', 'zkp-pong', 'quarterly-ascension'].map(name => https + 'stellar.org/frontier/projects/' + name + '/')],
   ['submission/evidence/creator-split.md', [
     '211d989b18f005fd32f447d17c8447378b99001b434af7a17461cfc648346fac',
     '8ffa72da300bc64db96aa44e4848e8d8d0c11281f1d075c7c7385d998ed1c814',

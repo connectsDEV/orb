@@ -15,7 +15,7 @@ The upload comes from the original capture log. It is not in the signed receipt 
 
 **Ledger evidence.** The seal at 05:49:02 UTC moved no principal and cost the host 79,072 test stroops. Certification at 05:49:42 UTC cost the buyer 23,629 in fees on top of 100,000 in principal. Operation 0, events 0–2 record the author transfer, artist transfer and certification, in order. Fees across all four transactions totaled 17,259,835 test stroops. Independent replay on 30 December corroborated deployment, seal, proof and transfers against Testnet history.
 
-**Game observation.** A separate automated browser guest controlled Rue. The guest’s commitment matched seat 1. Seats 1, 2, 3, 5, 6 and 7 locked before the game opened seat 4. That timing comes from the game, not ledger order. The proof checks the tally against the commitments, not identity or whole-match fairness. The host knows the votes. The demo uses an unaudited single-developer proof setup.
+**Game observation.** An automated host ran the game. A separate automated browser guest controlled Rue. This was not a human trial. The guest’s commitment matched seat 1. Seats 1, 2, 3, 5, 6 and 7 locked before the game opened seat 4. That timing comes from the game, not ledger order. The proof checks the tally against the commitments, not identity or whole-match fairness. The host knows the votes. The demo uses an unaudited single-developer proof setup.
 
 ## Reproduce without keys
 
